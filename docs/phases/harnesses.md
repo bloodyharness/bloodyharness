@@ -107,7 +107,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 - What it says within a second after its result still belongs to the reply, since another turn can follow by itself (`headless`).
 - **Guess: the result comes before the background work ends.** If it is held back instead, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
-- **A subagent in the background always ends,** and then Claude goes on with its answer (`agent-sdk/typescript`, task messages). So the reply waits for it.
+- **A subagent in the background always ends,** and then Claude goes on with its answer (`agent-sdk/typescript`, task messages). So the reply waits for it, and up to 15 seconds longer for the answer to begin.
 - **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands that end with it. After a no, the message isn't sent, and says so. "Never asks" ends it.
 
 **A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.
@@ -125,6 +125,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - It shows what would run: each setting, command and server, line by line. Values whose names look like secrets are left out, with a sign. A file that is too long or can't be read can only be refused.
 - It looks at `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, and at the skills and commands that have hooks, allow themselves tools, or run commands while they load. It also looks at the top of the repository.
 - **A no** means "Only my own" for that project. It stays until you change it in the project's permissions. "Never asks" says yes, and that isn't kept as an answer.
+- If a file changes while the question waits, it is asked again.
 - A script that such a hook starts can change without a new question. So can what Claude Code itself reads later in a turn.
 
 **"Never asks"** answers yes to each question that arrives. It never chooses to remember something. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
