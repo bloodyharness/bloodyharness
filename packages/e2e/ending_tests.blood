@@ -1,0 +1,174 @@
+/// The many ways the server can end, and what is left afterwards.
+namespace e2e
+
+@tag("e2e")
+test "after kill -9 the next server has nearly all the text and the other threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let (quiet, cut, safe) = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                let account = c.add_account("Work", provider.url, "key-1")?
+                let quiet = c.add_thread(account, "say-5")?
+                let cut = [c.add_thread(account, "pace-2000-5")?, c.add_thread(account, "pace-2000-5")?]
+                let _ = c.chat(quiet, "quiet")?
+                for id in cut { c.say(id, "cut")? }
+                for id in cut { if c.seen(id).len() < 200 { c.wait_text(id, 200)? } }
+                // Replies are saved every second, so by the time of the kill all this must be safe.
+                let safe = [c.seen(id).len() for id in cut]
+                let from = std.sys.Clock.now()
+                c.wait({ _ => std.sys.Clock.now() - from > SECOND * 3 / 2 })?
+                signal(server, std.sys.SIGKILL)
+                assert ending(mut server) == .Some(.Signal { number: 9 })
+                (quiet, cut, safe)
+            }
+            assert std.sys.Fs.exists(home.file("run/server.sock"))?
+
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let threads = c.threads()?
+            assert threads.len() == 3 && threads.all({ t => t.state == .Idle })
+            assert c.problems()?.is_empty()
+            assert last_message(c.open_thread(quiet)?).text == reply_to("quiet", 5)
+            for i in 0..2 {
+                let t = c.open_thread(cut[i])?
+                assert t.messages.len() == 2 && t.messages[0].text == "cut"
+                assert t.messages[1].status == .Stopped
+                assert t.messages[1].text.len() >= safe[i]
+                assert reply_to("cut", 2000).starts_with(t.messages[1].text)
+            }
+            // The thread is usable again.
+            let _ = c.ask(.SetThreadModel { thread_id: cut[0].clone(), account_id: threads[0].account_id.clone(), model: "say-7" })?
+            let _ = c.ask(.RetryReply { thread_id: cut[0].clone() })?
+            c.wait_finished(cut[0])?
+            assert c.seen(cut[0]) == reply_to("cut", 7)
+        }
+    }
+}
+
+@tag("e2e")
+test "SIGTERM saves what has arrived and ends with status 0" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                let account = c.add_account("Work", provider.url, "key-1")?
+                let id = c.add_thread(account, "hold-40")?
+                c.say(id, "half")?
+                c.wait_text(id, reply_to("half", 20).len())?
+                let from = std.sys.Clock.now()
+                signal(server, std.os.SIGTERM)
+                c.wait_finished(id)?
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                assert std.sys.Clock.now() - from < 2 * SECOND
+                id
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let reply = last_message(c.open_thread(id)?)
+            assert reply.status == .Stopped && reply.text == reply_to("half", 20)
+        }
+    }
+}
+
+@tag("e2e")
+test "exit statuses are as documented" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        assert home.status(r#""$0" --version"#)? == 0
+        assert home.status(r#""$0" nonsense"#)? == 2
+        // The data folder can't be made where a file already is.
+        assert home.status(r#"BLOODYHARNESS_DATA_DIR="$0" "$0" serve"#)? == 1
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        assert home.status(r#""$0" serve"#)? == 3
+        // The refused one did the first no harm.
+        assert c.threads()?.is_empty()
+        home.join()?.close()
+    }
+}
+
+@tag("e2e")
+test "Immediately ends the server after its last client and last reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let id = {
+                    let c = home.join()?
+                    defer c.close()
+                    let _ = c.ask(.SaveSettings { settings: protocol.Settings { when_idle: .Immediately } })?
+                    let account = c.add_account("Work", provider.url, "key-1")?
+                    let id = c.add_thread(account, "hold-10")?
+                    c.say(id, "last")?
+                    c.wait_text(id, 1)?
+                    id
+                }
+                // The reply keeps it alive. Nothing happens, so all a test can do is give it time.
+                assert server.wait_within(SECOND / 3)? is .None
+                provider.let_go()
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                id
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            {
+                let c = home.join()?
+                defer c.close()
+                let reply = last_message(c.open_thread(id)?)
+                assert reply.status == .Complete && reply.text == reply_to("last", 10)
+            }
+            assert ending(mut server) == .Some(.Code { code: 0 })
+        }
+    }
+}
+
+// `AfterIdle` counts in whole minutes, too long for a test. `server` tests its arithmetic.
+@tag("e2e")
+test "Never, and AfterIdle before its time, keep the server without clients" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        for when_idle in [protocol.WhenIdle.AfterIdle, .Never] {
+            let c = home.join()?
+            let saved = try c.ask(.SaveSettings { settings: protocol.Settings { when_idle, idle_minutes: 1 } })
+            c.close()
+            assert saved.is_ok()
+            assert server.wait_within(SECOND / 3)? is .None
+        }
+        home.join()?.close()
+    }
+}
