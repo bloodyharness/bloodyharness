@@ -107,6 +107,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 - What it says within a second after its result still belongs to the reply, since another turn can follow by itself (`headless`).
 - **Guess: the result comes before the background work ends.** If it is held back instead, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
+- **A subagent in the background always ends,** and then Claude goes on with its answer (`agent-sdk/typescript`, task messages). So the reply waits for it.
 - **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands that end with it. After a no, the message isn't sent, and says so. "Never asks" ends it.
 
 **A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.

@@ -7,6 +7,8 @@ namespace harnesses
 
 /// How long a run may take to end after its result, before we count it as working on.
 priv const ENDING_NS: u64 = 1 * SECOND
+/// The same after a subagent in the background has ended, because then the model is asked again.
+priv const FOLLOW_NS: u64 = 15 * SECOND
 /// The same before the next message, which needs its end.
 priv const LEAVING_NS: u64 = 3 * SECOND
 /// A finished answer without a result is the end of the turn after this long, if something runs in the background.
@@ -36,6 +38,8 @@ linear struct Claude {
     secrets: Vec<str> = []
     /// What runs in the background, as it says. `.None` before it has said so.
     tasks: Option<Vec<str>> = .None
+    /// A subagent works in the background. Unlike a command it always ends, and then the answer goes on.
+    has_agent: bool = false
     /// Commands that it said it starts there, by their calls.
     commands: Vec<(str, str)> = []
     /// When it said anything last.
@@ -178,7 +182,7 @@ priv fn Claude.next(mut c: Claude, wait_ns: u64) -> Heard needs { AgentNeeds, De
 /// Keeps what a message says about the background.
 priv fn Claude.note_background(mut c: Claude, said: Said) {
     match said {
-        .Background { tasks } => { c.tasks = .Some(tasks.clone()); if tasks.is_empty() { c.commands.clear() } }
+        .Background { tasks, has_agent } => { c.tasks = .Some(tasks.clone()); c.has_agent = has_agent; if tasks.is_empty() { c.commands.clear() } }
         .Whole { parts, .. } => for p in parts { if p is .Call { id, name, input } && background_command(name, input) is .Some(command) && c.commands.len() < 100 { c.commands.push((id.clone(), command)) } }
         .Results { results } => for r in results { if r.failed { c.commands.retain({ x => x.0 != r.id }) } }
         _ => ()
@@ -313,6 +317,7 @@ priv struct Going {
     used: u64 = 0
     /// Whether the conversation is saved there, as far as we can tell.
     has_begun: bool = false
+    is_new: bool
     has_text: bool = false
     /// Of the messages since the last result.
     usage: protocol.Usage = protocol.Usage {}
@@ -322,7 +327,8 @@ priv struct Going {
     /// The kind of the last failed request.
     problem: str = ""
     end: Option<RunEnd> = .None
-    ended_at: u64 = 0
+    /// When to count the turn as over, after its result.
+    over_at: u64 = 0
     /// When a message ended that calls no more tools.
     done_at: Option<u64> = .None
     /// What the answers of open questions would remember.
@@ -336,7 +342,7 @@ priv fn add_usage(a: protocol.Usage, b: protocol.Usage) -> protocol.Usage {
 /// Follows the run until its turn is over.
 priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
     // A conversation that we know nothing of the cost of, but that goes on, can't say what this turn costs.
-    let g = Going { spent: if turn.session_id.is_empty() { .Some(0.0) } else { turn.spent } }
+    let g = Going { is_new: turn.session_id.is_empty(), spent: if turn.session_id.is_empty() { .Some(0.0) } else { turn.spent } }
     let stopping: Option<u64> = .None
     let noted_at = std.sys.Clock.now()
     let quiet_since = noted_at
@@ -364,14 +370,22 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let got = c.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
         match got {
-            .Said { said } => { quiet_since = now; c.note_background(said); c.take(mut g, said, now, on_event)?; if stopping.is_none() { c.take_questions(mut g, false, on_event)? } }
+            .Said { said } => {
+                quiet_since = now
+                let had_agent = c.has_agent
+                c.note_background(said)
+                if had_agent && !c.has_agent { g.over_at = now + FOLLOW_NS; if g.done_at.is_some() { g.done_at = .Some(now + FOLLOW_NS) } }
+                c.take(mut g, said, now, on_event)?
+                if stopping.is_none() { c.take_questions(mut g, false, on_event)? }
+            }
             .Quiet => if stopping.is_none() { c.take_questions(mut g, true, on_event)? } else { c.desk.refuse_all("The user stopped this.", true) }
             .End => { has_ended = true; break }
         }
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
-        if g.end.is_some() && now > g.ended_at + ENDING_NS { break }
+        if c.has_agent && !(g.end is .Some(e) && e.failed) { continue }
+        if g.end.is_some() && now > g.over_at { break }
         // Its answer is whole, but the result doesn't come because something still runs.
-        if g.end.is_none() && g.done_at is .Some(at) && c.has_background() && now > std.num.max(at, quiet_since) + NO_RESULT_NS { break }
+        if g.end.is_none() && g.done_at is .Some(at) && c.has_background() && now > at.saturating_add(NO_RESULT_NS) { break }
     }
     g.t.tell_changes(on_event)
     c.note_others(note)
@@ -402,14 +416,19 @@ priv fn trouble_of(text: str, problem: str, broken: bool) -> Trouble {
 /// Tells once that there is a conversation to go on with. One that failed before the model said anything may not have
 /// been saved, and then a new one costs nothing.
 priv fn Going.begin(mut g: Going, mut c: Claude, on_event: |protocol.HarnessEvent| -> ()) {
-    if !std.mem.replace(mut g.has_begun, true) { on_event(.Session { id: c.session.clone() }) }
+    if std.mem.replace(mut g.has_begun, true) { return }
+    on_event(.Session { id: c.session.clone() })
+    // Nobody listens any more when a stopped turn says what it cost. So that counts with the next one.
+    if g.is_new { on_event(.Spent { total: 0.0 }) }
 }
 
 priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
-    if said is .Message { .. } | .TextPiece { .. } | .ThinkingPiece { .. } | .Whole { .. } | .Results { .. } {
+    // What a subagent says in the background is no answer.
+    if said is .Message { .. } | .Whole { nested: false, .. } {
         // Another turn follows, for example because something in the background has ended.
         if g.end is .Some(e) && !e.failed { g.end = .None }
-        g.done_at = .None
+        // A whole part can come after the end of its message.
+        if said is .Message { .. } { g.done_at = .None }
     }
     match said {
         .Begins { session, mode, effort, commands } => {
@@ -471,7 +490,7 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
             let size = end.size_for(g.model)
             if size > 0 && g.used > 0 { on_event(.Context { context: protocol.ContextUse { used: std.num.min(g.used, size), size } }) }
             g.end = .Some(end.clone())
-            g.ended_at = now
+            g.over_at = now + ENDING_NS
         }
         .Background { .. } | .Other | .Nonsense => ()
     }
@@ -524,6 +543,7 @@ priv fn Claude.take_questions(mut c: Claude, mut g: Going, quiet: bool, on_event
         if g.t.questions.any({ q => q.request == caller }) { continue }
         let .Some(asked) = read_asked(text, c.start.folder) else { c.desk.answer(number, decision_text(.None, [], "BloodyHarness doesn't understand this question.", false)); continue }
         if g.t.questions.len() >= MAX_QUESTIONS { c.desk.answer(number, decision_text(.None, [], "Too many questions wait for an answer.", false)); continue }
+        // The hook isn't told the ID. Of two calls that are the same, the first one is as good as the other.
         let call: Option<str> = .None
         for (id, name, input) in g.inputs {
             if call.is_some() || name != asked.tool || !is_same_json(input, asked.input) { continue }
