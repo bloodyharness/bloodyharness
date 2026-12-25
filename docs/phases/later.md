@@ -49,9 +49,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 ## Search over threads
 
-**Value.** Find what you discussed last month.
-
-**Difficulty.** Little at first. The server reads the thread files and returns matches as it finds them. We measured about 1 second to read 1,000 threads of 55 KB. Threads with tools will be larger, so search only messages, not tool output. Add an index file only when this is too slow. Each server searches its own threads.
+Built on the server's side, and [fast enough without an index](../architecture/client-server.md#search-and-exports). The screens are part of the [small features](small-features.md).
 
 ## Start at login
 

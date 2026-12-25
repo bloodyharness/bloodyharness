@@ -1,0 +1,199 @@
+# Other coding harnesses
+
+Status: planned, 2026-12-25. Building starts after the features now in progress are released. The facts below come from official pages and source code read on that day. Nothing was tried with a real account yet.
+
+## Goal
+
+Run other coding harnesses, such as Claude Code and OpenCode, through our server, and see and control them live in our app.
+
+## Decided by the user
+
+- Our **server** starts the harness, on the machine where the server runs. The harness uses the login and subscription of that machine.
+- The app shows everything **live**: text, thinking, tools, questions.
+- Everything is **configurable**: setup, models, permissions and the rest.
+- Harnesses are added **like model providers**: any number of them, several of the same kind too, each with its own name and settings.
+- Besides the known ones, there is a type **ACP compatible**, for any program that speaks the [Agent Client Protocol](https://agentclientprotocol.com). It is to harnesses what "OpenAI compatible" is to model providers.
+
+## In short
+
+| Order | Harness | How we connect | Why there |
+|---|---|---|---|
+| 1 | **ACP compatible** | ACP version 1 over input and output | One piece of work reaches a dozen harnesses, and any new one. Tried first with OpenCode, which is installed here |
+| 2 | **Claude Code** | Its own command, one process for each turn | Installed here. It doesn't speak ACP itself |
+| 3 | **OpenCode** | Its own server, HTTP and events | Installed here. Its own interface gives more than ACP: undo, changes, login, all models |
+| 4 | **Codex** | `codex app-server` over input and output | The richest documented interface |
+| 5 | Others, through ACP | Same as 1 | Mostly trying them out and writing down how they differ |
+
+## Adding one
+
+| Type | You enter |
+|---|---|
+| Claude Code, OpenCode, Codex and others we know | Usually nothing. The server looks for the program, and shows its version and whether it is logged in |
+| ACP compatible | A name, the command with its arguments, and environment variables if needed |
+
+- **Test** shows each step: program found, version, answers, logged in, models.
+- **Two of one kind** can use different configuration folders, for example for work and private logins, where the harness allows that (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
+- **Not installed?** We show the vendor's own install command. We don't install anything by ourselves at first.
+- **Not logged in?** We show the command to run on that machine. Codex can also give a link and a code to show in the app.
+- **Known ACP harnesses** can later be offered from the [public registry](https://github.com/agentclientprotocol/registry), 46 at the moment.
+- An ACP command runs on the server's machine with your rights. So it can come only from your own settings, never from a project, a model or another harness.
+
+A thread then has either a model of a provider, as now, or a harness with one of its models. Changing from one to the other starts a new thread, because each harness keeps its own memory of a conversation.
+
+## What each part of our app does with a harness
+
+The harness runs its own loop and its own tools. We show them, and answer its questions.
+
+| Ours | With a harness |
+|---|---|
+| Live text, thinking, tool cards | Yes. Its tools become our cards, with a plain card for kinds we don't know |
+| Permission questions | The same card. **The harness decides when it asks.** Our mode "Never asks" answers yes for you |
+| Our protections for secret and hidden files | **Don't apply**, because the harness uses its own tools. The app says so |
+| Stop, queue, drafts, search, export, pin, archive | Yes. They are ours |
+| Sending during a reply | Stop and send works everywhere. Steering without stopping: OpenCode, Codex, and some through ACP |
+| Edit, regenerate, versions | Only where the harness can fork at a message: OpenCode and Codex. Otherwise only a fork at the end, or nothing |
+| Undo of files | OpenCode can, in Git repositories. Ours doesn't know what a harness changed |
+| Models, effort | From the harness, when it lists them |
+| Reports | Tokens and time. Cost is marked as an estimate, and kept apart from real API costs, because a subscription isn't paid by request |
+| Its commands, skills, agents, modes | Offered in the message box when typing `/`, and in the header |
+
+The app shows only what the harness says it can do, just as it does with our own servers today.
+
+## How it is built
+
+```
+app  ──our protocol──  server  ──┬─ our own loop ── providers
+                                 ├─ ACP client ──── opencode acp, copilot --acp, ...
+                                 ├─ claude -p
+                                 ├─ opencode serve
+                                 └─ codex app-server
+```
+
+- **One service in `protocol`** for all of them: find, test, list models, start or resume a session, send, answer, stop. One new package, `harnesses`, has an adapter for each kind. The name `Harness` is taken there by our connection to a server, so this needs another one.
+- **We keep our own copy** of each conversation, so lists, search and export work without the harness. We store its session ID, to go on with it.
+- **Remote machines** need nothing extra. The harness runs where the server runs.
+- **Processes** are started and ended like commands today: in a group, ended with the server, never left behind after a crash.
+- **The environment is cleaned.** The server's provider keys never reach a harness, unless an entry asks for it.
+- **Unknown messages are ignored**, and each harness has a lowest version that we tested.
+
+## Claude Code
+
+Read on 2026-12-25, with version 2.1.358 installed. Nothing was sent to a model.
+
+### May we?
+
+From Anthropic's [legal page](https://code.claude.com/docs/en/legal-and-compliance.md):
+
+- Not allowed: "to offer Claude.ai login into their own applications, or to route requests through Free, Pro, Max, or Ultra plan credentials on behalf of their users". Developers "may not collect, store, or intermediate Claude.ai credentials or session tokens".
+- That doesn't "prevent an end user from signing in to the unmodified Claude Code binary with their own Claude subscription, including where a platform hosts Claude Code".
+- "Running Claude Code in your products" requires agreeing to the Commercial Terms, not modifying the program, not restricting its ways to log in, and each user paying for themselves.
+- Plan limits "assume ordinary, individual usage".
+- We may say in plain text that our app runs Claude Code. We may not use the name or logo as part of ours.
+
+Our reading, which isn't legal advice: running your own installed and logged-in `claude`, for yourself, fits. So these are rules for the design:
+
+1. We run the program as published, and never read, copy or send its login.
+2. Login happens in Claude Code's own flow. We only show whether it is logged in, and the command to run.
+3. One person's login serves only that person. No shared server for a team on one subscription.
+4. **Before we give the app to others**, ask Anthropic for a written answer.
+
+### How we connect
+
+| Need | Way | State |
+|---|---|---|
+| Live text, thinking and tools | `claude -p --output-format stream-json --verbose --include-partial-messages`, one process for each turn | Documented |
+| Same conversation | Our own `--session-id` first, then `--resume`. `--fork-session` to fork | Documented |
+| Permission questions | A `PermissionRequest` hook passed with `--settings`. It runs only when Claude Code would ask, and answers allow or deny, or with a changed input. Our server program can be that hook, and passes the question to the app | Documented |
+| Stop | SIGINT ends the turn | Documented |
+| Model, effort, permission mode | `--model`, `--effort`, `--permission-mode` for each turn | Documented |
+| Logged in? | `claude auth status` prints JSON | In its help |
+| Commands, skills, agents, tools | The first message of each run lists them | Documented |
+| List of models | No command for it. The names `opus`, `sonnet` and so on always work, and full names can be typed | Gap |
+| Cost and tokens | In the last message of a turn. The cost is an estimate | Documented |
+| Several turns in one process, changing the model in the middle | `--input-format stream-json`. The format is documented only through Anthropic's SDKs for TypeScript and Python | Later, if starting for each turn is too slow |
+
+Traps:
+
+- If `ANTHROPIC_API_KEY` is in the environment, `-p` uses it, so you would pay for the API instead of using your subscription. The server removes it unless the entry says otherwise.
+- `--bare` can't use a subscription.
+- Two processes in one session can lose messages, so one turn at a time.
+- Its files under `~/.claude/projects` may change format at any time. We keep our own copy of the conversation and don't read them.
+- A hook gets no ID of the tool call, so matching a question with its card needs care.
+
+## OpenCode
+
+Version 2.6.3 is installed. [Repository](https://github.com/anomalyco/opencode), MIT.
+
+- We start our own `opencode serve` on `127.0.0.1` with our own port and password, and leave your shared OpenCode server alone. One is enough for all folders and sessions.
+- Requests are described by [OpenAPI](https://opencode.ai/openapi.json). Live events come from `/api/event`. **They aren't repeated after a lost connection**, so we read the messages and open questions again.
+- It can steer or queue a message, stop, fork, undo, show changes, answer permission questions with once, always or no, list models with their efforts, and say what is logged in.
+- It supports ChatGPT, Copilot and other plans, and Claude plans by running the installed Claude Code. Then Claude Code's rules apply too.
+- Its description calls this interface experimental, while its guide calls version 2 released. So we test against recorded messages, and fall back to `opencode acp`.
+- We found no sign that conversations are uploaded for sharing, but no page promises it.
+
+## Codex
+
+Not installed here. Version 0.180.0, Apache 2.0. [Documentation](https://learn.chatgpt.com/docs/app-server).
+
+**May we?** OpenAI says: "App-server authentication has never been permitted for commercial or hosted services." Local and open-source apps that exist already may go on, and it recommends moving to "Sign in with ChatGPT". For your own use on your own machines we see no problem. Before giving the app to others, ask OpenAI. An API key works in any case.
+
+- JSON lines over input and output. Threads can be started, resumed, forked, listed and archived. A turn can be steered and interrupted.
+- It asks before commands and file changes, and has its own sandbox: read only, writing in the project, or everything.
+- It lists models with their efforts, shows usage limits, and offers a login with a link and a code, which suits remote machines.
+- Its messages can be described by the installed version itself. OpenAI's pages disagree on how stable they are, so each version we support gets tested.
+- `thread/shellCommand` runs outside the sandbox. We never use it.
+
+## ACP and the others
+
+[ACP](https://agentclientprotocol.com) is an open standard, led by Zed and JetBrains, Apache 2.0. Version 1 is stable and version 2 is a preview, so the part that reads and writes messages is kept separate.
+
+It has live text, thinking, tools, plans, questions, stopping, resuming, and settings such as model and effort. It lacks, in version 1: forking and rewinding, sending during a turn, usage limits, and prices. What an agent supports differs, and it says so at the start.
+
+| Harness | Command | Subscription, and its rule for other programs |
+|---|---|---|
+| Copilot | `copilot --acp` | Copilot plan. The docs name "custom frontends" as a use. A preview |
+| Antigravity, which replaced Gemini CLI for private users | `agy acp` | Google account. Its login must not be used outside its own program |
+| Gemini CLI | `gemini --acp` | Only company plans and paid keys since June 2026 |
+| Cursor | `cursor-agent acp` | Cursor plan. Called "legacy", its successor is Grok Build. Rule unknown |
+| Goose | `goose acp` | Your own providers |
+| Kimi Code | `kimi acp` | Kimi plan, "interactive use only", so nothing automatic |
+| Qwen Code | `qwen --acp` | Qwen plans. Rule unknown |
+| Mistral Vibe | `vibe-acp` | Mistral plan or key. Rule unknown |
+| Cline | `cline --acp` | ChatGPT plan or keys. Its own accounts end in January 2027 |
+| Droid | `droid exec`, exact arguments to be checked | Factory account. Rule unknown |
+| Crush | `crush acp` | Keys or its own plan |
+
+Left out for now: **Pi**, which never asks before it acts, and so waits for our [sandbox](later.md#a-sandbox-for-commands). **Amp**, which can't pass on questions. **Aider**, which has no interface for programs. The commands come from documentation and the registry, and only OpenCode's was seen on this Mac.
+
+## Testing without using up a subscription
+
+- **A pretend harness** of our own that speaks ACP, with named behaviours, like the [mock OpenAI server](../reference/mock-openai.md): text, thinking, tools, questions, crashes, nonsense, endless output.
+- **The real OpenCode**, in temporary folders, with our mock OpenAI server as its provider. So the real program is tested and nobody is charged.
+- **The real Claude Code** in the same way, with its own temporary configuration folder and a mock of Anthropic's API. To be tried: whether it accepts that without a login.
+- **Real accounts** only by the user, with a short list of things to try. Never automatically.
+
+## Milestones
+
+- [ ] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
+- [ ] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness and the real OpenCode.
+- [ ] **2. Claude Code.** Our server program as its permission hook.
+- [ ] **3. OpenCode** through its own server, with steering, undo and versions.
+- [ ] **4. Codex.** Needs its installation on this Mac.
+- [ ] **5. The others,** one after the other, as far as the user has them.
+- [ ] An independent review of permissions and of what a hostile harness or project can do, before release.
+
+Before this starts, these should be released: search and tidying, the user's own instructions, and the screens for remote servers. Harness threads use them all.
+
+## Risks
+
+| Risk | Plan |
+|---|---|
+| A vendor forbids or changes this | We run its own program, never touch its login, and keep rules on this page. Ask Anthropic and OpenAI before giving the app to others |
+| Harnesses change every few days | A lowest tested version, recorded messages as tests, unknown messages ignored |
+| You trust a harness as you trust our own tools | The app says that its own rules apply, and which mode it runs in |
+| A server that serves several people on one subscription | Not supported. It would break the rules of at least Anthropic and OpenAI |
+
+## Questions for you
+
+1. **Will this app be sold, or given to others?** For yourself, all of this looks fine. For others, we need written answers from Anthropic and OpenAI first.
+2. **Which harnesses do you have a subscription for,** besides Claude Code and OpenCode? They come first after those two.

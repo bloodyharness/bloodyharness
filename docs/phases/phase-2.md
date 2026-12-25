@@ -171,8 +171,8 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 **0. Shared parts first.** Lead only.
 
 - [x] `SavedServer`, `Reach`, the service `Servers` (in `protocol`), and the list of connection problems as an enum, so the app and `client` agree.
-- [ ] The user has a Linux machine and tests on it by hand. Give them one script that runs the server tests and reports the result.
-- [ ] Decide how the Linux programs are built. x86-64 [builds on a Mac](../reference/experiments.md#building-the-linux-server-on-a-mac), but hasn't been run yet.
+- [x] The user has a Linux machine and tests on it by hand. `scripts/test-on-linux.sh` is the one script that runs the server tests and reports the result.
+- [x] `scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on a Mac, in about 6 minutes. The Linux ones are static. Only the one for Apple Silicon has been run so far. Shipping the others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with LLVM exception).
 
 **1. Build the parts**, at the same time:
 
@@ -194,7 +194,7 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 | Risk | Plan |
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Test on common systems. If it happens, explain `loginctl enable-linger`. Starting at login solves it properly |
-| ARM Linux can't be built on a Mac yet | Build on an ARM machine |
+| The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
 | Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
