@@ -1,0 +1,198 @@
+namespace files
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// A project folder `p` in a folder with something else beside it.
+@inline
+priv fn with_project(body: |str, Place| -> () fails E) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, E } {
+    let d = std.r#test.TempDir.with_prefix("files")?
+    defer std.r#test.TempDir.close(move d)?
+    let base = std.sys.Fs.resolve(d.path())?
+    std.sys.Fs.make_dir_all("$base/p")?
+    put("$base/outside/secret.txt", "from outside")?
+    let mark = if std.sys.Fs.stat("$base/p")?.file_id() is .Some(id) { protocol.folder_mark(id) } else { "" }
+    body(base, Place { root: "$base/p", folder: mark, own: ["$base/p/.bloodyharness"] })?
+}
+
+priv fn listed(p: Place, folder: str) -> Vec<protocol.FileEntry> needs { std.sys.Fs } fails { protocol.Error } { if list(p, folder, 0)? is .Listing { entries, .. } { entries.clone() } else { [] } }
+priv fn piece(p: Place, path: str, from: u64 = 0, version: str = "") -> protocol.FilePiece needs { std.sys.Fs } fails { protocol.Error } {
+    if read(p, path, from, version)? is .Piece { piece } { piece.clone() } else { protocol.FilePiece { path: "", version: "", size: 0, content: .Binary } }
+}
+priv fn why<T>(r: Result<T, protocol.Error>) -> Option<protocol.ErrorKind> { if r is .Err(e) { .Some(e.kind) } else { .None } }
+
+test "a folder lists its folders first, and says what Git ignores and what is secret" {
+    provide { std.sys.Host } {
+        with_project { base, p =>
+            for (name, text) in [("b.txt", "12345"), ("A.txt", ""), (".gitignore", "*.log\n/build\n"), ("x.log", ""), ("build/out", ""), ("src/a.c", ""), ("src/.env", ""), ("src/.gitignore", "gen/\n"), ("src/gen/x", ""), (".git/config", ""), (".ssh/note", "")] { put("${p.root}/$name", text)? }
+            std.sys.Fs.symlink("src", "${p.root}/to-src")?
+            std.sys.Fs.symlink("b.txt", "${p.root}/to-b")?
+            std.sys.Fs.symlink("$base/outside", "${p.root}/away")?
+            std.sys.Fs.symlink("nowhere", "${p.root}/broken")?
+            let all = listed(p, "")?
+            assert [e.name.clone() for e in all] == [".git", ".ssh", "build", "src", ".gitignore", "A.txt", "away", "b.txt", "broken", "to-b", "to-src", "x.log"]
+            assert [e.name.clone() for e in all if e.ignored] == [".git", "build", "x.log"] && [e.name.clone() for e in all if e.hidden] == [".git", ".ssh", ".gitignore"]
+            assert [e.name.clone() for e in all if e.secret] == [".ssh"]
+            let kinds: Map<str, protocol.FileEntry> = Map.new()
+            for e in all { kinds.insert(e.name.clone(), e.clone()) }
+            assert kinds.lookup("away").get()?.kind == .LinkAway && kinds.lookup("broken").get()?.kind == .LinkAway
+            assert kinds.lookup("to-src").get()?.kind == .Link && kinds.lookup("to-src").get()?.leads_to_folder && !kinds.lookup("to-b").get()?.leads_to_folder
+            assert kinds.lookup("b.txt").get()?.size == 5 && kinds.lookup("b.txt").get()?.modified_ms > 0
+            let inner = listed(p, "src")?
+            assert [e.name.clone() for e in inner] == ["gen", ".env", ".gitignore", "a.c"] && inner[0].ignored && inner[1].secret && !inner[3].ignored
+            // Everything in an ignored or secret folder is so too.
+            assert listed(p, "build")?[0].ignored && listed(p, ".ssh")?[0].secret && listed(p, "to-src")?.len() == 4
+            assert why(try list(p, "b.txt", 0)) == .Some(.Invalid) && why(try list(p, "gone", 0)) == .Some(.NotFound)
+        }?
+    }
+}
+
+test "nothing leads out of the project, and our own data stays closed" {
+    provide { std.sys.Host } {
+        with_project { base, p =>
+            put("${p.root}/in/a.txt", "inside")?
+            put("${p.root}/.bloodyharness/secrets.json", "key")?
+            std.sys.Fs.symlink("$base/outside", "${p.root}/away")?
+            std.sys.Fs.symlink("$base/outside/secret.txt", "${p.root}/one")?
+            for path in ["../outside/secret.txt", "in/../../outside/secret.txt", "away/secret.txt", "one", "$base/outside/secret.txt", "${p.root}/in/a.txt", "in/a.txt\0"] { assert why(try read(p, path, 0, "")).is_some() }
+            for path in ["..", "../outside", "away", "/", "in/../.."] { assert why(try list(p, path, 0)).is_some() }
+            assert watch(p, ["..", "away", "/"], ["one", "../outside/secret.txt"])?.is_empty()
+            assert why(try read(p, ".bloodyharness/secrets.json", 0, "")) == .Some(.Invalid) && why(try list(p, ".bloodyharness", 0)) == .Some(.Invalid)
+            assert piece(p, "in/a.txt")?.text == "inside" && piece(p, "in/../in/a.txt")?.path == "in/a.txt"
+            // The folder is swapped for a link to another one.
+            std.sys.Fs.rename("${p.root}/in", "${p.root}/old")?
+            std.sys.Fs.symlink("$base/outside", "${p.root}/in")?
+            assert why(try read(p, "in/secret.txt", 0, "")).is_some()
+            // And so is the project itself.
+            std.sys.Fs.rename(p.root, "$base/moved")?
+            std.sys.Fs.symlink("$base/outside", p.root)?
+            assert why(try read(p, "secret.txt", 0, "")) == .Some(.Invalid) && why(try list(p, "", 0)) == .Some(.Invalid)
+        }?
+    }
+}
+
+/// Swaps the folder `in` for a link right before each file is opened, and back right after, as fast as a
+/// program ever could.
+layer Swapping(root: str, away: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.rename("$root/in", "$root/kept")?
+        std.sys.Fs.symlink(away, "$root/in")?
+        let fd = std.sys.Fs.open(path, how)?
+        std.sys.Fs.remove("$root/in") ?? ()
+        std.sys.Fs.rename("$root/kept", "$root/in") ?? ()
+        fd
+    }
+    ..
+}
+
+test "a folder swapped just while a file is opened shows nothing from elsewhere" {
+    provide { std.sys.Host } {
+        with_project { base, p =>
+            put("${p.root}/in/secret.txt", "inside")?
+            let got = provide { Swapping(p.root, "$base/outside") } { try read(p, "in/secret.txt", 0, "") }
+            assert why(got) == .Some(.Busy)
+            assert piece(p, "in/secret.txt")?.text == "inside"
+        }?
+    }
+}
+
+test "a long file comes in whole lines and characters, and only as long as it stays the same" {
+    provide { std.sys.Host } {
+        with_project { _, p =>
+            let line = "A line with ünïcödé 🙂 in it, number "
+            let text = std.bytes.Bytes.new()
+            for i in 0..20000u64 { text.push_str("$line$i\n") }
+            std.sys.Fs.write("${p.root}/long.txt", text.view_of().to_vec())?
+            let (all, from, pieces, version) = ("", 0u64, 0u64, "")
+            loop {
+                let one = piece(p, "long.txt", from, version)?
+                assert !one.damaged && one.text.len() <= PIECE && one.content == .Text && (one.next.is_none() || one.text.ends_with("\n"))
+                all.push(one.text)
+                pieces += 1
+                version = one.version.clone()
+                from = one.next ?? break
+            }
+            assert pieces > 3 && std.bytes.of_str(all) == text.view_of().to_vec()
+            // One endless line of characters with four bytes, at an odd place.
+            put("${p.root}/line.txt", "x${"🙂".repeat(100000)}")?
+            let one = piece(p, "line.txt")?
+            assert !one.damaged && !piece(p, "line.txt", one.next.get()?, one.version)?.damaged
+            put("${p.root}/long.txt", "short")?
+            assert why(try read(p, "long.txt", from, version)) == .Some(.Busy) && piece(p, "long.txt")?.text == "short"
+            assert piece(p, "long.txt", 900)?.text.is_empty()
+        }?
+    }
+}
+
+test "images, other files and damaged text are told apart by what is in them" {
+    provide { std.sys.Host } {
+        with_project { _, p =>
+            std.sys.Fs.write("${p.root}/a.txt", b"\x89PNG\r\n\x1A\n\x00\x01".to_vec())?
+            std.sys.Fs.write("${p.root}/b.png", b"a\x00b".to_vec())?
+            std.sys.Fs.write("${p.root}/c.txt", b"caf\xE9\n".to_vec())?
+            put("${p.root}/d.txt", "")?
+            let a = piece(p, "a.txt")?
+            assert a.content == .Image { media_type: "image/png" } && a.data == "iVBORw0KGgoAAQ==" && a.text.is_empty()
+            let b = piece(p, "b.png")?
+            assert b.content == .Binary && b.size == 3 && b.text.is_empty() && b.data.is_empty() && b.next.is_none()
+            assert piece(p, "c.txt")?.damaged && piece(p, "c.txt")?.text == "caf\u{FFFD}\n" && !piece(p, "d.txt")?.damaged
+            for path in ["", "gone"] { assert why(try read(p, path, 0, "")).is_some() }
+        }?
+    }
+}
+
+priv fn names(n: Names, text: str) -> Vec<str> fails { protocol.Error } { if n.find(text)? is .Names { found, .. } { [f.path.clone() for f in found] } else { [] } }
+
+test "a few letters find a file, the best first, without what Git ignores" {
+    provide { std.sys.Host } {
+        with_project { base, p =>
+            for name in ["src/parser.c", "src/parse/other.c", "docs/p-a-r-s-e-r.md", "build/parser.o", ".github/ci.yml", "a b.txt"] { put("${p.root}/$name", "")? }
+            put("${p.root}/.gitignore", "build\n")?
+            std.sys.Fs.symlink("$base/outside", "${p.root}/away")?
+            let n = Names.of(p.root)
+            assert names(n, "parser")?[0] == "src/parser.c" && !names(n, "parser")?.contains("build/parser.o")
+            assert names(n, "docs parser")? == ["docs/p-a-r-s-e-r.md"] && names(n, "ci.yml")? == [".github/ci.yml"] && names(n, "secret")?.is_empty() && names(n, "  ")?.is_empty()
+            assert n.find("prsrc")? is .Names { found, .. } && !found.is_empty() && found[0].at.len() == 5
+            assert why(try n.find("x".repeat(201))) == .Some(.Invalid)
+        }?
+    }
+}
+
+priv fn look(mut all: Vec<Watched>) -> Vec<str> needs { std.sys.Fs } { let out: Vec<str> = []; for w in mut all { if w.look() { out.push(w.path.clone()) } }; out }
+
+test "what is watched tells once of each change" {
+    provide { std.sys.Host } {
+        with_project { _, p =>
+            put("${p.root}/src/a.c", "1")?
+            let all = watch(p, ["", "src", "gone"], ["src/a.c"])?
+            assert [w.path.clone() for w in all] == ["", "src", "gone", "src/a.c"]
+            assert look(mut all).is_empty()
+            put("${p.root}/src/a.c", "2")?
+            // Writing puts a new file in the place of the old one, so its folder changes too.
+            assert look(mut all) == ["src", "src/a.c"] && look(mut all).is_empty()
+            put("${p.root}/src/b.c", "")?
+            assert look(mut all) == ["src"]
+            put("${p.root}/gone", "here now")?
+            assert look(mut all) == ["", "gone"]
+            std.sys.Fs.remove_tree("${p.root}/src")?
+            assert look(mut all) == ["", "src", "src/a.c"] && look(mut all).is_empty()
+            assert why(try watch(p, ["x" for _ in 0..501u64], [])) == .Some(.Invalid)
+        }?
+    }
+}
+
+test "a folder with very many files comes in pages without a gap" {
+    provide { std.sys.Host } {
+        with_project { _, p =>
+            for i in 0..1200u64 { put("${p.root}/many/f$i", "")? }
+            let seen: Set<str> = Set.new()
+            let skip: Option<u64> = .Some(0)
+            while skip is .Some(at) {
+                let .Listing { entries, total, next, .. } = list(p, "many", at)? else { break }
+                assert total == 1200 && entries.len() <= PAGE
+                for e in entries { let _ = seen.insert(e.name.clone()) }
+                skip = next
+            }
+            assert seen.len() == 1200
+        }?
+    }
+}

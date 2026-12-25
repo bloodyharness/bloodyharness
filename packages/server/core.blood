@@ -45,6 +45,8 @@ enum Job {
     WriteTitle { thread_id: str },
     /// End what a killed server left running.
     CleanUp { calls: Vec<protocol.RunningCall> },
+    LookAtFiles,
+    DropNames,
     /// The same for programs of harnesses, by the ID of their notes.
     EndPrograms { programs: Vec<(str, protocol.CommandRecord)> },
     /// See [[Core.look_after_programs]].
@@ -237,6 +239,7 @@ struct State {
     quiet: bool = false
     /// Every reply has been saved after `stopping`, and no more will start.
     all_ended: bool = false
+    panels: Panels = Panels {}
 }
 
 pub struct Core {
@@ -253,6 +256,8 @@ pub struct Core {
     slow_cancel: std.tasks.CancelSource
     started_at: u64
     folders: Folders
+    /// The last list of a project's files, for finding one by its name.
+    names: std.sync.Mutex<Option<files.Names>>
 }
 
 pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { protocol.Store, std.sys.Clock } {
@@ -270,6 +275,7 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
         editing: std.sync.Semaphore.new(1)
         accounts: std.sync.Semaphore.new(1)
         projects: std.sync.Semaphore.new(1)
+        names: std.sync.Mutex.new(.None)
         waker: move waker
         slow_cancel: std.tasks.CancelSource.new()
         started_at: std.sys.Clock.now()
@@ -277,7 +283,8 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
 }
 
 pub fn Core.release(move core: Core) {
-    let Core { state, waker, slow_cancel, .. } = move core
+    let Core { state, waker, slow_cancel, names, .. } = move core
+    let _ = std.sync.Mutex.into_inner(move names)
     slow_cancel.close()
     let State { active, idle, locks, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
@@ -379,6 +386,7 @@ fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } |
 pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) {
     core.state.with({ mut s =>
         let .Some(i) = s.outbox(client) else { return }
+        if command is .Files { .. } { s.outboxes[i].unanswered += 1; s.begin_files(Work { client, id, command: move command }); return }
         let slow = is_slow(command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
             s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
@@ -405,6 +413,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
     match job {
         .Run { work } => {
             core.run(work)
+            if work.command is .Files { .. } { core.state.with({ mut s => s.end_files() }) }
             if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
         }
         .GoOn { reply_id } => core.work_on(reply_id)
@@ -414,6 +423,8 @@ pub fn Core.run_next(core: Core) needs { Services } {
         .KeepCopies => core.keep_copies()
         .WriteTitle { thread_id } => core.write_title(thread_id)
         .CleanUp { calls } => core.clean_up(calls)
+        .LookAtFiles => core.look_at_files()
+        .DropNames => core.drop_names(std.sys.Clock.now())
         .EndPrograms { programs } => core.end_programs(programs)
         .LookAfter => core.look_after_programs()
         .CloseHarness { thread_id } => core.close_program(thread_id)
@@ -477,6 +488,7 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .SetKey { account_id, key } => core.set_key(work, account_id, key)?
             .TestAccount { account_id } => core.test_account(work, account_id)?
             .SyncModels { account_id } => core.sync_models(work, account_id)?
+            .Files { project_id, ask } => core.show_files(work, project_id, ask)?
             .ListHarnesses => core.answer(work, .Harnesses { harnesses: harness_views()?, kinds: protocol.OtherHarnesses.kinds() })
             .SaveHarness { harness } => core.save_harness(work, harness)?
             .DeleteHarness { harness_id } => core.delete_harness(work, harness_id)?
@@ -576,12 +588,12 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
 /// A reply that waits for the user doesn't hold it up, because that could take forever.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_PROMPTS, protocol.CAN_TITLES] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(s.close_at, s.copies_at)) }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(s.close_at, s.copies_at), s.panels_at())) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -591,6 +603,7 @@ pub fn Core.flush(core: Core, now: u64) {
             for i in 0..s.active.len() { s.send_text(i) }
         }
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
+        s.look_if_due(now)
         if s.close_at is .Some(at) && now >= at { s.close_at = .None; s.add_job(.LookAfter) }
         if s.copies_at is .Some(at) && now >= at { s.copies_at = .None; s.add_job(.KeepCopies) }
     })
