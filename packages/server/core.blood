@@ -35,6 +35,7 @@ enum Job {
     GoOn { reply_id: str },
     /// See [[Core.find_prices]].
     FindPrices,
+    SaveDrafts,
     /// End what a killed server left running.
     CleanUp { calls: Vec<protocol.RunningCall> },
 }
@@ -183,6 +184,12 @@ struct State {
     settings: protocol.Settings
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
+    /// Drafts of threads that aren't in their files yet, by thread.
+    drafts: Map<str, str> = Map.new()
+    new_drafts: Vec<protocol.NewDraft> = []
+    new_drafts_unsaved: bool = false
+    /// When both are due to be saved.
+    drafts_at: Option<u64> = .None
     stopping: bool = false
     /// Stop once no reply is active, and start no new ones.
     quiet: bool = false
@@ -204,7 +211,7 @@ pub struct Core {
 pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { protocol.Store, std.sys.Clock } {
     // Unreadable settings must not stop the server. `GetSettings` reports the problem.
     let settings = protocol.Store.settings() ?? protocol.Settings {}
-    let state = State { settings }
+    let state = State { settings, new_drafts: protocol.Store.new_drafts() ?? [] }
     // Listed before any client can start a command of its own. Usually there is nothing.
     let left = protocol.Store.running_calls() ?? []
     if !left.is_empty() { state.add_job(.CleanUp { calls: left }) }
@@ -349,6 +356,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
         }
         .GoOn { reply_id } => core.work_on(reply_id)
         .FindPrices => core.find_prices()
+        .SaveDrafts => core.save_drafts(true)
         .CleanUp { calls } => core.clean_up(calls)
     }
 }
@@ -357,7 +365,7 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
     try {
         match work.command {
             .Hello { .. } => core.answer(work, welcome_reply())
-            .ListThreads => core.list_threads(work)?
+            .ListThreads => core.list_threads(work, false)?
             .CreateThread { account_id, model, project_id } => core.create_thread(work, account_id, model, project_id)?
             .OpenThread { thread_id } => core.open_thread(work, thread_id)?
             .RenameThread { thread_id, title } => core.rename_thread(work, thread_id, title)?
@@ -392,7 +400,14 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .GetUsage { from_day, to_day, offset_minutes } => core.get_usage(work, protocol.UsageRange { from_day, to_day, offset_minutes })?
             .ExportUsage { from_day, to_day, offset_minutes, skip } => core.export_usage(work, protocol.UsageRange { from_day, to_day, offset_minutes }, skip)?
             .DeleteUsage { from_day, to_day, offset_minutes } => { protocol.Store.delete_usage(protocol.UsageRange { from_day, to_day, offset_minutes })?; core.answer(work, .Done) }
-            .ListArchived | .PinThread { .. } | .ArchiveThread { .. } | .Search { .. } | .ExportThread { .. } | .SetThreadInstructions { .. } | .SetProjectInstructions { .. } | .SetDraft { .. } | .SetNewDraft { .. } | .ListNewDrafts =>
+            .ListArchived => core.list_threads(work, true)?
+            .PinThread { thread_id, pinned } => core.pin_thread(work, thread_id, pinned)?
+            .ArchiveThread { thread_id, archived } => core.archive_thread(work, thread_id, archived)?
+            .ExportThread { thread_id, format, from } => core.export_thread(work, thread_id, format, from)?
+            .SetDraft { thread_id, text, writer } => core.set_draft(work, thread_id, text, writer)?
+            .SetNewDraft { project_id, text, writer } => core.set_new_draft(work, project_id, text, writer)?
+            .ListNewDrafts => core.answer(work, .NewDrafts { drafts: core.state.with({ mut s => s.new_drafts.clone() }) })
+            .Search { .. } | .SetThreadInstructions { .. } | .SetProjectInstructions { .. } =>
                 fail error(.UnknownMethod, "This server can't do that yet")
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
             .SaveAccount { account } => core.save_account(work, account)?
@@ -486,20 +501,21 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
 /// `editing`.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_EXPORT, protocol.CAN_DRAFTS] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
-/// When [[Core.flush]] next has something to send, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => s.flush_at }) }
+/// When [[Core.flush]] next has something to do, if ever.
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => if s.flush_at is .Some(a) && s.drafts_at is .Some(b) { .Some(std.num.min(a, b)) } else if s.flush_at.is_some() { s.flush_at } else { s.drafts_at } }) }
 
-/// Sends the text gathered so far, if its time has come.
+/// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
     core.state.with({ mut s =>
         if s.flush_at is .Some(at) && now >= at {
             s.flush_at = .None
             for i in 0..s.active.len() { s.send_text(i) }
         }
+        if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
     })
 }
 
