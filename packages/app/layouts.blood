@@ -1,34 +1,72 @@
 /// Keeps the messages near the view laid out between frames, so that a new piece of a reply costs
-/// only the reading and measuring of the block it belongs to.
+/// only the reading and measuring of the section it belongs to.
 namespace app
 
 /// What drawing remembers. It holds nothing that can't be worked out again.
 pub struct Cache {
     fonts: Fonts
     width: f32 = 0.0
-    /// By place in the thread. Each knows which text it was made from.
+    /// Height of the view, which limits how tall a card can be.
+    room: f32 = 0.0
+    /// Rises with each draw. A message is checked for changes once per draw. 0 checks it every time.
+    pub frame: u64 = 0
+    /// By place in the thread. Each knows what it was made from.
     laid: Map<u64, Laid> = Map.new()
 }
 
-/// Part of a message, `y` below the top of its text.
+/// Part of a text, `y` below the top of that text.
 pub struct Piece {
-    /// Where it starts in the message.
+    /// Where it starts in the text.
     start: u64
     pub y: f32
     pub sheet: Sheet
 }
 
-/// A message, laid out.
-pub struct Laid {
+@derive(Copy, Eq)
+pub enum SegmentKind { Text, Thinking, Card, Question, Files }
+
+/// Something in a message that stands by itself, from top to bottom.
+pub struct Segment {
+    pub kind: SegmentKind
+    /// The call's ID, or `<message> <part>` for thinking.
+    pub id: str = ""
+    /// Its place among the message's parts.
+    pub part: u64 = 0
+    /// Below the top of the message's text.
+    pub y: f32 = 0.0
+    pub height: f32 = 0.0
+    /// Text and open thinking.
+    pub pieces: Vec<Piece> = []
+    /// The bytes of text above it, so that every piece of a message has its own number.
+    pub base: u64 = 0
     text_len: u64 = 0
     text_hash: u64 = 0
     growing: bool = false
+    /// Thinking that can be opened.
+    pub has_text: bool = false
+    /// Cards and questions.
+    pub words: CallWords = CallWords { tool: "" }
+    arguments_len: u64 = 0
+    pub state: CallState = .Queued
+    /// The part with its result.
+    pub result: Option<u64> = .None
+    pub face: Vec<FaceItem> = []
+    pub files: Vec<ChangedFile> = []
+}
+
+/// A file that finished edits of a reply have changed, and their cards.
+@derive(Eq, Show)
+pub struct ChangedFile { pub path: str, pub ids: Vec<str> }
+
+/// A message, laid out.
+pub struct Laid {
+    frame: u64 = 0
     /// Why it failed, or isn't whole.
     note: str = ""
     /// Some widths were guessed, so it can't be used again.
     guessed: bool = false
-    pub pieces: Vec<Piece> = []
-    /// Of the text alone.
+    pub segments: Vec<Segment> = []
+    /// Of everything above the note.
     pub text_height: f32 = 0.0
     pub note_pieces: Vec<Piece> = []
     pub note_height: f32 = 0.0
@@ -36,44 +74,189 @@ pub struct Laid {
 
 /// How many messages to keep before letting go of those out of sight.
 priv const MAX_LAID: u64 = 64
+/// The one line that a closed card is.
+pub const CARD_H: f32 = 30.0
 
 pub fn Cache.new() -> Cache { Cache { fonts: Fonts.new() } }
 
 priv fn hash(b: [u8]) -> u64 { std.hash.wyhash(b, 0) }
 
-/// Makes sure message `index` is laid out for `width`.
-pub fn Cache.lay_out(mut c: Cache, messages: Vec<protocol.Message>, index: u64, width: f32) {
-    if width != c.width { c.width = width; c.laid.clear() }
+/// Makes sure message `index` is laid out for `width`, with cards for a view of height `room`.
+pub fn Cache.lay_out(mut c: Cache, messages: Vec<protocol.Message>, cards: Cards, index: u64, width: f32, room: f32) {
+    if width != c.width || room != c.room { c.width = width; c.room = room; c.laid.clear() }
     let m = messages[index]
-    let growing = m.status == protocol.MessageStatus.Streaming
+    let old = c.laid.take_or(index, Laid { guessed: true })
+    if c.frame > 0 && old.frame == c.frame && !old.guessed { c.laid.insert(index, move old); return }
     let failure: Option<str> = if m.error is .Some(e) { .Some(error_words(e)) } else { .None }
     let note = failure ?? ending_note(m) ?? ""
-    let text = protocol.joined_text(m.parts)
-    let bytes: [u8] = text
-    let text_hash = hash(bytes)
-    let old = c.laid.take_or(index, Laid { guessed: true })
-    if !old.guessed && old.text_len == bytes.len && old.text_hash == text_hash && old.growing == growing && old.note == note { c.laid.insert(index, move old); return }
-    let user = m.role == protocol.Role.User
-    // What is above the last block stays as it is while text is added.
-    let same_start = !user && !old.guessed && old.text_len <= bytes.len && hash(bytes[0..old.text_len]) == old.text_hash
-    let keep = if same_start { settled_sections(text, old.text_len, [p.start for p in old.pieces]) } else { 0 }
-    let from = if same_start && keep < old.pieces.len() { old.pieces[keep].start } else { 0 }
-    let pieces = std.mem.take(mut old.pieces)
-    pieces.truncate(keep)
     c.fonts.guessed = false
-    if user { if !text.is_empty() { pieces.push(Piece { start: 0, y: 0.0, sheet: plain_sheet(text, .Body, .Normal, LINE_H, width, mut c.fonts) }) } }
+    let l = Laid { frame: c.frame }
+    let known = std.mem.take(mut old.segments)
+    known.reverse()
+    let fits = !old.guessed
+    lay_out_parts(m, cards, move known, fits, width, room, mut c.fonts, mut l)
+    if !old.guessed && old.note == note { l.note_pieces = std.mem.take(mut old.note_pieces); l.note_height = old.note_height }
     else {
-        for s in read_markdown(part(text, from, bytes.len), growing) {
-            let sheet = section_sheet(s.parts, width, mut c.fonts)
-            let y = if pieces.is_empty() { 0.0 } else { let last = pieces[pieces.len() - 1]; last.y + last.sheet.height + block_gap(last.sheet.ends_with_heading, sheet.heads) }
-            pieces.push(Piece { start: from + s.start, y, sheet: move sheet })
+        let sheet = if note.is_empty() { Sheet {} } else { plain_sheet(note, .Small, if m.error.is_some() { .Danger } else { .Muted }, SMALL_H, width, mut c.fonts) }
+        l.note_height = sheet.height
+        l.note_pieces = [Piece { start: 0, y: 0.0, sheet: move sheet }]
+    }
+    l.note = note
+    l.guessed = c.fonts.guessed
+    c.laid.insert(index, move l)
+}
+
+/// Fills `l` with the message's segments. `known` holds those of the last time, the first one last. Where
+/// `fits`, they can be used again if nothing they show has changed.
+priv fn lay_out_parts(m: protocol.Message, cards: Cards, move known: Vec<Segment>, fits: bool, width: f32, room: f32, mut fonts: Fonts, mut l: Laid) {
+    let n = m.parts.len()
+    let streaming = m.status == protocol.MessageStatus.Streaming
+    let results: Map<str, u64> = Map.new()
+    let has_calls = false
+    for i in 0..n { match m.parts[i].body { .ToolResult { id, .. } => results.insert(id.clone(), i), .ToolCall { .. } => { has_calls = true }, _ => () } }
+    let files: Vec<ChangedFile> = []
+    let base: u64 = 0
+    let is_first_open = true
+    let i: u64 = 0
+    while i < n {
+        match m.parts[i].body {
+            .Text { .. } => {
+                let end = i + 1
+                while end < n && m.parts[end].body is .Text { .. } { end += 1 }
+                let text = joined_run(m.parts, i, end)
+                if !text.is_empty() {
+                    let b = next_known(mut known, .Text, "", i)
+                    b.fit_text(text, m.role == .User, streaming && end == n, fits, width, mut fonts)
+                    b.base = base
+                    base += text.len()
+                    l.add(move b)
+                }
+                i = end
+                continue
+            }
+            // Parts that follow each other are one stretch of thinking. Its line is there from the first
+            // moment, also without a text to show.
+            .Reasoning { .. } => {
+                let end = thinking_end(m.parts, i)
+                let text = joined_thinking(m.parts, i, end)
+                let runs = streaming && end == n
+                let id = "${m.id} $i"
+                let b = next_known(mut known, .Thinking, id, i)
+                b.has_text = !text.is_empty()
+                b.state = if runs { .Running } else { .Done }
+                let open = b.has_text && cards.is_open(id)
+                if open { b.fit_text(text, false, runs, fits && !b.pieces.is_empty(), width - FACE_PAD * 2.0, mut fonts) } else { b.pieces = [] ; b.height = 0.0 }
+                b.height = CARD_H + if open { b.height + FACE_PAD } else { 0.0 }
+                b.base = base
+                base += text.len()
+                l.add(move b)
+                i = end
+                continue
+            }
+            .ToolCall { id, tool, arguments, state } => {
+                let result = results.lookup(id)
+                let outcome: Option<protocol.ToolOutcome> = if result is .Some(at) && m.parts[at].body is .ToolResult { outcome, .. } { .Some(outcome) } else { .None }
+                let now = state_of_call(state, outcome, streaming, is_first_open)
+                if state != protocol.ToolState.Finished { is_first_open = false }
+                let b = next_known(mut known, if now == .Asking { .Question } else { .Card }, id, i)
+                // A call's arguments never change, so their length is enough to tell them apart.
+                if b.words.tool.is_empty() || b.arguments_len != arguments.len() { b.words = CallWords.of(tool, arguments); b.arguments_len = arguments.len() }
+                b.state = now
+                b.result = result
+                b.lay_out_face(m, cards, width, room, mut fonts)
+                if now == .Done && b.words.changes is .Some(path) { note_change(mut files, path, id) }
+                l.add(move b)
+            }
+            .ToolResult { .. } => ()
         }
+        i += 1
     }
     // A reply that has not begun yet shows an empty line.
-    let text_height = if pieces.is_empty() { if growing { LINE_H } else { 0.0 } } else { pieces[pieces.len() - 1].y + pieces[pieces.len() - 1].sheet.height }
-    let note_sheet = if note.is_empty() { Sheet {} } else { plain_sheet(note, .Small, if m.error.is_some() { .Danger } else { .Muted }, SMALL_H, width, mut c.fonts) }
-    let note_height = note_sheet.height
-    c.laid.insert(index, Laid { text_len: bytes.len, text_hash, growing, note, guessed: c.fonts.guessed, pieces: move pieces, text_height, note_pieces: [Piece { start: 0, y: 0.0, sheet: move note_sheet }], note_height })
+    if l.segments.is_empty() && streaming { l.add(Segment { kind: .Text, height: LINE_H }) }
+    if has_calls && !streaming && !files.is_empty() { l.add(Segment { kind: .Files, height: 28.0, files: move files }) }
+}
+
+priv fn state_of_call(state: protocol.ToolState, outcome: Option<protocol.ToolOutcome>, streaming: bool, is_first: bool) -> CallState {
+    if outcome is .Some(o) { return match o { .Done => .Done, .Failed => .Failed, .Refused => .Refused, .Stopped => .Stopped } }
+    // A reply that ended leaves nothing running and nothing to answer.
+    if !streaming { return .Stopped }
+    match state { .Waiting => .Asking, .Running => if is_first { .Running } else { .Queued }, .Finished => .Done }
+}
+
+priv fn note_change(mut files: Vec<ChangedFile>, path: str, id: str) {
+    for f in mut files { if f.path == path { f.ids.push(id.clone()); return } }
+    files.push(ChangedFile { path: path.clone(), ids: [id.clone()] })
+}
+
+/// The end of the stretch of thinking that begins at part `from`.
+fn thinking_end(parts: Vec<protocol.Part>, from: u64) -> u64 {
+    let end = from
+    while end < parts.len() && parts[end].body is .Reasoning { .. } { end += 1 }
+    end
+}
+
+priv fn joined_thinking(parts: Vec<protocol.Part>, from: u64, to: u64) -> str {
+    let all = ""
+    for i in from..to { if parts[i].body is .Reasoning { text } && !text.trim().is_empty() { if !all.is_empty() { all.push("\n\n") }; all.push(text) } }
+    all
+}
+
+priv fn joined_run(parts: Vec<protocol.Part>, from: u64, to: u64) -> str {
+    let all = ""
+    for i in from..to { if parts[i].body is .Text { text } { all.push(text) } }
+    all
+}
+
+/// The segment that stood here the last time, if it is the same one, or an empty one.
+priv fn next_known(mut known: Vec<Segment>, kind: SegmentKind, id: str, part: u64) -> Segment {
+    while !known.is_empty() && known[known.len() - 1].part < part { known.truncate(known.len() - 1) }
+    if !known.is_empty() && known[known.len() - 1].part == part {
+        let b = known.pop() ?? Segment { kind }
+        let same = b.id == id && b.kind != SegmentKind.Files && (b.kind == SegmentKind.Text) == (kind == SegmentKind.Text)
+        if same { b.kind = kind; return b }
+    }
+    Segment { kind, id: id.clone(), part }
+}
+
+/// Puts a segment below the others.
+priv fn Laid.add(mut l: Laid, move b: Segment) {
+    let y: f32 = 0.0
+    if !l.segments.is_empty() {
+        let last = l.segments[l.segments.len() - 1]
+        // Cards that follow each other belong together.
+        y = last.y + last.height + if last.kind == SegmentKind.Card && b.kind == SegmentKind.Card { 4.0 } else { 10.0 }
+    }
+    b.y = y
+    l.text_height = y + b.height
+    l.segments.push(move b)
+}
+
+/// Lays out Markdown, or what a user typed. Without `fits`, nothing of the last time can be used.
+priv fn Segment.fit_text(mut b: Segment, text: str, user: bool, growing: bool, fits: bool, width: f32, mut fonts: Fonts) {
+    let bytes: [u8] = text
+    let text_hash = hash(bytes)
+    if fits && b.text_len == bytes.len && b.text_hash == text_hash && b.growing == growing { b.height = b.text_height(growing); return }
+    // What is above the last section stays as it is while text is added.
+    let same_start = !user && fits && b.text_len <= bytes.len && hash(bytes[0..b.text_len]) == b.text_hash
+    let keep = if same_start { settled_sections(text, b.text_len, [p.start for p in b.pieces]) } else { 0 }
+    let from = if same_start && keep < b.pieces.len() { b.pieces[keep].start } else { 0 }
+    b.pieces.truncate(keep)
+    if user { b.pieces.push(Piece { start: 0, y: 0.0, sheet: plain_sheet(text, .Body, .Normal, LINE_H, width, mut fonts) }) }
+    else {
+        for s in read_markdown(part(text, from, bytes.len), growing) {
+            let sheet = section_sheet(s.parts, width, mut fonts)
+            let y = if b.pieces.is_empty() { 0.0 } else { let last = b.pieces[b.pieces.len() - 1]; last.y + last.sheet.height + block_gap(last.sheet.ends_with_heading, sheet.heads) }
+            b.pieces.push(Piece { start: from + s.start, y, sheet: move sheet })
+        }
+    }
+    b.text_len = bytes.len
+    b.text_hash = text_hash
+    b.growing = growing
+    b.height = b.text_height(growing)
+}
+
+priv fn Segment.text_height(b: Segment, growing: bool) -> f32 {
+    if b.pieces.is_empty() { if growing { LINE_H } else { 0.0 } } else { let last = b.pieces[b.pieces.len() - 1]; last.y + last.sheet.height }
 }
 
 /// Lets go of messages outside `first..end` once there are many.

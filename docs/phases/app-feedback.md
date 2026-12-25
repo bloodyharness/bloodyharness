@@ -27,20 +27,29 @@ Numbers in brackets are the user's points.
 - [ ] **Regenerate (6)** keeps the reply before it. `‹ 2/3 ›` switches between versions, of replies and of edited messages.
 - [ ] **Fork (6)** copies everything up to a message into a new thread.
 - [ ] **Like and dislike (6)** are kept in the thread. They are sent to nobody.
-- [ ] **Numbers (6):** time to the first word, total time, words per second, tokens in and out. Cost only for models where you entered a price, since the providers' APIs don't tell us.
+- [ ] **Numbers (6):** time to the first word, total time, words per second, tokens in and out. Cost, at the [price](#7-prices-and-reports) of that moment.
 
-**How versions are kept.** `Thread.messages` stays the conversation you see, and the only thing a provider gets. What an edit or a new reply replaces moves to `Thread.branches`: the message it followed, and everything after that. Switching swaps the two. So nothing is lost, and the rest of the code goes on working with one list. This keeps [history only grows](../decisions/0011-history-only-grows.md) true within each branch.
+**How versions are kept.** `Thread.messages` stays the conversation you see, and the only thing a provider gets. What an edit or a new reply replaces moves to `Thread.branches`: the message it followed, and everything after that. Switching swaps the two. So each version is a path of its own: after regenerating the third-last reply, the last two are gone from view, and going back to the first version brings them back. There is no undo for the conversation, only this choice. So nothing is lost, and the rest of the code goes on working with one list. This keeps [history only grows](../decisions/0011-history-only-grows.md) true within each branch.
 
 The types, commands and events are in `packages/protocol` (version 4), and the store keeps the new fields. The server and the app don't use them yet.
 
-**Files are not versions.** If a reply changed files, editing or regenerating doesn't change them back. The app says so, and offers undo for each edit.
+**Files are not versions.** If a reply changed files, editing or regenerating doesn't change them back. The app says so. The Undo button on a tool's change to a file is separate from versions, and changes only that file.
 
 ## 4. The queue
 
 - [ ] **Sending while a reply is being written adds to a queue (9).** It is shown above the message box.
 - [ ] **For each message in it:** send now, edit in place, copy, delete, and move by dragging or with the keyboard.
-- [ ] **Send now** stops the current reply, keeps what it has written, and sends. ⌘Enter does this from the message box.
-- [ ] **The hint under the message box goes.** Pointing at Send shows Enter, Shift+Enter and ⌘Enter instead, and what each does at that moment.
+- [ ] **Send now** stops the current reply, keeps what it has written, and sends. ⌘⇧Enter does this from the message box, because it shouldn't happen by accident.
+- [ ] **The hint under the message box goes.** Pointing at Send shows the keys instead, and what each does at that moment.
+
+| Key | No reply is being written | A reply is being written |
+|---|---|---|
+| Enter | Send | Queue. A setting changes this to send now |
+| ⌘Enter | Send | Queue, whatever the setting says |
+| ⌘⇧Enter | Send | Send now, stopping the reply |
+| Shift+Enter | New line | New line |
+
+On Linux it is Ctrl instead of ⌘.
 
 **The server keeps the queue**, so it goes on when the window is closed. After a reply ends well, the next message is sent. After a failure, a Stop or a pause it waits, because the next message may no longer make sense. A question about a tool also makes it wait.
 
@@ -64,6 +73,17 @@ Questions that need your answer, errors and changed files are always shown, in e
 - [ ] **Fonts (11):** one for text and one for code, from those on the computer.
 - [ ] **Sizes (11):** one for everything, and separately for your messages, replies, headings, code and the sidebar.
 - [ ] A preview beside the settings, and a button that goes back to the defaults.
+
+## 7. Prices and reports
+
+- [ ] **Prices are filled in when models are synced**, from the public list of [models.dev](https://models.dev) (open source, MIT). It is downloaded as a whole, so nothing about you is sent. The address can be changed, or the lookup turned off. Checked on 2026-12-25: it has 330 providers, among them OpenAI, Anthropic, Google and models hosted on Azure and Google Cloud, with cached tokens and higher prices for long input.
+- [ ] **Your own price** for a model counts before the list's.
+- [ ] **Local models such as Ollama's cost 0.** A model that costs money but has no known price also adds 0, and the report says how many requests that concerns, so that a total never looks complete when it isn't.
+- [ ] **Every request is recorded** at the price of that moment: time, account, model, project, tokens, duration, and whether it failed. In files of its own, one for each month, so it stays when a thread is deleted. Never any text of the conversation.
+- [ ] **Reports**, a page of its own above Settings in the sidebar: a range of dates (today, 7 days, 30 days, this month, your own), filters for account, model and project, totals, a chart by day, and tables by model, account and project. Cost, tokens, requests, failures, and speed.
+- [ ] The records can be exported as CSV, and deleted.
+
+Costs are estimates. The provider's bill is what counts, and it may include discounts, taxes or tools that we don't know about.
 
 ## Who builds what
 

@@ -1,0 +1,293 @@
+/// The cards of the open thread: what the model does with tools, the questions about it, and its
+/// thinking. This is what the user has opened and answered. The calls themselves are in the thread.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum PaneKind { Question, Diff, Output }
+
+pub struct CardView {
+    pub open: bool = false
+    pub detail: Option<protocol.ToolDetail> = .None
+    /// Our newest unanswered request for `detail`.
+    fetching: Option<u64> = .None
+    /// Why `detail` couldn't be fetched.
+    pub failed: str = ""
+    question_at: PaneAt = PaneAt {}
+    diff_at: PaneAt = PaneAt {}
+    output_at: PaneAt = PaneAt {}
+    /// What the call was doing when we last looked.
+    state: Option<protocol.ToolState> = .None
+    /// [[State.now_ms]] when it began to run. With `late`, it was already running when we first saw it.
+    pub started: Option<i64> = .None
+    pub late: bool = false
+    pub took: Option<i64> = .None
+    /// [[State.now_ms]] when all of its question was there to read.
+    complete_at: Option<i64> = .None
+    pub note: ui.TextField = ui.TextField {}
+    /// Our answer, until the server acts on it.
+    pub sent: Option<protocol.Answer> = .None
+    /// Someone else's answer came first.
+    pub elsewhere: bool = false
+    /// Why an answer or undoing failed.
+    pub problem: str = ""
+    pub undoing: bool = false
+    pub undone: bool = false
+}
+
+pub struct Cards {
+    /// By call, or `<message> <part>` for thinking.
+    views: Map<str, CardView> = Map.new()
+    /// The stretch of thinking that goes on now.
+    thinking: Option<str> = .None
+    /// [[State.now_ms]] when something last arrived for the open thread's reply, if we were there.
+    quiet_since: Option<i64> = .None
+}
+
+/// `pin` keeps the conversation where it is while a card changes its height.
+pub enum CardAct {
+    Toggle { pin: Scroll }
+    /// Try again to fetch the details.
+    Load
+    Look { pane: PaneKind, at: PaneAt }
+    Copy { pane: PaneKind }
+    Note { change: ui.FieldChange }
+    Allow, AllowInThread, AllowInProject, Refuse
+    Undo
+}
+
+/// How long a question must have been complete before it can be allowed, so that a click or key meant
+/// for something else can't do it.
+pub const SETTLE_MS: i64 = 600
+
+pub fn Cards.view_of(c: Cards, id: str) -> Option<view CardView> { c.views.get_view_str(id) }
+pub fn Cards.is_open(c: Cards, id: str) -> bool { c.views.get_view_str(id) is .Some(x) && x.open }
+
+@inline
+fn Cards.change(mut c: Cards, id: str, f: |mut CardView| -> ()) {
+    if !c.views.contains(id) { c.views.insert(id.clone(), CardView {}) }
+    let _ = c.views.modify(id, f)
+}
+
+/// The question can be read to its end, so it may be allowed.
+pub fn CardView.is_complete(c: CardView) -> bool { c.detail is .Some(d) && !d.question.trim().is_empty() && is_whole_diff(d.diff) }
+
+pub fn CardView.scrolled(c: CardView, pane: PaneKind) -> PaneAt { match pane { .Question => c.question_at, .Diff => c.diff_at, .Output => c.output_at } }
+
+/// Where a call of the thread is.
+priv fn find_call(t: protocol.Thread, id: str) -> Option<(u64, u64)> {
+    for back in 0..t.messages.len() {
+        let i = t.messages.len() - 1 - back
+        for k in 0..t.messages[i].parts.len() { if t.messages[i].parts[k].body is .ToolCall { id: this, .. } && this == id { return .Some((i, k)) } }
+    }
+    .None
+}
+
+/// The call waits for an answer of the user, and its reply hasn't ended.
+priv fn is_asking(t: protocol.Thread, id: str) -> bool {
+    let .Some((i, k)) = find_call(t, id) else { return false }
+    t.messages[i].status == protocol.MessageStatus.Streaming && t.messages[i].parts[k].body is .ToolCall { state: .Waiting, .. }
+}
+
+pub fn State.can_allow(s: State, id: str) -> bool {
+    if !(s.connection is .Connected) { return false }
+    let .Some(c) = s.cards.view_of(id) else { return false }
+    c.sent is .None && !c.elsewhere && c.is_complete() && c.complete_at is .Some(at) && s.now_ms - at >= SETTLE_MS
+}
+
+pub fn State.card(mut s: State, id: str, move act: CardAct, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move act {
+        .Toggle { pin } => { s.scroll = pin; if s.cards.is_open(id) { s.close_card(id) } else { s.open_card(id) } }
+        .Load => s.load_card(id)
+        .Look { pane, at } => s.cards.change(id, { mut c => match pane { .Question => { c.question_at = at }, .Diff => { c.diff_at = at }, .Output => { c.output_at = at } } })
+        .Copy { pane } => { if s.pane_text(id, pane) is .Some(text) { s.copy_text(move text, mut cmds) } }
+        .Note { change } => s.cards.change(id, { mut c => let _ = c.note.apply_change(change) })
+        .Allow => s.answer(id, .Allow, mut cmds)
+        .AllowInThread => s.answer(id, .AllowInThread, mut cmds)
+        .AllowInProject => s.answer(id, .AllowInProject, mut cmds)
+        .Refuse => { let note = if s.cards.view_of(id) is .Some(c) { c.note.value.trim() } else { "" }; s.answer(id, .Refuse { note }, mut cmds) }
+        .Undo => s.undo(id)
+    }
+}
+
+pub fn State.open_cards(mut s: State, ids: Vec<str>, to: Scroll) needs { protocol.Harness } {
+    for id in ids { if !s.cards.is_open(id) { s.open_card(id) } }
+    s.scroll = to
+}
+
+priv fn State.open_card(mut s: State, id: str) needs { protocol.Harness } { s.cards.change(id, { mut c => c.open = true }); s.load_card(id) }
+
+/// Lets go of the details, which can be large. Opening the card again fetches them as they are then.
+priv fn State.close_card(mut s: State, id: str) {
+    s.cards.change(id, { mut c =>
+        c.open = false
+        if c.state != Option.Some(protocol.ToolState.Waiting) { c.detail = .None; c.fetching = .None; c.failed = "" }
+    })
+}
+
+priv fn State.load_card(mut s: State, id: str) needs { protocol.Harness } {
+    let .Some(t) = s.thread else { return }
+    // Thinking has no more to it than what is in the thread.
+    if find_call(t, id) is .None { return }
+    let thread_id = t.id.clone()
+    if !(s.connection is .Connected) { s.cards.change(id, { mut c => c.failed = "Not connected to the server" }); return }
+    let ask = s.ask(.GetToolDetail { thread_id, call_id: id.clone() }, .Detail { call_id: id.clone() })
+    s.cards.change(id, { mut c => c.fetching = .Some(ask); c.failed = "" })
+}
+
+/// Fetches again what is on screen: cards that are open, and questions. Without `again`, only those that
+/// aren't being fetched already.
+pub fn State.reload_cards(mut s: State, again: bool) needs { protocol.Harness } {
+    let ids: Vec<str> = []
+    s.cards.views.for_each({ id, c => if (c.open || c.state == Option.Some(protocol.ToolState.Waiting)) && (again || c.fetching.is_none()) { ids.push(id.clone()) } })
+    for id in ids { s.load_card(id) }
+}
+
+priv fn State.pane_text(s: State, id: str, pane: PaneKind) -> Option<str> {
+    if s.cards.view_of(id) is .Some(c) && c.detail is .Some(d) {
+        let text: view str = match pane { .Question => d.question, .Diff => d.diff, .Output => d.output }
+        if !text.is_empty() || pane != PaneKind.Output { return .Some(text.to_owned()) }
+    }
+    let .Some(t) = s.thread else { return .None }
+    let .Some((i, _)) = find_call(t, id) else { return .None }
+    for p in t.messages[i].parts { if p.body is .ToolResult { id: this, output, .. } && this == id { return .Some(output.clone()) } }
+    .None
+}
+
+/// Checks everything again, whatever was on screen.
+priv fn State.answer(mut s: State, id: str, answer: protocol.Answer, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    let .Some(t) = s.thread else { return }
+    if !is_asking(t, id) || !(s.connection is .Connected) { return }
+    if s.cards.view_of(id) is .Some(c) && (c.sent.is_some() || c.elsewhere) { return }
+    if !(answer is .Refuse { .. }) && !s.can_allow(id) { return }
+    let _ = s.ask(.AnswerTool { thread_id: t.id.clone(), call_id: id.clone(), answer: answer.clone() }, .Answer { call_id: id.clone() })
+    s.cards.change(id, { mut c => c.sent = .Some(answer.clone()); c.problem = "" })
+    cmds.focus(composer_id())
+}
+
+priv fn State.undo(mut s: State, id: str) needs { protocol.Harness } {
+    let .Some(thread_id) = s.open.clone() else { return }
+    if s.cards.view_of(id) is .Some(c) && c.undoing || !(s.connection is .Connected) { return }
+    let _ = s.ask(.UndoEdit { thread_id, call_id: id.clone() }, .Undo { call_id: id.clone() })
+    s.cards.change(id, { mut c => c.undoing = true; c.problem = "" })
+}
+
+/// Goes on with a reply that ended with `StepLimit`.
+pub fn State.continue_reply(mut s: State) needs { protocol.Harness } {
+    let .Some(id) = s.open.clone() else { return }
+    if s.is_working(id) || s.blocked() is .Some(_) { return }
+    s.notice = .None
+    s.retrying.push(id.clone())
+    s.scroll = .Follow
+    let _ = s.ask(.ContinueReply { thread_id: id.clone() }, .Retry { thread_id: id })
+}
+
+// -------------------------------------------------------- from the server
+
+pub fn State.got_detail(mut s: State, ask: u64, id: str, move detail: protocol.ToolDetail) {
+    // Only the newest request counts, and only while its card is still there.
+    if !(s.cards.view_of(id) is .Some(c) && c.fetching == Option.Some(ask)) { return }
+    let now = s.now_ms
+    let fresh = Option.Some(move detail)
+    s.cards.change(id, { mut c =>
+        c.fetching = .None
+        c.detail = std.mem.replace(mut fresh, .None)
+        if c.detail is .Some(d) { c.undone = d.undone }
+        if c.complete_at.is_none() && c.is_complete() { c.complete_at = .Some(now) }
+    })
+}
+
+pub fn State.undo_done(mut s: State, id: str) needs { protocol.Harness } {
+    if s.cards.view_of(id) is .None { return }
+    s.cards.change(id, { mut c => c.undoing = false; c.undone = true })
+    // Undoing one edit can make an earlier one undoable.
+    s.reload_cards(true)
+}
+
+/// A request about a card failed.
+pub fn State.fail_card(mut s: State, ask: u64, why: Ask, error: protocol.Error) needs { protocol.Harness } {
+    let words = printable(error_words(error))
+    let gone = error.kind == protocol.ErrorKind.NotFound
+    match why {
+        .Detail { call_id } => { if s.cards.view_of(call_id) is .Some(c) && c.fetching == Option.Some(ask) { s.cards.change(call_id, { mut c => c.fetching = .None; c.failed = words.clone() }) } }
+        .Answer { call_id } => {
+            // The user may have gone to another thread since.
+            if s.cards.view_of(call_id) is .None { s.notice = .Some(if gone { "That question was already answered in another window." } else { "Your answer didn't arrive: $words" }); return }
+            s.cards.change(call_id, { mut c => c.sent = .None; if gone { c.elsewhere = true } else { c.problem = words.clone() } })
+            // Our copy of the thread may be behind.
+            if gone { s.fetch_thread() }
+        }
+        .Undo { call_id } => {
+            if s.cards.view_of(call_id) is .None { s.notice = .Some("Undo failed: $words"); return }
+            s.cards.change(call_id, { mut c => c.undoing = false; c.problem = words.clone() })
+        }
+        _ => ()
+    }
+}
+
+/// Nothing we asked will be answered any more.
+pub fn Cards.lose_connection(mut c: Cards) { c.views.for_each_mut({ _, mut v => v.fetching = .None; v.sent = .None; v.undoing = false }) }
+
+/// Notes which calls of the last reply began to wait, run or finish. `fetched` says that the thread was
+/// just loaded, so we don't know since when.
+pub fn State.follow_calls(mut s: State, fetched: bool) needs { protocol.Harness } {
+    let changed: Vec<(str, protocol.ToolState)> = []
+    if s.thread is .Some(t) && !t.messages.is_empty() {
+        let last = t.messages[t.messages.len() - 1]
+        let is_first = true
+        for p in last.parts {
+            let .ToolCall { id, state, .. } = p.body else { continue }
+            let known: Option<protocol.ToolState> = if s.cards.view_of(id) is .Some(c) { c.state } else { .None }
+            // Calls run one after another. Only the first unfinished one has begun.
+            let begun = state != protocol.ToolState.Running || is_first
+            if state != protocol.ToolState.Finished { is_first = false }
+            if last.status != protocol.MessageStatus.Streaming && state != protocol.ToolState.Finished { continue }
+            let is_news = if known is .Some(k) { k != state || (fetched && state == protocol.ToolState.Waiting && s.cards.view_of(id) is .Some(c) && c.elsewhere) } else { state != protocol.ToolState.Finished }
+            if begun && is_news { changed.push((id.clone(), state)) }
+        }
+    }
+    for (id, state) in changed { s.call_became(id, state, fetched) }
+}
+
+/// Times the thinking of the last reply. The model thinks from when it last sent something else, which is
+/// all we know, since a summary often comes only when it is complete.
+pub fn State.follow_thinking(mut s: State, fetched: bool) {
+    let now = s.now_ms
+    let goes_on: Option<str> = .None
+    if s.thread is .Some(t) && !t.messages.is_empty() {
+        let last = t.messages[t.messages.len() - 1]
+        let from = last.parts.len()
+        while from > 0 && last.parts[from - 1].body is .Reasoning { .. } { from -= 1 }
+        if last.status == protocol.MessageStatus.Streaming && from < last.parts.len() { goes_on = .Some("${last.id} $from") }
+    }
+    let since: Option<i64> = if fetched { .None } else { s.cards.quiet_since }
+    if s.cards.thinking != goes_on {
+        if std.mem.replace(mut s.cards.thinking, goes_on.clone()) is .Some(id) {
+            s.cards.change(id, { mut c => if !fetched && c.started is .Some(at) { c.took = .Some(now - at) } })
+        }
+        if goes_on is .Some(id) {
+            // A reply that is continued can go on thinking where it stopped.
+            s.cards.change(id, { mut c => c.started = if since is .Some(at) { .Some(at - (c.took ?? 0)) } else { .None }; c.took = .None })
+        }
+    }
+    s.cards.quiet_since = if fetched { .None } else { .Some(now) }
+}
+
+priv fn State.call_became(mut s: State, id: str, state: protocol.ToolState, fetched: bool) needs { protocol.Harness } {
+    let now = s.now_ms
+    s.cards.change(id, { mut c =>
+        if c.state == Option.Some(protocol.ToolState.Waiting) {
+            if state != protocol.ToolState.Waiting { if c.sent.is_none() { c.elsewhere = true } }
+            // The server says that it still waits, so nobody has answered.
+            else if c.elsewhere { c.elsewhere = false; c.problem = "Your answer didn't arrive. Try again." }
+        }
+        if state != protocol.ToolState.Waiting { c.sent = .None; c.problem = "" }
+        match state {
+            .Waiting => ()
+            .Running => { c.started = .Some(now); c.late = fetched && c.state.is_none() }
+            .Finished => { if c.started is .Some(at) && !c.late && !fetched { c.took = .Some(now - at) } }
+        }
+        c.state = .Some(state)
+        if !c.open && state != protocol.ToolState.Waiting { c.detail = .None; c.fetching = .None; c.failed = "" }
+    })
+    if state == protocol.ToolState.Waiting || s.cards.is_open(id) { s.load_card(id) }
+}
