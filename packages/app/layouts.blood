@@ -12,6 +12,8 @@ pub struct Cache {
     pub frame: u64 = 0
     /// By place in the thread. Each knows what it was made from.
     laid: Map<u64, Laid> = Map.new()
+    /// Open cards on screen whose details are missing.
+    wanted: Vec<str> = []
     pub tip: Tip = Tip {}
 }
 
@@ -24,7 +26,11 @@ pub struct Piece {
 }
 
 @derive(Copy, Eq)
-pub enum SegmentKind { Text, Thinking, Card, Question, Files }
+pub enum SegmentKind {
+    Text, Thinking, Card, Question, Files,
+    /// One line for all calls of the message.
+    Calls
+}
 
 /// Something in a message that stands by itself, from top to bottom.
 pub struct Segment {
@@ -43,6 +49,8 @@ pub struct Segment {
     text_len: u64 = 0
     text_hash: u64 = 0
     growing: bool = false
+    /// The widest line of what a user typed.
+    widest: f32 = 0.0
     /// Thinking that can be opened.
     pub has_text: bool = false
     /// Cards and questions.
@@ -53,7 +61,16 @@ pub struct Segment {
     pub result: Option<u64> = .None
     pub face: Vec<FaceItem> = []
     pub files: Vec<ChangedFile> = []
+    pub calls: CallCounts = CallCounts {}
+    /// Files of edits that aren't shown by themselves, by part.
+    paths: Map<u64, str> = Map.new()
+    /// The part of the call that runs.
+    pub running: Option<u64> = .None
 }
+
+/// How the calls of a message ended.
+@derive(Copy, Eq, Show)
+pub struct CallCounts { pub all: u64 = 0, pub failed: u64 = 0, pub refused: u64 = 0, pub stopped: u64 = 0 }
 
 /// A file that finished edits of a reply have changed, and their cards.
 @derive(Eq, Show)
@@ -67,6 +84,8 @@ pub struct Laid {
     /// Some widths were guessed, so it can't be used again.
     guessed: bool = false
     pub segments: Vec<Segment> = []
+    /// The widest line, for a user's message.
+    pub text_width: f32 = 0.0
     /// Of everything above the note.
     pub text_height: f32 = 0.0
     pub note_pieces: Vec<Piece> = []
@@ -78,14 +97,19 @@ priv const MAX_LAID: u64 = 64
 /// The one line that a closed card is.
 pub const CARD_H: f32 = 30.0
 
+/// The open cards that were drawn without their details. After drawing, the platform hands them on as
+/// `Msg.NeedDetails`, because drawing itself can't ask for anything.
+pub fn Cache.take_wanted(mut c: Cache) -> Vec<str> { std.mem.take(mut c.wanted) }
+
 pub fn Cache.new() -> Cache { Cache { fonts: Fonts.new() } }
 
 priv fn hash(b: [u8]) -> u64 { std.hash.wyhash(b, 0) }
 
-/// Makes sure message `index` is laid out for `width`, with cards for a view of height `room`.
-pub fn Cache.lay_out(mut c: Cache, messages: Vec<protocol.Message>, cards: Cards, index: u64, width: f32, room: f32) {
-    if width != c.width || room != c.room { c.width = width; c.room = room; c.laid.clear() }
+/// Makes sure message `index` is laid out for a column of `column`, with cards for a view of height `room`.
+pub fn Cache.lay_out(mut c: Cache, messages: Vec<protocol.Message>, cards: Cards, index: u64, column: f32, room: f32) {
+    if column != c.width || room != c.room { c.width = column; c.room = room; c.laid.clear() }
     let m = messages[index]
+    let width = text_room(m.role, column)
     let old = c.laid.take_or(index, Laid { guessed: true })
     if c.frame > 0 && old.frame == c.frame && !old.guessed { c.laid.insert(index, move old); return }
     let failure: Option<str> = if m.error is .Some(e) { .Some(error_words(e)) } else { .None }
@@ -96,6 +120,7 @@ pub fn Cache.lay_out(mut c: Cache, messages: Vec<protocol.Message>, cards: Cards
     known.reverse()
     let fits = !old.guessed
     lay_out_parts(m, cards, move known, fits, width, room, mut c.fonts, mut l)
+    if m.role == .User { for b in l.segments { l.text_width = std.num.max(l.text_width, b.widest) } }
     if !old.guessed && old.note == note { l.note_pieces = std.mem.take(mut old.note_pieces); l.note_height = old.note_height }
     else {
         let sheet = if note.is_empty() { Sheet {} } else { plain_sheet(note, .Small, if m.error.is_some() { .Danger } else { .Muted }, SMALL_H, width, mut c.fonts) }
@@ -118,6 +143,10 @@ priv fn lay_out_parts(m: protocol.Message, cards: Cards, move known: Vec<Segment
     let files: Vec<ChangedFile> = []
     let base: u64 = 0
     let is_first_open = true
+    let focus = cards.view == protocol.View.Focus
+    let all_id = calls_id(m.id)
+    let all_open = focus && cards.is_chosen(all_id)
+    let together: Option<u64> = .None
     let i: u64 = 0
     while i < n {
         match m.parts[i].body {
@@ -140,12 +169,13 @@ priv fn lay_out_parts(m: protocol.Message, cards: Cards, move known: Vec<Segment
             .Reasoning { .. } => {
                 let end = thinking_end(m.parts, i)
                 let text = joined_thinking(m.parts, i, end)
+                if focus { base += text.len(); i = end; continue }
                 let runs = streaming && end == n
                 let id = "${m.id} $i"
                 let b = next_known(mut known, .Thinking, id, i)
                 b.has_text = !text.is_empty()
                 b.state = if runs { .Running } else { .Done }
-                let open = b.has_text && cards.is_open(id)
+                let open = b.has_text && cards.shows_thinking(id)
                 if open { b.fit_text(text, false, runs, fits && !b.pieces.is_empty(), width - FACE_PAD * 2.0, mut fonts) } else { b.pieces = [] ; b.height = 0.0 }
                 b.height = CARD_H + if open { b.height + FACE_PAD } else { 0.0 }
                 b.base = base
@@ -159,6 +189,25 @@ priv fn lay_out_parts(m: protocol.Message, cards: Cards, move known: Vec<Segment
                 let outcome: Option<protocol.ToolOutcome> = if result is .Some(at) && m.parts[at].body is .ToolResult { outcome, .. } { .Some(outcome) } else { .None }
                 let now = state_of_call(state, outcome, streaming, is_first_open)
                 if state != protocol.ToolState.Finished { is_first_open = false }
+                if focus {
+                    let k = together ?? l.segments.len()
+                    if together.is_none() {
+                        let all = next_known(mut known, .Calls, all_id, i)
+                        all.calls = CallCounts {}
+                        all.height = CARD_H
+                        all.state = .Done
+                        l.add(move all)
+                        together = .Some(k)
+                    }
+                    l.segments[k].count(now, i, tool, arguments)
+                    // Alone, only what the user has to know or wants to see.
+                    let alone = all_open || now == .Asking || cards.is_chosen(id) || (cards.view_of(id) is .Some(c) && (c.elsewhere || !c.problem.is_empty()))
+                    if !alone {
+                        if now == .Done && (tool == "edit" || tool == "write") { let path = l.segments[k].path_of(i, tool, arguments); if !path.is_empty() { note_change(mut files, path, id) } }
+                        i += 1
+                        continue
+                    }
+                }
                 let b = next_known(mut known, if now == .Asking { .Question } else { .Card }, id, i)
                 // A call's arguments never change, so their length is enough to tell them apart.
                 if b.words.tool.is_empty() || b.arguments_len != arguments.len() { b.words = CallWords.of(tool, arguments); b.arguments_len = arguments.len() }
@@ -175,6 +224,29 @@ priv fn lay_out_parts(m: protocol.Message, cards: Cards, move known: Vec<Segment
     // A reply that has not begun yet shows an empty line.
     if l.segments.is_empty() && streaming { l.add(Segment { kind: .Text, height: LINE_H }) }
     if has_calls && !streaming && !files.is_empty() { l.add(Segment { kind: .Files, height: 28.0, files: move files }) }
+}
+
+/// Adds a call, at part `i`, to the line for all of them.
+priv fn Segment.count(mut b: Segment, now: CallState, i: u64, tool: str, arguments: str) {
+    b.calls.all += 1
+    match now {
+        .Failed => b.calls.failed += 1
+        .Refused => b.calls.refused += 1
+        .Stopped => b.calls.stopped += 1
+        .Running => {
+            b.state = .Running
+            if b.running != Option.Some(i) { b.words = CallWords.of(tool, arguments); b.running = .Some(i) }
+        }
+        _ => ()
+    }
+}
+
+/// The file that an edit changes, read from its arguments only once.
+priv fn Segment.path_of(mut b: Segment, i: u64, tool: str, arguments: str) -> str {
+    if b.paths.get_view(i) is .Some(path) { return path.to_owned() }
+    let path = CallWords.of(tool, arguments).changes ?? ""
+    b.paths.insert(i, path.clone())
+    path
 }
 
 priv fn state_of_call(state: protocol.ToolState, outcome: Option<protocol.ToolOutcome>, streaming: bool, is_first: bool) -> CallState {
@@ -225,7 +297,7 @@ priv fn Laid.add(mut l: Laid, move b: Segment) {
     if !l.segments.is_empty() {
         let last = l.segments[l.segments.len() - 1]
         // Cards that follow each other belong together.
-        y = last.y + last.height + if last.kind == SegmentKind.Card && b.kind == SegmentKind.Card { 4.0 } else { 10.0 }
+        y = last.y + last.height + if (last.kind == SegmentKind.Card || last.kind == SegmentKind.Calls) && b.kind == SegmentKind.Card { 4.0 } else { 10.0 }
     }
     b.y = y
     l.text_height = y + b.height
@@ -242,7 +314,12 @@ priv fn Segment.fit_text(mut b: Segment, text: str, user: bool, growing: bool, f
     let keep = if same_start { settled_sections(text, b.text_len, [p.start for p in b.pieces]) } else { 0 }
     let from = if same_start && keep < b.pieces.len() { b.pieces[keep].start } else { 0 }
     b.pieces.truncate(keep)
-    if user { b.pieces.push(Piece { start: 0, y: 0.0, sheet: plain_sheet(text, .Body, .Normal, LINE_H, width, mut fonts) }) }
+    if user {
+        let sheet = plain_sheet(text, .Body, .Normal, LINE_H, width, mut fonts)
+        b.widest = 0.0
+        for l in sheet.lines { for r in l.runs { b.widest = std.num.max(b.widest, text_width(r.text, r.font, mut fonts)) } }
+        b.pieces.push(Piece { start: 0, y: 0.0, sheet: move sheet })
+    }
     else {
         for s in read_markdown(part(text, from, bytes.len), growing) {
             let sheet = section_sheet(s.parts, width, mut fonts)
