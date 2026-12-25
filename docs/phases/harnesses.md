@@ -99,26 +99,48 @@ Our reading, which isn't legal advice: running your own installed and logged-in 
 
 ### How we connect
 
-| Need | Way | State |
+Design, written before the code. The facts were read on 2026-12-25 (UTC) under `https://code.claude.com/docs/en/`, and the page is named after each. **Guess** marks what those pages leave open. The user's first real try below settles the guesses.
+
+**One process for each turn:** `claude -p --output-format stream-json --verbose --include-partial-messages`, with the message on its input (`headless`). First `--session-id` with an ID of ours, then `--resume` (`cli-reference`). Model, effort and mode are given each time, because `-p` doesn't restore the mode (`permission-modes`). The turn lasts as long as the process, which waits for commands that it left in the background (`headless`). Stop sends SIGINT, which ends the turn (`headless`). **Guess:** the process then ends by itself. After 3 seconds we end it with everything it started.
+
+**A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.
+
+1. The hook is our server program, `bloodyharness-server ask`, started without a shell. It gets the question as JSON, and passes it on through a socket that exists only for this turn, in a folder that only this user can open.
+2. The server shows the question, and the answer goes back over the same connection. That is the only way an answer can go.
+3. **If anything breaks, it is a no.** Without our server, or when the connection ends before a whole answer, the hook answers "deny". If the hook itself fails or can't start, `"onFailure": "block"` makes that a no (`hooks`, needs version 2.1.295). Without any hook, `-p` refuses what it would have asked (`headless`). That also happens when the user's settings turn all hooks off.
+4. **A program that a model started can't answer.** Through the turn's socket it could only ask, never answer. Our main socket refuses every program that the server started, with all that they started. What stays possible, because it all runs with the user's rights: a program that hands the work to something else, such as `launchctl` or `cron`, or that controls the screen. So a question is no sandbox.
+
+**All that a question carries is shown, or it can only be refused,** as with ACP. The input is shown as it is, and a file's change as a diff. Fields that we don't know are shown as JSON, also who asks if that is a subagent. The hook doesn't get the ID of the call (`hooks`), so a question belongs to a call only if the tool and its whole input are the same. Otherwise it has a card of its own. Answers: "Allow once", "Refuse", and what Claude Code suggests to remember, only if we know what it means, with the exact rule and where it is kept.
+
+**What it loads:** everything, as in your terminal: your settings, hooks, MCP servers and skills, and those of the project. The entry shows this, and offers "Only my own", which leaves out the project's settings, hooks and MCP servers (`--setting-sources user`, `cli-reference`). `-p` runs what a project brings **without its question about trusting the folder** (`headless`). So before the first message of a thread we ask it ourselves, if the project has such files.
+
+**"Never asks"** answers yes to each question that arrives. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
+
+**Test costs nothing:** it looks for the program, and runs `claude --version` and `claude auth status` (`cli-reference`). Of the second we use only whether it is logged in. "Answers" says "not tried, because it would use your plan". There is no command that lists models, so the names of `model-config` are offered, and others can be typed. Nothing in our app sends Claude Code anything but the user's own messages, so nothing else can cost.
+
+**Cost and tokens** come with the result of a turn. The cost is an estimate, and that of the whole conversation so far (`agent-sdk/cost-tracking`), so we keep it, and count the difference.
+
+Rules that follow from the traps:
+
+- With `ANTHROPIC_API_KEY` in the environment, `-p` pays with it instead of the subscription (`authentication`). The server leaves it out unless the entry says otherwise. `--bare` can't use a subscription (`headless`), so we don't use it.
+- What Claude Code sets for its own children is left out, or a server started from inside of it would lose its conversations (`env-vars`).
+- Two processes in one conversation can lose messages (`sessions`), so there is one turn at a time.
+- We don't read `~/.claude`. We keep our own copy of the conversation.
+- Later: `--input-format stream-json` for several turns in one process and for steering. Its requests are documented only through Anthropic's SDKs.
+
+### The first real try
+
+One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about four messages, and settles every guess.
+
+| Do | Expected | Settles |
 |---|---|---|
-| Live text, thinking and tools | `claude -p --output-format stream-json --verbose --include-partial-messages`, one process for each turn | Documented |
-| Same conversation | Our own `--session-id` first, then `--resume`. `--fork-session` to fork | Documented |
-| Permission questions | A `PermissionRequest` hook passed with `--settings`. It runs only when Claude Code would ask, and answers allow or deny, or with a changed input. Our server program can be that hook, and passes the question to the app | Documented |
-| Stop | SIGINT ends the turn | Documented |
-| Model, effort, permission mode | `--model`, `--effort`, `--permission-mode` for each turn | Documented |
-| Logged in? | `claude auth status` prints JSON | In its help |
-| Commands, skills, agents, tools | The first message of each run lists them | Documented |
-| List of models | No command for it. The names `opus`, `sonnet` and so on always work, and full names can be typed | Gap |
-| Cost and tokens | In the last message of a turn. The cost is an estimate | Documented |
-| Several turns in one process, changing the model in the middle | `--input-format stream-json`. The format is documented only through Anthropic's SDKs for TypeScript and Python | Later, if starting for each turn is too slow |
-
-Traps:
-
-- If `ANTHROPIC_API_KEY` is in the environment, `-p` uses it, so you would pay for the API instead of using your subscription. The server removes it unless the entry says otherwise.
-- `--bare` can't use a subscription.
-- Two processes in one session can lose messages, so one turn at a time.
-- Its files under `~/.claude/projects` may change format at any time. We keep our own copy of the conversation and don't read them.
-- A hook gets no ID of the tool call, so matching a question with its card needs care.
+| Add Claude Code, press Test | Found, version at least 2.1.295, "Answers" not tried, logged in, the known models | Nothing is charged for a test |
+| Send "Say hello, then create a file a.txt with the word one" | The text grows word by word, once. A question shows the file and its content as a diff. Nothing is there before "Allow once" | Text isn't doubled. The hook runs, and the question belongs to its card |
+| Send "Run date with the shell, and then ls", and refuse the first | The call says that it was refused, and Claude goes on | What a no does |
+| Send "Count slowly to 200", press Stop after a few numbers | It stops within 3 seconds, and the text so far stays | SIGINT ends the process |
+| Send "What was the word in the file?" | It knows it. The estimated cost grows by that one turn only | Going on after a Stop, and how the cost is counted |
+| Send `/context` | An answer of Claude Code itself | Commands work through the input |
+| In a terminal in that folder: `claude --resume` | The same conversation is there | One conversation for both |
 
 ## OpenCode
 
