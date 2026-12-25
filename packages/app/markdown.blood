@@ -1,0 +1,447 @@
+/// Reads Markdown into blocks: paragraphs, headings, code, lists, quotes, tables and rules.
+///
+/// The result is flat: each [[Part]] holds one piece of content and the lists and quotes around it.
+/// Parts are grouped in [[Section]]s, which start at the outermost level. Reading can start again at
+/// any section, so text that is still arriving only needs its end read again.
+namespace app
+
+@derive(Copy, Eq, Show)
+pub enum Align { Left, Center, Right }
+
+/// What stands in front of a list item.
+@derive(Eq, Show)
+pub enum Bullet { Dot, Number { text: str }, Task { done: bool } }
+
+/// A list item or a quote around a part. Parts in the same one share its `id`.
+@derive(Eq, Show)
+pub struct Around {
+    pub id: u64
+    /// `.None` for a quote.
+    pub bullet: Option<Bullet>
+}
+
+@derive(Eq, Show)
+pub enum Block {
+    /// A paragraph, or a heading when `level` is 1 to 6. Line breaks are kept.
+    Text { level: u64, body: RichText }
+    Code { language: str, text: str }
+    Rule
+    /// The first row is the header. Every row has as many cells as `aligns`.
+    Table { aligns: Vec<Align>, rows: Vec<Vec<RichText>> }
+    /// A list item or quote without content.
+    Empty
+}
+
+@derive(Eq, Show)
+pub struct Part {
+    /// Outermost first.
+    pub inside: Vec<Around>
+    pub block: Block
+}
+
+@derive(Eq, Show)
+pub struct Section {
+    /// Where its first line starts in the source.
+    pub start: u64
+    pub parts: Vec<Part>
+}
+
+/// Deeper lists and quotes, and wider tables, stay as they were written.
+priv const MAX_DEPTH: u64 = 12
+priv const MAX_COLUMNS: u64 = 12
+
+priv struct Frame {
+    around: Around
+    /// How far its lines are indented. Not used by quotes.
+    indent: u64 = 0
+    /// Nothing in it so far.
+    empty: bool = true
+}
+
+/// The content being collected.
+priv enum Leaf {
+    None
+    Text { lines: str }
+    Fence { mark: u8, size: u64, indent: u64, language: str, lines: Vec<str> }
+    /// Code indented by four spaces. `blank` counts empty lines that may turn out to be part of it.
+    Indented { lines: Vec<str>, blank: u64 }
+    Table { aligns: Vec<Align>, rows: Vec<Vec<str>> }
+}
+
+@derive(Copy, Eq)
+priv enum Outer { Other, Bullets, Numbers }
+
+/// A line's list marker.
+priv struct Item {
+    bullet: Bullet
+    ordered: bool
+    /// Only a list starting at 1 can directly follow a paragraph's text.
+    first: bool
+    /// Just after the marker.
+    end: u64
+}
+
+priv struct Reader {
+    sections: Vec<Section> = []
+    /// The section being read.
+    start: u64 = 0
+    parts: Vec<Part> = []
+    outer: Outer = .Other
+    stack: Vec<Frame> = []
+    leaf: Leaf = .None
+    ids: u64 = 0
+}
+
+/// Reads the text. `growing` means more is on its way, so an unfinished end is shown as it will most
+/// likely look, or left out for a moment when that can't be known yet.
+pub fn read_markdown(text: str, growing: bool) -> Vec<Section> {
+    let r = Reader {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let last = end == text.len()
+        let stop = if end > at && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        r.line(text, at, stop, growing && last)
+        at = end + 1
+    }
+    r.close_frames(0, growing)
+    r.end_section()
+    r.sections
+}
+
+/// The indentation from `at`, in columns, and where it ends.
+priv fn indentation(b: [u8], at: u64, end: u64) -> (u64, u64) {
+    let cols: u64 = 0
+    let i = at
+    while i < end && (b[i] == ' ' || b[i] == '\t') { cols += if b[i] == '\t' { 4 - cols % 4 } else { 1 }; i += 1 }
+    (cols, i)
+}
+
+/// Skips up to `cols` columns of indentation.
+priv fn unindent(b: [u8], at: u64, end: u64, cols: u64) -> u64 {
+    let done: u64 = 0
+    let i = at
+    while i < end && done < cols && (b[i] == ' ' || b[i] == '\t') { done += if b[i] == '\t' { 4 - done % 4 } else { 1 }; i += 1 }
+    i
+}
+
+/// How many times `mark` is repeated from `at`.
+priv fn run_of(b: [u8], at: u64, end: u64, mark: u8) -> u64 {
+    let i = at
+    while i < end && b[i] == mark { i += 1 }
+    i - at
+}
+
+/// Three or more of the same marker and nothing else.
+priv fn is_rule(b: [u8], at: u64, end: u64) -> bool {
+    let mark = b[at]
+    if mark != '-' && mark != '*' && mark != '_' { return false }
+    let count: u64 = 0
+    for i in at..end { if b[i] == mark { count += 1 } else if !is_gap(b[i]) { return false } }
+    count >= 3
+}
+
+/// A heading's level, or 0.
+priv fn heading_level(b: [u8], at: u64, end: u64) -> u64 {
+    let n = run_of(b, at, end, '#')
+    if n >= 1 && n <= 6 && (at + n == end || is_gap(b[at + n])) { n } else { 0 }
+}
+
+/// The length of the marker that starts a code block, or 0.
+priv fn fence_size(b: [u8], at: u64, end: u64) -> u64 {
+    if b[at] != '`' && b[at] != '~' { return 0 }
+    let n = run_of(b, at, end, b[at])
+    if n < 3 { return 0 }
+    if b[at] == '`' { for i in at + n..end { if b[i] == '`' { return 0 } } }
+    n
+}
+
+priv fn read_item(text: str, at: u64, end: u64) -> Option<Item> {
+    let b: [u8] = text
+    if b[at] == '-' || b[at] == '*' || b[at] == '+' {
+        if at + 1 < end && !is_gap(b[at + 1]) { return .None }
+        return .Some(Item { bullet: .Dot, ordered: false, first: true, end: at + 1 })
+    }
+    let i = at
+    while i < end && i - at < 9 && std.text.is_ascii_digit(b[i]) { i += 1 }
+    if i == at || i >= end || (b[i] != '.' && b[i] != ')') || (i + 1 < end && !is_gap(b[i + 1])) { return .None }
+    .Some(Item { bullet: .Number { text: part(text, at, i + 1).to_owned() }, ordered: true, first: i == at + 1 && b[at] == '1', end: i + 1 })
+}
+
+priv fn is_blank(b: [u8], at: u64, end: u64) -> bool { for i in at..end { if !is_gap(b[i]) { return false } }; true }
+
+/// Text that could still turn into almost anything, such as "-", "1." or "|--".
+priv fn is_undecided(b: [u8], at: u64, end: u64) -> bool {
+    let digits = at
+    while digits < end && std.text.is_ascii_digit(b[digits]) { digits += 1 }
+    if digits > at && digits - at <= 9 && (digits == end || ((b[digits] == '.' || b[digits] == ')') && is_blank(b, digits + 1, end))) { return true }
+    for i in at..end {
+        let x = b[i]
+        if !(is_gap(x) || x == '-' || x == '*' || x == '_' || x == '+' || x == '#' || x == '=' || x == '~' || x == '`' || x == '|' || x == ':' || x == '>') { return false }
+    }
+    true
+}
+
+/// The cells of a table row, without the bars at its ends. `\|` stands for a bar in a cell.
+priv fn cells(line: str) -> Vec<str> {
+    let trimmed = line.trim()
+    let b: [u8] = trimmed
+    let out: Vec<str> = []
+    let cell = ""
+    let from: u64 = if b.len() > 0 && b[0] == '|' { 1 } else { 0 }
+    let at = from
+    while at < b.len() {
+        if b[at] == '\\' && at + 1 < b.len() {
+            if b[at + 1] == '|' { cell.push(part(trimmed, from, at)); from = at + 1 }
+            at += 2
+            continue
+        }
+        if b[at] == '|' {
+            cell.push(part(trimmed, from, at))
+            out.push(std.mem.take(mut cell).trim())
+            from = at + 1
+        }
+        at += 1
+    }
+    cell.push(part(trimmed, from, b.len()))
+    if !cell.trim().is_empty() { out.push(cell.trim()) }
+    out
+}
+
+/// The alignments, if this is the line under a table's header.
+priv fn read_aligns(line: str) -> Option<Vec<Align>> {
+    if !line.contains("-") || !line.contains("|") { return .None }
+    for x in line.chars() { if x != '|' && x != '-' && x != ':' && x != ' ' && x != '\t' { return .None } }
+    let out: Vec<Align> = []
+    for c in cells(line) {
+        let dashes = c.replace(":", "")
+        if dashes.is_empty() || dashes.contains(" ") { return .None }
+        out.push(if !c.ends_with(":") { .Left } else if c.starts_with(":") { .Center } else { .Right })
+    }
+    .Some(out)
+}
+
+priv fn starts_with_bar(text: str) -> bool { text.starts_with("|") && part(text, 1, text.len()).contains("|") }
+
+/// Whether a line can't belong to the paragraph before it.
+priv fn starts_block(text: str, at: u64, end: u64) -> bool {
+    let b: [u8] = text
+    b[at] == '>' || heading_level(b, at, end) > 0 || fence_size(b, at, end) > 0 || is_rule(b, at, end) || read_item(text, at, end) is .Some(_)
+}
+
+/// Adds the line `start..end`. `undecided` means that it is still arriving.
+priv fn Reader.line(mut r: Reader, text: str, start: u64, end: u64, undecided: bool) {
+    let b: [u8] = text
+    let at = start
+    // The lists and quotes that go on.
+    let kept: u64 = 0
+    while kept < r.stack.len() {
+        let (cols, after) = indentation(b, at, end)
+        if r.stack[kept].around.bullet is .None {
+            if cols > 3 || after >= end || b[after] != '>' { break }
+            at = unindent(b, after + 1, end, 1)
+        } else if after < end {
+            if cols < r.stack[kept].indent { break }
+            at = unindent(b, at, end, r.stack[kept].indent)
+        }
+        kept += 1
+    }
+    let all = kept == r.stack.len()
+    if all && r.leaf is .Fence { .. } { r.fence_line(text, at, end, undecided); return }
+    let (cols, first) = indentation(b, at, end)
+    if first >= end { r.blank_line(kept); return }
+    if undecided && is_undecided(b, first, end) { return }
+    // Text may go on without repeating what its list or quote starts lines with.
+    if !all && r.leaf is .Text { .. } && (cols >= 4 || !starts_block(text, first, end)) { r.add_text(part(text, first, end)); return }
+    if !all { r.close_frames(kept, false) }
+    // New lists and quotes.
+    let fresh = false
+    while first < end && cols < 4 && r.stack.len() < MAX_DEPTH {
+        if b[first] == '>' {
+            r.open_frame(start, .Other, Around { id: 0, bullet: .None }, 0)
+            at = unindent(b, first + 1, end, 1)
+        } else if !is_rule(b, first, end) && read_item(text, first, end) is .Some(item) {
+            let (space, content) = indentation(b, item.end, end)
+            if r.leaf is .Text { .. } && !fresh && (!item.first || content >= end) { break }
+            let gap = if content >= end || space > 4 { 1 } else { space }
+            r.open_frame(start, if item.ordered { .Numbers } else { .Bullets }, Around { id: 0, bullet: .Some(item.bullet) }, cols + item.end - first + gap)
+            at = unindent(b, item.end, end, gap)
+        } else { break }
+        fresh = true
+        let (c, f) = indentation(b, at, end)
+        cols = c
+        first = f
+    }
+    if first < end { r.content(text, start, at, first, end, cols) }
+}
+
+/// A line of content, after the markers of lists and quotes.
+priv fn Reader.content(mut r: Reader, text: str, start: u64, at: u64, first: u64, end: u64, cols: u64) {
+    let b: [u8] = text
+    if r.leaf is .Indented { .. } && cols < 4 { r.close_leaf(false) }
+    if cols >= 4 && !(r.leaf is .Text { .. }) {
+        let code = part(text, unindent(b, at, end, 4), end).to_owned()
+        if r.leaf is .Indented { .. } && move std.mem.replace(mut r.leaf, .None) is .Indented { lines, blank } {
+            for _ in 0..blank { lines.push("") }
+            lines.push(move code)
+            r.leaf = .Indented { lines: move lines, blank: 0 }
+            return
+        }
+        r.begin(start)
+        r.leaf = .Indented { lines: [move code], blank: 0 }
+        return
+    }
+    if cols < 4 {
+        let level = heading_level(b, first, end)
+        if level > 0 {
+            r.begin(start)
+            let title = part(text, first + level, end).trim()
+            let cut = title.trim_bytes({ x => x == '#' })
+            // Marks at the end count only after a space.
+            if title.starts_with("#") || !(cut.is_empty() || cut.ends_with(" ")) { cut = title }
+            r.add(.Text { level, body: read_inline(cut.trim(), false) })
+            return
+        }
+        let size = fence_size(b, first, end)
+        if size > 0 {
+            r.begin(start)
+            r.leaf = .Fence { mark: b[first], size, indent: cols, language: part(text, first + size, end).trim(), lines: [] }
+            return
+        }
+        if is_rule(b, first, end) { r.begin(start); r.add(.Rule); return }
+    }
+    let line = part(text, first, end).trim_end()
+    if r.leaf is .Table { .. } && line.contains("|") && move std.mem.replace(mut r.leaf, .None) is .Table { aligns, rows } {
+        rows.push(cells(line))
+        r.leaf = .Table { aligns: move aligns, rows: move rows }
+        return
+    }
+    if r.leaf is .Text { lines } {
+        if !lines.contains("\n") && lines.contains("|") && read_aligns(line) is .Some(aligns) && aligns.len() <= MAX_COLUMNS {
+            let header = cells(lines)
+            if header.len() == aligns.len() { r.leaf = .Table { aligns, rows: [header] }; return }
+        }
+        // A table may follow text directly.
+        let new_table = starts_with_bar(line) && !part(lines, lines.rfind("\n") ?? 0, lines.len()).trim().starts_with("|")
+        if !new_table { r.add_text(line); return }
+    }
+    r.begin(start)
+    r.leaf = .Text { lines: line }
+}
+
+/// Goes on with a paragraph.
+priv fn Reader.add_text(mut r: Reader, line: str) {
+    match move std.mem.replace(mut r.leaf, .None) {
+        .Text { lines } => { lines.push("\n"); lines.push(line.trim_end()); r.leaf = .Text { lines: move lines } }
+        other => { r.leaf = move other }
+    }
+}
+
+priv fn Reader.fence_line(mut r: Reader, text: str, at: u64, end: u64, undecided: bool) {
+    let b: [u8] = text
+    if move std.mem.replace(mut r.leaf, .None) is .Fence { mark, size, indent, language, lines } {
+        let (cols, first) = indentation(b, at, end)
+        let marks = if first < end { run_of(b, first, end, mark) } else { 0 }
+        let only_marks = marks > 0 && cols < 4 && part(text, first + marks, end).trim().is_empty()
+        let closed = only_marks && marks >= size
+        if !closed && !(undecided && only_marks) { lines.push(part(text, unindent(b, at, end, indent), end).to_owned()) }
+        r.leaf = .Fence { mark, size, indent, language: move language, lines: move lines }
+        if closed { r.close_leaf(false) }
+    }
+}
+
+priv fn Reader.blank_line(mut r: Reader, kept: u64) {
+    if r.leaf is .Indented { .. } && move std.mem.replace(mut r.leaf, .None) is .Indented { lines, blank } { r.leaf = .Indented { lines: move lines, blank: blank + 1 } }
+    else { r.close_leaf(false) }
+    if kept < r.stack.len() { r.close_frames(kept, false) }
+}
+
+/// Ends the leaf before something new starts on the line at `start`.
+priv fn Reader.begin(mut r: Reader, start: u64) {
+    r.close_leaf(false)
+    if r.stack.is_empty() { r.begin_section(start, .Other) }
+}
+
+priv fn Reader.open_frame(mut r: Reader, start: u64, kind: Outer, move around: Around, indent: u64) {
+    r.close_leaf(false)
+    if r.stack.is_empty() { r.begin_section(start, kind) }
+    r.ids += 1
+    around.id = r.ids
+    r.stack.push(Frame { around: move around, indent })
+}
+
+/// Items next to each other in the same outermost list stay in one section.
+priv fn Reader.begin_section(mut r: Reader, start: u64, kind: Outer) {
+    if kind != Outer.Other && kind == r.outer && !r.parts.is_empty() { return }
+    r.end_section()
+    r.start = start
+    r.outer = kind
+}
+
+priv fn Reader.end_section(mut r: Reader) { if !r.parts.is_empty() { r.sections.push(Section { start: r.start, parts: std.mem.take(mut r.parts) }) } }
+
+/// Closes what is inside the first `kept` lists and quotes. `growing` when the text may go on.
+priv fn Reader.close_frames(mut r: Reader, kept: u64, growing: bool) {
+    r.close_leaf(growing)
+    while r.stack.len() > kept {
+        if r.stack[r.stack.len() - 1].empty { r.add(.Empty) }
+        r.stack.truncate(r.stack.len() - 1)
+    }
+}
+
+priv fn Reader.add(mut r: Reader, move block: Block) {
+    for f in mut r.stack { f.empty = false }
+    r.parts.push(Part { inside: [f.around.clone() for f in r.stack], block: move block })
+}
+
+priv fn Reader.close_leaf(mut r: Reader, growing: bool) {
+    match move std.mem.replace(mut r.leaf, .None) {
+        .None => ()
+        .Text { lines } => {
+            if growing && lines.starts_with("|") && !lines.contains("\n") {
+                // Most likely the first line of a table.
+                let header = cells(lines)
+                if header.len() > 0 && header.len() <= MAX_COLUMNS { r.add_table([Align.Left for _ in header], [header.clone()], true); return }
+            }
+            let depth = r.stack.len()
+            if depth > 0 && r.stack[depth - 1].empty && r.stack[depth - 1].around.bullet is .Some(_) {
+                let done = lines.starts_with("[x] ") || lines.starts_with("[X] ")
+                if done || lines.starts_with("[ ] ") {
+                    r.stack[depth - 1].around.bullet = .Some(.Task { done })
+                    lines = part(lines, 4, lines.len()).to_owned()
+                }
+            }
+            r.add(.Text { level: 0, body: read_inline(lines, growing) })
+        }
+        .Fence { language, lines, .. } => r.add(.Code { language: move language, text: std.text.join(lines, "\n") })
+        .Indented { lines, .. } => r.add(.Code { language: "", text: std.text.join(lines, "\n") })
+        .Table { aligns, rows } => r.add_table(move aligns, move rows, growing)
+    }
+}
+
+priv fn Reader.add_table(mut r: Reader, move aligns: Vec<Align>, move rows: Vec<Vec<str>>, growing: bool) {
+    let last = rows.len() - 1
+    let count = aligns.len()
+    let out: Vec<Vec<RichText>> = []
+    for i in 0..rows.len() {
+        let row = rows[i].clone()
+        // Cells beyond the last column go in it, so they aren't lost.
+        if row.len() > count { let rest = std.text.join(row.slice(count - 1, row.len()), " | "); row.truncate(count - 1); row.push(move rest) }
+        while row.len() < count { row.push("") }
+        out.push([read_inline(c, growing && i == last) for c in row])
+    }
+    r.add(.Table { aligns: move aligns, rows: move out })
+}
+
+/// How many sections of an earlier reading still hold now that `text` has grown from `old_len`
+/// bytes. Reading goes on at the start of the next one. `starts` is where the sections begin.
+pub fn settled_sections(text: str, old_len: u64, starts: Vec<u64>) -> u64 {
+    let keep = starts.len()
+    while keep > 0 {
+        keep -= 1
+        // The last section can always change. So can the one before it, if the line that began the
+        // last one was not complete.
+        if part(text, starts[keep], old_len).contains("\n") { break }
+    }
+    keep
+}
