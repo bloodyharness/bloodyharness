@@ -38,6 +38,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     models/<id>.json     synced model lists, safe to delete
     threads/<id>.json    one file per thread
     projects/<id>.json   one per project: name, folder, permissions
+    prompts/<id>.json    one per saved prompt
     calls/<thread>/<call>.json  what a tool call did: question, diff, full output, and the file before an edit
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
     prices.json          the synced price list, safe to delete
@@ -120,6 +121,12 @@ Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and 
 An entry also says whether the thread is pinned or archived. Its version is 3, so the first start after an update rebuilds the list once.
 
 **Drafts** are written about 2 seconds after the last change, and when the server stops. A crash can lose those 2 seconds. A thread's draft is in its own file.
+
+## Saved prompts
+
+`data/prompts/<id>.json` has a name, a text and, for a prompt of one project, its `project_id`. Each has a file of its own, so one that is damaged costs only itself. A prompt without a readable text or project is left out, because a prompt of one project must not turn up in all the others.
+
+There can be 500, each up to 64 KB, and together 8 MB, so that the list fits in one message. The server does nothing with `{{places}}`: only the app does.
 
 ## Other harnesses
 

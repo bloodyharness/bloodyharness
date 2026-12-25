@@ -80,3 +80,8 @@ Real API keys are used only by the lead, and only in the last wave. Builders use
 ## Measuring memory on macOS
 
 Use `footprint -f bytes PID`. `ps` misses most of what counts. The app and `connect` start the server with `MallocLargeCache=0`, so macOS takes back large freed blocks: 2 MB instead of up to 116 MB after five large outputs. Only Apple's source mentions this setting, not its manual. If it goes away, only the memory use changes. The server removes it from its own environment, so commands don't get it.
+
+## When something odd happens
+
+- **"cannot read safe package tree … run blood pkg fetch":** a package is missing from Blood's cache in `~/.cache/blood`. It happened once, on 2026-12-25, to all packages fetched that morning, and we don't know why. Run `blood pkg fetch` in the project. The checksums in `package.lock` make sure that the files are the same.
+- **A test that fails only sometimes** isn't explained by a busy computer until we know what it was waiting for. On 2026-12-25 three such failures were real bugs, one was an event that the test had missed, and one was a queue in the server.

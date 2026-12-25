@@ -1,0 +1,59 @@
+namespace server
+
+priv fn Tester.save_prompt(mut t: Tester, b: Bench, p: protocol.SavedPrompt) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } { t.ask(b, .SavePrompt { prompt: p.clone() }) }
+priv fn Tester.kept(mut t: Tester, b: Bench, p: protocol.SavedPrompt) -> Option<protocol.SavedPrompt> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if t.save_prompt(b, p) is .Reply { reply: .Prompt { prompt }, .. } { .Some(prompt.clone()) } else { .None }
+}
+priv fn Tester.prompts(mut t: Tester, b: Bench) -> Vec<protocol.SavedPrompt> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if t.ask(b, .ListPrompts) is .Reply { reply: .Prompts { prompts }, .. } { prompts.clone() } else { [] }
+}
+
+test "saved prompts reach every window, and wrong ones are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.NoHarnesses, testkit.ScriptedProvider([], 1) } {
+        protocol.Store.save_project(protocol.Project { id: "p", name: "Shop", path: "/work/p" })?
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let (mine, other) = (b.join(1), b.join(2))
+            assert mine.ask(b, .Hello { version: protocol.VERSION, client: "t" }) is .Reply { reply: .Welcome { features, .. }, .. } && features.contains(protocol.CAN_PROMPTS)
+            let .Some(first) = mine.kept(b, protocol.SavedPrompt { name: " Review\nthis ", text: "Look at {{what}}\n" }) else { assert false; return }
+            assert first.name == "Review this" && first.text == "Look at {{what}}\n" && !first.id.is_empty() && other.prompts(b) == [first.clone()]
+            assert other.wait(b, { o => o is .Event { notice } && notice.event is .PromptsChanged })
+            // The same name is fine elsewhere, but not twice in one place.
+            let twin = protocol.SavedPrompt { name: "REVIEW THIS", text: "x" }
+            let .Some(second) = mine.kept(b, protocol.SavedPrompt { project_id: .Some("p"), ..twin.clone() }) else { assert false; return }
+            let long = ""
+            for _ in 0..protocol.MAX_PROMPT_TEXT + 1 { long.push("a") }
+            for wrong in [twin.clone(), protocol.SavedPrompt { name: " \n", text: "x" }, protocol.SavedPrompt { name: "a", text: " \n" }, protocol.SavedPrompt { name: "a", text: long }] { assert refused_with(mine.save_prompt(b, wrong)) == .Some(.Invalid) }
+            for wrong in [protocol.SavedPrompt { id: "gone", name: "a", text: "x" }, protocol.SavedPrompt { name: "a", text: "x", project_id: .Some("q") }] { assert refused_with(mine.save_prompt(b, wrong)) == .Some(.NotFound) }
+            assert mine.prompts(b).len() == 2
+            // One of a project that was removed can still be changed.
+            assert is_done(mine.ask(b, .ForgetProject { project_id: "p" }))
+            assert mine.kept(b, protocol.SavedPrompt { text: "new", ..second.clone() }) is .Some(changed) && changed.text == "new" && changed.id == second.id
+            assert is_done(mine.ask(b, .DeletePrompt { prompt_id: second.id.clone() })) && refused_with(mine.ask(b, .DeletePrompt { prompt_id: second.id.clone() })) == .Some(.NotFound)
+            assert mine.prompts(b) == [first.clone()]
+        }
+    }
+}
+
+test "all prompts together fit in one message" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.NoHarnesses, testkit.ScriptedProvider([], 1) } {
+        // Each quote takes two bytes as JSON.
+        let quotes = ""
+        for _ in 0..protocol.MAX_PROMPT_TEXT { quotes.push("\"") }
+        for i in 0..70u64 { protocol.Store.save_prompt(protocol.SavedPrompt { id: "w$i", name: "n$i", text: quotes.clone() })? }
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            assert refused_with(t.save_prompt(b, protocol.SavedPrompt { name: "more", text: "x" })) == .Some(.Invalid)
+            let shown = t.prompts(b)
+            assert shown.len() == 63 && protocol.encode_reply(1, .Prompts { prompts: shown.clone() }).len() < protocol.MAX_MESSAGE_BYTES
+            assert is_done(t.ask(b, .DeletePrompt { prompt_id: "w69" }))
+        }
+    }
+}

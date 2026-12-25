@@ -35,7 +35,7 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 - [x] **Drafts stay** for each thread, also after quitting.
 - [x] **↑ in an empty message box** edits your last message.
-- [ ] **Saved prompts**, inserted by typing `/`.
+- [x] **Saved prompts**, inserted by typing `/`. They are kept in **Settings > General > Saved prompts**, for everything or for one project. `{{topic}}` in a text is a place to fill in.
 - [ ] **Name a file** of the project by typing `@`, with a list to choose from.
 - [ ] **Attach files and images** by dropping or pasting, as planned under [later](later.md#attachments-and-images).
 - [x] **Your own instructions** for everything, for a project and for a thread.
