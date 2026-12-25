@@ -1,0 +1,215 @@
+/// Editing, regenerating, switching, copying and rating.
+namespace server
+
+priv fn talk(t: protocol.Thread) -> str { std.text.join([said(m) for m in t.messages], "|") }
+
+priv fn ids(t: protocol.Thread) -> Vec<str> { [m.id.clone() for m in t.messages] }
+
+/// The branches that can be chosen now, by their first message.
+priv fn choices(t: protocol.Thread) -> Vec<protocol.Branch> { [b.clone() for b in t.branches if b.after.is_empty() || t.messages.any({ m => m.id == b.after })] }
+
+/// Answers with the first text of the request's last message from the user.
+layer Echo: protocol.Provider needs { protocol.Provider } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        if request.model != "echo" { return protocol.Provider.stream(request, cancel, { p => on_piece(p) })? }
+        on_piece(.Text { text: "re ${std.text.join([protocol.joined_text(m.parts) for m in request.messages], "/")}" })
+        protocol.Ending { finish: .Complete }
+    }
+    ..
+}
+
+/// Notes in the key `seen` which files the last prepared call may change.
+layer SeenSpy: protocol.Tools needs { protocol.Tools, protocol.Store } {
+    fn prepare(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan fails { protocol.Error } {
+        protocol.Store.set_key("seen", .Some(std.text.join(["${f.path}=${f.hash}" for f in place.seen], " ")))?
+        protocol.Tools.prepare(place, tool, arguments)?
+    }
+    ..
+}
+
+priv fn thread_in(o: Outgoing) -> protocol.Thread { if o is .Reply { reply: .Thread { thread, .. }, .. } { thread.clone() } else { protocol.Thread { id: "none" } } }
+
+fn Tester.told(mut t: Tester, b: Bench, command: protocol.Command, id: str) -> protocol.Thread needs { std.tasks.Tasks } {
+    t.log.clear()
+    let o = t.ask(b, command)
+    if !is_started(o) || !t.wait_finished(b, id) { return protocol.Thread { id: "failed: ${message_of(o)}" } }
+    t.open(b, id).0
+}
+
+test "every version is a path of its own, and choosing one brings back what followed it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedProvider(letters(3000), 1), Echo } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let other = b.join(2)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "echo")
+            for text in ["a", "b", "c"] { let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: text.clone() }, id) }
+            let (first, _) = t.open(b, id)
+            assert talk(first) == "a|re a|b|re a/re a/b|c|re a/re a/b/re a/re a/b/c"
+
+            // Another version of the third message from the end: the two after it are gone from view.
+            let again = t.told(b, .Regenerate { thread_id: id.clone(), message_id: first.messages[3].id.clone() }, id)
+            assert talk(again) == "a|re a|b|re a/re a/b" && again.messages[0..3] == first.messages[0..3] && again.messages[3].id != first.messages[3].id
+            assert again.branches.len() == 1 && again.branches[0].after == first.messages[2].id && again.branches[0].messages[0].id == first.messages[3].id
+            // Clients are told to open it again before the new reply starts.
+            assert other.wait_finished(b, id)
+            let kinds = [match n.event { .ThreadRewritten { .. } => "new", .ReplyStarted { replaces, .. } => if replaces.is_none() { "start" } else { "replace" }, _ => "" } for o in other.log if o is .Event { notice: n }]
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .ThreadRewritten { .. } })
+            let rewritten = kinds.find_index({ k => k == "new" }) ?? 0
+            assert kinds[rewritten + 1] == "start"
+
+            t.log.clear()
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: again.branches[0].id.clone() }))
+            let (back, _) = t.open(b, id)
+            assert back.messages == first.messages && back.branches.len() == 1 && back.branches[0].messages[0].id == again.messages[3].id
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ThreadRewritten { .. } })
+            assert protocol.Store.thread(id)?.messages == first.messages
+
+            // An edit of the very first message leaves nothing in view, and what is inside a branch can't be
+            // reached until that branch is chosen.
+            let edited = t.told(b, .EditMessage { thread_id: id.clone(), message_id: first.messages[0].id.clone(), text: "A" }, id)
+            assert talk(edited) == "A|re A" && edited.branches.len() == 2 && choices(edited).len() == 1 && choices(edited)[0].after.is_empty()
+            assert refused_with(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: back.branches[0].id.clone() })) == .Some(.NotFound)
+            assert refused_with(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: "none" })) == .Some(.NotFound)
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: choices(edited)[0].id.clone() }))
+            let (home, _) = t.open(b, id)
+            assert home.messages == first.messages && choices(home).len() == 2
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: back.branches[0].id.clone() }))
+            assert talk(t.open(b, id).0) == talk(again)
+
+            // What can't be done changes nothing.
+            let before = protocol.Store.thread(id)?
+            for command in [
+                protocol.Command.Regenerate { thread_id: id.clone(), message_id: before.messages[0].id.clone() }
+                .EditMessage { thread_id: id.clone(), message_id: before.messages[1].id.clone(), text: "x" }
+                .EditMessage { thread_id: id.clone(), message_id: before.messages[0].id.clone(), text: " " }
+            ] { assert refused_with(t.ask(b, command)) == .Some(.Invalid) }
+            assert refused_with(t.ask(b, .Regenerate { thread_id: id.clone(), message_id: first.messages[5].id.clone() })) == .Some(.NotFound)
+            assert protocol.Store.thread(id)? == before
+
+            // Not while a reply is written. A rating is fine then, and stays.
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "slow" }))
+            assert is_started(t.say(b, id, "d"))
+            for command in [
+                protocol.Command.Regenerate { thread_id: id.clone(), message_id: before.messages[1].id.clone() }
+                .EditMessage { thread_id: id.clone(), message_id: before.messages[0].id.clone(), text: "x" }
+                .SelectBranch { thread_id: id.clone(), branch_id: before.branches[0].id.clone() }
+            ] { assert refused_with(t.ask(b, command)) == .Some(.Busy) }
+            let working = t.open(b, id).0
+            assert refused_with(t.ask(b, .ForkThread { thread_id: id.clone(), message_id: working.messages[5].id.clone() })) == .Some(.Busy)
+            assert is_done(t.ask(b, .RateMessage { thread_id: id.clone(), message_id: before.messages[1].id.clone(), rating: .Some(.Like) }))
+            assert refused_with(t.ask(b, .RateMessage { thread_id: id.clone(), message_id: "none", rating: .Some(.Like) })) == .Some(.NotFound)
+            assert is_done(t.ask(b, .SetThreadView { thread_id: id.clone(), view: .Some(.Focus) }))
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+            let last = protocol.Store.thread(id)?
+            assert last.messages[1].rating == .Some(.Like) && last.view == .Some(.Focus) && last.branches == before.branches
+            assert is_done(t.ask(b, .RateMessage { thread_id: id.clone(), message_id: before.messages[1].id.clone(), rating: .None }))
+            assert is_done(t.ask(b, .SetThreadView { thread_id: id.clone(), view: .None }))
+            assert protocol.Store.thread(id)?.messages[1].rating is .None && protocol.Store.thread(id)?.view is .None
+        }
+    }
+}
+
+test "each version knows only the files it has seen, and is told of undone edits it made" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), SeenSpy, testkit.ScriptedModels(scripts()), Obedient, Spy } {
+        with_tools { b, mut t, account, project =>
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "obey")
+            let one = t.told(b, .SendMessage { thread_id: id.clone(), text: "read a" }, id)
+            let two = t.told(b, .SendMessage { thread_id: id.clone(), text: "edit a" }, id)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "read b" }, id)
+            assert (protocol.Store.key("seen")? ?? "") == "a=read a=edit"
+            // This version read `a` before the other one changed it, so for it that is what `a` is.
+            let other = t.told(b, .EditMessage { thread_id: id.clone(), message_id: two.messages[2].id.clone(), text: "read c" }, id)
+            assert (protocol.Store.key("seen")? ?? "") == "a=read"
+            assert other.messages.len() == 4 && other.messages.all({ m => m.seen.is_empty() && m.told.is_empty() }) && other.branches[0].messages[0].seen.is_empty()
+            assert one.messages[0..2] == other.messages[0..2]
+
+            // Undone in the version that made the edit. The other one hears nothing of it.
+            let call = if two.messages[3].parts[0].body is .ToolCall { id: c, .. } { c.clone() } else { "" }
+            assert refused_with(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: call.clone() })) == .Some(.NotFound)
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: other.branches[0].id.clone() }))
+            assert is_done(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: call.clone() }))
+            let (now, _) = t.open(b, id)
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: now.branches[0].id.clone() }))
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "read d" }, id)
+            assert (protocol.Store.key("request")? ?? "").ends_with("|read d")
+            // Back again, it is told once, and once more when that very message is edited.
+            let (there, _) = t.open(b, id)
+            assert is_done(t.ask(b, .SelectBranch { thread_id: id.clone(), branch_id: choices(there)[0].id.clone() }))
+            let note = "\n\n[Since your last reply, the user undid changes you made to: a. Read a file again before you change it.]"
+            let hears = t.told(b, .SendMessage { thread_id: id.clone(), text: "read e" }, id)
+            assert (protocol.Store.key("request")? ?? "").ends_with("|read e$note")
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "read f" }, id)
+            assert (protocol.Store.key("request")? ?? "").ends_with("|read f")
+            let _ = t.told(b, .EditMessage { thread_id: id.clone(), message_id: hears.messages[hears.messages.len() - 2].id.clone(), text: "read g" }, id)
+            assert (protocol.Store.key("request")? ?? "").ends_with("|read g$note")
+        }?
+    }
+}
+
+test "a copy has the details of its calls, but nothing to undo, and both threads go on alone" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Obedient, Spy } {
+        with_tools { b, mut t, account, project =>
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "obey")
+            let one = t.told(b, .SendMessage { thread_id: id.clone(), text: "edit a\nedit b" }, id)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "read c" }, id)
+            let two = t.told(b, .Regenerate { thread_id: id.clone(), message_id: t.last(b, id).id }, id)
+            let calls = [c.clone() for p in one.messages[1].parts if p.body is .ToolCall { id: c, .. }]
+            assert is_done(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: calls[0].clone() }))
+            let copy = thread_in(t.ask(b, .ForkThread { thread_id: id.clone(), message_id: one.messages[1].id.clone() }))
+            assert talk(copy) == talk(one) && copy.branches.is_empty() && copy.forked_from == .Some(id.clone()) && copy.project_id == .Some(project.clone()) && copy.id != id
+            assert !ids(copy).any({ m => ids(two).contains(m) })
+            let details = [d.clone() for c in calls if t.ask(b, .GetToolDetail { thread_id: copy.id.clone(), call_id: c.clone() }) is .Reply { reply: .ToolDetail { detail: d }, .. }]
+            assert details.len() == 2 && details[0].undone && details.all({ d => d.diff == "-old\n+new\n" && !d.can_undo })
+            assert refused_with(t.ask(b, .UndoEdit { thread_id: copy.id.clone(), call_id: calls[1].clone() })) == .Some(.Invalid)
+            // The first thread can still undo, and that is its own business. Its model is told, and so is the
+            // copy's of what was undone before.
+            assert is_done(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: calls[1].clone() }))
+            let _ = t.told(b, .SendMessage { thread_id: copy.id.clone(), text: "read x" }, copy.id)
+            assert (protocol.Store.key("request")? ?? "").contains("you made to: a. Read")
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "read x" }, id)
+            assert (protocol.Store.key("request")? ?? "").contains("you made to: a, b. Read")
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() }))
+            assert t.ask(b, .GetToolDetail { thread_id: copy.id.clone(), call_id: calls[0].clone() }) is .Reply { reply: .ToolDetail { detail: d }, .. } && d.undone
+        }?
+    }
+}
+
+test "versions count towards the size of a thread, and thinking that comes late finds its version" {
+    let long = std.text.repeat("x", 3000000)
+    let reply = protocol.Message { id: "r", role: .Assistant, parts: [protocol.Part { body: .Reasoning { text: "so" } }], status: .Stopped }
+    let t = protocol.Thread { id: "t", messages: [protocol.Message { id: "q", role: .User }, reply, protocol.Message { id: "q2", role: .User }] }
+    branch_off(mut t, 1, "b")
+    branch_off(mut t, 9, "none")
+    assert t.messages.len() == 1 && t.branches.len() == 1 && t.branches[0].after == "q" && t.branches[0].messages.len() == 2
+    assert put_late(mut t, "r", 0, protocol.Part { body: .Reasoning { text: "so it is" }, extra: .Some("s") }) == .Some((0, false))
+    assert t.branches[0].messages[0].parts[0].extra == .Some("s")
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedProvider(["ok"], 0) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let c = b.join(1)
+            let id = c.thread(b, c.account(b, "Work"), "m")
+            let _ = c.told(b, .SendMessage { thread_id: id.clone(), text: long.clone() }, id)
+            let thread = c.told(b, .EditMessage { thread_id: id.clone(), message_id: c.open(b, id).0.messages[0].id.clone(), text: long.clone() }, id)
+            assert thread.branches.len() == 1
+            let o = c.ask(b, .EditMessage { thread_id: id.clone(), message_id: thread.messages[0].id.clone(), text: long.clone() })
+            assert refused_with(o) == .Some(.Invalid) && message_of(o).contains("too large")
+            // A copy leaves the other versions behind.
+            let copy = thread_in(c.ask(b, .ForkThread { thread_id: id.clone(), message_id: thread.messages[1].id.clone() }))
+            assert is_started(c.say(b, copy.id, "more"))
+        }
+    }
+}

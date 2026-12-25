@@ -8,6 +8,7 @@ After projects and tools, and remote servers:
 
 | | Idea | Size | Needs |
 |---|---|---|---|
+| 0 | [A sandbox for commands](#a-sandbox-for-commands) | Medium to large | An experiment on macOS first |
 | 1 | [Token and cost tracking](#token-and-cost-tracking) | Small | |
 | 2 | [Installers and signing](#installers-and-signing) | Medium | A decision on TLS |
 | 3 | [Attachments and images](#attachments-and-images) | Medium | Message parts |
@@ -19,6 +20,12 @@ After projects and tools, and remote servers:
 | 9 | [AWS hosting](#aws-hosting) | Medium | An account to test with |
 
 Cost tracking comes first because tools make long replies expensive. Installers come before anything that needs other people to try it. The browser comes late because it repeats every screen in a new place.
+
+## A sandbox for commands
+
+**Value.** Today an approved command can do whatever you can: read your keys, change files outside the project, or even switch off the questions by talking to our server. Rules and questions can't prevent that, a sandbox can. It would also make a mode without questions much safer.
+
+**Difficulty.** Medium to large. macOS has `sandbox-exec`, which works but is marked as deprecated. Linux has namespaces, Landlock and tools such as bubblewrap. Compilers and package managers need caches and the network, so every project needs its own exceptions, and a sandbox that is too strict gets switched off. Start with one rule: write only in the project and in temporary folders, and don't read our own folder. Decide the network separately.
 
 ## Token and cost tracking
 
