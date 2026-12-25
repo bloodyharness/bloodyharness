@@ -1,4 +1,336 @@
 /// The real [[protocol.Provider]] layer: picks an adapter, does the network work.
 namespace providers
 
-priv const PLACEHOLDER: bool = true
+/// The most model-list pages one sync reads.
+priv const MAX_PAGES: u64 = 50
+/// The longest error message passed on, in bytes.
+priv const MAX_MESSAGE: u64 = 600
+/// The most of an unsuccessful reply that is read to find the provider's message.
+priv const MAX_ERROR_BODY: u64 = 65536
+/// A model may think, or a local server may load it, for minutes before the first text.
+priv const STREAM_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 600000, total_ms: 0, idle_ms: 600000 }
+priv const SHORT_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 }
+
+/// Where credentials come from, so that tests can do without real sign-in.
+priv shareable service SignIns {
+    fn resolve(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential fails { protocol.Error }
+}
+
+priv layer AccountSignIns(environment: Map<str, str>): SignIns needs { std.sys.Process, std.sys.Clock } {
+    fn resolve(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential fails { protocol.Error } {
+        provide { SavedEnv(environment) } { resolve_sign_in(account, key, refresh)? }
+    }
+}
+
+/// `std.sys.Env` can't be used from many tasks at once, so sign-in gets this copy instead.
+priv layer SavedEnv(environment: Map<str, str>): std.sys.Env {
+    fn var(name: str) -> Option<str> { environment.lookup(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { if environment.lookup(name) is .Some(v) { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))) } else { .None } }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let all: Vec<std.sys.EnvEntryBytes> = []
+        environment.for_each({ k, v => all.push(std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(std.bytes.of_str(k)), value: std.bytes.Bytes.from_vec(std.bytes.of_str(v)) }) })
+        all
+    }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str { "" }
+}
+
+/// The server's environment variables, for [[Live]]. Call it once, at the start.
+pub fn read_environment() -> Map<str, str> needs { std.sys.Env } {
+    let all: Map<str, str> = Map.new()
+    for entry in std.sys.Env.vars_bytes() {
+        let name = entry.key.to_str() ?? continue
+        all.insert(name, entry.value.to_str() ?? continue)
+    }
+    all
+}
+
+/// Safe to call from many tasks at once: each call has its own connection and TLS state.
+/// `environment` comes from [[read_environment]].
+pub layer Live(environment: Map<str, str>): protocol.Provider needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks,
+} {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_stream(request, cancel, on_text)? }
+    }
+    fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_list_models(account, key)? }
+    }
+    fn probe(account: protocol.Account, key: Option<str>) -> protocol.ChatApi fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_probe(account, key)? }
+    }
+}
+
+/// What [[http.HttpStream]] needs for one request.
+priv bundle Wire = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+// ---------------------------------------------------------------- adapters
+
+@derive(Copy, Eq)
+priv enum Adapter { Responses, Chat, Anthropic, Google }
+
+/// `.None` for a custom server that hasn't been tested yet.
+priv fn live_adapter(a: protocol.Account) -> Option<Adapter> {
+    match a.api {
+        .OpenAI | .Ollama => .Some(.Responses)
+        .Anthropic => .Some(.Anthropic)
+        .Google => .Some(.Google)
+        .Custom => match a.chat_api {
+            .Auto => .None
+            .Responses => .Some(.Responses)
+            .ChatCompletions => .Some(.Chat)
+        }
+    }
+}
+
+priv fn live_chat_call(adapter: Adapter, r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
+    match adapter {
+        .Responses => openai_responses_chat(r, c)?
+        .Chat => openai_chat_chat(r, c)?
+        .Anthropic => anthropic_chat(r, c)?
+        .Google => google_interactions_chat(r, c)?
+    }
+}
+
+priv fn live_step(adapter: Adapter, event: http.SseEvent) -> Step fails { protocol.Error } {
+    match adapter {
+        .Responses => openai_responses_step(event)?
+        .Chat => openai_chat_step(event)?
+        .Anthropic => anthropic_step(event)?
+        .Google => google_interactions_step(event)?
+    }
+}
+
+priv fn live_models_call(adapter: Adapter, a: protocol.Account, c: Credential, page: Option<str>) -> Call fails { protocol.Error } {
+    match adapter {
+        .Responses => openai_responses_models(a, c, page)?
+        .Chat => openai_chat_models(a, c, page)?
+        .Anthropic => anthropic_models(a, c, page)?
+        .Google => google_interactions_models(a, c, page)?
+    }
+}
+
+priv fn live_read_models(adapter: Adapter, body: str) -> ModelPage fails { protocol.Error } {
+    match adapter {
+        .Responses => openai_responses_read_models(body)?
+        .Chat => openai_chat_read_models(body)?
+        .Anthropic => anthropic_read_models(body)?
+        .Google => google_interactions_read_models(body)?
+    }
+}
+
+// --------------------------------------------------------------- streaming
+
+priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish
+    needs { Wire, SignIns } fails { protocol.Error } {
+    let sent = false
+    loop (refresh: bool = false) {
+        if cancel.is_cancelled() { break .Cancelled }
+        let credential = SignIns.resolve(r.account, r.key, refresh)?
+        try {
+            break live_stream_once(r, credential, cancel, { text => sent = true; on_text(text) })?
+        } catch {
+            e => {
+                if cancel.is_cancelled() || std.tasks.scope_cancelled() { break .Cancelled }
+                // Once text has arrived, trying again would repeat it.
+                if sent || !live_can_refresh(r.account, e, refresh) { fail live_clean(e, credential) }
+                continue(true)
+            }
+        }
+    }
+}
+
+priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish
+    needs { Wire } fails { protocol.Error } {
+    let adapter = live_adapter(r.account) ?? live_find_api(r.account, credential, cancel)?
+    let call = live_chat_call(adapter, r, credential)?
+    let reply = live_open(r.account, call, STREAM_TIMEOUT, cancel)?
+    defer http.HttpStream.close(move reply)
+    // Some servers report an error, or ignore `stream`, in an ordinary successful reply.
+    if std.text.lower(reply.header("Content-Type") ?? "").starts_with("application/json") { fail live_refusal(mut reply, cancel) }
+    let parser = http.SseParser.new()
+    loop {
+        let next = try { reply.next_sse_with_cancel(mut parser, cancel)? } catch { e => fail live_network_error(e) }
+        let .Some(event) = next else {
+            fail protocol.Error { kind: .Unreachable, message: "The connection closed before the reply was finished" }
+        }
+        match live_step(adapter, event)? {
+            .Ignore => ()
+            .Text { text } => {
+                on_text(text)
+                if adapter is .Chat && openai_chat_finish(event) is .Some(finish) { break finish }
+            }
+            .Done { finish } => break finish
+        }
+    }
+}
+
+// ----------------------------------------------------------- model lists
+
+priv fn live_list_models(a: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> needs { Wire, SignIns } fails { protocol.Error } {
+    live_signed_in(a, key, { credential, never => try live_all_pages(a, credential, never) })?
+}
+
+priv fn live_all_pages(a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> needs { Wire } fails { protocol.Error } {
+    // Custom servers list models the same way whichever chat API they speak.
+    let adapter = live_adapter(a) ?? .Responses
+    let models: Vec<protocol.ModelInfo> = []
+    let page: Option<str> = .None
+    for _ in 0..MAX_PAGES {
+        let got = live_model_page(adapter, a, c, page, cancel)?
+        models.append_move(move got.models)
+        page = got.next
+        if page is .None { break }
+    }
+    models
+}
+
+priv fn live_model_page(adapter: Adapter, a: protocol.Account, c: Credential, page: Option<str>, cancel: std.tasks.CancelToken) -> ModelPage
+    needs { Wire } fails { protocol.Error } {
+    let reply = live_open(a, live_models_call(adapter, a, c, page)?, SHORT_TIMEOUT, cancel)?
+    defer http.HttpStream.close(move reply)
+    let body = try { reply.read_all_text_with_cancel(cancel)? } catch { e => fail live_network_error(e) }
+    live_read_models(adapter, body)?
+}
+
+// ------------------------------------------------------- testing an account
+
+priv fn live_probe(a: protocol.Account, key: Option<str>) -> protocol.ChatApi needs { Wire, SignIns } fails { protocol.Error } {
+    live_signed_in(a, key, { credential, never => try live_check(a, credential, never) })?
+}
+
+/// Makes one cheap signed-in request: a model list where there is one, or else an empty chat request.
+priv fn live_check(a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> protocol.ChatApi needs { Wire } fails { protocol.Error } {
+    let .Some(adapter) = live_adapter(a) else {
+        return if live_find_api(a, c, cancel)? is .Chat { .ChatCompletions } else { .Responses }
+    }
+    if a.hosting is .Direct && a.api is .OpenAI | .Anthropic | .Google {
+        let _ = live_model_page(adapter, a, c, .None, cancel)?
+    } else if !live_has_endpoint(adapter, a, c, cancel)? {
+        let hint = if a.api is .Ollama { "Ollama needs version 0.13.3 or newer" } else { "Check the base URL" }
+        fail protocol.Error { kind: .Provider, message: "The chat API isn't at this address. $hint" }
+    }
+    match adapter { .Responses => .Responses, .Chat => .ChatCompletions, _ => a.chat_api }
+}
+
+/// Finds which API a custom server speaks.
+priv fn live_find_api(a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> Adapter
+    needs { Wire } fails { protocol.Error } {
+    for adapter in [Adapter.Responses, Adapter.Chat] {
+        if live_has_endpoint(adapter, a, c, cancel)? { return adapter }
+    }
+    fail protocol.Error { kind: .Provider, message: "Found neither the Responses nor the Chat Completions API at this address. Check the base URL" }
+}
+
+/// Sends an empty chat request. A server that has the endpoint checks the sign-in and then rejects
+/// the request, so this costs nothing and needs no model name.
+priv fn live_has_endpoint(adapter: Adapter, a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> bool
+    needs { Wire } fails { protocol.Error } {
+    let model = a.custom_models.get_cloned(0) ?? "test"
+    let call = live_chat_call(adapter, protocol.ChatRequest { account: a.clone(), key: .None, model, messages: [protocol.ChatMessage { role: .User, text: "Hi" }] }, c)?
+    call.body = "{}"
+    let reply = live_send(a, call, SHORT_TIMEOUT, cancel)?
+    defer http.HttpStream.close(move reply)
+    let status = reply.status().to_u64()
+    if status < 400 || status == 405 || status == 500 || status == 501 { return false }
+    let error = live_refusal(mut reply, cancel)
+    if status == 404 { return error.kind is .UnknownModel }
+    if status > 500 || error.kind is .BadKey { fail error }
+    true
+}
+
+// -------------------------------------------------------------- requests
+
+/// Runs `work` signed in, and once more with a fresh token if the first was refused. `work` also
+/// gets a cancel token that nobody uses, because the streaming calls want one.
+priv fn live_signed_in<T>(a: protocol.Account, key: Option<str>, work: |Credential, std.tasks.CancelToken| -> Result<T, protocol.Error>) -> T
+    needs { SignIns } fails { protocol.Error } {
+    let never = std.tasks.CancelSource.new()
+    defer never.close()
+    loop (refresh: bool = false) {
+        let credential = SignIns.resolve(a, key, refresh)?
+        match work(credential, never.token()) {
+            .Ok(value) => break value
+            .Err(e) => {
+                if !live_can_refresh(a, e, refresh) { fail live_clean(e, credential) }
+                continue(true)
+            }
+        }
+    }
+}
+
+priv fn live_can_refresh(a: protocol.Account, e: protocol.Error, refreshed: bool) -> bool {
+    e.kind is .BadKey && !refreshed && a.sign_in is .Command { .. }
+}
+
+/// Sends a request and returns the reply, whatever its status.
+priv fn live_send(a: protocol.Account, call: Call, timeout: http.ClientTimeout, cancel: std.tasks.CancelToken) -> http.HttpStream
+    needs { Wire } fails { protocol.Error } {
+    let request = http.ClientRequest.new(if call.post { .Post } else { .Get }, call.url).with_timeout(timeout)
+    if call.post { request = request.with_json_body(call.body) }
+    for h in call.headers {
+        // The error would quote the header, so it isn't passed on.
+        request = request.with_header(h.name, h.value) ?? fail protocol.Error { kind: .BadKey, message: "The key contains characters a key can't have" }
+    }
+    // Plain HTTP and private addresses are only for an address the user chose.
+    let own = (a.base_url ?? "").trim() != "" || a.api is .Ollama
+    let config = http.StreamConfig { allow_http: own, allow_private_ips: own }
+    try { http.HttpStream.open_with_cancel(request, config, cancel)? } catch { e => fail live_network_error(e) }
+}
+
+/// Like [[live_send]], but fails with the provider's message unless the reply is a success.
+priv fn live_open(a: protocol.Account, call: Call, timeout: http.ClientTimeout, cancel: std.tasks.CancelToken) -> http.HttpStream
+    needs { Wire } fails { protocol.Error } {
+    let reply = live_send(a, call, timeout, cancel)?
+    errdefer http.HttpStream.close(move reply)
+    if !reply.is_ok() { fail live_refusal(mut reply, cancel) }
+    reply
+}
+
+/// Reads an unsuccessful reply. Its text helps but isn't essential, so a broken one is ignored.
+priv fn live_refusal(mut reply: http.HttpStream, cancel: std.tasks.CancelToken) -> protocol.Error needs { Wire } {
+    let body = std.bytes.Bytes.new()
+    let whole = try {
+        loop {
+            let .Some(chunk) = reply.next_chunk_with_cancel(cancel)? else { break true }
+            body.push_bytes(chunk)
+            if body.len() > MAX_ERROR_BODY { break false }
+        }
+    } catch {
+        _ => false
+    }
+    failure_of_status(reply.status().to_u64(), if whole { (try body.to_str()).ok() } else { .None })
+}
+
+// ---------------------------------------------------------------- errors
+
+/// Words for a failure below the provider's API. Leaves out the details, which may quote the request.
+priv fn live_network_error(e: http.ClientError) -> protocol.Error {
+    let (kind, url): (http.RequestError, str) = match e {
+        .Request { kind, url, .. } => (kind.clone(), url.clone())
+        .Response { .. } => return protocol.Error { kind: .Provider, message: "The server's reply wasn't valid HTTP or was too long" }
+    }
+    let host = try { http.parse_url(url)?.host } catch { http.BadUrl { .. } => "the server" }
+    match kind {
+        .Timeout { .. } => protocol.Error { kind: .TimedOut, message: "$host took too long to answer" }
+        .Dns { .. } => protocol.Error { kind: .Unreachable, message: "Can't find $host" }
+        .Tls { .. } => protocol.Error { kind: .Unreachable, message: "Can't make a secure connection to $host" }
+        .BodyRead { .. } | .Transport { .. } => protocol.Error { kind: .Unreachable, message: "The connection to $host broke before the reply was finished" }
+        .InvalidUrl { .. } | .InvalidHeader { .. } => protocol.Error { kind: .Invalid, message: "The address isn't valid. Check the base URL" }
+        _ => protocol.Error { kind: .Unreachable, message: "Can't connect to $host" }
+    }
+}
+
+/// Removes the key from a message, in case the server repeated it, and then shortens the message.
+priv fn live_clean(e: protocol.Error, credential: Credential) -> protocol.Error {
+    let message = match credential {
+        .None => e.message.clone()
+        .Key { value } | .Token { value } => if value == "" { e.message.clone() } else { e.message.replace(value, "[key]") }
+    }
+    if message.len() > MAX_MESSAGE {
+        let end = message.floor_char_boundary(MAX_MESSAGE)
+        message = "${message[0..end]}..."
+    }
+    protocol.Error { kind: e.kind, message }
+}
