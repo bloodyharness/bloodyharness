@@ -45,7 +45,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Value.** Ask about a screenshot, a PDF or a file that isn't in a project.
 
-**Difficulty.** Each provider has its own format and size limits, and some models can't read images. A message can be at most 16 MB, so files need their own upload in pieces and their own folder in `data/`. A new `Image` part points to the file. With a remote server, the file has to travel there first. Images must be made smaller before they are first sent, because [history can't change later](../decisions/0011-history-only-grows.md).
+**Difficulty.** Each provider has its own format and size limits, some models can't read images, and Blood reports no files dropped on a window. The [design](attachments.md) is written, and nothing is built.
 
 ## Search over threads
 
