@@ -42,9 +42,9 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 ## 5. While it works
 
-- [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off.
-- [ ] **The number of waiting questions** on the Dock icon.
-- [ ] **How full the context is**, before the model refuses a message.
+- [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off. Built, but never seen: macOS refused it for a test app, perhaps because of its ad hoc signature. It can work only in the real app, not from `start.command`.
+- [x] **The number of waiting questions** on the Dock icon.
+- [x] **How full the context is**, before the model refuses a message.
 
 ## 6. Taking things out
 
@@ -54,11 +54,11 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 ## 7. The app itself
 
-- [ ] **A real macOS app** with an icon, started from Finder instead of a script. Signing comes later.
+- [x] **A real macOS app** with an icon, started from Finder instead of a script. `scripts/build-app.sh` makes `build/BloodyHarness.app`. Signing comes later.
 - [ ] **Size, place and open thread** are remembered.
 - [ ] **First start:** a short path from nothing to the first reply.
 - [ ] **About:** version, folder of the data, and a button to copy details for a problem report.
 
 ## What Blood offers
 
-Its desktop package has notifications, clicks on them, the Dock badge, showing a file, and dialogs for opening and saving. Whether they work in our window, and on Linux, has not been tried.
+Its desktop package has notifications, clicks on them, the Dock badge, showing a file, and dialogs for opening and saving. The Dock badge and showing a file work in a real window. Notifications were refused by macOS. Linux has neither notifications nor a badge in Blood.

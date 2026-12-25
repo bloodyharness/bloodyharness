@@ -55,19 +55,37 @@ fn Tester.send(mut t: Tester, b: Bench, command: protocol.Command) -> u64 {
     id
 }
 
-/// Reads until `done` accepts something, old or new, and answers whether that happened within 20
-/// seconds. A busy machine needs several for the largest messages.
-fn Tester.wait(mut t: Tester, b: Bench, done: |Outgoing| -> bool) -> bool needs { std.tasks.Tasks } {
+priv const PATIENCE: u64 = 5000000000u64
+
+/// Says what the server was doing when something never came. A turn looks once
+/// and sleeps for a millisecond, so with far fewer turns than milliseconds the machine was just slow.
+priv fn Tester.explain(t: Tester, b: Bench, waited: u64, turns: u64) needs { std.sys.Stdio } {
+    let permits = b.core.editing.available_permits()
+    let reloads = t.log.count({ o => o is .Event { notice } && notice.event is .Reload })
+    let state = b.core.state.with({ mut s =>
+        let replies = ["${match a.stage { .Working => "working", .Waiting => "waiting", .Ready => "ready" }}${if a.ended { " (ended)" } else { "" }} with ${a.size} bytes of reply and ${a.thread.messages.len()} messages" for a in s.active]
+        let boxes = ["client ${x.client}: ${x.items.len()} items, ${x.event_bytes} bytes of events, ${x.unanswered} commands unanswered" for x in s.outboxes]
+        "streams ${s.streams}, tools ${s.tools_at_work}, slow ${s.slow}, jobs ${s.jobs.len()}, not started ${s.starts}, stopping ${s.stopping}\n  replies: ${std.text.join(replies, "; ")}\n  ${std.text.join(boxes, "\n  ")}"
+    })
+    std.sys.Stdio.eprintln("Waited ${waited / 1000000} ms, in $turns turns. Editing is ${if permits == 0 { "held" } else { "free" }}. This client was told to reload $reloads times.\n  $state")
+}
+
+/// Reads until `done` accepts something, old or new, and answers whether that happened within five seconds.
+fn Tester.wait(mut t: Tester, b: Bench, done: |Outgoing| -> bool) -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let seen = 0u64
-    for _i in 0..20000 {
+    let from = std.sys.Clock.now()
+    let turns = 0u64
+    while std.sys.Clock.now() - from < PATIENCE {
+        turns += 1
         t.log.append_move(b.core.take(t.client))
         while seen < t.log.len() { if done(t.log[seen]) { return true }; seen += 1 }
         std.tasks.sleep(std.time.millis(1)) catch { _ => return false }
     }
+    t.explain(b, std.sys.Clock.now() - from, turns)
     false
 }
 
-fn Tester.ask(mut t: Tester, b: Bench, command: protocol.Command) -> Outgoing needs { std.tasks.Tasks } {
+fn Tester.ask(mut t: Tester, b: Bench, command: protocol.Command) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let id = t.send(b, command)
     let found: Outgoing = .Failed { id: .None, error: error(.TimedOut, "no answer") }
     let _ = t.wait(b, { o =>
@@ -78,8 +96,24 @@ fn Tester.ask(mut t: Tester, b: Bench, command: protocol.Command) -> Outgoing ne
     found
 }
 
-fn Tester.wait_finished(mut t: Tester, b: Bench, thread_id: str) -> bool needs { std.tasks.Tasks } {
-    t.wait(b, { o => o is .Event { notice } && notice.event is .ReplyFinished { thread_id: id, .. } && id == thread_id })
+/// Whether a thread's reply ends. A client that reads too slowly loses events, this one too, and is told to
+/// load everything again. Then the thread itself has to say it.
+fn Tester.wait_finished(mut t: Tester, b: Bench, thread_id: str) -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let handled = 0u64
+    loop {
+        let (ended, reloads) = (false, 0u64)
+        let came = t.wait(b, { o =>
+            if o is .Event { notice } {
+                if notice.event is .ReplyFinished { thread_id: id, .. } && id == thread_id { ended = true }
+                if notice.event is .Reload { reloads += 1 }
+            }
+            ended || reloads > handled
+        })
+        if !came || ended { break came }
+        handled = reloads
+        let messages = t.open(b, thread_id).0.messages
+        if messages.len() > 0 && messages[messages.len() - 1].role == .Assistant && messages[messages.len() - 1].status != .Streaming { break true }
+    }
 }
 
 priv fn refused_with(o: Outgoing) -> Option<protocol.ErrorKind> { if o is .Failed { error, .. } { .Some(error.kind) } else { .None } }
@@ -87,21 +121,21 @@ priv fn is_done(o: Outgoing) -> bool { o is .Reply { reply: .Done, .. } }
 priv fn is_started(o: Outgoing) -> bool { o is .Reply { reply: .Started { .. }, .. } }
 priv fn said(m: protocol.Message) -> str { protocol.joined_text(m.parts) }
 
-fn Tester.account(mut t: Tester, b: Bench, label: str) -> str needs { std.tasks.Tasks } {
+fn Tester.account(mut t: Tester, b: Bench, label: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let o = t.ask(b, .SaveAccount { account: protocol.Account { label: label.clone(), api: .Ollama } })
     if o is .Reply { reply: .Account { account }, .. } { account.account.id.clone() } else { "" }
 }
 
-fn Tester.thread(mut t: Tester, b: Bench, account_id: str, model: str) -> str needs { std.tasks.Tasks } {
+fn Tester.thread(mut t: Tester, b: Bench, account_id: str, model: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let o = t.ask(b, .CreateThread { account_id: account_id.clone(), model: model.clone(), project_id: .None })
     if o is .Reply { reply: .Thread { thread, .. }, .. } { thread.id.clone() } else { "" }
 }
 
-fn Tester.say(mut t: Tester, b: Bench, id: str, text: str) -> Outgoing needs { std.tasks.Tasks } {
+fn Tester.say(mut t: Tester, b: Bench, id: str, text: str) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     t.ask(b, .SendMessage { thread_id: id.clone(), text: text.clone() })
 }
 
-fn Tester.open(mut t: Tester, b: Bench, id: str) -> (protocol.Thread, u64) needs { std.tasks.Tasks } {
+fn Tester.open(mut t: Tester, b: Bench, id: str) -> (protocol.Thread, u64) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let o = t.ask(b, .OpenThread { thread_id: id.clone() })
     if o is .Reply { reply: .Thread { thread, seq }, .. } { (thread.clone(), seq) } else { (protocol.Thread { id: "" }, 0) }
 }
@@ -637,6 +671,24 @@ test "partial saves that take long are made less often" {
             std.tasks.sleep(std.time.millis(3500)) catch { _ => () }
             assert protocol.Store.key("saves")? == Option.Some("x")
             assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+        }
+    }
+}
+
+test "a client that reads too late misses the end of a reply, and finds it by loading the thread again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedProvider([std.text.repeat("x", 1048576) for _ in 0..3], 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert is_started(t.say(b, id, "go"))
+            while b.core.state.with({ mut s => s.streams > 0 }) { std.tasks.sleep(std.time.millis(1))? }
+            assert t.wait_finished(b, id)
+            assert !t.log.any({ o => o is .Event { notice } && notice.event is .ReplyFinished { .. } }) && t.log.any({ o => o is .Event { notice } && notice.event is .Reload })
+            assert said(t.open(b, id).0.messages[1]).len() == 3145728
         }
     }
 }

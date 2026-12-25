@@ -109,6 +109,7 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
+- Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
 
 A broken SSH link is noticed only when `ssh` exits, so set `ServerAliveInterval` in your SSH settings.
 
@@ -150,6 +151,16 @@ The protocol and bridge come in phase 1, so this phase adds:
 **Long answers come in pieces.** Search and exports start with an empty `from`. Each answer has a `next` for the following piece, until it has none. To cancel, stop asking. A piece of a search without results isn't the end.
 
 **Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it.
+
+**`Reload`** means that any event may be missing, also the end of a reply. A server drops events when more than 1 MB waits for a client that reads too slowly. The client then loads the thread list and its open thread again. Answers to commands are never dropped.
+
+## Your own instructions
+
+They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.
+
+- A change counts from the next reply. A running reply keeps what it began with.
+- A reply that paused after many steps can't go on after a change. It can be tried again.
+- Only the user writes them. Nothing from a project's files gets in by itself.
 
 ## Search and exports
 
