@@ -128,9 +128,16 @@ Use `mock-slow` to have time.
 - [ ] "Context 21% · 26.9K of 128K tokens" in the message box, once the model's limit is known.
 - [ ] Settings > General > Notifications has the switches. Notifications themselves haven't been seen working yet.
 
+## New: drafts and export
+
+- [ ] Type without sending, go to another thread and come back. Quit and start again. The text is still there.
+- [ ] ↑ in an empty message box edits your last message.
+- [ ] "Export as Markdown…" and "Export as JSON…" in a thread's menu and in ⌘K. A line says where the file was saved.
+- [ ] Typing Nepali in the filter, ⌘K and ⌘F: in the middle of a word, shortcuts do nothing.
+
 ## Not in this version
 
-Drafts and export in the app, your own instructions, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+Your own instructions, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
