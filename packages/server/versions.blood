@@ -1,0 +1,97 @@
+/// Versions of a conversation. `messages` is the one that is shown, and what it left behind is in
+/// `branches`, so nothing is lost and nothing else has to know about versions.
+///
+/// None of this happens while a reply is written or waits: it always goes to the end of what is shown.
+namespace server
+
+/// Where a message with this role is.
+fn shown_message(t: protocol.Thread, id: str, role: protocol.Role) -> u64 fails { protocol.Error } {
+    let at = find_shown(t, id)?
+    if t.messages[at].role != role || (role == .Assistant && at == 0) { fail error(.Invalid, "That can't be done with this message") }
+    at
+}
+
+priv fn find_shown(t: protocol.Thread, id: str) -> u64 fails { protocol.Error } { t.messages.find_index({ m => m.id == id }) ?? fail error(.NotFound, "That message isn't shown any more") }
+
+/// Moves the message at `from` and all after it into a new branch, if there are any.
+fn branch_off(mut t: protocol.Thread, from: u64, branch_id: str) {
+    if from >= t.messages.len() { return }
+    let after = if from == 0 { "" } else { t.messages[from - 1].id.clone() }
+    let messages = t.messages[from..t.messages.len()].to_vec()
+    t.messages.truncate(from)
+    t.branches.push(protocol.Branch { id: branch_id.clone(), after, messages })
+}
+
+/// Shows a branch in place of what now follows the same message. That becomes a branch of its own.
+fn Core.select_branch(core: Core, work: Work, id: str, branch_id: str) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    if core.state.with({ mut s => s.find(id).is_some() }) { fail error(.Busy, "This thread is still working") }
+    let thread = load_thread(id)?
+    show_branch(mut thread, branch_id, new_id("b")?)?
+    protocol.Store.save_thread(thread)?
+    core.state.with({ mut s =>
+        s.answer(work, .Done)
+        s.emit(.ThreadRewritten { thread_id: id.clone() })
+        // The last reply may be another one now, and that decides how the thread is listed.
+        s.emit(.ThreadChanged { thread: summary(thread) })
+    })
+    core.waker.wake()
+}
+
+priv fn show_branch(mut t: protocol.Thread, branch_id: str, new_id: str) fails { protocol.Error } {
+    let gone = "That version isn't there any more"
+    let at = t.branches.find_index({ b => b.id == branch_id }) ?? fail error(.NotFound, gone)
+    let after = t.branches[at].after.clone()
+    // It can't be reached while the message it follows is in another branch itself.
+    let from: u64 = if after.is_empty() { 0 } else { (t.messages.find_index({ m => m.id == after }) ?? fail error(.NotFound, gone)) + 1 }
+    let chosen = t.branches.remove(at) ?? fail error(.NotFound, gone)
+    branch_off(mut t, from, new_id)
+    t.messages.append_move(chosen.messages.clone())
+}
+
+/// Copies the conversation up to a message into a new thread. The messages get new IDs, so that replies of
+/// both threads can go on at the same time.
+///
+/// The copy can show what each call did. Undoing stays with the first thread, whose edits they were: done
+/// here, that thread and its model would know nothing of it.
+fn Core.fork_thread(core: Core, work: Work, id: str, message_id: str) needs { protocol.Store, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+    let from = core.current_thread(id)?
+    let last = find_shown(from, message_id)?
+    if from.messages[last].status == .Streaming { fail error(.Busy, "This reply is still being written") }
+    let now = wall_ms()
+    let copy = protocol.Thread { id: new_id("t")?, branches: [], queue: protocol.Queue {}, forked_from: .Some(id.clone()), created_at: now, updated_at: now, ..from.clone() }
+    copy.messages.truncate(last + 1)
+    for m in mut copy.messages { m.id = new_id("m")? }
+    copy.undone = [call.clone() for call in from.undone if has_call(copy, call)]
+    protocol.Store.save_thread(copy)?
+    // Before anyone knows of the copy. One that can't be copied only costs its details.
+    for m in copy.messages { for p in m.parts {
+        let .ToolCall { id: call, .. } = p.body else { continue }
+        let found = try protocol.Store.tool_record(id, call)
+        let .Ok(record) = found else { continue }
+        record.running = .None
+        record.change = .None
+        record.detail.can_undo = false
+        let _ = try protocol.Store.save_tool_record(copy.id, call, record)
+    } }
+    core.state.with({ mut s =>
+        s.emit(.ThreadChanged { thread: summary(copy) })
+        let seq = s.seq
+        s.answer(work, .Thread { thread: copy.clone(), seq })
+    })
+    core.waker.wake()
+}
+
+/// Also while a reply is written.
+fn Core.rate_message(core: Core, work: Work, id: str, message_id: str, rating: Option<protocol.Rating>) needs { protocol.Store } fails { protocol.Error } {
+    core.edit_thread(work, id, .Some(.ThreadRewritten { thread_id: id.clone() }), { mut t =>
+        let missing: Option<protocol.Error> = .Some(error(.NotFound, "That message isn't shown any more"))
+        for m in mut t.messages { if m.id == message_id { m.rating = rating; missing = .None } }
+        missing
+    })?
+}
+
+fn Core.set_thread_view(core: Core, work: Work, id: str, view: Option<protocol.View>) needs { protocol.Store } fails { protocol.Error } {
+    core.edit_thread(work, id, .Some(.ThreadSettingsChanged { thread_id: id.clone() }), { mut t => t.view = view; .None })?
+}

@@ -19,6 +19,10 @@ enum Start {
     Retry,
     /// Goes on with one that paused after many steps.
     Continue,
+    /// Puts another message in place of one of the user's. What was there becomes a branch.
+    Edit { message_id: str, text: str },
+    /// Makes another version of a reply, which becomes a branch.
+    Again { message_id: str },
 }
 
 /// Starts a reply and works on it until it ends or waits for the user. The command is answered as soon
@@ -53,13 +57,14 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str n
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: thread.model.clone(), created_at: now }
     match start {
         .Send { text } => {
-            if text.trim().is_empty() { fail error(.Invalid, "The message is empty") }
             if thread.title.is_empty() { thread.title = tidy(text, TITLE_CHARS) }
-            let parts: Vec<protocol.Part> = [protocol.text_part(text)]
-            if undo_note(thread) is .Some(note) { parts.push(protocol.text_part("\n\n$note")) }
-            thread.undone = []
-            thread.messages.push(protocol.Message { id: new_id("m")?, role: .User, parts, created_at: now })
+            add_message(mut thread, text, now)?
         }
+        .Edit { message_id, text } => {
+            branch_off(mut thread, shown_message(thread, message_id, .User)?, new_id("b")?)
+            add_message(mut thread, text, now)?
+        }
+        .Again { message_id } => branch_off(mut thread, shown_message(thread, message_id, .Assistant)?, new_id("b")?)
         .Retry => {
             if thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].role == .Assistant { replaces = .Some((thread.messages.pop() ?? fail error(.Internal, "No reply")).id) }
             if thread.messages.is_empty() { fail error(.Invalid, "There is nothing to retry") }
@@ -74,7 +79,7 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str n
         }
     }
     // Without the reply, which has a limit of its own.
-    if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Start a new one, or send a shorter message") }
+    if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Fork it or start a new one, or send a shorter message") }
     let base = base_request(account, key, thread, project_of(thread), core.settings().tools.limits)
     // A reply has one setup for all its steps, because providers tie their reasoning to it.
     if start is .Continue && base.setup != reply.setup { fail error(.Invalid, "The model, its settings or its tools changed since this reply paused, so it can't go on. Send a message instead") }
@@ -89,12 +94,22 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str n
     core.state.with({ mut s =>
         s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: base.clone(), size, clock: ReplyClock { began, before: reply.stats ?? protocol.Stats {}, usage: if reply.stats is .Some(old) { old.usage } else { .None } } })
         s.answer(work, .Started { message_id: question.id.clone(), reply_id: reply.id.clone() })
+        if start is .Edit { .. } | .Again { .. } { s.emit(.ThreadRewritten { thread_id: id.clone() }) }
         s.emit(.ReplyStarted { thread_id: id.clone(), question: question.clone(), reply: reply.clone(), replaces: replaces.clone() })
         s.emit(.ThreadChanged { thread: s.active[s.active.len() - 1].summary() })
         s.streams += 1
     })
     core.waker.wake()
     reply.id.clone()
+}
+
+/// Adds a message of the user's at the end, with what the model has to know besides.
+priv fn add_message(mut thread: protocol.Thread, text: str, now: i64) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    if text.trim().is_empty() { fail error(.Invalid, "The message is empty") }
+    let parts: Vec<protocol.Part> = [protocol.text_part(text)]
+    let told = untold(thread)
+    if undo_note(thread.id, told) is .Some(note) { parts.push(protocol.text_part("\n\n$note")) }
+    thread.messages.push(protocol.Message { id: new_id("m")?, role: .User, parts, told, created_at: now })
 }
 
 /// What each step of a reply sends, without the messages. A thread without a project it can use gets no
@@ -257,26 +272,33 @@ priv fn Core.add_late_thinking(core: Core, thread_id: str, reply_id: str, from: 
     let is_active = core.state.with({ mut s =>
         let .Some(i) = s.find(thread_id) else { return false }
         let place = put_late(mut s.active[i].thread, reply_id, from, part)
-        if place is .Some(at) {
+        if place is .Some((at, is_shown)) {
             s.active[i].unsaved = true
-            s.emit(.PartSet { thread_id: thread_id.clone(), message_id: reply_id.clone(), part: at, value: part.clone() })
+            if is_shown { s.emit(.PartSet { thread_id: thread_id.clone(), message_id: reply_id.clone(), part: at, value: part.clone() }) }
         }
         true
     })
     if !is_active {
         let thread = load_thread(thread_id)?
-        let .Some(at) = put_late(mut thread, reply_id, from, part) else { return }
+        let .Some((at, is_shown)) = put_late(mut thread, reply_id, from, part) else { return }
         protocol.Store.save_thread(thread)?
-        core.state.with({ mut s => s.emit(.PartSet { thread_id: thread_id.clone(), message_id: reply_id.clone(), part: at, value: part.clone() }) })
+        if is_shown { core.state.with({ mut s => s.emit(.PartSet { thread_id: thread_id.clone(), message_id: reply_id.clone(), part: at, value: part.clone() }) }) }
     }
     core.waker.wake()
 }
 
-/// Puts it where the start of it is, or at the end if the step has given nothing yet. Answers its place, or
-/// `.None` when there is nothing to change.
-priv fn put_late(mut t: protocol.Thread, reply_id: str, from: u64, part: protocol.Part) -> Option<u64> {
+/// Answers its place and whether its reply is shown: that may be in a branch by now. `.None` when there is
+/// nothing to change.
+priv fn put_late(mut t: protocol.Thread, reply_id: str, from: u64, part: protocol.Part) -> Option<(u64, bool)> {
+    if put_late_in(mut t.messages, reply_id, from, part) is .Some(at) { return .Some((at, true)) }
+    for b in mut t.branches { if put_late_in(mut b.messages, reply_id, from, part) is .Some(at) { return .Some((at, false)) } }
+    .None
+}
+
+/// Puts it where the start of it is, or at the end if the step has given nothing yet.
+priv fn put_late_in(mut messages: Vec<protocol.Message>, reply_id: str, from: u64, part: protocol.Part) -> Option<u64> {
     let .Reasoning { text: all } = part.body else { return .None }
-    for m in mut t.messages {
+    for m in mut messages {
         if m.id != reply_id { continue }
         if m.parts.len() == from && !all.is_empty() { m.parts.push(part.clone()); return .Some(from) }
         for i in from..m.parts.len() {
