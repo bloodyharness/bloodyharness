@@ -20,6 +20,12 @@ priv const HELLO_NS: u64 = 30000000000u64
 priv const LINGER_NS: u64 = 500000000u64
 priv const FIRST_DELAY_NS: u64 = 250000000u64
 priv const LONGEST_DELAY_NS: u64 = 5000000000u64
+/// The same for a server on another machine, where every attempt costs a login.
+priv const LONGEST_DELAY_FAR_NS: u64 = 30000000000u64
+/// How often a wait looks whether the computer has been asleep.
+priv const REST_NS: u64 = 5000000000u64
+/// Before a server on another machine answers, at most this much may arrive that isn't ours.
+priv const MAX_NOISE_BYTES: u64 = 65536u64
 /// A connection that lasted this long was a good one, so the next delay is short again.
 priv const STEADY_NS: u64 = 10000000000u64
 
@@ -31,6 +37,14 @@ pub struct Link {
 
 /// Prepares a connection without making it.
 pub fn Link.new(move target: Target) -> Link { Link { target: move target, inbox: std.sync.Shared.new_mutex(Inbox {}) } }
+
+/// Doesn't wait for the next attempt to connect.
+pub fn Link.try_now(link: Link) {
+    std.sync.Shared.with_mutex(link.inbox, { mut b =>
+        b.hurry = true
+        b.wake()
+    })
+}
 
 pub fn Link.close(move link: Link) {
     let Link { inbox, .. } = move link
@@ -78,6 +92,16 @@ fn Worker.wait(mut w: Worker, until: Option<u64>) needs { std.sys.Poll, std.sys.
     try { let _ = std.sys.Poll.wait(mut w.poller, mut w.events, time)? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
 }
 
+/// The same, for a wait that may be long. True if the computer has been asleep meanwhile, which only the time of
+/// day shows on every system. Changing the clock looks the same, and does no harm.
+fn Worker.rest(mut w: Worker, until: Option<u64>) -> bool needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let before = std.sys.Clock.wall()
+    w.wait(.Some(std.num.min(until ?? u64.MAX, std.sys.Clock.now() + REST_NS)))
+    was_asleep(before, std.sys.Clock.wall())
+}
+
+priv fn was_asleep(before: std.time.Timestamp, after: std.time.Timestamp) -> bool { after.ns.saturating_sub(before.ns) > 3 * REST_NS.to_i64() }
+
 /// How long until `until` or the time to quit, whichever is first.
 fn Worker.time_left(w: Worker, until: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
     let first = if until is .Some(a) && w.quit_at is .Some(b) { Option.Some(std.num.min(a, b)) } else if until.is_some() { until } else { w.quit_at }
@@ -102,28 +126,35 @@ pub fn Link.run(link: Link) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std
     let poller = match move prepared {
         .Ok(p) => p
         .Err(e) => {
-            std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose("Can't wait for the server: ${e.kind.message()}"); b.finish() })
+            std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose(ending_with("Can't wait for the server: ${e.kind.message()}", .Other)); b.finish() })
             return
         }
     }
     let w = Worker { poller: move poller }
+    let is_far = link.target is .Through { .. }
+    let longest = if is_far && !link.awaits_update() { LONGEST_DELAY_FAR_NS } else { LONGEST_DELAY_NS }
     let delay = FIRST_DELAY_NS
     while !w.should_quit(link) {
-        std.sync.Shared.with_mutex(link.inbox, { mut b => b.connection(.Connecting) })
+        std.sync.Shared.with_mutex(link.inbox, { mut b => b.hurry = false; b.connection(.Connecting) })
         let dialled = w.dial(link)
         let begun = std.sys.Clock.now()
-        let reason = match move dialled {
+        let why: Ending = match move dialled {
             .Ok(wire) => link.talk(move wire, mut w)
-            .Err(why) => why
+            .Err(e) => e
         }
         if w.should_quit(link) { break }
-        std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose(reason) })
+        std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose(why) })
         let now = std.sys.Clock.now()
         if now.saturating_sub(begun) > STEADY_NS || link.other_has_agreed() { delay = FIRST_DELAY_NS }
         let resume = now + delay
-        while std.sys.Clock.now() < resume && !w.should_quit(link) && !link.wants_shutdown() { w.wait(.Some(resume)) }
+        // Nothing changes there until someone does something about it.
+        let is_stuck = is_far && !may_pass(why.trouble.problem) && !link.awaits_update()
+        let woke = false
+        while (std.sys.Clock.now() < resume || (is_stuck && !link.has_waiting())) && !woke && !w.should_quit(link) && !link.is_hurried() {
+            if is_far { woke = w.rest(if is_stuck { .None } else { .Some(resume) }) } else { w.wait(.Some(resume)) }
+        }
         while link.is_unneeded() && !w.should_quit(link) { w.wait(.None) }
-        delay = std.num.min(delay * 2, LONGEST_DELAY_NS)
+        delay = if woke { FIRST_DELAY_NS } else { std.num.min(delay * 2, longest) }
     }
     std.sync.Shared.with_mutex(link.inbox, { mut b => b.finish() })
     w.let_server_go()
@@ -145,25 +176,33 @@ priv fn prepare(link: Link) -> std.sys.Poller needs { std.sys.Poll } fails { std
 /// True after the user stopped the server, until there is a command for it.
 priv fn Link.is_unneeded(link: Link) -> bool {
     std.sync.Shared.with_mutex(link.inbox, { mut b =>
-        if !b.waiting.is_empty() { b.server_stopped = false }
+        if !b.waiting.is_empty() || b.hurry { b.server_stopped = false }
         b.server_stopped
     })
 }
 
-priv fn Link.wants_shutdown(link: Link) -> bool { std.sync.Shared.with_mutex(link.inbox, { mut b => b.wants_shutdown() }) }
+/// True when the next attempt shouldn't wait.
+priv fn Link.is_hurried(link: Link) -> bool { std.sync.Shared.with_mutex(link.inbox, { mut b => b.hurry || b.wants_shutdown() }) }
+priv fn Link.has_waiting(link: Link) -> bool { std.sync.Shared.with_mutex(link.inbox, { mut b => !b.waiting.is_empty() }) }
+priv fn Link.awaits_update(link: Link) -> bool { std.sync.Shared.with_mutex(link.inbox, { mut b => b.awaits_update }) }
 /// True once after a server of another version agreed to stop.
 priv fn Link.other_has_agreed(link: Link) -> bool { std.sync.Shared.with_mutex(link.inbox, { mut b => std.mem.replace(mut b.other_agreed, false) }) }
 
 /// Uses a new connection until it ends, and answers why it did.
-priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> Ending needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let input = LineBuffer {}
     let output = std.bytes.Bytes.new()
     push_request(mut output, protocol.Request { id: 0, command: .Hello { version: protocol.VERSION, client: "bloodyharness" } })
     let greeted = false
-    let hello_by = std.sys.Clock.now() + HELLO_NS
-    let ending: Option<str> = .None
+    let hello_by = std.sys.Clock.now() + link.target.patience()
+    let machines = link.target.machines()
+    // Whatever another machine prints before our script runs is not for us, even if it looks like it.
+    let is_there = machines.is_empty()
+    // How much has arrived that isn't ours.
+    let noise = 0u64
+    let ending: Option<Ending> = .None
     // Why this server is of no use, while we wait for it to agree to stop.
-    let parting: Option<str> = .None
+    let parting: Option<Ending> = .None
     while ending.is_none() {
         let written = wire.write(mut output)
         while written == .Some && greeted && link.next_request(mut output) { written = wire.write(mut output) }
@@ -171,7 +210,15 @@ priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> str needs { std
         let until: Option<u64> = if written == .Closed { .Some(0) } else if greeted { .None } else { .Some(hello_by) }
         let got = wire.read(mut input.bytes, mut w, until, written == .Nothing)
         while ending.is_none() && input.next() is .Some(line) {
-            if parting.is_some() { if link.receive_last(line) { ending = parting.clone() }; continue }
+            if parting.is_some() { if link.receive_last(line) { ending = std.mem.replace(mut parting, .None) }; continue }
+            if !greeted {
+                noise += line.size()
+                if !is_there {
+                    if line is .Text { text } && text == MARK_HERE { is_there = true; std.sync.Shared.with_mutex(link.inbox, { mut b => b.logged_in = true }) }
+                    continue
+                }
+                if !machines.is_empty() && line is .Text { text } && problem_in_mark(text) is .Some(problem) { ending = .Some(ending_with("There is no server program", problem)); continue }
+            }
             ending = link.receive(line, mut greeted)
             if ending.is_some() && !greeted && link.next_shutdown(mut output) {
                 parting = std.mem.replace(mut ending, .None)
@@ -179,11 +226,13 @@ priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> str needs { std
             }
         }
         if ending.is_some() { break }
-        if got == .Closed || (written == .Closed && got == .Nothing) { ending = .Some("The server closed the connection") }
-        else if w.should_quit(link) { ending = .Some(CLOSING.clone()) }
-        else if !greeted && std.sys.Clock.now() >= hello_by { ending = .Some("The server didn't answer in time") }
+        let usual: protocol.Problem = if greeted { .Dropped } else { .Other }
+        if got == .Closed || (written == .Closed && got == .Nothing) { ending = .Some(ending_with("The server closed the connection", usual)) }
+        else if w.should_quit(link) { ending = .Some(ending_with(CLOSING, usual)) }
+        else if !greeted && noise + input.bytes.len() > MAX_NOISE_BYTES { ending = .Some(ending_with("What answers there isn't our server", usual)) }
+        else if !greeted && std.sys.Clock.now() >= hello_by { ending = .Some(ending_with("The server didn't answer in time", if machines.is_empty() { .Other } else { .NoAnswer { machine: machines[machines.len() - 1].clone() } })) }
     }
-    wire.close(ending ?? "")
+    wire.close(ending ?? ending_with("", .Other), machines)
 }
 
 priv fn push_request(mut output: std.bytes.Bytes, request: protocol.Request) {
@@ -230,7 +279,7 @@ priv fn Link.receive_last(link: Link, line: Line) -> bool {
 priv fn decode_answer(text: str) -> protocol.ServerMessage fails { protocol.Error } { protocol.decode_server_message(text)? }
 
 /// Takes in one line. Answers why the connection must end, if it must.
-priv fn Link.receive(link: Link, line: Line, mut greeted: bool) -> Option<str> {
+priv fn Link.receive(link: Link, line: Line, mut greeted: bool) -> Option<Ending> {
     match line {
         .Text { text } => {
             if text.trim().is_empty() { return .None }
@@ -244,7 +293,7 @@ priv fn Link.receive(link: Link, line: Line, mut greeted: bool) -> Option<str> {
                     .Reply { id, reply } => { b.reply(id, reply); .None }
                     .Failed { id: .Some(id), error } => { b.fail_command(id, error); .None }
                     // One of our commands will never be answered, and we can't tell which.
-                    .Failed { id: .None, error } => .Some("The server couldn't read a command: ${error.message}")
+                    .Failed { id: .None, error } => .Some(ending_with("The server couldn't read a command: ${error.message}", .Dropped))
                     .Event { notice } => { b.event(notice, text.len()); .None }
                     .UnknownEvent { seq } => { b.skip(seq); .None }
                 }
@@ -256,10 +305,10 @@ priv fn Link.receive(link: Link, line: Line, mut greeted: bool) -> Option<str> {
 
 /// An unreadable answer fails its command. Anything else unreadable may have been an event, so the
 /// app is told to fetch everything again.
-priv fn Link.receive_broken(link: Link, start: str, why: str, greeted: bool) -> Option<str> {
+priv fn Link.receive_broken(link: Link, start: str, why: str, greeted: bool) -> Option<Ending> {
     let id = find_id(start)
     // Before the greeting it may be a login message from a remote machine.
-    if !greeted { return if id == .Some(0) { .Some("The server's greeting can't be read: $why") } else { .None } }
+    if !greeted { return if id == .Some(0) { .Some(ending_with("The server's greeting can't be read: $why", .Other)) } else { .None } }
     std.sync.Shared.with_mutex(link.inbox, { mut b =>
         if id is .Some(i) { b.fail_command(i, protocol.Error { kind: .BadMessage, message: "The server's answer can't be read: $why" }) } else { b.reload() }
     })
@@ -267,21 +316,23 @@ priv fn Link.receive_broken(link: Link, start: str, why: str, greeted: bool) -> 
 }
 
 /// Looks for the answer to our greeting.
-priv fn check_welcome(message: protocol.ServerMessage, mut greeted: bool, link: Link) -> Option<str> {
+priv fn check_welcome(message: protocol.ServerMessage, mut greeted: bool, link: Link) -> Option<Ending> {
     match message {
-        .Reply { id: 0, reply: .Welcome { version, server, features } } => {
+        .Reply { id: 0, reply: .Welcome { version, server: sent, features } } => {
+            let server = short(one_line(sent), 100)
+            std.sync.Shared.with_mutex(link.inbox, { mut b => b.server = server.clone() })
             if version != protocol.VERSION {
                 std.sync.Shared.with_mutex(link.inbox, { mut b => b.other_version = .Some(version) })
-                return .Some(mismatch("$server speaks version $version"))
+                return .Some(ending_with(mismatch("$server speaks version $version"), if version < protocol.VERSION { .ServerIsOlder } else { .ServerIsNewer }))
             }
             greeted = true
-            std.sync.Shared.with_mutex(link.inbox, { mut b => b.connection(.Connected { features: features.clone() }) })
+            std.sync.Shared.with_mutex(link.inbox, { mut b => b.awaits_update = false; b.connection(.Connected { features: features.clone() }) })
             .None
         }
         .Failed { id: .Some(0), error } => {
-            if error.kind != .VersionMismatch { return .Some("The server refused the connection: ${error.message}") }
+            if error.kind != .VersionMismatch { return .Some(ending_with("The server refused the connection: ${one_line(error.message)}", .Other)) }
             std.sync.Shared.with_mutex(link.inbox, { mut b => b.other_version = .Some(0) })
-            .Some(mismatch(error.message))
+            .Some(ending_with(mismatch(one_line(error.message)), .ServerIsNewer))
         }
         _ => .None
     }

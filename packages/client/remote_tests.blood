@@ -1,0 +1,175 @@
+/// What leads to other machines, against a program that pretends to be `ssh`. The end-to-end tests use the
+/// real one.
+namespace client
+
+priv fn settings(program: str) -> SshSettings { SshSettings { program: program.clone(), env: ["PATH=/usr/bin:/bin", "LC_ALL=C", "SSH_ASKPASS_REQUIRE=never"] } }
+
+test "the ssh command asks nothing, lends nothing and takes no name for an option" {
+    let c = try { ssh_command(settings("ssh"), "me@build-box", ["one", "two"], "echo hi")? } catch { protocol.Error { .. } => { assert false; return } }
+    assert std.text.join(c.args, " ") == "-T -a -x -e none -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -J one,two -- me@build-box exec /bin/sh -c 'echo hi'"
+    for (host, jump) in [("-oProxyCommand=touch /tmp/x", "one"), ("box", "-oProxyCommand=x"), ("a b", "one"), ("a,b", "one"), ("box", "a,b"), ("box;id", "one"), ("", "one"), ("box", "")] {
+        let refused = try { let _ = ssh_command(settings("ssh"), host, [jump.clone()], "x")?; false } catch { protocol.Error { .. } => true }
+        assert refused
+    }
+    provide { std.sys.Env.Test } {
+        for (k, v) in [("LC_ALL", "de_DE"), ("SSH_ASKPASS_REQUIRE", "force"), ("SSH_AUTH_SOCK", "/agent"), (SSH_VARIABLE, "/my/ssh")] { std.sys.Env.TestControl.set(k, v) }
+        let s = SshSettings.find()
+        assert s.program == "/my/ssh" && s.env.contains("SSH_AUTH_SOCK=/agent")
+        assert s.env.contains("LC_ALL=C") && s.env.contains("SSH_ASKPASS_REQUIRE=never") && !s.env.contains("LC_ALL=de_DE") && !s.env.contains("SSH_ASKPASS_REQUIRE=force")
+    }
+}
+
+test "the end of ssh tells which machine had which problem" {
+    let machines: Vec<str> = ["one", "two", "three"]
+    let unknown = "Connection closed by UNKNOWN port 65535\n"
+    let cases: Vec<(str, protocol.Problem)> = [
+        ("Host key verification failed.\n", .UnknownHost { machine: "three" })
+        ("Host key verification failed.\n$unknown", .UnknownHost { machine: "two" })
+        ("Host key verification failed.\n$unknown$unknown", .UnknownHost { machine: "one" })
+        ("@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\n$unknown", .ChangedHost { machine: "two" })
+        ("me@10.0.0.1: Permission denied (publickey,password).\n$unknown", .LoginRefused { machine: "two" })
+        ("ssh: Could not resolve hostname one: nodename nor servname provided, or not known\n$unknown$unknown", .NameNotFound { machine: "one" })
+        ("ssh: connect to host one port 22: Connection refused\n$unknown$unknown", .ConnectionRefused { machine: "one" })
+        ("ssh: connect to host one port 22: Operation timed out\n$unknown$unknown", .NoAnswer { machine: "one" })
+        ("channel 0: open failed: connect failed: Connection refused\nstdio forwarding failed\n$unknown", .ConnectionRefused { machine: "three" })
+        ("channel 0: open failed: connect failed: No route to host\nstdio forwarding failed\n$unknown$unknown", .NoAnswer { machine: "two" })
+        // Their own SSH config may have more jumps than we know of.
+        ("Host key verification failed.\n$unknown$unknown$unknown$unknown", .UnknownHost { machine: "one" })
+        ("Something new\n", .Other)
+    ]
+    for (said, problem) in cases { std.test.assert_eq(said, diagnose(said, .Some(.Code { code: 255 }), machines), problem) }
+    assert diagnose("", .Some(.Code { code: 126 }), machines) is .CantRun && diagnose("", .Some(.Code { code: 127 }), machines) is .CantRun
+    assert diagnose("Host key verification failed.", .Some(.Code { code: 1 }), machines) is .Other && diagnose("", .None, machines) is .Other
+    // The user's own command. Only what must not be tried again and again is recognised.
+    assert diagnose("me@box: Permission denied (publickey).", .Some(.Code { code: 255 }), []) is .LoginRefused { .. }
+    assert diagnose("ssh: connect to host box port 22: Connection refused", .Some(.Code { code: 255 }), []) is .Other && diagnose("", .Some(.Code { code: 127 }), []) is .Other
+}
+
+test "text from elsewhere is shown without anything that controls or hides" {
+    assert plain("a\u{1B}[31mb\r\n\n\tc\u{202E}d\u{200B}\u{7F}e\u{9B}f") == "a [31mb\nc d e f".replace("c d", "cd")
+    assert one_line("a\nb\u{2028}c") == "a b c" && short("abcdef", 3) == "abc..." && short("abc", 3) == "abc"
+}
+
+test "sleep is noticed by the time of day" {
+    let at = 0i64
+    assert !was_asleep(std.time.Timestamp { ns: at }, std.time.Timestamp { ns: 6 * SECOND.to_i64() }) && was_asleep(std.time.Timestamp { ns: at }, std.time.Timestamp { ns: 60 * SECOND.to_i64() })
+    assert !was_asleep(std.time.Timestamp { ns: 60 * SECOND.to_i64() }, std.time.Timestamp { ns: at })
+}
+
+// --------------------------------------------------------------- a fake ssh
+
+/// `fake-ssh.sh`, told to run `script` in `dir` instead of connecting. `$$last` is what would run on the other
+/// machine, and each start adds a line to `starts`.
+fn fake(dir: str, script: str) -> SshSettings needs { std.sys.Fs } {
+    let path = std.sys.Fs.resolve("packages/client/fake-ssh.sh") ?? ""
+    assert !path.is_empty()
+    SshSettings { program: path, env: ["PATH=/usr/bin:/bin", "FAKE_DIR=$dir", "FAKE_SCRIPT=$script"] }
+}
+
+fn folder_of(d: std.r#test.TempDir) -> str fails { std.sys.IoError } { let inside = d.join("x")?; std.path.parent(inside) ?? "" }
+
+priv fn starts(dir: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$dir/starts") ?? "").lines().len() }
+
+priv fn trouble_in(l: Log) -> Option<protocol.Trouble> {
+    for i in l.items { if i is .Connection { state: .Lost { trouble, .. } } { return trouble.clone() } }
+    .None
+}
+
+test "problems that need the user are tried once, and again when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases: Vec<(str, protocol.Problem)> = [
+            ("echo 'me@box: Permission denied (publickey).' >&2; exit 255", .LoginRefused { machine: "box" })
+            ("echo 'Host key verification failed.' >&2; exit 255", .UnknownHost { machine: "box" })
+            ("echo bloodyharness:here; echo 'bloodyharness:missing Linux aarch64'", .NoProgram { system: .LinuxArm })
+            ("echo bloodyharness:here; echo 'bloodyharness:missing Plan9 mips'", .NoProgramFor { system: "Plan9 mips" })
+            ("echo bloodyharness:here; exit 126", .CantRun)
+            ("echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION - 1)}'; read y", .ServerIsOlder)
+            ("echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION + 1)}'; read y", .ServerIsNewer)
+        ]
+        for (script, problem) in cases {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            let link = Link.new(through_ssh(fake(dir, script), "box", [])?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { Connected(link) } {
+                    let log = Log {}
+                    assert log.wait({ i => is_lost(i) })
+                    std.test.assert_eq(script, trouble_in(log), .Some(protocol.Trouble { problem: problem.clone(), said: (trouble_in(log) ?? protocol.Trouble { problem: .Other }).said }))
+                    // Waiting for nothing to happen takes long, so two of them have to do.
+                    if !(problem is .LoginRefused { .. } | .ServerIsOlder) { assert !may_pass(problem); continue }
+                    // Longer than the first pauses together.
+                    std.tasks.sleep(std.time.millis(900))?
+                    assert starts(dir) == 1
+                    link.try_now()
+                    for _i in 0..3000 { if starts(dir) == 2 { break }; std.tasks.sleep(std.time.millis(1))? }
+                    assert starts(dir) == 2
+                    // So does something to send.
+                    log.items.clear()
+                    let id = protocol.Harness.send(.ListThreads)
+                    assert log.wait({ i => answers(i, id) }) && log.failure(id).message.starts_with("Not sent")
+                }
+            }
+        }
+    }
+}
+
+test "problems that can pass are tried again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        // Works the third time, after a greeting that looks a little like us.
+        let script = "if [ $$(wc -l <starts) -lt 3 ]; then echo 'ssh: connect to host box port 22: Connection refused' >&2; exit 255; fi; echo 'Welcome!'; echo '{}'; echo '{\"id\":7}'; echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION)}'; read y"
+        let link = Link.new(through_ssh(fake(dir, script), "box", ["one"])?)
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                assert log.wait({ i => is_connected(i) })
+                assert starts(dir) == 3 && log.story() == "connecting lost connecting lost connecting connected"
+            }
+        }
+    }
+}
+
+test "a machine that talks without end, or says evil things, is only text" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Endless lines, and one endless line.
+        for script in ["yes Welcome", "yes | tr -d '\\n'"] {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let link = Link.new(through_ssh(fake(folder_of(d)?, script), "box", [])?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { Connected(link) } {
+                    let log = Log {}
+                    assert log.wait({ i => is_lost(i) }) && log.lost().contains("isn't our server")
+                }
+            }
+        }
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let evil = "printf '\\033]0;x\\007\\342\\200\\256evil\\n' >&2; echo bloodyharness:here; read x; printf '%s\\n' '${protocol.encode_reply(0, .Welcome { version: protocol.VERSION + 1, server: "a\u{1B}[2J\u{202E}b\nc", features: [] })}'; read y"
+        let link = Link.new(through_ssh(fake(folder_of(d)?, evil), "box", [])?)
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                assert log.wait({ i => is_lost(i) })
+                let said = "${log.lost()}${(trouble_in(log) ?? protocol.Trouble { problem: .Other }).said}"
+                assert said.contains("evil") && said.contains("a [2Jb c")
+                for bad in ["\u{1B}", "\u{7}", "\u{202E}"] { assert !said.contains(bad) }
+            }
+        }
+    }
+}

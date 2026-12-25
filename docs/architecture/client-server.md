@@ -118,7 +118,7 @@ The server ships in SDKs and runs on remote machines, so small and instant are r
 
 | | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Program size | 5 MB | 2.7 MB |
+| Program size | 10 MB, raised by the user from 5 MB | 5.0 MB |
 | Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
 | Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
@@ -146,6 +146,18 @@ The protocol and bridge come in phase 1, so this phase adds:
 ## What a server can do
 
 `Welcome.features` lists what a server can do beyond the basics. The names are in `packages/protocol/features.blood`. The app hides what isn't listed, and ignores names it doesn't know. So a new group of commands gets a name there, and doesn't need a new protocol version.
+
+**Long answers come in pieces.** Search and exports start with an empty `from`. Each answer has a `next` for the following piece, until it has none. To cancel, stop asking. A piece of a search without results isn't the end.
+
+**Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it.
+
+## Search and exports
+
+A search reads the threads each time, without an index. With 1,000 threads of 45 KB it takes 0.2 to 0.5 seconds on a busy Mac, in pieces of under 50 ms, so replies aren't held up. It finds titles and messages in every version, without regard to capitals. Thinking and tool output aren't searched.
+
+An export as Markdown has what you and the model said in the version shown, with a short line for each tool call. As JSON it has every version, thinking and tool output.
+
+In both, keys stored in the app are replaced by `[hidden]`. Keys that come from environment variables or a command aren't recognised, nor stored keys shorter than 8 characters.
 
 ## Later: browsers
 

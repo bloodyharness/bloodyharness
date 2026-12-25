@@ -1,0 +1,158 @@
+/// Three machines that are all this one: SSH servers on 127.0.0.1 with keys, settings and home folders of
+/// their own. Nothing here reads or changes the user's own SSH files, agent or `~/.bloodyharness`.
+namespace e2e
+
+/// Machine `n` is called `mn`. Behind each stands `way`, a program that can be frozen or killed like a cable.
+priv const SETUP: str = r#"set -eu
+umask 077
+mkdir -p "$0/ssh" "$0/servers" "$0/m1" "$0/m2" "$0/m3"
+cd "$0/ssh"
+ssh-keygen -q -t ed25519 -N "" -f key -C test
+ssh-keygen -q -t ed25519 -N "" -f wrong -C test
+printf '#!/bin/bash\necho $$ >>"%s/ssh/way$1"\nexec -a "%s/way" nc 127.0.0.1 "$1"\n' "$0" "$0" >way
+printf '#!/bin/sh\nexec /usr/bin/ssh -F "%s/ssh/config" "$@"\n' "$0" >ssh
+port=$((20000 + ($$ * 4) % 40000))
+: >known
+for n in 1 2 3; do
+    ssh-keygen -q -t ed25519 -N "" -f host$n -C test
+    while :; do
+        port=$((port + 1))
+        printf '%s\n' "Port $port" "ListenAddress 127.0.0.1" "HostKey $0/ssh/host$n" "AuthorizedKeysFile $0/ssh/key.pub" \
+            "PasswordAuthentication no" "KbdInteractiveAuthentication no" "UsePAM no" "StrictModes no" \
+            "PidFile $0/ssh/pid$n" "SetEnv HOME=$0/m$n" >sshd$n
+        # Newer ones lock out whoever fails to log in a few times, which is what these tests do.
+        cp sshd$n trial; echo "PerSourcePenalties no" >>trial
+        if /usr/sbin/sshd -t -f "$0/ssh/trial" 2>/dev/null; then cp trial sshd$n; fi
+        /usr/sbin/sshd -f "$0/ssh/sshd$n" -E "$0/ssh/log$n" || true
+        for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -s pid$n ] && break 2; sleep 0.1; done
+    done
+    echo "m$n $(cut -d' ' -f1,2 host$n.pub)" >>known
+    printf '%s\n' "Host m$n" "Port $port" "HostKeyAlias m$n" "ProxyCommand $0/ssh/way %p" >>config
+done
+printf '%s\n' "Host dead" "HostName 127.0.0.1" "Port 1" "Host noname" "HostName nosuch.invalid" \
+    "Host refused" "Port $port" "HostKeyAlias m3" "IdentityFile $0/ssh/wrong" "HostName 127.0.0.1" \
+    "Host unknown" "Port $port" "HostName 127.0.0.1" \
+    "Host changed" "Port $port" "HostKeyAlias m1" "HostName 127.0.0.1" \
+    "Host m1 m2 m3 dead unknown changed" "IdentityFile $0/ssh/key" \
+    "Host *" "HostName 127.0.0.1" "IdentitiesOnly yes" "IdentityAgent none" "UserKnownHostsFile $0/ssh/known" "GlobalKnownHostsFile /dev/null" >>config
+chmod 700 way ssh
+# A script instead of the server for this computer, so that it can't use the real home folder.
+printf '#!/bin/sh\nexec env -i HOME="%s" PATH=/usr/bin:/bin BLOODYHARNESS_DEV=1 "%s/bloodyharness-server" "$@"\n' "$0" "$0" >../here
+chmod 700 ../here
+# What must hold before anything else runs there.
+for n in 1 2 3; do [ "$(./ssh -T -o BatchMode=yes -- m$n 'echo $HOME' </dev/null)" = "$0/m$n" ]; done
+"#
+
+priv const LIST: str = r#"set -eu
+cd "$0/servers"
+cp "$1" program
+case "$(uname -sm)" in "Darwin arm64") s=macos-arm64;; "Darwin x86_64") s=macos-x86_64;; "Linux aarch64") s=linux-arm64;; *) s=linux-x86_64;; esac
+if command -v sha256sum >/dev/null; then h=$(sha256sum <program); else h=$(shasum -a 256 <program); fi
+printf '{"version":"%s","programs":[{"system":"%s","file":"program","bytes":%s,"sha256":"%s"}]}' "$(./program --version)" "$s" "$(wc -c <program | tr -d ' ')" "${h%% *}" >programs.json
+"#
+
+/// Everything of this folder, once the test closes the pipe or is gone.
+priv const GUARD_ALL: str = "read -r home; cat >/dev/null
+for i in 1 2 3 4 5; do pkill -9 -f \"$$home/\"; sleep 0.02; done"
+
+pub linear struct Machines {
+    pub home: Home
+    priv guard: std.sys.IoChild
+}
+
+pub fn Machines.open() -> Option<Machines> needs { Machine } fails { std.sys.IoError } {
+    let opened = Home.open()?
+    let .Some(home) = move opened else { return .None }
+    let m = Machines.guarded(move home)?
+    errdefer m.close()
+    m.set_up()?
+    .Some(m)
+}
+
+priv fn Machines.guarded(move home: Home) -> Machines needs { Machine } fails { std.sys.IoError } {
+    errdefer home.close()
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let guard = std.sys.spawn_io(std.sys.Command { args: ["-c", GUARD_ALL], ..std.sys.command("/bin/sh") }, options)?
+    errdefer std.sys.IoChild.abort(move guard)
+    guard.write_all(std.bytes.of_str("${home.path}\n"))?
+    Machines { home: move home, guard: move guard }
+}
+
+priv fn Machines.set_up(m: Machines) needs { Machine } fails { std.sys.IoError } {
+    for (script, arg) in [(SETUP.clone(), ""), (LIST.clone(), "${m.home.path}/bloodyharness-server")] {
+        let out = m.run(script, arg)?
+        if out.status is .Code { code: 0 } { continue }
+        std.sys.Stdio.eprintln("The SSH servers for the test can't be made: ${out.stderr}")
+        fail std.sys.io(.Invalid, "sshd")
+    }
+}
+
+pub fn Machines.close(move m: Machines) needs { std.sys.Process } {
+    let Machines { home, guard } = move m
+    guard.close_stdin()
+    let _ = try std.sys.IoChild.wait(move guard)
+    home.close()
+}
+
+/// Runs a shell script to its end. `$$0` is the folder.
+pub fn Machines.run(m: Machines, script: str, arg: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Process.run_status(std.sys.Command { args: ["-c", script.clone(), m.home.path.clone(), arg.clone()], timeout_ns: 4 * PATIENCE, env: .Some(["PATH=/usr/bin:/bin:/usr/sbin", "HOME=${m.home.path}"]), ..std.sys.command("/bin/sh") })?
+}
+
+/// The app's servers, for an app that lives in the folder.
+pub fn Machines.fleet(m: Machines) -> client.Fleet needs { std.sys.Fs, std.sys.Process } fails { protocol.Error } {
+    provide { std.sys.Env.Test } {
+        for (name, value) in [
+            ("HOME", m.home.path.clone()), ("PATH", "/usr/bin:/bin"), ("BLOODYHARNESS_DEV", "1"), (client.SERVER_VARIABLE, "${m.home.path}/here")
+            (client.SSH_VARIABLE, "${m.home.path}/ssh/ssh"), (client.PROGRAMS_VARIABLE, "${m.home.path}/servers")
+        ] { std.sys.Env.TestControl.set(name, value) }
+        client.Fleet.open(m.home.path)?
+    }
+}
+
+/// The file `name` in the server's folder on machine `n`.
+pub fn Machines.file(m: Machines, n: u64, name: str) -> str { "${m.home.path}/m$n/.bloodyharness/$name" }
+
+/// Sends a signal to every `ssh` that the app has started.
+pub fn Machines.signal_ssh(m: Machines, name: str) needs { std.sys.Process } fails { std.sys.IoError } { let _ = m.run("pkill -$$1 -f \"ssh -F $$0/ssh/config\"", name)? }
+
+/// The same for the ways to the machines.
+pub fn Machines.signal_ways(m: Machines, name: str) needs { std.sys.Process } fails { std.sys.IoError } { let _ = m.run("pkill -$$1 -f \"$$0/way\"", name)? }
+
+pub bundle Asking = { protocol.Servers, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+
+/// The news about the user's servers.
+pub struct Desk { news: Vec<protocol.ServerNews> = [] }
+
+priv fn news_number(n: protocol.ServerNews) -> u64 {
+    match n {
+        .List { .. } => 0
+        .Saved { request, .. } | .Done { request } | .Refused { request, .. } | .Testing { request, .. } | .Plan { request, .. } | .NoPlan { request, .. } | .Installing { request, .. } => request
+    }
+}
+
+pub fn is_last(n: protocol.ServerNews) -> bool {
+    match n { .List { .. } => false, .Testing { state, .. } => state.finished, .Installing { state, .. } => state is .Done { .. } | .Failed { .. }, _ => true }
+}
+
+/// Waits for news about a request.
+pub fn Desk.wait(mut d: Desk, request: u64, wanted: |protocol.ServerNews| -> bool) -> protocol.ServerNews needs { Asking } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    loop {
+        d.news.append_move(protocol.Servers.poll())
+        for n in d.news { if news_number(n) == request && wanted(n) { return n.clone() } }
+        if std.sys.Clock.now() - from > 2 * PATIENCE { fail told("No news about the servers. So far: ${d.news}") }
+        std.tasks.sleep(std.time.millis(2)) ?? ()
+    }
+}
+
+pub fn Desk.ask(mut d: Desk, request: protocol.ServerRequest) -> protocol.ServerNews needs { Asking } fails { protocol.Error } {
+    let number = protocol.Servers.ask(request)
+    d.wait(number, { n => is_last(n) })?
+}
+
+/// Saves a server that is reached through SSH, and answers with its ID.
+pub fn Desk.add(mut d: Desk, host: str, jumps: Vec<str>) -> str needs { Asking } fails { protocol.Error } {
+    let .Saved { server_id, .. } = d.ask(.Save { server: protocol.SavedServer { name: host.clone(), reach: .Ssh { host: host.clone(), jumps: jumps.clone() } } })? else { fail problem("Not saved") }
+    server_id
+}

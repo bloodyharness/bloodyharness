@@ -1,0 +1,143 @@
+/// Putting our server program on another machine. Nothing there is replaced before the new program has
+/// arrived whole and has run once.
+namespace client
+
+priv const MARK_SYSTEM: str = "bloodyharness:system "
+priv const MARK_VERSION: str = "bloodyharness:version "
+priv const MARK_CHECKING: str = "bloodyharness:checking"
+priv const MARK_NO: str = "bloodyharness:no "
+priv const MARK_DONE: str = "bloodyharness:done"
+/// A machine that shows no progress for this long is given up on.
+priv const STALL_NS: u64 = 60000000000u64
+priv const PIECE_BYTES: u64 = 65536u64
+
+/// What is there now.
+struct Found { system: protocol.System, version: Option<Version> }
+
+/// What a script on the other machine printed for us, and how it ended.
+priv struct Said { marks: Vec<str>, end: Ending }
+
+priv fn look_script() -> str {
+    "echo $MARK_HERE; p=$PROGRAM_THERE; if [ -e \"$$p\" ]; then echo \"$MARK_VERSION$$(\"$$p\" --version </dev/null 2>/dev/null)\"; fi; echo \"$MARK_SYSTEM$$(uname -s) $$(uname -m)\"; echo $MARK_DONE"
+}
+
+/// Every value in it is either ours or was checked to be plain. Reads the program from standard input.
+priv fn put_script(id: str, p: Program, there: Option<Version>) -> str {
+    let seen = if there is .Some(v) { v.text() } else { "" }
+    let steps: Vec<str> = [
+        "echo $MARK_HERE", "umask 077", "p=$PROGRAM_THERE", "d=$${p%/*}", "t=\"$$d/.new-$id\""
+        "no() { rm -f \"$$t\"; echo \"$MARK_NO$$1\"; exit 0; }"
+        "mkdir -p \"$$d\" || no write"
+        "cat >\"$$t\" || no write"
+        "echo $MARK_CHECKING"
+        "[ \"$$(wc -c <\"$$t\" | tr -d \" \")\" = ${p.plan.bytes} ] || no part"
+        "s=${p.sha256}"
+        "if command -v sha256sum >/dev/null 2>&1; then s=$$(sha256sum <\"$$t\"); elif command -v shasum >/dev/null 2>&1; then s=$$(shasum -a 256 <\"$$t\"); elif command -v openssl >/dev/null 2>&1; then s=$$(openssl dgst -sha256 <\"$$t\"); fi"
+        "case \"$$s\" in *${p.sha256}*) ;; *) no part;; esac"
+        "chmod 700 \"$$t\" || no write"
+        "v=$$(\"$$t\" --version </dev/null) || no run"
+        "[ \"$$v\" = \"${p.version.text()}\" ] || no run"
+        "o=\"\"", "if [ -e \"$$p\" ]; then o=$$(\"$$p\" --version </dev/null 2>/dev/null); fi"
+        // Another app may have been faster.
+        "[ \"$$o\" = \"$seen\" ] || no changed"
+        "mv -f \"$$t\" \"$$p\" || no write"
+        "echo $MARK_DONE"
+    ]
+    std.text.join(steps, "; ")
+}
+
+priv fn trouble(problem: protocol.Problem, said: str) -> protocol.Trouble { protocol.Trouble { problem: problem.clone(), said: said.clone() } }
+fn not_installed(why: str) -> protocol.Trouble { trouble(.NotInstalled { why: why.clone() }, "") }
+
+/// Runs a script on the other machine to its end, sending it `input`. Answers with the lines that are ours.
+/// `step` is told how much was sent and what came, and ends everything by answering true.
+priv fn run_there(command: std.sys.Command, machines: Vec<str>, input: [u8], step: |u64, Vec<str>| -> bool) -> Said needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let marks: Vec<str> = []
+    let host = machines[machines.len() - 1].clone()
+    let started = start_program(command)
+    let child: std.sys.IoChild = match move started { .Ok(c) => move c, .Err(end) => return Said { marks, end } }
+    let wire = Wire.of_program(move child, command.program)
+    let lines = LineBuffer {}
+    let sent = 0u64
+    let noise = 0u64
+    let writing = true
+    let progress_at = std.sys.Clock.now()
+    let end: Option<Ending> = .None
+    while end.is_none() {
+        while writing && sent < input.len() {
+            let n: u64 = try { wire.program[0].write_some(input[sent..std.num.min(sent + PIECE_BYTES, input.len())])? } catch { e => { if e.kind != .WouldBlock { writing = false }; 0 } }
+            if n == 0 { break }
+            sent += n
+            progress_at = std.sys.Clock.now()
+        }
+        // The script goes on once there is no more to read.
+        if writing && sent == input.len() { writing = false; wire.program[0].close_stdin() }
+        let got = moved(try wire.program[0].read_stdout_within(mut lines.bytes, PROGRAM_TURN_NS))
+        let _ = wire.program[0].read_stderr_within(mut wire.errors, 0) ?? 0
+        wire.keep_end()
+        while lines.next() is .Some(line) {
+            noise += line.size()
+            if line is .Text { text } && text.starts_with(MARK) { marks.push(text.clone()); progress_at = std.sys.Clock.now() }
+        }
+        if step(sent, marks) { end = .Some(ending_with("Stopped", not_installed("You stopped it.").problem)) }
+        else if got == .Closed { end = .Some(ending_with("The connection ended", .Other)) }
+        else if noise + lines.bytes.len() > MAX_NOISE_BYTES { end = .Some(ending_with("What answers there isn't a shell", .Other)) }
+        else if std.sys.Clock.now() - progress_at > STALL_NS + machines.len() * REACH_SECONDS * 1000000000 { end = .Some(ending_with("No answer", .NoAnswer { machine: host.clone() })) }
+    }
+    Said { marks, end: wire.close(end ?? ending_with("", .Other), machines) }
+}
+
+priv fn after(marks: Vec<str>, start: str) -> Option<str> {
+    for m in marks { if m.starts_with(start) { return .Some(m[start.len()..m.len()].clone()) } }
+    .None
+}
+
+/// Finds out what the machine runs and has.
+fn look_there(settings: SshSettings, host: str, jumps: Vec<str>, stopped: || -> bool) -> Result<Found, protocol.Trouble> needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let command = try { ssh_command(settings, host, jumps, look_script())? } catch { e => return .Err(not_installed(e.message)) }
+    let machines = jumps.clone()
+    machines.push(host.clone())
+    let Said { marks, end } = run_there(command, machines, [], { _sent, _marks => stopped() })
+    if after(marks, MARK_DONE).is_none() { return .Err(end.trouble.clone()) }
+    let name = after(marks, MARK_SYSTEM) ?? ""
+    let parts = name.trim().split(" ")
+    let known: Option<protocol.System> = if parts.len() == 2 { system_of(parts[0], parts[1]) } else { .None }
+    let .Some(system) = known else { return .Err(trouble(.NoProgramFor { system: short(one_line(name), 60) }, "")) }
+    let said = after(marks, MARK_VERSION) ?? ""
+    let version = Version.parse(said)
+    // It runs, and says something that we don't understand. It could be from the future.
+    if version.is_none() && !said.is_empty() { return .Err(trouble(.ServerIsNewer, short(one_line(said), 100))) }
+    .Ok(Found { system, version })
+}
+
+/// What an installation would do, and with which program. Refuses a step back.
+fn plan_there(folder: str, found: Found) -> Result<Program, protocol.Trouble> needs { std.sys.Fs } {
+    let program: Program = match find_program(folder, found.system) { .Ok(p) => p, .Err(why) => return .Err(trouble(.NoProgramFor { system: found.system.name() }, why)) }
+    if found.version is .Some(there) {
+        if there.is_newer_than(program.version) { return .Err(trouble(.ServerIsNewer, "The server there is ${there.text()}. This app has ${program.version.text()}.")) }
+        program.plan.theirs = .Some(there.text())
+    }
+    .Ok(program)
+}
+
+/// Sends the program and puts it in place. `tell` gets the state, and answers true to stop.
+fn put_there(settings: SshSettings, host: str, jumps: Vec<str>, p: Program, there: Option<Version>, tell: |protocol.InstallState| -> bool) -> Option<protocol.Trouble>
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let bytes: std.bytes.Bytes = match p.read() { .Ok(b) => b, .Err(why) => return .Some(not_installed(why)) }
+    let id = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(8) ?? [0u8] { id.push_hex(b.to_u64(), 2, .Lower) }
+    let command = try { ssh_command(settings, host, jumps, put_script(id.to_str() ?? "0", p, there))? } catch { e => return .Some(not_installed(e.message)) }
+    let machines = jumps.clone()
+    machines.push(host.clone())
+    let total = bytes.len()
+    let Said { marks, end } = run_there(command, machines, bytes, { sent, marks => tell(if after(marks, MARK_CHECKING).is_some() { .Checking } else { .Sending { sent, total } }) })
+    if after(marks, MARK_DONE).is_some() { return .None }
+    let said = end.trouble.said
+    match after(marks, MARK_NO) {
+        .Some("write") => .Some(trouble(.NotInstalled { why: "The file couldn't be written there. The disk may be full." }, said))
+        .Some("part") => .Some(trouble(.NotInstalled { why: "The file didn't arrive whole. Try again." }, said))
+        .Some("run") => .Some(trouble(.CantRun, said))
+        .Some("changed") => .Some(trouble(.NotInstalled { why: "Something else changed the server there meanwhile. Try again." }, said))
+        _ => if after(marks, MARK_CHECKING).is_none() { .Some(end.trouble.clone()) } else { .Some(trouble(.NotInstalled { why: "The connection broke at the end, so the new server may or may not be in place. Try again." }, said)) }
+    }
+}

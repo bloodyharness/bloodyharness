@@ -1,0 +1,107 @@
+namespace server
+
+/// The thread `broken` can't be read.
+layer OneBroken: protocol.Store needs { protocol.Store } {
+    fn thread(id: str) -> protocol.Thread fails { protocol.Error } {
+        if id == "broken" { fail error(.Storage, "damaged") }
+        protocol.Store.thread(id)?
+    }
+    ..
+}
+
+/// Everything a search finds, how many pieces it took, and how many threads couldn't be read.
+priv fn Tester.search(mut t: Tester, b: Bench, text: str, project_id: Option<str> = .None, archived: bool = false) -> (Vec<protocol.FoundThread>, u64, u64) needs { std.tasks.Tasks } {
+    let all: Vec<protocol.FoundThread> = []
+    let (pieces, unread) = (0u64, 0u64)
+    let from: Option<str> = .Some("")
+    while from is .Some(at) {
+        let .Reply { reply: .Found { threads, next, left, unread: bad }, .. } = t.ask(b, .Search { text: text.clone(), project_id: project_id.clone(), archived, from: at }) else { return ([], 0, 0) }
+        if next.is_none() != (left == 0) { return ([], 0, 0) }
+        for f in threads { all.push(f.clone()) }
+        pieces += 1
+        unread += bad
+        from = next
+    }
+    (all, pieces, unread)
+}
+
+priv fn chat(id: str, at: i64, texts: Vec<str>) -> protocol.Thread {
+    protocol.Thread { id: id.clone(), title: "About $id", updated_at: at, messages: [protocol.Message { id: "$id$i", role: if i % 2 == 0 { .User } else { .Assistant }, parts: [protocol.text_part(texts[i])] } for i in 0..texts.len()] }
+}
+
+priv fn hits(f: protocol.FoundThread) -> Vec<str> { [m.text[m.at..m.at + m.len].clone() for m in f.matches] }
+
+test "a search finds titles and messages in every thread that can be read" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, OneBroken, testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            assert is_done(t.ask(b, .SetKey { account_id: account, key: .Some(protocol.Secret { value: "sk-Very-secret" }) }))
+            protocol.Store.save_thread(chat("one", 5, ["Where is the CAFÉ?\nI forgot", "the café is closed. The café!", "İstanbul café"]))?
+            protocol.Store.save_thread(protocol.Thread { project_id: .Some("p"), ..chat("two", 9, ["nothing", "my key is sk-Very-secret, café"]) })?
+            protocol.Store.save_thread(protocol.Thread { archived: true, ..chat("old", 7, ["café"]) })?
+            protocol.Store.save_thread(chat("broken", 6, ["café"]))?
+            let inner = protocol.Thread { messages: [protocol.Message { id: "x", parts: [
+                protocol.Part { body: .Reasoning { text: "hidden thought" } }, protocol.Part { body: .ToolCall { id: "c", tool: "run", arguments: "hidden call", state: .Finished } }
+                protocol.Part { body: .ToolResult { id: "c", output: "hidden result", outcome: .Done, cut: false } }], role: .Assistant }], ..chat("tools", 1, []) }
+            protocol.Store.save_thread(inner)?
+
+            let (found, _, unread) = t.search(b, "  Café ")
+            assert unread == 1 && [f.thread.id.clone() for f in found] == ["two", "one"]
+            assert hits(found[1]) == ["CAFÉ", "café", "café"] && [m.message_id.clone() for m in found[1].matches] == ["one0", "one1", "one2"]
+            assert found[1].matches[0].text == "Where is the CAFÉ? I forgot" && found[1].matches[1].role == .Assistant
+            assert t.search(b, "café", .None, true).0.len() == 3 && [f.thread.id.clone() for f in t.search(b, "café", .Some("p")).0] == ["two"]
+            // The title, which has no message.
+            assert t.search(b, "about ONE").0[0].matches == [protocol.Match { text: "About one", at: 0, len: 9 }]
+            assert t.search(b, "hidden").0.is_empty() && t.search(b, "nowhere").0.is_empty()
+            // A key is neither found nor shown.
+            assert t.search(b, "sk-very").0.is_empty() && !"${t.search(b, "my key").0}".contains("ecret")
+            for text in ["", "  \n", std.text.repeat("x", 1001)] { assert refused_with(t.ask(b, .Search { text: text.clone(), project_id: .None, archived: false, from: "" })) == .Some(.Invalid) }
+            for from in ["x", "1", "x y"] { assert refused_with(t.ask(b, .Search { text: "a", project_id: .None, archived: false, from: from.clone() })) == .Some(.Invalid) }
+        }
+    }
+}
+
+test "a long result comes in pieces without a gap, and names the way to every version" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            // Many were used at the same moment, so the order is by ID too.
+            for i in 0..170u64 { protocol.Store.save_thread(chat("t$i", (i / 40).to_i64(), ["needle $i"]))? }
+            let (found, pieces, _) = t.search(b, "needle")
+            let ids: Set<str> = Set.new()
+            for f in found { let _ = ids.insert(f.thread.id.clone()) }
+            assert pieces >= 4 && found.len() == 170 && ids.len() == 170
+
+            let many = protocol.Thread { messages: [protocol.Message { id: "m$i", role: .User, parts: [protocol.text_part("haystack")] } for i in 0..30u64], ..chat("many", 1, []) }
+            protocol.Store.save_thread(many)?
+            let one = t.search(b, "haystack").0[0].clone()
+            assert one.matches.len() == 20 && one.more == 10
+
+            // "inner" follows a message that only "outer" has.
+            let shown = chat("v", 1, ["first", "answer"])
+            shown.branches = [
+                protocol.Branch { id: "inner", after: "o1", messages: [protocol.Message { id: "i1", role: .User, parts: [protocol.text_part("deep treasure")] }] }
+                protocol.Branch { id: "outer", after: "v0", messages: [protocol.Message { id: "o1", role: .Assistant, parts: [protocol.text_part("other")] }, protocol.Message { id: "o2", role: .User }] }
+            ]
+            protocol.Store.save_thread(shown)?
+            let m = t.search(b, "treasure").0[0].matches[0].clone()
+            assert m.message_id == "i1" && m.branches == ["outer", "inner"]
+            for id in m.branches { assert is_done(t.ask(b, .SelectBranch { thread_id: "v", branch_id: id.clone() })) }
+            assert t.open(b, "v").0.messages.any({ x => x.id == "i1" }) && t.search(b, "treasure").0[0].matches[0].branches.is_empty()
+
+            // Branches that lead only to each other, as in a damaged file.
+            shown.branches = [protocol.Branch { id: "a", after: "b1", messages: [protocol.Message { id: "a1", role: .User, parts: [protocol.text_part("treasure")] }] }, protocol.Branch { id: "b", after: "a1", messages: [protocol.Message { id: "b1", role: .User }] }]
+            protocol.Store.save_thread(shown)?
+            assert t.search(b, "treasure").0.len() == 1
+        }
+    }
+}

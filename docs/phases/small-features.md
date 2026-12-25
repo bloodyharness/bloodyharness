@@ -6,11 +6,11 @@ Not repeated here: what is already in [app feedback](app-feedback.md), [remote s
 
 ## 1. From the user's test
 
-- [ ] The app's name in the header of the sidebar.
-- [ ] The button that hides the sidebar reacts to the pointer exactly like "Open a folder". Checked in the real window, since a simulated pointer doesn't prove it.
-- [ ] "Never asks" looks like every other permission mode, without red.
-- [ ] The thread's menu opens from a sign at the end of its title in the header, shown on hover.
-- [ ] `⋯` shows on hover for every thread and project in the sidebar. Clicking it doesn't open the thread, and nothing moves.
+- [x] The app's name in the header of the sidebar.
+- [ ] The button that hides the sidebar reacts to the pointer exactly like "Open a folder". Checked in the real window, since a simulated pointer doesn't prove it. Built, and waiting for the user to try it.
+- [x] "Never asks" looks like every other permission mode, without red.
+- [x] The thread's menu opens from a sign at the end of its title in the header, shown on hover.
+- [x] `⋯` shows on hover for every thread and project in the sidebar. Clicking it doesn't open the thread, and nothing moves.
 
 ## 2. Finding things
 
