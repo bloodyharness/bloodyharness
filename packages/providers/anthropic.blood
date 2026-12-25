@@ -11,6 +11,9 @@ priv const ANTHROPIC_CLOUD_SAMPLING_VERSION: str = "vertex-2023-10-16"
 /// Cloud. It is required, and every current model allows at least this much.
 priv const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 32000u64
 
+/// The longest name of a tool.
+priv const ANTHROPIC_MAX_NAME: u64 = 128u64
+
 priv fn anthropic_base(a: protocol.Account) -> str fails { protocol.Error } {
     if a.hosting is .Azure { resource } {
         hosted_check_name("Azure resource", resource, 63, "-")?
@@ -27,13 +30,15 @@ priv fn anthropic_headers(a: protocol.Account, c: Credential, version: str) -> V
 
 pub fn anthropic_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
     let on_cloud = r.account.hosting is .GoogleCloud { .. }
-    let messages = [anthropic_message(t) for t in hosted_history(r)?]
+    let messages = [anthropic_message(t) for t in history(r, ANTHROPIC_MAX_NAME)?]
+    let tools = [anthropic_tool(t) for t in history_offers(r, ANTHROPIC_MAX_NAME)?]
     let from_info: Option<u64> = if r.info is .Some(info) { info.max_output_tokens } else { .None }
     let body = std.json.object()
     if !on_cloud { body.push("model", .Str { value: r.model.clone() }) }
     body.push("max_tokens", std.json.Value.from_u64(r.settings.max_output_tokens ?? from_info ?? ANTHROPIC_DEFAULT_MAX_TOKENS))
     if r.settings.system_prompt is .Some(system) { if !system.trim().is_empty() { body.push("system", .Str { value: system.clone() }) } }
     if r.settings.temperature is .Some(t) { body.push("temperature", std.json.Value.from_f64(t)) }
+    if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     body.push("messages", hosted_list(messages))
     body.push("stream", .Bool { value: true })
     let full = hosted_with_extra(body.finish(), r.settings, ["model", "messages", "stream", "anthropic_version"])?
@@ -54,24 +59,46 @@ pub fn anthropic_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { pr
     Call { post: true, url: "${anthropic_base(r.account)?}/messages", headers, body: full.encode() }
 }
 
-/// Reasoning goes back exactly as it came, between the same pieces of text.
+priv fn anthropic_tool(t: Offer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("name", hosted_str(t.name))
+    o.push("description", hosted_str(t.description))
+    o.push("input_schema", t.schema)
+    o.finish()
+}
+
+/// Reasoning goes back exactly as it came, between the same pieces of text and calls.
 priv fn anthropic_message(t: Turn) -> std.json.Value {
     let o = std.json.object()
     o.push("role", hosted_str(if t.role is .User { "user" } else { "assistant" }))
-    let .Some(parts) = t.exact else { o.push("content", hosted_str(t.text)); return o.finish() }
+    if history_only_text(t) is .Some(text) { o.push("content", hosted_str(text)); return o.finish() }
     let blocks: Vec<std.json.Value> = []
-    for part in parts {
-        match part.body {
-            .Reasoning { text } => if hosted_extra(part) is .Some(kept) {
-                let block = hosted_without(kept, [])
-                if hosted_text(kept, "type") == "thinking" { block.push("thinking", hosted_str(text)) }
+    for item in t.items {
+        match item {
+            .Reasoning { text, extra } => {
+                let block = hosted_without(extra, [])
+                if hosted_text(extra, "type") == "thinking" { block.push("thinking", hosted_str(text)) }
                 blocks.push(block.finish())
             }
-            .ToolCall { .. } | .ToolResult { .. } => ()
-            .Text { text } => if !text.trim().is_empty() {
+            .Text { text, .. } => if !text.trim().is_empty() {
                 let block = std.json.object()
                 block.push("type", hosted_str("text"))
                 block.push("text", hosted_str(text))
+                blocks.push(block.finish())
+            }
+            .Call { id, tool, arguments, extra } => {
+                let block = if extra is .Some(kept) { hosted_without(kept, ["id", "name", "input"]) } else { let new = std.json.object(); new.push("type", hosted_str("tool_use")); new }
+                block.push("id", hosted_str(id))
+                block.push("name", hosted_str(tool))
+                block.push("input", history_arguments(arguments))
+                blocks.push(block.finish())
+            }
+            .Result { id, output, failed, .. } => {
+                let block = std.json.object()
+                block.push("type", hosted_str("tool_result"))
+                block.push("tool_use_id", hosted_str(id))
+                block.push("content", hosted_str(output))
+                if failed { block.push("is_error", .Bool { value: true }) }
                 blocks.push(block.finish())
             }
         }
@@ -96,17 +123,15 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
     match hosted_text(v, "type") {
         "content_block_delta" => {
             let .Some(delta) = v.get_view("delta") else { return Step {} }
+            let index = hosted_count(v, "index")
             match hosted_text(delta, "type") {
-                "text_delta" => return text_step(hosted_text(delta, "text"))
-                "thinking_delta" => {
-                    let text = hosted_text(delta, "thinking")
-                    reader.gather(text.len())?
-                    for b in mut reader.open { b.text.push(text) }
-                }
+                "text_delta" => return released_text(mut reader, hosted_text(delta, "text"))
+                "thinking_delta" => reader.more(index, false, hosted_text(delta, "thinking"))?
+                "input_json_delta" => reader.more(index, true, hosted_text(delta, "partial_json"))?
                 "signature_delta" => {
                     let signature = hosted_text(delta, "signature")
                     reader.gather(signature.len())?
-                    for b in mut reader.open { b.signature = signature.clone() }
+                    for b in mut reader.open { if b.index == index { b.signature = signature.clone() } }
                 }
                 _ => ()
             }
@@ -114,22 +139,37 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
         }
         "content_block_start" => {
             let .Some(block) = v.get_view("content_block") else { return Step {} }
+            let index = hosted_count(v, "index")
             match hosted_text(block, "type") {
-                "text" => return text_step(hosted_text(block, "text"))
+                "text" => return released_text(mut reader, hosted_text(block, "text"))
                 "thinking" | "redacted_thinking" => {
                     reader.gather(event.data.len())?
-                    reader.open = [Block { start: block.to_owned(), text: hosted_text(block, "thinking"), signature: hosted_text(block, "signature") }]
+                    reader.start(Block { index, start: block.to_owned(), text: hosted_text(block, "thinking"), signature: hosted_text(block, "signature") })
+                }
+                "tool_use" => {
+                    reader.gather(event.data.len())?
+                    reader.start(Block { index, is_call: true, start: block.to_owned() })
                 }
                 _ => reader.incomplete = true
             }
             Step {}
         }
         "content_block_stop" => {
-            let b = reader.open.pop() ?? return one_piece(.EndText { extra: .None })
+            let index = hosted_count(v, "index")
+            let b = reader.stop(index) ?? return one_piece(.EndText { extra: .None })
             let cut = v.get_view("incomplete") is .Some(i) && i.as_bool() == .Some(true)
             let step = Step {}
-            reader.held.push(anthropic_reasoning(b))
-            reader.release(mut step, !cut && !reader.incomplete)
+            if b.is_call {
+                // A block that was cut short isn't a call. What follows it no longer follows what was sent.
+                if cut { reader.incomplete = true } else { reader.hold(index, anthropic_call(b)) }
+                return step
+            }
+            let part = anthropic_reasoning(b)
+            if cut { part.extra = .None }
+            let first = reader.held.is_empty()
+            reader.hold(index, move part)
+            // Only calls have to wait, and what comes after them.
+            if first { reader.release(mut step, true) }
             step
         }
         "message_start" => {
@@ -137,10 +177,16 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
             Step {}
         }
         "message_delta" => {
-            let .Some(finish) = anthropic_stop(hosted_text_in(v, "delta", "stop_reason"))? else { return Step {} }
+            let reason = hosted_text_in(v, "delta", "stop_reason")
+            if reason.is_empty() { return Step {} }
+            let step = Step {}
+            // Anthropic says that no call is safe to run after any other reason.
+            reader.finish(mut step, reason == "tool_use")
+            let finish: protocol.Finish = if reason == "tool_use" && reader.called { .ToolCalls } else { anthropic_stop(reason)? }
             // These counts are totals, not additions.
             let usage: Option<protocol.Usage> = if v.get_view("usage") is .Some(u) { .Some(protocol.Usage { input_tokens: hosted_limit(u, "input_tokens") ?? reader.input_tokens, output_tokens: hosted_count(u, "output_tokens") }) } else { .None }
-            Step { ending: .Some(protocol.Ending { finish, usage }) }
+            step.ending = .Some(protocol.Ending { finish, usage })
+            step
         }
         "message_stop" => ending_step(.Complete)
         "error" => {
@@ -152,6 +198,13 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
     }
 }
 
+priv fn anthropic_call(b: Block) -> protocol.Part {
+    let arguments = b.text.clone()
+    // Usually an empty object that the pieces then fill.
+    if arguments.is_empty() && b.start.get_view("input") is .Some(input) { arguments = input.encode() }
+    made_call(hosted_text(b.start, "name"), arguments, hosted_without(b.start, ["name", "input"]).finish())
+}
+
 /// A complete block. Without a signature it can't go back.
 priv fn anthropic_reasoning(b: Block) -> protocol.Part {
     if hosted_text(b.start, "type") == "redacted_thinking" { return protocol.Part { body: .Reasoning { text: "" }, extra: .Some(b.start.encode()) } }
@@ -161,14 +214,13 @@ priv fn anthropic_reasoning(b: Block) -> protocol.Part {
 }
 
 /// Reasons added later count as complete, so they don't break chats.
-priv fn anthropic_stop(reason: str) -> Option<protocol.Finish> fails { protocol.Error } {
-    if reason.is_empty() { return .None }
-    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return .Some(.MaxTokens) }
-    if reason == "refusal" { return .Some(.Refused) }
+priv fn anthropic_stop(reason: str) -> protocol.Finish fails { protocol.Error } {
+    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return .MaxTokens }
+    if reason == "refusal" { return .Refused }
     if reason == "tool_use" || reason == "pause_turn" || reason == "server_timeout" || reason == "schema_enforcement_failed" {
         fail hosted_error(.Provider, "Anthropic stopped before the reply was finished ($reason)")
     }
-    .Some(.Complete)
+    .Complete
 }
 
 priv fn anthropic_error_kind(kind: str) -> protocol.ErrorKind {
