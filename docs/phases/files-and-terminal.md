@@ -1,6 +1,6 @@
 # Files and terminal
 
-Status: in the pipeline, 2026-12-25. Asked for by the user. The parts marked "to try" need an experiment before we plan them in detail.
+Status: in the pipeline, 2026-12-25. Asked for by the user. The terminal was tried in an experiment: it works, and [its plan](#plan-for-the-terminal) is below. Editing long files still needs one.
 
 ## Goal
 
@@ -37,7 +37,7 @@ To reach another machine you use that machine's server in the app, or type `ssh`
 
 ## What Blood has for this
 
-Read in the descriptions of version 0.0.22. None of it has been tried in our app yet.
+Read in the descriptions of version 0.0.22. `pty`, `vt` and `ui.terminal` were tried in the experiment, but none of it is in our app yet.
 
 | Package | What it does |
 |---|---|
@@ -52,18 +52,130 @@ Read in the descriptions of version 0.0.22. None of it has been tried in our app
 
 ## To try first
 
-- **A small terminal** in a test window, with `vim`, `top` and a password question. This decides whether these packages are good enough.
-- **Where the screen is kept.** If the server keeps it with `vt`, a new or reconnected app gets the screen at once, and fast output such as `yes` can't flood the connection. It makes the server larger, so measure.
-- **Nothing is left behind** when the server is stopped or killed. Commands already have a way for this.
 - **Editing long files.** Our message box was built for short text. An editor needs another way to hold and draw 100,000 lines.
-- **Linux**, by the user.
+- **Linux**, by the user. The terminal was tried on a Mac only.
 
-A terminal prints text from anywhere, so escape sequences count as hostile: no writing to the clipboard, no opening of links and no answers typed back without you.
+## Result of the terminal experiment
+
+The code is in `experiments/terminal/`, a workspace of its own that isn't part of the app. A small stand-in server runs a program with `pty`, keeps its screen with `vt` and sends changes. A test client stands in for the app. Measured on 2026-12-25 on an Apple Silicon Mac that was busy with other work (load 20 to 26 on 8 cores), so expect better numbers on a quiet one.
+
+**The packages are good enough, and the server should keep the screen.**
+
+| Question | Answer |
+|---|---|
+| Real programs | `zsh`, `vim` and `top` are drawn correctly, checked in pictures made without a window. So are Nepali, Japanese, a flag and emoji. Ctrl+C, a changed size and noticing `read -s` work |
+| Same screen on both sides | 150 random runs of 60 steps, and the recorded programs cut into pieces of 1 to 100,000 bytes, gave the same text, colours and cursor |
+| Size of the server | 5.34 MB to 6.34 MB, so 1.0 MB more. The limit is 10 MB. Mac with Apple Silicon only |
+| Memory, idle terminal | about 0.06 MB |
+| Memory, 10,000 lines of 140 columns | about 11 MB, or 3.4 MB after `vt` compresses old lines |
+| Key to changed screen at the client | here: median 0.14 to 0.24 ms, 95% under 4 ms. Through SSH to this computer: median 0.35 ms, slowest 178 ms. A real network adds its own delay |
+| Drawing one screen | 4 to 8 ms, in a build that wasn't optimised |
+| `yes` for 5 seconds | about 270 screens and 10 to 11 MB sent, a quarter of one core for the server. Ctrl+C gave the prompt back after 3 to 38 ms |
+| Other replies during `yes` | a word due every 20 ms still came every 20 ms. 95% came within 39 ms (25 ms without `yes`), the slowest after 144 ms (54 ms without) |
+| Printing a file of 100 MB | 4.7 s, with 5.4 MB sent |
+
+The limit of 60 screens a second matters. Without it, `yes` sent 56 MB in 5 seconds.
+
+### What is left running
+
+Five programs were started in an interactive shell: one in front, one in the background, one with `nohup`, one that ignores signals, and one that made a session of its own.
+
+| The server | Left with `pty` alone | Left with a watcher |
+|---|---|---|
+| stops normally | own session | own session |
+| is ended, killed or crashes | `nohup`, ignores signals, own session | own session |
+
+- **The way commands use can't close this gap.** It ends leftovers at the next start, and needs the shell to be still there. A terminal's shell ends at once when the server dies, so what remains can't be told from strangers.
+- **A watcher can.** It is a second process of the same program, waiting on a pipe from the server. When the pipe closes, for whatever reason, it ends every process in the terminals' sessions. It took 0.07 s. If the watcher itself is killed, the gap is back.
+- **A program that makes its own session** gets away in every case, as it does from other terminals. People do this on purpose, for example with `tmux`.
+
+### Hostile output
+
+24 tricks and several endless sequences of up to 200 MB were tried against `vt`.
+
+- **Nothing but text, colours, the cursor and a few chosen modes reaches the app**, because the server writes the changes itself. Clipboard, links, pictures, notifications and `tmux` commands stay out.
+- **`ui.terminal` alone isn't safe enough.** Given the same output directly, it asks us to write the clipboard and answers questions with text such as the terminal's name. The app must therefore also refuse these, in case a server is hostile.
+- **Answers:** only the cursor's place, the kind of terminal and the state of a mode are answered. They hold digits and signs only. Programs like `vim` need them. `vt` never gave the title back.
+- **Titles** can hold characters that turn the direction of writing. We must remove them.
+- **Endless sequences** never stopped it. Memory stayed under 15 MB, except 50 MB when every letter had its own colour. That case also made one message of 1.6 MB.
+- **Pictures** are kept by `vt` up to 64 MB for each terminal, though we never show them. A limit of 0 turns that off, and was tried.
+
+## Plan for the terminal
+
+### Who owns what
+
+| Part | Owns |
+|---|---|
+| Server | The program, its screen, its past output, the limits, and which terminals exist |
+| Watcher | Ending what is left when the server is gone |
+| App | A copy of the screen for drawing, selecting and searching, and the tabs |
+
+### Protocol
+
+All of it belongs to one feature, `terminal`, so an older server simply doesn't offer it.
+
+| Message | From | Meaning |
+|---|---|---|
+| open | app | Project, rows and columns. The answer is the terminal's ID |
+| list | app | All terminals with title, project, and whether they ended |
+| watch, unwatch | app | Start or stop getting changes. The first one is the whole screen with up to 500 lines of the past |
+| type | app | Bytes from keys, a paste or the mouse. Never logged |
+| size | app | New rows and columns. The whole screen is sent again |
+| changes | server | Text for the screen, title, whether it asks for a password, and whether it ended |
+| seen | app | The last changes were shown |
+| past | app | Older lines, when you scroll up |
+| close | app | End the program and all it started |
+
+- **One message at a time.** The server sends the next changes only after `seen`. A slow connection gets fewer screens and never a queue.
+- **A program that prints too much waits.** After 1 MB that nobody has seen, the server stops reading until it can send again. Without a watching app it goes on reading, or a build would stand still.
+- **Several apps** can watch the same terminal, each with its own `seen`. The size is that of the app that typed last.
+
+### Limits
+
+Each is a setting, except where marked.
+
+| Limit | Default |
+|---|---|
+| Lines of the past | 10,000 for each terminal |
+| Terminals at once | 20 |
+| Screens a second | 60, fixed |
+| One message | 256 KB, fixed. A larger change is sent in parts |
+| Holding back the picture on a program's request | 1 second, fixed. Otherwise a program could freeze the screen for good |
+| Title | 200 characters, no control or direction characters, fixed |
+| Pictures | none, fixed |
+
+### What remains when the app closes
+
+- **The app closes or the connection breaks:** the program goes on. The next app gets the screen at once.
+- **A running terminal keeps the server alive**, as a reply does. A shell that only waits at its prompt doesn't count for ever: after the server's usual idle time it is ended. The time is a setting.
+- **The server stops, is replaced by a new version, or crashes:** its terminals end. The app says so, and offers a new one in the same folder. Before stopping it by hand, the app names what still runs.
+- **Past output is only in memory** and is gone with the server.
+
+### Steps
+
+Each can be merged by itself.
+
+1. **Keep a screen.** Move `screen.blood` and its tests into a new package `terminals`: limit of 0 for pictures, clean titles, 1 second for held pictures, compressing when idle, large changes in parts.
+2. **Run a program.** Open, type, size and close in the server, with the watcher. Tests with stop, kill and crash.
+3. **Protocol** with the feature `terminal`, several apps, reconnecting, and `past`. Test it with the stand-in SSH.
+4. **One terminal in the app** below the conversation: keys, paste with its question, copy, colours from our look. Only four of `ui.terminal`'s requests are carried out: send bytes, change the size, copy what you selected, and paste.
+5. **Tabs**, titles, ended terminals, reopening, and the settings.
+6. **Search, links and "put into message".** Links are found in the visible text only, and open after a click with ⌘, showing the full address.
+7. **One command with live output**, on the same base.
+8. **Linux**, by the user: leftovers, `vim`, `top` and the size of the program.
+
+### What isn't solved
+
+- **`ui.terminal` brings more than we need:** `http`, `pty`, C code, and permission in the manifest for network, files and processes. We use only its drawing and input. The app's size with it wasn't measured.
+- **Links that a program hides behind other text** aren't passed on. Neither are pictures, a line above text, and colours that a program redefines.
+- **Copying a long line** that goes over several rows can give a line break in between, since the app's copy doesn't always know that they belong together.
+- **Nepali is drawn right but with gaps**, because each cell has a fixed width. While you type, `zsh` itself shows vowel signs as `<0947>`.
+- **Not tried:** a real window with a real keyboard and input method, the mouse in programs, Linux, Intel Macs, and a slow or lossy network.
 
 ## Order
 
 1. Seeing files, then changing them. It needs little that is new.
-2. The small terminal as an experiment, then the real one.
+2. The terminal, in the [steps above](#steps). The experiment is done.
 3. A better editor, as far as you miss it. For large changes, "Open in editor" stays the way.
 
 It comes after the [small features](small-features.md) and the screens for [remote servers](phase-2.md). Seeing files can be built at the same time as [other harnesses](harnesses.md), since it touches other code. The [sandbox](later.md#a-sandbox-for-commands) doesn't apply to your own terminal.
