@@ -2,7 +2,7 @@
 namespace protocol
 
 /// Raise when a change would confuse an older client or server.
-pub const VERSION: u64 = 1u64
+pub const VERSION: u64 = 3u64
 
 // ---------------------------------------------------------------- accounts
 
@@ -43,6 +43,8 @@ pub struct ModelSettings {
     pub max_output_tokens: Option<u64> = .None
     pub temperature: Option<f64> = .None
     pub system_prompt: Option<str> = .None
+    /// Whether to offer the model tools in a project. `.None` means yes.
+    pub tools: Option<bool> = .None
     /// A JSON object merged into each request, for anything not covered above.
     pub extra_json: Option<str> = .None
 }
@@ -109,14 +111,85 @@ pub enum Role { User, Assistant }
 @derive(std.Json, Copy, Eq, Show)
 pub enum MessageStatus { Complete, Streaming, Stopped, Failed }
 
+/// Why the provider ended a reply.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Finish {
+    Complete, MaxTokens, Refused, Cancelled,
+    /// It wants the results of its tool calls. Only between the steps of a reply.
+    ToolCalls,
+    /// It made as many steps as [[Settings]] allows. `ContinueReply` goes on.
+    StepLimit,
+}
+
+/// One piece of a message. The order is the order the provider sent or received it in.
+@derive(std.Json, Eq)
+pub struct Part {
+    pub body: PartBody
+    /// A JSON object that only the adapter that made it reads: sealed reasoning, item IDs, `phase`.
+    /// Stored exactly. Never sent to clients, and never shown.
+    pub extra: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub enum PartBody {
+    Text { text: str },
+    /// The summary the provider gives us, often empty.
+    Reasoning { text: str },
+    /// `id` is made by the server and unique in the thread. Adapters leave it empty and keep the
+    /// provider's own ID in `extra`. `arguments` is what the model wrote, which may not even be JSON.
+    ToolCall { id: str, tool: str, arguments: str, state: ToolState },
+    /// Follows its call in the same message. `output` is exactly what the model was told. Clients get
+    /// only its start, with `cut` set if there is more.
+    ToolResult { id: str, output: str, outcome: ToolOutcome, cut: bool },
+}
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum ToolState {
+    /// For the user's answer. [[ToolDetail]] says what to ask.
+    Waiting,
+    Running,
+    Finished,
+}
+
+impl std.Show for Part {
+    fn show(x: Part, mut s: str) {
+        s.push("Part { body: ${x.body}")
+        if x.extra.is_some() { s.push(", extra: [hidden]") }
+        s.push(" }")
+    }
+}
+
+/// Adds to a text part in place, so that a long reply isn't copied for each piece. A part of another
+/// kind stays as it is.
+pub fn Part.add_text(mut p: Part, more: str) {
+    match move std.mem.replace(mut p.body, .Text { text: "" }) {
+        .Text { text } => { text.push(more); p.body = .Text { text: move text } }
+        other => p.body = move other
+    }
+}
+
+pub fn text_part(text: str) -> Part { Part { body: .Text { text: text.clone() } } }
+
+/// The text of all text parts together, without reasoning.
+pub fn joined_text(parts: Vec<Part>) -> str {
+    let all = ""
+    for p in parts { if p.body is .Text { text } { all.push(text) } }
+    all
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Message {
     pub id: str
     pub role: Role
-    pub text: str = ""
+    pub parts: Vec<Part> = []
     pub status: MessageStatus = .Complete
     /// Set when `status` is `Failed`.
-    pub error: Option<str> = .None
+    pub error: Option<Error> = .None
+    /// Set once the provider has ended the reply by itself.
+    pub finish: Option<Finish> = .None
+    /// A hash of the account, model, system prompt, tools and extra request fields used for this
+    /// reply. Empty for user messages.
+    pub setup: str = ""
     pub account_id: str = ""
     pub model: str = ""
     /// Unix milliseconds.
@@ -127,6 +200,11 @@ pub struct Message {
 pub struct Thread {
     pub id: str
     pub title: str = ""
+    /// `.None` for a plain chat, which has no tools.
+    pub project_id: Option<str> = .None
+    pub permissions: Permissions = Permissions {}
+    /// The files its tools have read, so that no change is overwritten unseen. Never sent to clients.
+    pub seen: Vec<SeenFile> = []
     pub account_id: str = ""
     pub model: str = ""
     pub messages: Vec<Message> = []
@@ -135,17 +213,101 @@ pub struct Thread {
 }
 
 @derive(std.Json, Copy, Eq, Show)
-pub enum ThreadState { Idle, Working, Failed }
+pub enum ThreadState {
+    Idle, Working, Failed,
+    /// For an answer about a tool call.
+    Waiting,
+}
 
 /// A thread without its messages, for lists.
 @derive(std.Json, Eq, Show)
 pub struct ThreadSummary {
     pub id: str
     pub title: str = ""
+    pub project_id: Option<str> = .None
     pub account_id: str = ""
     pub model: str = ""
     pub state: ThreadState = .Idle
     pub updated_at: i64 = 0
+}
+
+// ------------------------------------------------------ projects and tools
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Rule { Allow, Ask, Never }
+
+@derive(std.Json, Copy, Eq, Show)
+pub enum Mode {
+    /// Reading is free. Everything else asks.
+    Ask,
+    /// Ordinary edits don't ask either.
+    AllowEdits,
+    /// Nothing asks, also outside the project.
+    NeverAsk,
+    /// Each rule of [[Permissions]] counts.
+    Custom,
+}
+
+/// What tools may do. `.None` anywhere means that the next level decides: thread, project, then
+/// [[Settings]], and at last what [[Mode]] `Ask` does. Never read from a project's own files.
+@derive(std.Json, Eq, Show)
+pub struct Permissions {
+    pub mode: Option<Mode> = .None
+    /// These count only in mode `Custom`.
+    pub read: Option<Rule> = .None
+    pub read_secret: Option<Rule> = .None
+    pub edit: Option<Rule> = .None
+    /// Files whose name, or whose folder's name, starts with a dot.
+    pub edit_hidden: Option<Rule> = .None
+    pub run: Option<Rule> = .None
+    /// File tools outside the project folder.
+    pub outside: Option<Rule> = .None
+    /// Exact commands that never ask, in every mode. All levels add up.
+    pub commands: Vec<str> = []
+}
+
+/// A folder on the server's machine.
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    pub id: str
+    pub name: str
+    /// The real, absolute path.
+    pub path: str
+    pub permissions: Permissions = Permissions {}
+    pub created_at: i64 = 0
+}
+
+/// How tools behave everywhere.
+@derive(std.Json, Eq, Show)
+pub struct ToolSettings {
+    pub permissions: Permissions = Permissions {}
+    /// Steps in one reply before it pauses. 0 means no limit.
+    pub max_steps: u64 = 50
+    pub limits: ToolLimits = ToolLimits {}
+    /// Names of files that usually hold secrets, with `*` for any text. `.None` means our own list.
+    pub secret_files: Option<Vec<str>> = .None
+    /// The same for environment variables that commands don't get.
+    pub secret_variables: Option<Vec<str>> = .None
+}
+
+/// More about one tool call than its parts hold. Fetched when needed, so that threads stay small.
+@derive(std.Json, Eq, Show)
+pub struct ToolDetail {
+    /// The command or path. Hidden characters are written as codes.
+    pub question: str = ""
+    /// Why it has to ask, for people. Empty when it didn't.
+    pub reason: str = ""
+    pub diff: str = ""
+    pub output: str = ""
+    pub can_undo: bool = false
+    pub undone: bool = false
+}
+
+/// What is kept of a tool call beside its thread.
+@derive(std.Json, Eq, Show)
+pub struct ToolRecord {
+    pub detail: ToolDetail = ToolDetail {}
+    pub change: Option<FileChange> = .None
 }
 
 // ---------------------------------------------------------------- settings
@@ -160,7 +322,21 @@ pub struct Settings {
     pub idle_minutes: u64 = 10
     /// Used from the next server start.
     pub data_dir: Option<str> = .None
+    pub tools: ToolSettings = ToolSettings {}
 }
+
+/// When a server that was asked to stop does so.
+@derive(std.Json, Copy, Eq, Show)
+pub enum ShutdownWhen {
+    /// At once, saving partial replies.
+    Now,
+    /// After the active replies. No new ones start.
+    WhenQuiet,
+}
+
+/// Why the server stops.
+@derive(std.Json, Copy, Eq, Show)
+pub enum StopReason { Asked, Idle, Signal }
 
 /// A file that could not be used as it is.
 @derive(std.Json, Eq, Show)
@@ -176,7 +352,7 @@ pub struct FileProblem {
 @derive(std.Json, Copy, Eq, Show)
 pub enum ErrorKind {
     BadMessage, UnknownMethod, VersionMismatch, NotFound, Invalid, Busy, Storage,
-    BadKey, UnknownModel, RateLimited, Unreachable, TimedOut, Provider, Internal,
+    BadKey, UnknownModel, RateLimited, OutOfCredit, Unreachable, TimedOut, Provider, Internal,
 }
 
 /// The one error type that crosses packages and the connection. `message` is shown to people and
@@ -185,4 +361,12 @@ pub enum ErrorKind {
 pub struct Error {
     pub kind: ErrorKind
     pub message: str
+    /// How many seconds the provider asked us to wait.
+    pub retry_after: Option<u64> = .None
 }
+
+/// A secret on its way to where it is needed. It never shows itself.
+@derive(Eq)
+pub struct Secret { pub value: str }
+
+impl std.Show for Secret { fn show(_x: Secret, mut s: str) { s.push("[hidden]") } }

@@ -25,6 +25,16 @@ To try the whole app, server included, without a real key or a bill, connect it 
 
 API keys are stored unencrypted in `secrets.json`, in a file only you can read. See [why](docs/decisions/0003-api-keys-in-a-file.md).
 
+## Test it by hand
+
+`build/latest/` holds the latest version that passed every check. Builders never write to it, so it keeps working while the code changes.
+
+```sh
+build/latest/start.command
+```
+
+It runs beside the mock OpenAI server, with two mock accounts ready to use. Accounts and threads are kept in `.bloodyharness/`, also after an update. See [what to test](docs/testing-by-hand.md). `scripts/update-latest.sh` replaces it, only from `main` and only if every check passes.
+
 ## Use the server without the app
 
 ```sh

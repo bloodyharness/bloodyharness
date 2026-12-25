@@ -4,7 +4,7 @@
 /// Each adapter file defines four functions with these shapes:
 ///
 ///     X_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error }
-///     X_step(event: http.SseEvent) -> Step fails { protocol.Error }
+///     X_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error }
 ///     X_models(a: protocol.Account, c: Credential, page: Option<str>) -> Call fails { protocol.Error }
 ///     X_read_models(body: str) -> ModelPage fails { protocol.Error }
 namespace providers
@@ -25,9 +25,129 @@ pub struct Call {
     pub body: str = ""
 }
 
-/// What one streamed event means.
+/// What one streamed event means. An event we don't need gives an empty one.
 @derive(Eq, Show)
-pub enum Step { Ignore, Text { text: str }, Done { finish: protocol.Finish } }
+pub struct Step {
+    pub pieces: Vec<protocol.Piece> = []
+    /// Set by the event that ends the reply. Callers stop there.
+    pub ending: Option<protocol.Ending> = .None
+}
+
+/// The most reasoning and arguments of calls in one reply, in bytes. They are only passed on when
+/// complete, so without a limit a broken server could fill the memory.
+priv const MAX_GATHERED: u64 = 8388608u64
+
+/// What an adapter remembers between the events of one reply.
+pub struct Reader {
+    /// The reasoning and calls that are still arriving. Their pieces can be mixed.
+    priv open: Vec<Block> = []
+    /// Complete reasoning and calls, waiting to see what follows them. Calls wait because a provider says
+    /// only at the end whether they may run.
+    priv held: Vec<Held> = []
+    /// A call was passed on.
+    priv called: bool = false
+    /// Reasoning in this reply can go back to the provider.
+    priv sealed: bool = false
+    /// The reply holds something we don't store, such as a search made by the provider. Reasoning after
+    /// it can't go back, because it would no longer follow what the provider sent.
+    priv incomplete: bool = false
+    /// The reply is a refusal, which only its end can say.
+    priv refused: bool = false
+    priv input_tokens: u64 = 0
+    priv gathered: u64 = 0
+}
+
+/// A block of reasoning or a call that is still arriving.
+priv struct Block {
+    /// Its number in the reply, by which later pieces name it.
+    index: u64
+    is_call: bool = false
+    /// The block as it opened, with everything that isn't below.
+    start: std.json.Value
+    /// The name of the call, for Chat Completions, where it can come late.
+    name: str = ""
+    /// The reasoning, or the arguments of the call.
+    text: str = ""
+    signature: str = ""
+    /// Google's summary, one entry for each delta.
+    summary: Vec<std.json.Value> = []
+}
+
+priv struct Held { index: u64, part: protocol.Part }
+
+/// Counts reasoning and arguments that arrived.
+fn Reader.gather(mut r: Reader, bytes: u64) fails { protocol.Error } {
+    r.gathered += bytes
+    if r.gathered > MAX_GATHERED { fail protocol.Error { kind: .Provider, message: "The provider sent more reasoning or arguments than fit in a reply" } }
+}
+
+/// Starts a block, in place of an unfinished one with the same number.
+fn Reader.start(mut r: Reader, move b: Block) {
+    let _ = r.stop(b.index)
+    r.open.push(move b)
+}
+
+/// Takes the finished block out, if there is one with this number.
+fn Reader.stop(mut r: Reader, index: u64) -> Option<Block> {
+    let i = r.open.find_index({ b => b.index == index }) ?? return .None
+    r.open.try_remove(i)
+}
+
+/// Adds to the reasoning or the call with this number. A piece that belongs to neither is ignored.
+fn Reader.more(mut r: Reader, index: u64, is_call: bool, text: str) fails { protocol.Error } {
+    r.gather(text.len())?
+    for b in mut r.open { if b.index == index && b.is_call == is_call { b.text.push(text) } }
+}
+
+/// Keeps a complete part until it is clear what follows, in the order of the numbers.
+fn Reader.hold(mut r: Reader, index: u64, move part: protocol.Part) {
+    if r.incomplete && part.body is .Reasoning { .. } { part.extra = .None }
+    let at = r.held.len()
+    while at > 0 && r.held[at - 1].index > index { at -= 1 }
+    r.held.insert(at, Held { index, part: move part }) ?? ()
+}
+
+/// Passes on what was held. `keep` says that what follows is stored too, so that reasoning just before it
+/// can go back. Reasoning before a call always can.
+fn Reader.release(mut r: Reader, mut step: Step, keep: bool) {
+    if r.held.is_empty() { return }
+    let held = move std.mem.take(mut r.held)
+    let calls: u64 = 0
+    for h in held { if h.part.body is .ToolCall { .. } { calls += 1 } }
+    for h in move held {
+        let part = move h.part
+        if part.body is .ToolCall { .. } { calls -= 1; r.called = true } else {
+            if !keep && calls == 0 { part.extra = .None } else if part.extra.is_some() { r.sealed = true }
+        }
+        let empty = part.body is .Reasoning { text } && text.is_empty()
+        if !empty || part.extra.is_some() { step.pieces.push(.Whole { part: move part }) }
+    }
+}
+
+/// Passes on the last of a reply. `may_run` says that the provider ended it as usual or to wait for its
+/// tools. After any other end the last call can be cut short and none may run, so held ones are dropped.
+fn Reader.finish(mut r: Reader, mut step: Step, may_run: bool) {
+    if !may_run { r.held.retain({ h => !(h.part.body is .ToolCall { .. }) }) }
+    r.release(mut step, false)
+}
+
+/// A call as it is stored. Some servers leave out arguments when there are none.
+priv fn made_call(tool: str, arguments: str, kept: std.json.Value) -> protocol.Part {
+    let given = if arguments.trim().is_empty() { "{}" } else { arguments.clone() }
+    protocol.Part { body: .ToolCall { id: "", tool: tool.clone(), arguments: given, state: .Waiting }, extra: .Some(kept.encode()) }
+}
+
+priv fn one_piece(piece: protocol.Piece) -> Step { Step { pieces: [piece.clone()] } }
+priv fn text_step(text: str) -> Step { if text.is_empty() { Step {} } else { one_piece(.Text { text: text.clone() }) } }
+/// Text of a reply, after everything that was held before it.
+priv fn released_text(mut reader: Reader, text: str) -> Step {
+    let step = Step {}
+    if text.is_empty() { return step }
+    reader.release(mut step, true)
+    step.pieces.push(.Text { text: text.clone() })
+    step
+}
+priv fn ending_step(finish: protocol.Finish) -> Step { Step { ending: .Some(protocol.Ending { finish }) } }
 
 @derive(Eq, Show)
 pub struct ModelPage {

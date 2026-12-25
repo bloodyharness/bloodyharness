@@ -15,6 +15,7 @@ pub fn State.receive(mut s: State, move item: protocol.Incoming, mut cmds: ui.Cm
             s.set_connection(move state)
         }
         .Event { notice } => s.receive_event(notice)
+        .Skipped { seq } => { let _ = s.advance(seq, false) }
         .Reply { id, reply } => {
             s.sidebar_rev += 1
             match s.asks.remove(id) {
@@ -91,8 +92,12 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
             s.send_to(thread_id, text)
         }
         .Send { thread_id } => {
-            s.sending.retain({ x => !(x.thread_id == thread_id && x.started) })
-            for x in mut s.sending { if x.thread_id == thread_id { x.accepted = true } }
+            let .Started { message_id, .. } = reply else { return }
+            for x in mut s.sending { if x.thread_id == thread_id { x.message_id = message_id.clone() } }
+            if s.open != Option.Some(thread_id.clone()) { return }
+            let .Some(t) = std.mem.take(mut s.thread) else { return }
+            for m in mut t.messages { if m.id.is_empty() { m.id = message_id.clone() } }
+            s.thread = .Some(move t)
         }
         .Retry { .. } | .Other => ()
     }
@@ -105,7 +110,7 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
             if s.fetching_thread != Option.Some(id) { return }
             s.fetching_thread = .None
             s.release_held()
-            if error.kind == protocol.ErrorKind.NotFound { s.forget(thread_id) } else { s.load_error = .Some(error.message.clone()); return }
+            if error.kind == protocol.ErrorKind.NotFound { s.forget(thread_id) } else { s.load_error = .Some(error_words(error)); return }
         }
         .Create { text } => { s.creating = false; s.restore("", text) }
         .Send { thread_id } => s.unsend(thread_id)
@@ -114,7 +119,7 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Other => s.refetch()
         .Accounts => ()
     }
-    s.notice = .Some(printable(error.message))
+    s.notice = .Some(printable(error_words(error)))
 }
 
 /// Takes back a message the server refused and returns its text to the message box.
@@ -159,33 +164,45 @@ priv fn State.set_thread(mut s: State, move thread: protocol.Thread, seq: u64) n
 priv fn State.check_sent(mut s: State, i: u64) {
     let .Some(t) = s.thread else { return }
     let x = s.sending[i].clone()
+    let accepted = !x.message_id.is_empty()
     let arrived = false
-    for k in 0..t.messages.len() { if k >= x.base && t.messages[k].role == protocol.Role.User && t.messages[k].text == x.text { arrived = true } }
-    if x.accepted || x.unsure {
+    for k in 0..t.messages.len() {
+        let m = t.messages[k]
+        // Without an answer there is no ID to look for.
+        if if accepted { m.id == x.message_id } else { x.unsure && k >= x.base && m.role == .User && protocol.joined_text(m.parts) == x.text } { arrived = true }
+    }
+    if accepted || x.unsure {
         if x.unsure && !arrived { s.restore(x.thread_id, x.text) }
         let at: u64 = 0
         s.sending.retain({ _ => at += 1; at != i + 1 })
-    } else if !arrived { s.show_sent(x.text) }
+    } else { s.show_sent(x.text) }
 }
 
 priv fn State.release_held(mut s: State) { if s.fetching_threads is .None && s.fetching_thread is .None { s.held.clear() } }
 
 // ------------------------------------------------------------------- events
 
-priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.Harness } {
+/// Takes note of an event's number, and fetches everything again when one is missing. False for an
+/// event we have had.
+priv fn State.advance(mut s: State, seq: u64, reload: bool) -> bool needs { protocol.Harness } {
     let gap = false
     if s.last_seen is .Some(seen) {
-        if n.seq <= seen { return }
-        gap = n.seq - seen > 1
+        if seq <= seen { return false }
+        gap = seq - seen > 1
     }
-    s.last_seen = .Some(n.seq)
-    if gap || n.event is .Reload {
+    s.last_seen = .Some(seq)
+    if gap || reload {
         // What we waited for may be among the events we missed. The new copies will tell.
-        s.sending.retain({ x => !x.accepted })
+        s.sending.retain({ x => x.message_id.is_empty() })
         s.retrying.clear()
         s.held.clear()
         s.refetch()
     }
+    true
+}
+
+priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.Harness } {
+    if !s.advance(n.seq, n.event is .Reload) { return }
     if s.fetching_threads is .Some(_) || s.fetching_thread is .Some(_) { s.held.push(n.clone()) }
     if n.event is .AccountsChanged { let _ = s.ask(.ListAccounts, .Accounts) }
     if n.seq > s.threads_seq { s.apply_to_list(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.reply_began(thread_id) }
@@ -194,7 +211,7 @@ priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.H
 
 /// Everything about threads except the open one's messages.
 priv fn State.apply_to_list(mut s: State, event: protocol.Event) {
-    if !(event is .TextAdded { .. }) { s.sidebar_rev += 1 }
+    if !(event is .TextAdded { .. } | .PartSet { .. }) { s.sidebar_rev += 1 }
     match event {
         .ReplyStarted { thread_id, .. } => { s.reply_began(thread_id); s.set_state(thread_id, .Working) }
         .ReplyFinished { thread_id, status, .. } => {
@@ -207,7 +224,7 @@ priv fn State.apply_to_list(mut s: State, event: protocol.Event) {
             s.sort_threads()
         }
         .ThreadDeleted { thread_id } => s.forget(thread_id)
-        .TextAdded { .. } | .AccountsChanged | .Reload => ()
+        .TextAdded { .. } | .PartSet { .. } | .AccountsChanged | .ProjectsChanged | .ThreadSettingsChanged { .. } | .ServerStopping { .. } | .Reload => ()
     }
 }
 
@@ -215,11 +232,9 @@ priv fn State.set_state(mut s: State, thread_id: str, state: protocol.ThreadStat
     for t in mut s.threads { if t.id == thread_id { t.state = state } }
 }
 
-/// The server is dealing with what we last asked for in this thread.
-priv fn State.reply_began(mut s: State, thread_id: str) {
-    s.sending.retain({ x => !(x.thread_id == thread_id && x.accepted) })
-    for x in mut s.sending { if x.thread_id == thread_id { x.started = true } }
-}
+/// The reply to what we sent has begun. A message without an answer yet isn't the one being replied to,
+/// since the answer comes before the reply's start.
+priv fn State.reply_began(mut s: State, thread_id: str) { s.sending.retain({ x => !(x.thread_id == thread_id && !x.message_id.is_empty()) }) }
 
 priv fn State.mark_unread(mut s: State, thread_id: str) {
     let reading = s.page == Page.Chat && s.open == Option.Some(thread_id.clone())
@@ -247,51 +262,68 @@ priv fn State.forget(mut s: State, thread_id: str) {
 /// The open thread's messages. Fetches the thread again if an event doesn't fit.
 priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { protocol.Harness } {
     let id = match event {
-        .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .ReplyFinished { thread_id, .. } => thread_id.clone()
+        .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .PartSet { thread_id, .. } | .ReplyFinished { thread_id, .. } => thread_id.clone()
         _ => return
     }
     if s.open != Option.Some(id.clone()) { s.retrying.retain({ x => x != id }); return }
     let .Some(t) = std.mem.take(mut s.thread) else { return }
-    let fits = apply_to_messages(mut t.messages, event, s.retrying.contains(id))
+    let fits = apply_to_messages(mut t.messages, event)
     s.thread = .Some(move t)
     s.retrying.retain({ x => x != id })
     if !fits { s.repair_thread() }
 }
 
 /// False when the event doesn't match the messages we have.
-priv fn apply_to_messages(mut messages: Vec<protocol.Message>, event: protocol.Event, retrying: bool) -> bool {
+priv fn apply_to_messages(mut messages: Vec<protocol.Message>, event: protocol.Event) -> bool {
     match event {
-        .ReplyStarted { message, .. } => {
-            if messages.is_empty() { return false }
-            let last = messages.len() - 1
-            if messages[last].role == protocol.Role.Assistant {
-                // Only a retry replaces a reply. Otherwise a message we haven't seen came in between.
-                if !retrying && messages[last].id != message.id { return false }
-                messages.truncate(last)
-            }
-            messages.push(message.clone())
+        .ReplyStarted { question, reply, replaces, .. } => {
+            // A message of ours that the server hasn't taken yet stays last. This one came before it.
+            let waiting = [m.clone() for m in messages if m.id.is_empty()]
+            messages.retain({ m => !m.id.is_empty() })
+            let fits = start_reply(mut messages, question, reply, replaces)
+            messages.append_move(move waiting)
+            fits
+        }
+        .TextAdded { message_id, part, at, text, .. } => {
+            let .Some(i) = messages.find_index({ m => m.id == message_id }) else { return false }
+            if part == messages[i].parts.len() && at == 0 { messages[i].parts.push(protocol.text_part("")) }
+            if part >= messages[i].parts.len() { return false }
+            let .Text { text: old } = messages[i].parts[part].body else { return false }
+            let have = old.len()
+            if at > have { return false }
+            // We may already have the start of this piece, or all of it.
+            let skip = have - at
+            if skip >= text.len() { return true }
+            if !text.is_char_boundary(skip) { return false }
+            messages[i].parts[part].add_text(text[skip..text.len()])
             true
         }
-        .TextAdded { message_id, at, text, .. } => {
-            for m in mut messages {
-                if m.id != message_id { continue }
-                let have = m.text.len()
-                if at > have { return false }
-                // We may already have the start of this piece, or all of it.
-                let skip = have - at
-                if skip >= text.len() { return true }
-                if !text.is_char_boundary(skip) { return false }
-                m.text.push(text[skip..text.len()])
-                return true
-            }
-            false
+        .PartSet { message_id, part, value, .. } => {
+            let .Some(i) = messages.find_index({ m => m.id == message_id }) else { return false }
+            if part > messages[i].parts.len() { return false }
+            if part == messages[i].parts.len() { messages[i].parts.push(value.clone()) } else { messages[i].parts[part] = value.clone() }
+            true
         }
-        .ReplyFinished { message_id, status, error, .. } => {
+        .ReplyFinished { message_id, status, finish, error, .. } => {
             for m in mut messages {
-                if m.id == message_id { m.status = status; m.error = error.clone(); return true }
+                if m.id == message_id { m.status = status; m.finish = finish; m.error = error.clone(); return true }
             }
             false
         }
         _ => true
     }
+}
+
+/// Puts a new reply after the message it answers, in place of the one it replaces.
+priv fn start_reply(mut messages: Vec<protocol.Message>, question: protocol.Message, reply: protocol.Message, replaces: Option<str>) -> bool {
+    if messages.find_index({ m => m.id == question.id }) is .Some(i) {
+        for k in i + 1..messages.len() { if messages[k].id != reply.id && replaces != .Some(messages[k].id.clone()) { return false } }
+        messages.truncate(i + 1)
+    } else {
+        // A retry of a message we don't have.
+        if replaces.is_some() { return false }
+        messages.push(question.clone())
+    }
+    messages.push(reply.clone())
+    true
 }

@@ -6,7 +6,11 @@ pub fn openai_responses_chat(r: protocol.ChatRequest, c: Credential) -> Call fai
     let body = std.json.object()
     body.push("model", .Str { value: r.model.clone() })
     if s.system_prompt is .Some(v) && !v.trim().is_empty() { body.push("instructions", .Str { value: v.clone() }) }
-    body.push("input", hosted_list(openai_messages(r)?))
+    let input: Vec<std.json.Value> = []
+    for t in history(r, RESPONSES_MAX_NAME)? { responses_add(mut input, t, r.account.api) }
+    body.push("input", hosted_list(input))
+    let tools = [responses_tool(t) for t in history_offers(r, RESPONSES_MAX_NAME)?]
+    if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     if s.temperature is .Some(v) { body.push("temperature", std.json.Value.from_f64(v)) }
     if s.max_output_tokens is .Some(v) { body.push("max_output_tokens", std.json.Value.from_u64(v)) }
     body.push("stream", .Bool { value: true })
@@ -15,26 +19,142 @@ pub fn openai_responses_chat(r: protocol.ChatRequest, c: Credential) -> Call fai
     openai_call(r, c, "responses", body.finish())?
 }
 
-pub fn openai_responses_step(event: http.SseEvent) -> Step fails { protocol.Error } {
-    let .Some(data) = openai_event(event)? else { return .Ignore }
+priv fn responses_tool(t: Offer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", hosted_str("function"))
+    o.push("name", hosted_str(t.name))
+    o.push("description", hosted_str(t.description))
+    o.push("parameters", t.schema)
+    // Left out, the API would turn it on where it can, and make every argument required.
+    o.push("strict", .Bool { value: false })
+    o.finish()
+}
+
+/// Adds a turn to `input`. Reasoning goes back only together with the complete message or call that
+/// followed it, because the API refuses it alone.
+priv fn responses_add(mut input: Vec<std.json.Value>, t: Turn, api: protocol.ApiType) {
+    let role: str = if t.role is .User { "user" } else { "assistant" }
+    let reasoning: Vec<std.json.Value> = []
+    for item in t.items {
+        match item {
+            .Reasoning { extra, .. } => reasoning.push(extra.clone())
+            .Text { text, extra } => {
+                let held = move std.mem.take(mut reasoning)
+                if extra is .Some(kept) {
+                    input.append_move(move held)
+                    input.push(responses_message(kept, text))
+                } else { input.push(openai_message(role, text)) }
+            }
+            .Call { id, tool, arguments, extra } => {
+                let held = move std.mem.take(mut reasoning)
+                if extra.is_some() { input.append_move(move held) }
+                let call = if extra is .Some(kept) { hosted_without(kept, ["call_id", "name", "arguments"]) } else { let new = std.json.object(); new.push("type", hosted_str("function_call")); new }
+                call.push("call_id", hosted_str(id))
+                call.push("name", hosted_str(tool))
+                call.push("arguments", openai_arguments(api, arguments))
+                input.push(call.finish())
+            }
+            .Result { id, output, .. } => {
+                let o = std.json.object()
+                o.push("type", hosted_str("function_call_output"))
+                o.push("call_id", hosted_str(id))
+                o.push("output", hosted_str(output))
+                input.push(o.finish())
+            }
+        }
+    }
+}
+
+/// An output message as it came. See [[responses_message_extra]].
+priv fn responses_message(item: std.json.Value, text: str) -> std.json.Value {
+    if item.get_view("content").is_some() { return item.clone() }
+    let content = std.json.object()
+    content.push("type", hosted_str("output_text"))
+    content.push("text", hosted_str(text))
+    content.push("annotations", hosted_list([]))
+    let whole = hosted_without(item, [])
+    whole.push("content", hosted_list([content.finish()]))
+    whole.finish()
+}
+
+/// What to keep of a complete output message: everything but its text, which we have already.
+priv fn responses_message_extra(item: std.json.Value) -> str {
+    let only_text = item.get_view("content") is .Some(content) && content.len() == 1 && content.at_view(0) is .Some(first) && hosted_text(first, "type") == "output_text"
+    if only_text { hosted_without(item, ["content"]).finish().encode() } else { item.encode() }
+}
+
+/// Results are matched by `call_id`. The item's own `id` goes back too.
+priv fn responses_call(item: std.json.Value) -> protocol.Part {
+    made_call(hosted_text(item, "name"), openai_given_arguments(item), hosted_without(item, ["name", "arguments"]).finish())
+}
+
+priv fn responses_reasoning(item: std.json.Value) -> protocol.Part {
+    let said: Vec<str> = []
+    if item.get_view("summary") is .Some(summary) {
+        for i in 0..summary.len() { if summary.at_view(i) is .Some(one) { said.push(hosted_text(one, "text")) } }
+    }
+    let sealed = !hosted_text(item, "encrypted_content").is_empty()
+    protocol.Part { body: .Reasoning { text: std.text.join(said, "\n\n") }, extra: if sealed { .Some(item.encode()) } else { .None } }
+}
+
+pub fn openai_responses_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
+    let .Some(data) = openai_event(event)? else { return Step {} }
     let kind = hosted_text(data, "type")
     if kind == "" { kind = event.event.clone() }
     match kind {
         // A refusal is the model's own words, so it is shown like any other text.
         "response.output_text.delta" | "response.refusal.delta" => {
-            let text = hosted_text(data, "delta")
-            if text == "" { .Ignore } else { .Text { text } }
+            released_text(mut reader, hosted_text(data, "delta"))
         }
-        "response.completed" => .Done { finish: if responses_refused(data) { .Refused } else { .Complete } }
+        "response.output_item.added" => {
+            let step = Step {}
+            let what = hosted_text_in(data, "item", "type")
+            // More reasoning or calls only join what is held.
+            if what != "reasoning" && what != "function_call" { reader.release(mut step, what == "message") }
+            step
+        }
+        // Only this event is sure to have the whole item.
+        "response.output_item.done" => {
+            let .Some(item) = data.get_view("item") else { return Step {} }
+            let index = hosted_count(data, "output_index")
+            match hosted_text(item, "type") {
+                "reasoning" => {
+                    reader.gather(event.data.len())?
+                    reader.hold(index, responses_reasoning(item))
+                    Step {}
+                }
+                "function_call" => {
+                    reader.gather(event.data.len())?
+                    let status = hosted_text(item, "status")
+                    if status != "incomplete" && status != "in_progress" { reader.hold(index, responses_call(item)) }
+                    Step {}
+                }
+                "message" => {
+                    let needed = reader.sealed || hosted_text(item, "phase") != ""
+                    one_piece(.EndText { extra: if needed { .Some(responses_message_extra(item)) } else { .None } })
+                }
+                _ => Step {}
+            }
+        }
+        "response.completed" => responses_end(mut reader, data, if responses_refused(data) { .Refused } else { .Complete })
         "response.incomplete" => match responses_cut_reason(data) {
-            "max_output_tokens" => .Done { finish: .MaxTokens }
-            "content_filter" => .Done { finish: .Refused }
+            "max_output_tokens" => responses_end(mut reader, data, .MaxTokens)
+            "content_filter" => responses_end(mut reader, data, .Refused)
             other => fail hosted_error(.Provider, if other == "" { "The provider stopped the reply early" } else { "The provider stopped the reply early: $other" })
         }
         "response.failed" => fail failure_in_stream(data.get_view("response") ?? data)
         "error" => fail failure_in_stream(data)
-        _ => .Ignore
+        _ => Step {}
     }
+}
+
+priv fn responses_end(mut reader: Reader, data: std.json.Value, move finish: protocol.Finish) -> Step {
+    let step = Step {}
+    reader.finish(mut step, finish is .Complete)
+    if finish is .Complete && reader.called { finish = .ToolCalls }
+    let usage: Option<protocol.Usage> = if data.get_view("response") is .Some(r) && r.get_view("usage") is .Some(u) && u.is_object() { .Some(protocol.Usage { input_tokens: hosted_count(u, "input_tokens"), output_tokens: hosted_count(u, "output_tokens") }) } else { .None }
+    step.ending = .Some(protocol.Ending { finish, usage })
+    step
 }
 
 priv fn responses_cut_reason(data: std.json.Value) -> str {

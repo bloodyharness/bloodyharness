@@ -15,14 +15,14 @@ priv const SHORT_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 
 pub layer Live: protocol.Provider needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, SignInMemory,
 } {
-    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup } { live_stream(request, cancel, on_text)? }
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup } { live_stream(request, cancel, on_piece)? }
     }
-    fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup } { live_list_models(account, key)? }
+    fn list_models(account: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup } { live_list_models(account, key, cancel)? }
     }
-    fn probe(account: protocol.Account, key: Option<str>) -> protocol.ChatApi fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup } { live_probe(account, key)? }
+    fn probe(account: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> protocol.ChatApi fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup } { live_probe(account, key, cancel)? }
     }
 }
 
@@ -59,12 +59,12 @@ priv fn live_chat_call(adapter: Adapter, r: protocol.ChatRequest, c: Credential)
     }
 }
 
-priv fn live_step(adapter: Adapter, event: http.SseEvent) -> Step fails { protocol.Error } {
+priv fn live_step(adapter: Adapter, mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
     match adapter {
-        .Responses => openai_responses_step(event)?
-        .Chat => openai_chat_step(event)?
-        .Anthropic => anthropic_step(event)?
-        .Google => google_interactions_step(event)?
+        .Responses => openai_responses_step(mut reader, event)?
+        .Chat => openai_chat_step(mut reader, event)?
+        .Anthropic => anthropic_step(mut reader, event)?
+        .Google => google_interactions_step(mut reader, event)?
     }
 }
 
@@ -88,18 +88,20 @@ priv fn live_read_models(adapter: Adapter, body: str) -> ModelPage fails { proto
 
 // --------------------------------------------------------------- streaming
 
-priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish
+priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending
     needs { Wire, SigningIn } fails { protocol.Error } {
     let sent = false
+    let key: Option<str> = if r.key is .Some(k) { .Some(k.value.clone()) } else { .None }
+    let cancelled = protocol.Ending { finish: .Cancelled }
     loop (refresh: bool = false) {
-        let signed_in = live_sign_in(r.account, r.key, refresh, cancel)
-        if cancel.is_cancelled() || std.tasks.scope_cancelled() { break .Cancelled }
+        let signed_in = live_sign_in(r.account, key, refresh, cancel)
+        if live_is_cancelled(cancel) { break cancelled }
         let credential = signed_in?
         try {
-            break live_stream_once(r, credential, cancel, { text => sent = true; on_text(text) })?
+            break live_stream_once(r, credential, cancel, { piece => sent = true; on_piece(piece) })?
         } catch {
             e => {
-                if cancel.is_cancelled() || std.tasks.scope_cancelled() { break .Cancelled }
+                if live_is_cancelled(cancel) { break cancelled }
                 // Once text has arrived, trying again would repeat it.
                 if sent || !live_can_refresh(r.account, e, refresh) { fail live_clean(e, credential) }
                 continue(true)
@@ -107,6 +109,8 @@ priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_t
         }
     }
 }
+
+priv fn live_is_cancelled(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } { cancel.is_cancelled() || std.tasks.scope_cancelled() }
 
 /// Signs in, stopping a running sign-in command when `cancel` is cancelled. Commands stop with the
 /// scope they run in, so a second task passes the cancellation on to a scope made for this.
@@ -122,15 +126,15 @@ priv fn live_sign_in(a: protocol.Account, key: Option<str>, refresh: bool, cance
     }
 }
 
-priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish
+priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending
     needs { Wire } fails { protocol.Error } {
     let adapter = live_adapter(r.account) ?? live_find_api(r.account, credential, cancel)?
-    let call = live_chat_call(adapter, r, credential)?
-    let reply = live_open(r.account, call, STREAM_TIMEOUT, cancel)?
+    let reply = live_open_chat(adapter, r, credential, cancel)?
     defer http.HttpStream.close(move reply)
     // Some servers report an error, or ignore `stream`, in an ordinary successful reply.
     if std.text.lower(reply.header("Content-Type") ?? "").starts_with("application/json") { fail live_refusal(mut reply, cancel) }
     let parser = http.SseParser.new()
+    let reader = Reader {}
     loop {
         let next = try { reply.next_sse_with_cancel(mut parser, cancel)? } catch { e => fail live_network_error(e) }
         let .Some(event) = next else {
@@ -138,24 +142,34 @@ priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel
         }
         // The adapters shorten messages, which could cut a repeated key in half. So on a failure the
         // event is read again without the key.
-        let step = try { live_step(adapter, event)? } catch {
-            _ => live_step(adapter, http.SseEvent { event: event.event.clone(), data: live_hide(event.data, credential) })?
+        let step = try { live_step(adapter, mut reader, event)? } catch {
+            _ => live_step(adapter, mut reader, http.SseEvent { event: event.event.clone(), data: live_hide(event.data, credential) })?
         }
-        match step {
-            .Ignore => ()
-            .Text { text } => {
-                on_text(text)
-                if adapter is .Chat && openai_chat_finish(event) is .Some(finish) { break finish }
-            }
-            .Done { finish } => break finish
-        }
+        for piece in step.pieces { on_piece(piece) }
+        if step.ending is .Some(ending) { break ending }
     }
+}
+
+/// Asks for a reply. If the first request is refused for something we can do differently, asks once more.
+/// Nothing of a reply has arrived at that point, so nothing can be repeated.
+priv fn live_open_chat(adapter: Adapter, r: protocol.ChatRequest, c: Credential, cancel: std.tasks.CancelToken) -> http.HttpStream
+    needs { Wire } fails { protocol.Error } {
+    let first = live_send(r.account, live_chat_call(adapter, r, c)?, STREAM_TIMEOUT, cancel)?
+    if first.is_ok() { return first }
+    let status = first.status().to_u64()
+    let refusal = live_read_refusal(mut first, cancel)
+    http.HttpStream.close(move first)
+    let second: Option<Call> = if status != 400 { .None } else {
+        match adapter { .Chat => openai_chat_second(r, c, refusal.reply)?, .Anthropic => anthropic_second(r, c, refusal.reply)?, _ => .None }
+    }
+    let .Some(call) = second else { fail refusal.error }
+    live_open(r.account, call, STREAM_TIMEOUT, cancel)?
 }
 
 // ----------------------------------------------------------- model lists
 
-priv fn live_list_models(a: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> needs { Wire, SigningIn } fails { protocol.Error } {
-    live_signed_in(a, key, { credential, never => try live_all_pages(a, credential, never) })?
+priv fn live_list_models(a: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> needs { Wire, SigningIn } fails { protocol.Error } {
+    live_signed_in(a, key, cancel, { credential => try live_all_pages(a, credential, cancel) })?
 }
 
 priv fn live_all_pages(a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> needs { Wire } fails { protocol.Error } {
@@ -182,8 +196,8 @@ priv fn live_model_page(adapter: Adapter, a: protocol.Account, c: Credential, pa
 
 // ------------------------------------------------------- testing an account
 
-priv fn live_probe(a: protocol.Account, key: Option<str>) -> protocol.ChatApi needs { Wire, SigningIn } fails { protocol.Error } {
-    live_signed_in(a, key, { credential, never => try live_check(a, credential, never) })?
+priv fn live_probe(a: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> protocol.ChatApi needs { Wire, SigningIn } fails { protocol.Error } {
+    live_signed_in(a, key, cancel, { credential => try live_check(a, credential, cancel) })?
 }
 
 /// Makes one cheap signed-in request: a model list where there is one, or else a chat request.
@@ -211,7 +225,7 @@ priv fn live_try_chat(adapter: Adapter, a: protocol.Account, c: Credential, canc
 }
 
 priv fn live_test_request(a: protocol.Account, model: str) -> protocol.ChatRequest {
-    protocol.ChatRequest { account: a.clone(), key: .None, model: model.clone(), messages: [protocol.ChatMessage { role: .User, text: "Hi" }] }
+    protocol.ChatRequest { account: a.clone(), key: .None, model: model.clone(), messages: [protocol.ChatMessage { role: .User, parts: [protocol.text_part("Hi")] }] }
 }
 
 /// Finds which API a custom server speaks.
@@ -241,23 +255,27 @@ priv fn live_has_endpoint(adapter: Adapter, a: protocol.Account, c: Credential, 
 
 // -------------------------------------------------------------- requests
 
-/// Runs `work` signed in, and once more with a fresh token if the first was refused. `work` also
-/// gets a cancel token that nobody uses, because the streaming calls want one.
-priv fn live_signed_in<T>(a: protocol.Account, key: Option<str>, work: |Credential, std.tasks.CancelToken| -> Result<T, protocol.Error>) -> T
-    needs { SigningIn } fails { protocol.Error } {
-    let never = std.tasks.CancelSource.new()
-    defer never.close()
+/// Runs `work` signed in, and once more with a fresh token if the first was refused.
+/// Inlined, because a closure given to a function that needs `Tasks` counts as another task.
+@inline
+priv fn live_signed_in<T>(a: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken, work: |Credential| -> Result<T, protocol.Error>) -> T
+    needs { SigningIn, std.tasks.Tasks } fails { protocol.Error } {
     loop (refresh: bool = false) {
-        let credential = resolve_sign_in(a, key, refresh)?
-        match work(credential, never.token()) {
+        let signed_in = live_sign_in(a, key, refresh, cancel)
+        if live_is_cancelled(cancel) { fail live_cancelled() }
+        let credential = signed_in?
+        match work(credential) {
             .Ok(value) => break value
             .Err(e) => {
+                if live_is_cancelled(cancel) { fail live_cancelled() }
                 if !live_can_refresh(a, e, refresh) { fail live_clean(e, credential) }
                 continue(true)
             }
         }
     }
 }
+
+priv fn live_cancelled() -> protocol.Error { protocol.Error { kind: .Busy, message: "This was cancelled" } }
 
 priv fn live_can_refresh(a: protocol.Account, e: protocol.Error, refreshed: bool) -> bool {
     e.kind is .BadKey && !refreshed && a.sign_in is .Command { .. }
@@ -290,8 +308,17 @@ priv fn live_open(a: protocol.Account, call: Call, timeout: http.ClientTimeout, 
     reply
 }
 
+priv fn live_refusal(mut reply: http.HttpStream, cancel: std.tasks.CancelToken) -> protocol.Error needs { Wire } { live_read_refusal(mut reply, cancel).error }
+
+/// An unsuccessful reply.
+priv struct Refusal {
+    error: protocol.Error
+    /// The whole reply, or null when it isn't JSON.
+    reply: std.json.Value
+}
+
 /// Reads an unsuccessful reply. Its text helps but isn't essential, so a broken one is ignored.
-priv fn live_refusal(mut reply: http.HttpStream, cancel: std.tasks.CancelToken) -> protocol.Error needs { Wire } {
+priv fn live_read_refusal(mut reply: http.HttpStream, cancel: std.tasks.CancelToken) -> Refusal needs { Wire } {
     let body = std.bytes.Bytes.new()
     let whole = try {
         loop {
@@ -302,7 +329,11 @@ priv fn live_refusal(mut reply: http.HttpStream, cancel: std.tasks.CancelToken) 
     } catch {
         _ => false
     }
-    failure_of_status(reply.status().to_u64(), if whole { (try body.to_str()).ok() } else { .None })
+    let text: Option<str> = if whole { (try body.to_str()).ok() } else { .None }
+    let error = failure_of_status(reply.status().to_u64(), text)
+    // Waiting doesn't bring credit back.
+    if !(error.kind is .OutOfCredit) { error.retry_after = failure_wait(reply.header("Retry-After-Ms"), reply.header("Retry-After")) }
+    Refusal { error, reply: std.json.Value.parse(text ?? "") ?? std.json.Value.Null }
 }
 
 // ---------------------------------------------------------------- errors
@@ -331,7 +362,7 @@ priv fn live_clean(e: protocol.Error, credential: Credential) -> protocol.Error 
         let end = message.floor_char_boundary(MAX_MESSAGE)
         message = "${message[0..end]}..."
     }
-    protocol.Error { kind: e.kind, message }
+    protocol.Error { kind: e.kind, message, retry_after: e.retry_after }
 }
 
 priv fn live_hide(text: str, credential: Credential) -> str {

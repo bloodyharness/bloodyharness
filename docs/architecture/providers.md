@@ -78,13 +78,53 @@ OpenAI and Google can store conversations on their side. We send `store: false` 
 - **OpenAI Responses:** text arrives in `response.output_text.delta`. The end is `response.completed`, `response.incomplete` or `response.failed`. An `error` event can also arrive.
 - **Ollama:** Responses needs version 0.13.3 or newer, and Ollama calls its OpenAI support experimental. Its default context window can be far smaller than the model allows, which silently cuts long chats. Show a hint.
 - **Anthropic:** `max_tokens` is required: the model's settings, else what the provider reported, else 32,000. The reason for stopping comes in `message_delta`, so the reply ends there. Text arrives in `content_block_delta`. Ignore `ping`, and handle an `error` event in the middle of a stream.
-- **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`, whose status can also say it failed or was cut short. Google asks for its thought steps to be sent back in later turns. We keep only text, so check multi-turn quality with a real account.
-- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones. A refusal is shown as text, but the reply is marked complete.
-- **Errors:** map to a small set (bad key, unknown model, rate limited, unreachable, timed out, provider error) and show the provider's own message.
+- **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`, whose status can also say it failed or was cut short. Google asks for its thought steps to be sent back in later turns. See [reasoning](#reasoning).
+- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones. A refusal is shown as text and marked as one. A limit is first sent as `max_tokens`, which most custom servers know. If the server answers with the code `unsupported_parameter` for `max_tokens`, the request is sent once more with `max_completion_tokens`, which OpenAI's reasoning models want. Nothing is remembered, so such a model costs one refused request per reply.
+- **Smallest limit:** the Responses API takes no output limit below 16. Saving one is refused for OpenAI accounts and for custom ones known to use that API.
+- **Errors:** map to a small set (bad key, unknown model, rate limited, out of credit, unreachable, timed out, provider error) and show the provider's own message.
+- **Out of credit** means that waiting doesn't help. It is recognised by documented codes only, never by wording:
+
+| Provider | Sign |
+|---|---|
+| OpenAI | `insufficient_quota`, `credit_balance_exhausted`, and the codes for spend and usage limits |
+| Anthropic | HTTP 402, or 429 with `enforced_spend_limit_reached`. A limit you set yourself gives a plain 400 without a code, so it shows as a provider error |
+| Google | HTTP 402. A used-up daily quota counts as rate limited |
+
+- **How long to wait** comes from `Retry-After-Ms` or `Retry-After`. The app shows it, but never sends again by itself.
 - **Broken streams:** keep the partial text and mark the reply failed. Never retry automatically after text has arrived.
 - **Extra request fields** can't change `model`, `messages`, `input`, `stream`, `store` or Anthropic's version. Those are ignored.
 - **Time limits:** 10 seconds to connect, then up to 10 minutes of silence, because models think and local ones load slowly.
 - **Stopping** is immediate, except while still connecting, when it can take 10 seconds or as long as the DNS lookup.
+
+## Reasoning
+
+Providers hand us a model's reasoning in sealed form and want it back in later turns. We store it beside the reply, in the `extra` of its parts, and only the adapter that made it reads it.
+
+| Provider | Kept |
+|---|---|
+| OpenAI, and others with Responses | The whole `reasoning` item when it has `encrypted_content`, and the `phase` and ID of the message after it |
+| Anthropic | `thinking` blocks with their signature, and `redacted_thinking` blocks |
+| Google | `thought` steps with their signature |
+| Chat Completions | Nothing. Its format has none |
+
+- It goes back only for the latest unbroken run of replies with the same `setup`: a hash of the account, model, address, system prompt and extra fields ([decision 0011](../decisions/0011-history-only-grows.md)). Other replies go back as plain text.
+- Reasoning without its seal, or from a reply that was cut off before the text it belongs to, isn't sent.
+- If Anthropic says that a block is "bound to a different conversation", the request goes out once more without reasoning. Anthropic documents that sentence as the only sign.
+- Searches and other tools that a provider runs itself aren't stored, so reasoning after one isn't sent back either.
+- The app doesn't show reasoning yet.
+
+Tested with recorded replies only.
+
+## Tools
+
+All four adapters offer tools, read calls and send results back. Tested with recorded-style streams and the mock OpenAI server, not with a real account. The formats are in [tool calls](../reference/provider-tool-calls.md).
+
+- **A call is passed on only when it is complete** and the reply didn't end early. After a cut-off or a refusal, calls are dropped.
+- **Every call goes back with exactly one result.** A missing one becomes a text that says so.
+- **IDs** are the provider's own while the setup stays the same. Otherwise valid ones are made from ours.
+- **Without tools**, for example after they are turned off for a model, earlier calls and results go as marked text.
+- **Arguments that aren't valid JSON** go back as `{"INVALID_JSON": "..."}`, as Anthropic advises. Only OpenAI accounts get the original text back.
+- **`tools` in your extra JSON** are added to ours.
 
 ## Testing a connection
 
@@ -111,7 +151,7 @@ Every account can sync its model list, where the provider offers one.
 | Claude on Azure or Google Cloud | Not offered | Type the names |
 | Gemini on Google Cloud | No documented way found | Type model names |
 
-**When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why. If the account was changed while a test or sync ran, its result is dropped. At most 5,000 models are kept for each account.
+**When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why. One that is cancelled because the server stops leaves no error. If the account was changed while a test or sync ran, its result is dropped. At most 5,000 models are kept for each account.
 
 **Three layers, kept apart, so a sync never loses your changes:**
 

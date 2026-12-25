@@ -1,6 +1,6 @@
 # Phase 3: projects and tools
 
-Status: next, after phase 1. The order and the permissions are decided. The [shared changes](#change-now) come first and are being built.
+Status: next, after phase 1. The order and the permissions are decided. The [shared changes](#change-now) that come first are built.
 
 ## Goal
 
@@ -38,105 +38,30 @@ Open a folder as a project. The model can read and search it, edit files and run
 
 ## Change now
 
-These touch types that five packages share. There are no users yet, so change them in one go, before the settings and end-to-end work grows on top. See decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md).
+Built. Messages are lists of parts, and several smaller protocol gaps were closed in the same change, so the version went up only once, to 2. See decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md). The types are in `packages/protocol`, with comments.
 
-**Yes, `Message.text` should become a list of parts.**
-
-```blood
-/// One piece of a message. The order is the order the provider sent or received it in.
-@derive(std.Json, Eq, Show)
-pub struct Part {
-    pub body: PartBody
-    /// A JSON object that only the adapter that made it reads: sealed reasoning, item IDs, `phase`.
-    /// Stored exactly. Never sent to clients.
-    pub extra: Option<str> = .None
-}
-
-@derive(std.Json, Eq, Show)
-pub enum PartBody {
-    Text { text: str },
-    /// The summary the provider gives us, often empty.
-    Reasoning { text: str },
-}
-
-pub struct Message {
-    // `text` goes. The rest stays, plus:
-    pub parts: Vec<Part> = []
-    /// A hash of the account, model, system prompt, tools and extra request fields used for this
-    /// reply. Empty for user messages.
-    pub setup: str = ""
-}
-```
-
-| Where | Change |
+| What | Where it is described |
 |---|---|
-| `Event.TextAdded` | Add `part: u64`, the part's index. `at` then counts bytes within that part |
-| `Event` | Add `PartSet { thread_id, message_id, part: u64, value: Part }`: a new part, or a replacement |
-| `ChatMessage` | `parts: Vec<Part>` instead of `text`, plus `setup: str` |
-| `ChatRequest` | Add `setup: str`, for this request |
-| `Provider.stream` | The callback receives a `Piece`. It returns `Ending { finish: Finish, usage: Option<Usage> }` |
-| `Hello` | Always answered with `Welcome`, even when versions differ. Until they match, only `Shutdown` works. Now the server's version is only inside an error sentence |
-| `Shutdown` | Add `when: ShutdownWhen = .Now`, with `Now` and `WhenQuiet` (let replies finish, start no new ones) |
-| `store` | Its own `FILE_VERSION`. Files now use `protocol.VERSION`, so a new command would make every file look newer |
+| `Part`, `PartBody`, `Piece`, `Ending` and the reasoning sent back | [Providers](../architecture/providers.md#reasoning) |
+| Events for parts, IDs for both windows, why a reply or the server ended | [Client and server](../architecture/client-server.md#the-connection) |
+| `Hello` between versions, `Shutdown { when }` | [Client and server](../architecture/client-server.md#running-in-the-background) |
+| Files with their own version, and reading old ones | [Storage](../architecture/storage.md#old-files) |
 
-```blood
-pub enum Piece {
-    /// More of the text part being written. Starts one if there is none.
-    Text { text: str },
-    /// The text part is complete.
-    EndText { extra: Option<str> },
-    /// Any other part, once it is complete.
-    Whole { part: Part },
-}
-pub struct Usage { pub input_tokens: u64 = 0, pub output_tokens: u64 = 0 }
-```
+Two things differ from the plan:
 
-- **Old files:** `store` reads `text` as one text part. It must also drop the old field when saving. Otherwise the rule "keep unknown fields" writes it back beside `parts` forever.
-- **The adapters** may return only text at first. Storing reasoning already in phase 1 would help Google and Anthropic chats, and is the first thing to add.
-- **A rule for the docs:** `hello`, `server.status` and `server.shutdown` never change, so any two versions can talk about upgrading. A new optional field doesn't raise the version. A new variant that the server sends does, because older clients [can't read the message at all](../reference/experiments.md#json-for-message-parts).
-
-**Not now:** tool parts, projects and permissions. They only add to the above.
+- `Message.error` is an `Error`, not a text, so the app can tell missing credit from a rate limit in a reply it loads later.
+- `setup` doesn't cover tools yet, because there are none. Add them to `Setup` in `packages/server/replies.blood` with the first tool.
 
 ## Protocol for tools
 
-Raises the protocol version to 2.
+Written, as version 3. The types are in `packages/protocol`, with comments: permissions, projects and tool calls in `types.blood`, commands and events in `messages.blood`, the tools themselves in `tools.blood`. The server, store, adapters and app don't use them yet.
 
-```blood
-// More PartBody variants
-ToolCall { id: str, tool: str, arguments: str, state: ToolState },
-ToolResult { id: str, output: str, outcome: ToolOutcome, cut: bool },
+What the plan didn't say:
 
-pub enum ToolState { Waiting, Running, Finished }
-pub enum ToolOutcome { Done, Failed, Refused, Stopped }
-pub enum Rule { Allow, Ask, Never }
-pub enum Mode { Ask, AllowEdits, NeverAsk, Custom }
-/// `.None` anywhere means: use the next level, from thread to project to Settings.
-pub struct Permissions {
-    pub mode: Option<Mode> = .None
-    /// Used in `Custom` mode.
-    pub read: Option<Rule> = .None
-    pub read_secret: Option<Rule> = .None
-    pub edit: Option<Rule> = .None
-    pub edit_hidden: Option<Rule> = .None
-    pub run: Option<Rule> = .None
-    pub outside: Option<Rule> = .None
-    /// Exact commands that never ask.
-    pub commands: Vec<str> = []
-}
-pub enum Answer { Allow, AllowInThread, AllowInProject, Refuse { note: str } }
-
-pub struct Project { pub id: str, pub name: str, pub path: str, pub permissions: Permissions = Permissions {}, pub created_at: i64 = 0 }
-/// Fetched when a tool call is opened, so threads stay small.
-pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: str = "", pub can_undo: bool = false }
-```
-
-| Kind | Added |
-|---|---|
-| Commands | `ListProjects`, `OpenProject { path }`, `RenameProject`, `ForgetProject`, `ListFolders { path }`, `AnswerTool { thread_id, call_id, answer }`, `GetToolDetail { thread_id, call_id }`, `UndoEdit { thread_id, call_id }`, `SetThreadPermissions`, `SetProjectPermissions` |
-| Existing types | `CreateThread`, `Thread` and `ThreadSummary` get `project_id: Option<str>`. `Thread` and `Settings` get `permissions`, and `Settings` gets the tool limits and secret file patterns. `ThreadState` gets `Waiting`. `Finish` gets `ToolCalls`. `ModelSettings` gets `tools: Option<bool>`, to turn tools off for one model |
-| Events | `ProjectsChanged` |
-
-`ListFolders` is for the folder picker. It works the same for a remote server, where the app can't see the disk.
+- **The server makes the IDs of tool calls.** A provider's ID is text we don't control and could repeat, so the adapter keeps it in `extra` and uses it only when talking to that provider.
+- **Going on after too many steps** is a command, `ContinueReply`. The reply keeps its ID and parts.
+- **`ToolRecord`** holds what a thread doesn't need every time: the question, diff, full output and the file before the change. One file per call.
+- **The built-in lists** of secret files and variables are used unless the settings hold others, so improvements reach everyone.
 
 **One reply is one message, however many steps it takes.** Results follow their calls in `parts`. A part of another kind after a result starts the next step. Adapters use that to rebuild each provider's own layout:
 
@@ -162,7 +87,7 @@ pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: 
 | 50 steps | Pause and ask whether to go on. This also limits cost. The number can be changed or turned off |
 | Retry | Replaces the reply but not the files. The button says so |
 
-Reasoning goes back to the provider for the latest unbroken run of replies with the same `setup`. That rule keeps the chain intact in the way [Anthropic requires](../reference/provider-tool-calls.md#changing-earlier-history-breaks-it), also after switching models twice. If Anthropic still answers that a block is "bound to a different conversation", try once more without reasoning.
+Reasoning goes back to the provider for the latest unbroken run of replies with the same `setup`. That rule is built, and keeps the chain intact in the way [Anthropic requires](../reference/provider-tool-calls.md#changing-earlier-history-breaks-it), also after switching models twice. If Anthropic still answers that a block is "bound to a different conversation", try once more without reasoning.
 
 The system prompt has no date or other changing text. It tells the model to read `AGENTS.md` first if there is one. The file then arrives as a tool result, which is where Anthropic says text by others belongs.
 
@@ -199,14 +124,13 @@ The server decides on permissions and calls the tools. `tools` knows nothing abo
 data/
   threads/<id>.json                 parts, permissions, files seen
   projects/<id>.json                name, folder, permissions
-  changes/<thread>/<call>.json      the file before an edit, for diffs and undo
-  outputs/<thread>/<call>.txt       full command output
+  calls/<thread>/<call>.json        question, diff, full output, and the file before an edit
 ```
 
 - Nothing is written into the project folder except by the tools.
 - Deleting a thread deletes its changes and outputs. The dialog says that undo goes with it.
 - **To clients,** results are shortened to 4 KB and `extra` is left out. `GetToolDetail` fetches the rest. This matters because a message can be at most 16 MB.
-- The whole thread file is still rewritten about once a second while text streams. Measure this with 200 calls. If it is slow, keep the unfinished reply in a file of its own. That would change only `store`.
+- The whole thread file is rewritten about once a second while text streams. [Measured](../architecture/storage.md#thread-list) with 200 calls: fast enough.
 
 ## Permissions
 
@@ -287,9 +211,10 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 
 **0. Shared parts first.** Lead only.
 
-- [ ] Everything under [change now](#change-now), if it isn't done yet.
-- [ ] The tool types, `Tools` and the new commands in `protocol`.
-- [ ] In `testkit`: pretend tools, and a scripted provider that makes tool calls.
+- [x] Everything under [change now](#change-now).
+- [x] The tool types, `Tools` and the new commands in `protocol`.
+- [x] In `testkit`: a scripted provider that makes tool calls.
+- [ ] In `testkit`: pretend tools.
 - [x] Prove that a command and everything it started can be stopped. 2,800 stopped commands left nothing running on macOS. Programs that start their own session (`setsid`) still escape. Not tried on Linux.
 
 **1. Build the parts**, at the same time:

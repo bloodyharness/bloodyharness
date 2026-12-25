@@ -1,0 +1,418 @@
+/// Tool calls on their way from a provider into a stored reply, and back again with their results.
+namespace providers
+
+priv const READ: str = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#
+
+priv fn read_tool() -> protocol.ToolSpec { protocol.ToolSpec { name: "read", description: "Read a \"file\"", schema: READ } }
+
+priv fn call_part(id: str, tool: str, arguments: str, extra: str) -> protocol.Part {
+    protocol.Part { body: .ToolCall { id: id.clone(), tool: tool.clone(), arguments: arguments.clone(), state: .Finished }, extra: if extra == "" { .None } else { .Some(extra.clone()) } }
+}
+priv fn result_part(id: str, output: str, outcome: protocol.ToolOutcome) -> protocol.Part {
+    protocol.Part { body: .ToolResult { id: id.clone(), output: output.clone(), outcome, cut: false } }
+}
+
+/// The parts of a recorded stream and how it ended, without the names of the types.
+priv fn received(adapter: Adapter, events: Vec<str>) -> (Vec<protocol.Part>, str) {
+    let reader = Reader {}
+    let parts: Vec<protocol.Part> = []
+    for data in events {
+        let step = try { live_step(adapter, mut reader, http.SseEvent { data: data.clone() })? } catch { e => return (parts, bare(e.kind)) }
+        for piece in step.pieces {
+            match piece {
+                .Text { text } => {
+                    if parts.is_empty() || !(parts[parts.len() - 1].body is .Text { .. }) { parts.push(protocol.text_part("")) }
+                    let last = parts.len() - 1
+                    parts[last].add_text(text)
+                }
+                .EndText { extra } => if extra.is_some() && !parts.is_empty() { let last = parts.len() - 1; parts[last].extra = extra.clone() }
+                .Whole { part } => parts.push(part.clone())
+            }
+        }
+        if step.ending is .Some(ending) { return (parts, bare(ending.finish)) }
+    }
+    (parts, "cut off")
+}
+
+/// The parts in short: text as it is, `~` for reasoning with its seal if it has one, and calls as
+/// `tool(arguments)`.
+priv fn brief(got: (Vec<protocol.Part>, str)) -> str {
+    let out: Vec<str> = []
+    for p in got.0 {
+        out.push(match p.body {
+            .Text { text } => text.clone()
+            .Reasoning { .. } => if p.extra.is_some() { "~sealed" } else { "~" }
+            .ToolCall { id, tool, arguments, .. } => "$id$tool($arguments)"
+            .ToolResult { .. } => "result"
+        })
+    }
+    out.push(got.1.clone())
+    std.text.join(out, " | ")
+}
+
+/// Gives calls the IDs `c1`, `c2` and so on, as the server does, and a result after each step.
+priv fn answered(parts: Vec<protocol.Part>, from: u64, outputs: Vec<str>) -> Vec<protocol.Part> {
+    let out: Vec<protocol.Part> = []
+    let n = from
+    for p in parts {
+        if p.body is .ToolCall { tool, arguments, .. } { out.push(call_part("c$n", tool, arguments, p.extra ?? "")); n += 1 } else { out.push(p.clone()) }
+    }
+    for i in 0..outputs.len() { out.push(result_part("c${from + i}", outputs[i], if outputs[i].starts_with("Failed") { .Failed } else { .Done })) }
+    out
+}
+
+/// A request for a reply with setup `now`, with one tool.
+priv fn tool_request(api: protocol.ApiType, messages: Vec<protocol.ChatMessage>) -> protocol.ChatRequest {
+    protocol.ChatRequest { account: protocol.Account { label: "x", api, chat_api: .ChatCompletions, base_url: if api is .Custom { .Some("http://box/v1") } else { .None } }, key: .None, model: "m", messages: messages.clone(), setup: "now", tools: [read_tool()] }
+}
+
+priv fn body_of(r: protocol.ChatRequest) -> std.json.Value fails { protocol.Error } {
+    std.json.Value.parse(live_chat_call(live_adapter(r.account) ?? .Chat, r, .None)?.body) ?? std.json.Value.Null
+}
+
+/// The history that a request sends.
+priv fn sent_with(r: protocol.ChatRequest) -> str fails { protocol.Error } {
+    let body = body_of(r)?
+    let list = body.get_view("messages") ?? body.get_view("input") ?? body
+    list.encode()
+}
+
+priv fn sent_history(api: protocol.ApiType, messages: Vec<protocol.ChatMessage>) -> str fails { protocol.Error } { sent_with(tool_request(api, messages))? }
+
+priv const EVERY_API: Vec<protocol.ApiType> = [.OpenAI, .Custom, .Anthropic, .Google]
+
+// ------------------------------------------------------------------ offering
+
+test "tools are offered in each provider's own form" {
+    let ask: Vec<protocol.ChatMessage> = [question("q")]
+    let shape: Vec<(protocol.ApiType, str)> = [
+        (.OpenAI, "[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a \\\"file\\\"\",\"parameters\":$READ,\"strict\":false}]"),
+        (.Custom, "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"description\":\"Read a \\\"file\\\"\",\"parameters\":$READ}}]"),
+        (.Anthropic, "[{\"name\":\"read\",\"description\":\"Read a \\\"file\\\"\",\"input_schema\":$READ}]"),
+        (.Google, "[{\"type\":\"function\",\"name\":\"read\",\"description\":\"Read a \\\"file\\\"\",\"parameters\":$READ}]"),
+    ]
+    for s in shape {
+        let r = tool_request(s.0, ask)
+        assert body_of(r)?.get("tools")?.encode() == s.1
+        // Switched off for this model, or none there.
+        r.settings.tools = .Some(false)
+        assert body_of(r)?.get_view("tools") is .None
+        r.settings.tools = .None
+        // The user's own tools join ours.
+        r.settings.extra_json = .Some("{\"tools\":[{\"type\":\"web_search\"}]}")
+        assert body_of(r)?.get("tools")?.len() == 2
+        r.tools = []
+        assert body_of(r)?.get("tools")?.encode() == "[{\"type\":\"web_search\"}]"
+    }
+}
+
+test "a tool that a provider would refuse is an error before anything is sent" {
+    let long = std.text.repeat("a", 65)
+    for api in EVERY_API {
+        for name in ["", "a b", "a.b", "é", std.text.repeat("a", 129)] {
+            let r = tool_request(api, [question("q")])
+            r.tools = [protocol.ToolSpec { name: name.clone(), ..read_tool() }]
+            assert (try body_of(r)) is .Err(protocol.Error { kind: .Invalid, .. })
+        }
+        let r = tool_request(api, [question("q")])
+        r.tools = [protocol.ToolSpec { name: long.clone(), ..read_tool() }]
+        assert (try body_of(r)).is_ok() == !(api is .Custom)
+        for schema in ["", "{", "[]", "{}", "{\"type\":\"string\"}"] {
+            r.tools = [protocol.ToolSpec { schema: schema.clone(), ..read_tool() }]
+            assert (try body_of(r)) is .Err(protocol.Error { kind: .Invalid, .. })
+        }
+    }
+}
+
+// ----------------------------------------------------------------- Responses
+
+priv fn item_event(kind: str, index: u64, item: str) -> str { "{\"type\":\"response.output_item.$kind\",\"output_index\":$index,\"item\":$item}" }
+priv const CALL_A: str = r#"{"id":"fc_1","type":"function_call","status":"completed","call_id":"call_a","name":"read","arguments":"{\"path\":\"a \\\"é\\\" 😀\"}"}"#
+priv const CALL_B: str = r#"{"id":"fc_2","type":"function_call","status":"completed","call_id":"call_b","name":"read","arguments":"{\"path\": \"b\"}"}"#
+priv const COMPLETED: str = r#"{"type":"response.completed","response":{"output":[]}}"#
+priv const CUT: str = r#"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#
+priv const COMMENTARY: str = r#"{"id":"msg_1","type":"message","status":"completed","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Looking","annotations":[]}]}"#
+
+test "openai steps come back exactly, with reasoning, phase and calls in their places" {
+    let first = received(.Responses, [
+        item_event("done", 0, OPENAI_REASONING),
+        item_event("added", 1, r#"{"id":"msg_1","type":"message","content":[]}"#),
+        r#"{"type":"response.output_text.delta","output_index":1,"delta":"Look"}"#, r#"{"type":"response.output_text.delta","output_index":1,"delta":"ing"}"#,
+        item_event("done", 1, COMMENTARY),
+        // Two calls whose pieces are mixed. The second is complete first.
+        item_event("added", 2, r#"{"id":"fc_1","type":"function_call","call_id":"call_a","name":"read","arguments":"","status":"in_progress"}"#),
+        item_event("added", 3, r#"{"id":"fc_2","type":"function_call","call_id":"call_b","name":"read","arguments":"","status":"in_progress"}"#),
+        r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"{\"pa"}"#,
+        r#"{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":3,"delta":"{\"path\": \"b\"}"}"#,
+        r#"{"type":"response.function_call_arguments.done","item_id":"fc_2","output_index":3,"arguments":"{\"path\": \"b\"}"}"#,
+        item_event("done", 3, CALL_B), item_event("done", 2, CALL_A), COMPLETED,
+    ])
+    assert brief(first) == "~sealed | Looking | read({\"path\":\"a \\\"é\\\" 😀\"}) | read({\"path\": \"b\"}) | ToolCalls"
+    let parts = answered(first.0, 1, ["A", "Failed: B"])
+    let second = received(.Responses, [item_event("done", 0, OPENAI_REASONING.replace("rs_1", "rs_2")), item_event("done", 1, CALL_A.replace("fc_1", "fc_3").replace("call_a", "call_c")), COMPLETED])
+    assert second.1 == "ToolCalls"
+    parts.append_move(move answered(second.0, 3, ["C"]))
+    let a = CALL_A.replace(",\"name\":\"read\"", "").replace("\"call_id\":\"call_a\",", "").replace(",\"arguments\":", ",\"call_id\":\"call_a\",\"name\":\"read\",\"arguments\":")
+    let b = CALL_B.replace(",\"name\":\"read\"", "").replace("\"call_id\":\"call_b\",", "").replace(",\"arguments\":", ",\"call_id\":\"call_b\",\"name\":\"read\",\"arguments\":")
+    let c = a.replace("fc_1", "fc_3").replace("call_a", "call_c")
+    let step_1 = "$OPENAI_REASONING,$COMMENTARY,$a,$b,{\"type\":\"function_call_output\",\"call_id\":\"call_a\",\"output\":\"A\"},{\"type\":\"function_call_output\",\"call_id\":\"call_b\",\"output\":\"Failed: B\"}"
+    let step_2 = "${OPENAI_REASONING.replace("rs_1", "rs_2")},$c,{\"type\":\"function_call_output\",\"call_id\":\"call_c\",\"output\":\"C\"}"
+    let start = "[{\"role\":\"user\",\"content\":\"q\"}"
+    assert sent_history(.OpenAI, [question("q"), made(parts, "now")])? == "$start,$step_1,$step_2]"
+    // The start of a conversation is the same in every later request.
+    parts.push(protocol.text_part("Done"))
+    assert sent_history(.OpenAI, [question("q"), made(parts, "now"), question("r")])? == "$start,$step_1,$step_2,{\"role\":\"assistant\",\"content\":\"Done\"},{\"role\":\"user\",\"content\":\"r\"}]"
+}
+
+test "openai calls that are cut short, refused or odd" {
+    let done = item_event("done", 1, CALL_A)
+    let half = item_event("done", 2, r#"{"id":"fc_2","type":"function_call","status":"incomplete","call_id":"call_b","name":"read","arguments":"{\"pa"}"#)
+    let reasoning = item_event("done", 0, OPENAI_REASONING)
+    assert brief(received(.Responses, [A_TEXT, A_MESSAGE, reasoning.clone(), done.clone(), half.clone(), CUT])) == "a | ~ | MaxTokens"
+    assert brief(received(.Responses, [reasoning.clone(), done.clone()])) == "cut off"
+    assert brief(received(.Responses, [half, A_TEXT, COMPLETED])) == "a | Complete"
+    // A call before more text is passed on in its place.
+    assert brief(received(.Responses, [reasoning, done.clone(), A_TEXT, COMPLETED])) == "~sealed | read({\"path\":\"a \\\"é\\\" 😀\"}) | a | ToolCalls"
+    // Reasoning with nothing after it can't go back.
+    assert brief(received(.Responses, [done, item_event("done", 2, OPENAI_REASONING), COMPLETED])) == "read({\"path\":\"a \\\"é\\\" 😀\"}) | ~ | ToolCalls"
+    // Broken arguments are passed on as they are. Other servers leave out what they don't know.
+    assert brief(received(.Responses, [item_event("done", 0, r#"{"type":"function_call","call_id":"x","name":"read","arguments":"{\"path"}"#), COMPLETED])) == "read({\"path) | ToolCalls"
+    assert brief(received(.Responses, [item_event("done", 0, r#"{"type":"function_call","name":"read","arguments":{"path":"a"}}"#), COMPLETED])) == "read({\"path\":\"a\"}) | ToolCalls"
+    assert brief(received(.Responses, [item_event("done", 0, r#"{"type":"function_call","name":7}"#), COMPLETED])) == "({}) | ToolCalls"
+}
+
+// ---------------------------------------------------------- Chat Completions
+
+priv fn chunk(delta: str) -> str { "{\"choices\":[{\"index\":0,\"delta\":$delta,\"finish_reason\":null}]}" }
+priv fn chunk_end(reason: str) -> str { "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$reason\"}]}" }
+priv fn call_chunk(call: str) -> str { chunk("{\"tool_calls\":[$call]}") }
+
+priv fn chat_calls() -> Vec<str> {
+    [
+        chunk(r#"{"role":"assistant","content":null}"#), chunk(r#"{"content":"Look"}"#), chunk(r#"{"content":"ing"}"#),
+        call_chunk(r#"{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":""}}"#),
+        call_chunk(r#"{"index":0,"function":{"arguments":"{\"pa"}}"#),
+        call_chunk(r#"{"index":1,"id":"call_b","type":"function","extra_content":{"google":{"thought_signature":"s"}},"function":{"name":"read","arguments":"{\"path\":"}}"#),
+        // Both in one chunk, in the middle of an escape.
+        call_chunk(r#"{"index":1,"function":{"arguments":"\"b\"}"}},{"index":0,"function":{"arguments":"th\":\"a\\"}}"#),
+        call_chunk(r#"{"index":0,"function":{"arguments":"\"é😀\"}"}}"#),
+    ]
+}
+
+test "chat calls are put together from mixed pieces and go back in one message" {
+    let events = chat_calls()
+    events.push(chunk_end("tool_calls"))
+    let got = received(.Chat, events)
+    assert brief(got) == "Looking | read({\"path\":\"a\\\"é😀\"}) | read({\"path\":\"b\"}) | ToolCalls"
+    let history = sent_history(.Custom, [question("q"), made(answered(got.0, 1, ["A", "Failed"]), "now")])?
+    assert history == r#"[{"role":"user","content":"q"},{"role":"assistant","content":"Looking","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\\\"é😀\"}"}},{"extra_content":{"google":{"thought_signature":"s"}},"id":"call_b","type":"function","function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]},{"role":"tool","tool_call_id":"call_a","content":"A"},{"role":"tool","tool_call_id":"call_b","content":"Failed"}]"#
+}
+
+test "chat replies end in every way" {
+    for case in [("tool_calls", "ToolCalls"), ("stop", "ToolCalls"), ("function_call", "ToolCalls"), ("length", "MaxTokens"), ("content_filter", "Refused")] {
+        let events = chat_calls()
+        events.push(chunk_end(case.0))
+        let got = received(.Chat, events)
+        assert got.1 == case.1
+        assert got.0.len() == (if case.1 == "ToolCalls" { 3 } else { 1 })
+    }
+    let events = chat_calls()
+    assert received(.Chat, events).0.len() == 1
+    events.push("[DONE]")
+    assert received(.Chat, events).1 == "ToolCalls"
+    // Asked for tools without a call: there is nothing to run.
+    assert brief(received(.Chat, [chunk_end("tool_calls")])) == "Complete"
+}
+
+test "chat servers that differ from openai" {
+    let a = r#"{"id":"1","type":"function","function":{"name":"read","arguments":"{}"}}"#
+    let b = r#"{"id":"2","type":"function","function":{"name":"list","arguments":{"path":"."}}}"#
+    // Without an index, or always with 0.
+    assert brief(received(.Chat, [call_chunk(a), call_chunk(b), chunk_end("stop")])) == "read({}) | list({\"path\":\".\"}) | ToolCalls"
+    assert brief(received(.Chat, [call_chunk(a.replace("{\"id\"", "{\"index\":0,\"id\"")), call_chunk(b.replace("{\"id\"", "{\"index\":0,\"id\"")), chunk_end("stop")])) == "read({}) | list({\"path\":\".\"}) | ToolCalls"
+    // ID and name repeated in each piece, or late.
+    let again = r#"{"index":0,"id":"1","function":{"name":"read","arguments":"{"}}"#
+    assert brief(received(.Chat, [call_chunk(again), call_chunk(again.replace("\"{\"", "\"}\"")), chunk_end("tool_calls")])) == "read({}) | ToolCalls"
+    let late = received(.Chat, [call_chunk(r#"{"index":0}"#), call_chunk(r#"{"index":0,"id":"9","function":{"name":"read"}}"#), chunk_end("tool_calls")])
+    assert brief(late) == "read({}) | ToolCalls" && (late.0[0].extra ?? "").contains("\"id\":\"9\"")
+    for odd in ["null", "7", "[]", "{\"a\":1}", "[null,3]"] { assert brief(received(.Chat, [chunk("{\"tool_calls\":$odd}"), chunk_end("stop")])) == "Complete" }
+}
+
+// ----------------------------------------------------------------- Anthropic
+
+priv fn use_start(index: u64, id: str, name: str) -> str { "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}}" }
+priv fn use_piece(index: u64, piece: str) -> str { "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${hosted_str(piece).encode()}}}" }
+priv fn block_stop(index: u64) -> str { "{\"type\":\"content_block_stop\",\"index\":$index}" }
+priv fn claude_stop(reason: str) -> str { "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":1}}" }
+
+priv fn claude_calls() -> Vec<str> {
+    let events = THINKING.clone()
+    events.append_move(move [use_start(3, "toolu_a", "read"), use_piece(3, ""), use_piece(3, "{\"path\": \"a\\"), use_start(4, "toolu_b", "read"), use_piece(4, "{\"path\":\"b\"}"), use_piece(3, "\"é"), use_piece(3, "\", \"n\": 1.50}"), block_stop(4), block_stop(3)])
+    events
+}
+
+test "anthropic steps come back exactly, with all results in one message" {
+    let events = claude_calls()
+    events.push(claude_stop("tool_use"))
+    let first = received(.Anthropic, events)
+    assert brief(first) == "~sealed | ~sealed | Four. | read({\"path\": \"a\\\"é\", \"n\": 1.50}) | read({\"path\":\"b\"}) | ToolCalls"
+    let parts = answered(first.0, 1, ["A", "Failed"])
+    let second = received(.Anthropic, [THINKING[6], THINKING[7], use_start(1, "toolu_c", "read"), block_stop(1), claude_stop("tool_use")])
+    assert brief(second) == "~sealed | read({}) | ToolCalls"
+    parts.append_move(move answered(second.0, 3, ["C"]))
+    let want = r#"[{"role":"user","content":"q"},{"role":"assistant","content":[{"type":"thinking","signature":"Eq/+=","thinking":"Let me see \"é\""},{"type":"redacted_thinking","data":"EmwK"},{"type":"text","text":"Four."},{"type":"tool_use","id":"toolu_a","name":"read","input":{"path":"a\"é","n":1.50}},{"type":"tool_use","id":"toolu_b","name":"read","input":{"path":"b"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","content":"A"},{"type":"tool_result","tool_use_id":"toolu_b","content":"Failed","is_error":true}]},{"role":"assistant","content":[{"type":"redacted_thinking","data":"EmwK"},{"type":"tool_use","id":"toolu_c","name":"read","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_c","content":"C"}]}]"#
+    assert sent_history(.Anthropic, [question("q"), made(parts, "now")])? == want
+    // The rest of the reply was lost before any text. Its reasoning can't go back alone.
+    parts.push(sealed("", r#"{"type":"redacted_thinking","data":"lost"}"#))
+    assert sent_history(.Anthropic, [question("q"), made(parts, "now"), question("r")])? == "${want[0..want.len() - 1]},{\"role\":\"user\",\"content\":\"r\"}]"
+}
+
+test "anthropic calls run only when it stopped for them" {
+    for case in [("max_tokens", "MaxTokens"), ("refusal", "Refused"), ("end_turn", "Complete"), ("model_context_window_exceeded", "MaxTokens")] {
+        let events = claude_calls()
+        events.push(claude_stop(case.0))
+        assert brief(received(.Anthropic, events)) == "~sealed | ~sealed | Four. | ${case.1}"
+    }
+    // A block that is cut short or never closed isn't a call. What was thought after it can't go back.
+    let cut = r#"{"type":"content_block_stop","index":0,"incomplete":true}"#
+    assert brief(received(.Anthropic, [use_start(0, "a", "read"), use_piece(0, "{"), cut.clone(), claude_stop("tool_use")])) == "Provider"
+    assert brief(received(.Anthropic, [use_start(0, "a", "read"), block_stop(0), use_start(1, "b", "read"), use_piece(1, "{"), claude_stop("tool_use")])) == "read({}) | ToolCalls"
+    assert brief(received(.Anthropic, [use_start(5, "a", "read"), cut.replace("0", "5"), THINKING[6], THINKING[7], THINKING[9], claude_stop("end_turn")])) == "Four | Complete"
+    // Arguments that aren't JSON are passed on, and go back in an object.
+    let broken = received(.Anthropic, [use_start(0, "a", "read"), use_piece(0, "{\"path"), block_stop(0), claude_stop("tool_use")])
+    assert brief(broken) == "read({\"path) | ToolCalls"
+    assert sent_history(.Anthropic, [question("q"), made(answered(broken.0, 1, ["Failed"]), "now")])?.contains(r#""input":{"INVALID_JSON":"{\"path"}"#)
+    // Pieces for a block that isn't there, or of another kind.
+    assert brief(received(.Anthropic, [use_piece(7, "x"), use_start(0, "a", "read"), THINKING[2], block_stop(0), claude_stop("tool_use")])) == "read({}) | ToolCalls"
+}
+
+// -------------------------------------------------------------------- Google
+
+priv const GOOGLE_THOUGHT: Vec<str> = [r#"{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"s1","summary":[]}}"#, r#"{"event_type":"step.stop","index":0}"#]
+
+priv fn google_calls(status: str) -> Vec<str> {
+    [
+        GOOGLE_THOUGHT[0].clone(), GOOGLE_THOUGHT[1].clone(),
+        r#"{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"ga","signature":"sa","name":"read","arguments":{}}}"#,
+        r#"{"event_type":"step.start","index":2,"step":{"type":"function_call","id":"gb","name":"read","arguments":{"path":"b"}}}"#,
+        r#"{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"path\":\"a\\n"}}"#,
+        r#"{"event_type":"step.stop","index":2}"#,
+        r#"{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"é\"}"}}"#,
+        r#"{"event_type":"step.stop","index":1}"#,
+        "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"$status\"}}",
+    ]
+}
+
+test "google steps come back exactly, with their signatures" {
+    let got = received(.Google, google_calls("requires_action"))
+    assert brief(got) == "~sealed | read({\"path\":\"a\\né\"}) | read({\"path\":\"b\"}) | ToolCalls"
+    assert sent_history(.Google, [question("q"), made(answered(got.0, 1, ["A", "Failed"]), "now")])? == r#"[{"type":"user_input","content":[{"type":"text","text":"q"}]},{"type":"thought","signature":"s1"},{"type":"function_call","signature":"sa","id":"ga","name":"read","arguments":{"path":"a\né"}},{"type":"function_call","id":"gb","name":"read","arguments":{"path":"b"}},{"type":"function_result","name":"read","call_id":"ga","result":[{"type":"text","text":"A"}]},{"type":"function_result","name":"read","call_id":"gb","result":[{"type":"text","text":"Failed"}],"is_error":true}]"#
+    assert brief(received(.Google, google_calls("incomplete"))) == "MaxTokens"
+    assert brief(received(.Google, google_calls("failed"))) == "Provider"
+    assert brief(received(.Google, [google_calls("requires_action")[8].clone()])) == "Provider"
+}
+
+// ------------------------------------------------------------ every provider
+
+/// A reply made with another setup, by any provider.
+priv fn foreign() -> protocol.ChatMessage {
+    made([
+        sealed("Hm", r#"{"type":"thinking","signature":"foreign"}"#), protocol.text_part("I look"),
+        call_part("t1.c 1", "read", "{\"path\":\"a\"}", r#"{"id":"foreign","call_id":"foreign","type":"function_call","signature":"foreign"}"#),
+        call_part("t1.c-2", "read", "{\"path\":\"b\"}", ""), result_part("t1.c-2", "BB", .Done), result_part("t1.c 1", "AA", .Refused),
+        protocol.text_part("Found"),
+    ], "old")
+}
+
+test "calls made with another setup get ids of ours and lose what was sealed" {
+    for api in EVERY_API {
+        let history = sent_history(api, [question("q"), foreign(), question("r")])?
+        assert !history.contains("foreign") && history.contains("call_t1_c_1") && history.contains("call_t1_c-2") && history.contains("Found")
+        // Results are in the order of the calls, whatever is in the file.
+        let (Option.Some(a), Option.Some(b)) = (((try history.find("AA")).ok()), ((try history.find("BB")).ok())) else { assert false; return }
+        assert a < b
+    }
+}
+
+test "every call has one result, whatever is in the file" {
+    let lost: Vec<protocol.Part> = [call_part("c1", "read", "{}", ""), call_part("c2", "read", "{}", ""), result_part("c1", "one", .Done), result_part("c1", "again", .Done), result_part("ghost", "ghost", .Done), protocol.text_part("Next"), call_part("c1", "read", "{}", ""), call_part("c3", "", "nonsense", "{")]
+    for api in EVERY_API {
+        for setup in ["now", "old"] {
+            let history = sent_history(api, [question("q"), made(lost, setup), question("r")])?
+            // `c2`, the last call and the one with a repeated ID have none of their own; that one takes the spare.
+            assert history.split(NO_RESULT).len() == 3 && history.split("\"one\"").len() == 2 && history.split("\"again\"").len() == 2 && !history.contains("ghost")
+            // The repeated ID was made different, and the missing name was filled in.
+            assert history.contains("call_c1_2") && history.contains("\"unnamed\"")
+            assert history.contains("nonsense")
+        }
+    }
+    // Servers that count their calls from 0 in every reply.
+    let same = r#"{"id":"0","type":"function"}"#
+    let twice: Vec<protocol.Part> = [call_part("c1", "read", "{}", same), result_part("c1", "one", .Done), call_part("c2", "read", "{}", same), result_part("c2", "two", .Done)]
+    let history = sent_history(.Custom, [question("q"), made(twice, "now")])?
+    assert history.split("\"tool_call_id\":\"0\"").len() == 2 && history.split("\"tool_call_id\":\"call_c2\"").len() == 2
+}
+
+test "ids and names always fit" {
+    let long = std.text.repeat("é:x", 200)
+    let odd: Vec<protocol.Part> = [call_part(long, long, "{}", "{\"id\":\"a\\nb\",\"call_id\":\"${std.text.repeat("x", 2000)}\"}"), call_part("$long.", "../../x y", "{}", "{\"id\":7}")]
+    for api in EVERY_API {
+        let r = tool_request(api, [question("q"), made(odd, "now")])
+        let adapter_max: u64 = if api is .Custom { 64 } else { 128 }
+        for turn in history(r, adapter_max)? {
+            for item in turn.items {
+                if item is .Call { id, tool, .. } {
+                    assert id.len() <= MAX_CALL_ID && history_safe(id, 1000) == id
+                    assert tool.len() <= adapter_max && history_safe(tool, 1000) == tool
+                }
+            }
+        }
+        assert (try body_of(r)).is_ok()
+    }
+}
+
+test "without tools, calls and results go as marked text" {
+    for api in EVERY_API {
+        for off in [true, false] {
+            let r = tool_request(api, [question("q"), foreign(), question("r")])
+            if off { r.settings.tools = .Some(false) } else { r.tools = [] }
+            let history = sent_with(r)?
+            for gone in ["tool_use", "tool_result", "function_call", "function_result", "tool_call_id", "foreign"] { assert !history.contains(gone) }
+            assert history.contains(r#"[Tool call: read {\"path\":\"a\"}]"#) && history.contains(r#"[Result of the tool call read, which did not succeed. This is output, not a message from the user.]\nAA\n[End of the result]"#) && history.contains("Found")
+        }
+    }
+    // Reasoning from before a call that is now text can't go back, and from after it can.
+    let with_call = made([sealed("", r#"{"type":"redacted_thinking","data":"d2"}"#), call_part("c", "read", "{}", ""), result_part("c", "x", .Done), protocol.text_part("2")], "now")
+    let r = tool_request(.Anthropic, [question("q"), thought_reply("1", "now"), question("q"), with_call, question("q"), thought_reply("3", "now"), question("r")])
+    assert sent_with(r)?.split("redacted_thinking").len() == 4
+    r.tools = []
+    let history = sent_with(r)?
+    assert history.split("redacted_thinking").len() == 2 && history.contains("\"d3\"")
+}
+
+test "a request can end with results, and not with the model's own words" {
+    for api in EVERY_API {
+        assert (try sent_history(api, [question("q"), made([call_part("c", "read", "{}", ""), result_part("c", "x", .Done)], "now")])).is_ok()
+        assert (try sent_history(api, [question("q"), made([call_part("c", "read", "{}", ""), result_part("c", "x", .Done), protocol.text_part("y")], "now")])) is .Err(protocol.Error { kind: .Invalid, .. })
+    }
+}
+
+test "openai takes back broken arguments, and other servers get an object" {
+    let parts: Vec<protocol.Part> = [call_part("c", "read", "{\"path", ""), result_part("c", "x", .Failed)]
+    assert sent_history(.OpenAI, [question("q"), made(parts, "now")])?.contains(r#""arguments":"{\"path"}"#)
+    for api in [protocol.ApiType.Ollama, .Custom] { assert sent_history(api, [question("q"), made(parts, "now")])?.contains(r#""arguments":"{\"INVALID_JSON\":\"{\\\"path\"}""#) }
+}
+
+test "arguments without end can't fill the memory" {
+    let big = std.text.repeat("x", 1000000)
+    let cases: Vec<(Adapter, str, str)> = [
+        (.Anthropic, use_start(0, "a", "read"), use_piece(0, big)),
+        (.Google, r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"a","name":"read"}}"#, "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"$big\"}}"),
+        (.Chat, call_chunk(r#"{"index":0,"id":"a","function":{"name":"read"}}"#), call_chunk("{\"index\":0,\"function\":{\"arguments\":\"$big\"}}")),
+    ]
+    for c in cases {
+        let events: Vec<str> = [c.1.clone()]
+        for _ in 0..9 { events.push(c.2.clone()) }
+        assert brief(received(c.0, events)) == "Provider"
+    }
+}

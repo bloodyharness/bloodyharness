@@ -8,15 +8,21 @@ priv fn account() -> Account {
     }
 }
 
+priv fn rules() -> Permissions { Permissions { mode: .Some(.Custom), run: .Some(.Never), commands: ["make \"all\""] } }
+
 priv fn commands() -> Vec<Command> {
     [
-        .Hello { version: VERSION, client: "test" }, .ListThreads, .CreateThread { account_id: "a", model: "m" }
+        .Hello { version: VERSION, client: "test" }, .ListThreads, .CreateThread { account_id: "a", model: "m", project_id: .None }, .CreateThread { account_id: "a", model: "m", project_id: .Some("p") }
         .OpenThread { thread_id: "t" }, .RenameThread { thread_id: "t", title: "héllo 🙂" }, .DeleteThread { thread_id: "t" }
         .SetThreadModel { thread_id: "t", account_id: "a", model: "m" }, .SendMessage { thread_id: "t", text: "line 1\nline \"2\"" }
         .StopReply { thread_id: "t" }, .RetryReply { thread_id: "t" }, .ListAccounts, .SaveAccount { account: account() }
-        .DuplicateAccount { account_id: "a" }, .DeleteAccount { account_id: "a" }, .SetKey { account_id: "a", key: .Some("k") }
+        .DuplicateAccount { account_id: "a" }, .DeleteAccount { account_id: "a" }, .SetKey { account_id: "a", key: .Some(Secret { value: "k" }) }
         .SetKey { account_id: "a", key: .None }, .TestAccount { account_id: "a" }, .SyncModels { account_id: "a" }
-        .GetSettings, .SaveSettings { settings: Settings { when_idle: .Never } }, .Status, .Shutdown
+        .GetSettings, .SaveSettings { settings: Settings { when_idle: .Never } }, .Status, .RestoreFile { path: "/a b/c.json" }, .Shutdown { when: .Now }, .Shutdown { when: .WhenQuiet }
+        .ContinueReply { thread_id: "t" }, .SetThreadPermissions { thread_id: "t", permissions: rules() }, .GetToolDetail { thread_id: "t", call_id: "c" }
+        .AnswerTool { thread_id: "t", call_id: "c", answer: .AllowInThread }, .AnswerTool { thread_id: "t", call_id: "c", answer: .Refuse { note: "no\n" } }
+        .UndoEdit { thread_id: "t", call_id: "c" }, .ListProjects, .OpenProject { path: "/a b" }, .RenameProject { project_id: "p", name: "n" }
+        .SetProjectPermissions { project_id: "p", permissions: rules() }, .ForgetProject { project_id: "p" }, .ListFolders { path: .None }, .ListFolders { path: .Some("/") }
     ]
 }
 
@@ -29,14 +35,55 @@ test "every command survives the wire on one line" {
     }
 }
 
+/// One of each. A new kind of event doesn't compile until it is named here, and the test below then
+/// checks that [[EVENTS]] has it.
+priv fn events() -> Vec<Event> {
+    let part = Part { body: .Reasoning { text: "hm" }, extra: .Some("{\"a\":1}") }
+    let message = Message { id: "m", role: .Assistant, parts: [text_part("a\n"), part.clone(), Part { body: .ToolCall { id: "c", tool: "run", arguments: "{", state: .Waiting } }, Part { body: .ToolResult { id: "c", output: "x", outcome: .Refused, cut: true } }], status: .Failed, error: .Some(Error { kind: .RateLimited, message: "no", retry_after: .Some(3) }), finish: .Some(.MaxTokens), setup: "s" }
+    let all: Vec<Event> = [
+        .ReplyStarted { thread_id: "t", question: message.clone(), reply: message.clone(), replaces: .Some("old") }
+        .TextAdded { thread_id: "t", message_id: "m", part: 1, at: 2, text: "a\nb" }, .PartSet { thread_id: "t", message_id: "m", part: 0, value: part }
+        .ReplyFinished { thread_id: "t", message_id: "m", status: .Complete, finish: .Some(.Refused), error: .None }
+        .ThreadChanged { thread: ThreadSummary { id: "t" } }, .ThreadDeleted { thread_id: "t" }, .AccountsChanged, .ProjectsChanged, .ThreadSettingsChanged { thread_id: "t" }, .ServerStopping { reason: .Idle }, .Reload
+    ]
+    for e in all { match e { .ReplyStarted { .. } | .TextAdded { .. } | .PartSet { .. } | .ReplyFinished { .. } | .ThreadChanged { .. } | .ThreadDeleted { .. } | .AccountsChanged | .ProjectsChanged | .ThreadSettingsChanged { .. } | .ServerStopping { .. } | .Reload => () } }
+    all
+}
+
 test "replies, errors and events survive the wire" {
-    let reply = Reply.Accounts { accounts: [AccountView { account: account(), has_key: true }] }
-    assert decode_server_message(encode_reply(3, reply))? == ServerMessage.Reply { id: 3, reply: reply.clone() }
-    let error = Error { kind: .RateLimited, message: "slow \"down\"" }
+    for reply in [Reply.Accounts { accounts: [AccountView { account: account(), has_key: true }] }, Reply.Started { message_id: "m", reply_id: "r" }] {
+        assert decode_server_message(encode_reply(3, reply))? == ServerMessage.Reply { id: 3, reply: reply.clone() }
+    }
+    let error = Error { kind: .RateLimited, message: "slow \"down\"", retry_after: .Some(20) }
     assert decode_server_message(encode_failed(.Some(4), error))? == ServerMessage.Failed { id: .Some(4), error: error.clone() }
     assert decode_server_message(encode_failed(.None, error))? == ServerMessage.Failed { id: .None, error: error.clone() }
-    let notice = Notice { seq: 9, event: .TextAdded { thread_id: "t", message_id: "m", at: 2, text: "a\nb" } }
-    assert decode_server_message(encode_notice(notice))? == ServerMessage.Event { notice: notice.clone() }
+    for event in events() {
+        let notice = Notice { seq: 9, event: event.clone() }
+        assert decode_server_message(encode_notice(notice))? == ServerMessage.Event { notice: notice.clone() }
+        let head = encode_notice(notice)
+        assert EVENTS.any({ name => head.contains("\"$name\"") })
+    }
+    assert EVENTS.len() == events().len()
+}
+
+priv fn read(event: str) -> str {
+    try { "${decode_server_message("{\"method\":\"event\",\"params\":{\"seq\":9,\"event\":$event}}")?}" } catch { _ => "damaged" }
+}
+
+test "an event of an unknown kind is skipped, a damaged one is not" {
+    for event in ["\"Later\"", r#"{"Later":{"a":[1,{"b":2}]}}"#] { assert read(event) == "${ServerMessage.UnknownEvent { seq: 9 }}" }
+    for event in ["1", "null", "{}", "\"\"", "[]", r#"{"TextAdded":{}}"#, r#"{"ThreadDeleted":{"thread_id":3}}"#, r#"{"A":1,"B":2}"#] { assert read(event) == "damaged" }
+    assert (try decode_server_message(r#"{"method":"event","params":{"event":"Later"}}"#)) is .Err(_)
+}
+
+test "a key and what only an adapter may read are never shown" {
+    let key = Option.Some(Secret { value: "sk-very-secret" })
+    let command = Command.SetKey { account_id: "a", key: key.clone() }
+    let request = ChatRequest { account: account(), key, model: "m", messages: [] }
+    for shown in ["$command", "${Request { id: 1, command }}", "$request"] { assert shown.contains("[hidden]") && !shown.contains("secret") }
+    let part = Part { body: .Text { text: "hi" }, extra: .Some("sealed-thing") }
+    let message = Message { id: "m", role: .User, parts: [part.clone()] }
+    for shown in ["$part", "$message", "${Piece.Whole { part }}", "${Piece.EndText { extra: .Some("sealed-thing") }}"] { assert shown.contains("[hidden]") && !shown.contains("sealed-thing") }
 }
 
 priv fn refusal(line: str) -> BadRequest {
@@ -61,4 +108,9 @@ test "unknown fields are ignored and missing params are allowed" {
     let r = decode_request(r#"{"jsonrpc":"2.0","id":1,"method":"thread.open","params":{"thread_id":"t","new":[1]},"x":{}}"#)?
     assert r.command == Command.OpenThread { thread_id: "t" }
     assert decode_request(r#"{"id":2,"method":"thread.list"}"#)?.command == Command.ListThreads
+}
+
+test "an app of another version can still stop the server" {
+    assert decode_request(r#"{"id":1,"method":"server.shutdown","params":{}}"#)?.command == Command.Shutdown { when: .Now }
+    assert decode_request(r#"{"id":1,"method":"server.shutdown"}"#)?.command == Command.Shutdown { when: .Now }
 }

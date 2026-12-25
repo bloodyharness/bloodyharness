@@ -8,6 +8,11 @@ priv struct Stamp { size: u64, modified: i64, inode: u64 }
 @derive(std.Json)
 priv struct IndexEntry { stamp: Stamp, summary: protocol.ThreadSummary }
 
+/// Raise it when an index from another version would be misread. It has nothing from inside messages,
+/// so it needn't follow [[FILE_VERSION]]. Version 1 has no projects, and trusting one written after them
+/// would show their threads as plain chats.
+priv const INDEX_VERSION: u64 = 2
+
 @derive(std.Json)
 priv struct Index { version: u64, threads: Vec<IndexEntry> }
 
@@ -44,7 +49,7 @@ priv struct Shelf {
 
 priv fn open_shelf(places: Places) -> Shelf needs { std.sys.Fs } fails { protocol.Error } {
     make_folders(places)?
-    for dir in [places.base.clone(), accounts_dir(places), models_dir(places), threads_dir(places)] { tidy(dir) }
+    for dir in [places.base.clone(), accounts_dir(places), models_dir(places), threads_dir(places), projects_dir(places)] { tidy(dir) }
     for file in [secrets_file(places), backup_of(secrets_file(places))] { let _ = try set_mode(file, 0o600) }
     Shelf { places: places.clone(), locks: [std.sync.Semaphore.new(1) for _ in 0..LOCKS], listing: std.sync.Semaphore.new(1) }
 }
@@ -69,11 +74,17 @@ priv fn note(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, problem:
     })
 }
 
+priv fn first_memory(places: Places) -> std.sync.Shared<std.sync.Mutex<State>> needs { std.sys.Fs } {
+    let st = State {}
+    for p in sweep_records(places) { st.problems.insert(p.path.clone(), p.clone()) }
+    std.sync.Shared.new_mutex(move st)
+}
+
 /// Loads a file and remembers or clears its problem. The caller holds the file's lock.
-priv fn load_noted<T>(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, read: |std.json.DocNode, mut Vec<str>| -> T) -> Option<T> needs { std.sys.Fs } {
+priv fn load_noted<T>(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, read: |std.json.DocNode, mut Vec<str>| -> T) -> Loaded<T> needs { std.sys.Fs } {
     let loaded = load(path, true, { n, mut bad => read(n, mut bad) })
     note(memory, path, loaded.problem)
-    loaded.value
+    loaded
 }
 
 /// Saves a file and remembers or clears its problem. True when its backup was written too. The caller
@@ -85,19 +96,21 @@ priv fn save_noted(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, js
         bad.is_empty()
     })?
     note(memory, path, saved.backup_problem)
-    if saved.aside is .Some(copy) {
-        note(memory, copy, .Some(protocol.FileProblem { path: copy.clone(), message: "This damaged version was kept when the file was saved again. Delete it once you don't need it." }))
-    }
+    if saved.aside is .Some(copy) { note(memory, copy, .Some(kept_aside(copy))) }
     saved.backup_problem is .None
 }
 
 /// IDs become file names. Lower case only, because macOS treats `A` and `a` as the same file.
-priv fn check_id(id: str) fails { protocol.Error } {
+priv fn is_id(id: str) -> bool {
     let ok = id.len() > 0 && id.len() <= 64 && id != "index"
     for b in std.bytes.of_str(id) {
         ok = ok && ((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95)
     }
-    if !ok { fail protocol.Error { kind: .Invalid, message: "Invalid ID: use 1 to 64 of a-z, 0-9, - and _" } }
+    ok
+}
+
+priv fn check_id(id: str) fails { protocol.Error } {
+    if !is_id(id) { fail protocol.Error { kind: .Invalid, message: "Invalid ID: use 1 to 64 of a-z, 0-9, - and _" } }
 }
 
 priv fn file_of(folder: str, id: str) -> str { std.path.join(folder, "$id.json") }
@@ -109,7 +122,7 @@ priv fn ids_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { protocol.Er
     for e in entries {
         if e.kind is .Dir || !e.name.ends_with(".json") { continue }
         let id = e.name[0..e.name.len() - 5].clone()
-        if try { check_id(id)?; true } catch { _ => false } { ids.push(id) }
+        if is_id(id) { ids.push(id) }
     }
     ids
 }
@@ -121,7 +134,7 @@ priv fn load_accounts(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) 
     let out: Vec<protocol.Account> = []
     for id in ids_in(folder)? {
         let path = file_of(folder, id)
-        let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_account(n, id, mut bad) }) })
+        let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_account(n, id, mut bad) }).value })
         if found is .Some(a) { out.push(a) }
     }
     out.sort_by({ a, b => std.Ord.cmp((a.label.clone(), a.id.clone()), (b.label.clone(), b.id.clone())) })
@@ -130,7 +143,7 @@ priv fn load_accounts(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) 
 
 priv fn load_keys(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Map<str, str> needs { std.sys.Fs } {
     let path = secrets_file(s.places)
-    load_noted(memory, path, { n, mut bad => read_keys(n, mut bad) }) ?? Map.new()
+    load_noted(memory, path, { n, mut bad => read_keys(n, mut bad) }).value ?? Map.new()
 }
 
 priv fn change_key(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id: str, key: Option<str>) needs { std.sys.Fs } fails { protocol.Error } {
@@ -140,14 +153,37 @@ priv fn change_key(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id:
 
 priv fn load_models(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> protocol.ModelList needs { std.sys.Fs } {
     let path = file_of(models_dir(s.places), id)
-    let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_models(n, mut bad) }) })
+    let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_models(n, mut bad) }).value })
     found ?? protocol.ModelList {}
 }
 
 priv fn load_settings(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> protocol.Settings needs { std.sys.Fs } {
     let path = config_file(s.places)
     let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_settings(n, mut bad) }) })
-    found ?? protocol.Settings {}
+    let is_current = found.problem is .None || (found.value.is_some() && !is_from_backup(found))
+    let settings = found.value ?? protocol.Settings {}
+    if !is_current { settings.tools = outdated_tools(settings.tools) }
+    settings
+}
+
+priv fn is_from_backup<T>(found: Loaded<T>) -> bool { if found.problem is .Some(p) { p.using_backup } else { false } }
+
+// -------------------------------------------------------------------- projects
+
+priv fn load_projects(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.Project> needs { std.sys.Fs } fails { protocol.Error } {
+    let folder = projects_dir(s.places)
+    let out: Vec<protocol.Project> = []
+    for id in ids_in(folder)? {
+        let path = file_of(folder, id)
+        let found = with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_project(n, id, mut bad) }) })
+        if found.value is .Some(.Some(p)) {
+            let project = p.clone()
+            if is_from_backup(found) { project.permissions = outdated(project.permissions) }
+            out.push(project)
+        }
+    }
+    out.sort_by({ a, b => std.Ord.cmp((a.name.clone(), a.id.clone()), (b.name.clone(), b.id.clone())) })
+    out
 }
 
 // --------------------------------------------------------------------- threads
@@ -159,7 +195,7 @@ priv fn stamp_of(path: str) -> Option<Stamp> needs { std.sys.Fs } {
 priv fn summary_of(t: protocol.Thread) -> protocol.ThreadSummary {
     let last_failed = t.messages.len() > 0 && t.messages[t.messages.len() - 1].status == .Failed
     protocol.ThreadSummary {
-        id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(),
+        id: t.id.clone(), title: t.title.clone(), project_id: t.project_id.clone(), account_id: t.account_id.clone(), model: t.model.clone(),
         state: if last_failed { .Failed } else { .Idle }, updated_at: t.updated_at,
     }
 }
@@ -171,6 +207,7 @@ priv fn load_thread(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id
     let found = load(path, true, { n, mut bad => read_thread(n, id, mut bad) })
     note(memory, path, found.problem)
     let clean = found.problem is .None
+    let from_backup = is_from_backup(found)
     let ours = std.sync.Shared.with_mutex(memory, { mut st =>
         if before is .Some(stamp) {
             st.threads.insert(id.clone(), Known { stamp, summary: if found.value is .Some(t) { .Some(summary_of(t)) } else { .None }, clean })
@@ -181,6 +218,7 @@ priv fn load_thread(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id
     if !ours {
         for m in mut t.messages { if m.status == .Streaming { m.status = .Stopped } }
     }
+    if from_backup { t.permissions = outdated(t.permissions) }
     .Some(t)
 }
 
@@ -246,7 +284,7 @@ priv fn read_index(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) nee
     if read_content(index_file(s.places)) is .Bytes { bytes } {
         try {
             let index = std.json.decode_bytes<Index>(bytes)?
-            if index.version == protocol.VERSION { entries = index.threads }
+            if index.version == INDEX_VERSION { entries = index.threads }
         } catch { _ => () }
     }
     std.sync.Shared.with_mutex(memory, { mut st =>
@@ -285,7 +323,7 @@ priv fn list_threads(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -
 /// Only an aid for the next start, so failing to write it is no error.
 priv fn write_index(s: Shelf, entries: Vec<IndexEntry>) needs { std.sys.Fs } {
     let path = index_file(s.places)
-    let text = std.json.encode(Index { version: protocol.VERSION, threads: entries.clone() })
+    let text = std.json.encode(Index { version: INDEX_VERSION, threads: entries.clone() })
     let same = if read_content(path) is .Bytes { bytes } { bytes.view_of() == std.bytes.of_str(text).view_of() } else { false }
     if !same { let _ = try write_file(path, text, .None) }
 }
@@ -295,6 +333,7 @@ priv fn find_problems(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) 
     let _ = load_settings(s, memory)
     let _ = with_file(s, secrets_file(s.places), { => load_keys(s, memory) })
     let _ = try load_accounts(s, memory)
+    let _ = try load_projects(s, memory)
     for id in ids_in(models_dir(s.places)) ?? [] { let _ = load_models(s, memory, id) }
     let _ = try list_threads(s, memory)
     let all = std.sync.Shared.with_mutex(memory, { mut st => st.problems.values() })
@@ -302,6 +341,33 @@ priv fn find_problems(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) 
     let out = [p.clone() for p in all if !p.path.starts_with(key_copy) && (std.sys.Fs.exists(p.path) ?? true)]
     out.append_move(old_key_copies(s))
     out
+}
+
+/// Puts the last good copy of `path` in its place, first keeping the damaged file aside. Only a path in
+/// our own list of problems is ever touched, so a client can't name any other.
+priv fn restore_file(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, path: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let listed = std.sync.Shared.with_mutex(memory, { mut st => if st.problems.get_view(path) is .Some(p) { p.using_backup } else { false } })
+    if !listed { fail protocol.Error { kind: .NotFound, message: "That isn't a damaged file with a good copy" } }
+    with_file(s, path, { =>
+        // It may have been fixed or removed since it was listed.
+        match read_content(path) {
+            .Missing => ()
+            .Unreadable { why } => fail storage_error("Not restored, because $path is in the way. $why")
+            .Bytes { bytes } => {
+                if (try parse(bytes)) is .Ok(_) { note(memory, path, .None); fail protocol.Error { kind: .Invalid, message: "$path isn't damaged any more" } }
+                let copy = set_aside(path, bytes)?
+                note(memory, copy, .Some(kept_aside(copy)))
+            }
+        }
+        let .Bytes { bytes: good } = read_content(backup_of(path)) else { fail storage_error("The good copy of $path can't be read any more") }
+        if (try parse(good)) is .Err(_) { fail storage_error("The good copy of $path is damaged too") }
+        try { write_file(path, good, .Some(.Ordered))? } catch { e => fail io_error("Can't restore", path, e.kind) }
+        note(memory, path, .None)
+    })?
+}
+
+priv fn kept_aside(copy: str) -> protocol.FileProblem {
+    protocol.FileProblem { path: copy.clone(), message: "This damaged version was kept when the file was replaced. Delete it once you don't need it." }
 }
 
 // ----------------------------------------------------------------------- layer
@@ -314,7 +380,7 @@ priv fn find_problems(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) 
 /// - Saving over a file with mistakes first copies it to `<name>.broken-<n>`.
 pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { protocol.Error } {
     let shelf: Shelf = open_shelf(places)?
-    let memory: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State {})
+    let memory: std.sync.Shared<std.sync.Mutex<State>> = first_memory(places)
 
     fn accounts() -> Vec<protocol.Account> fails { protocol.Error } { load_accounts(shelf, memory)? }
     fn save_account(account: protocol.Account) fails { protocol.Error } {
@@ -366,7 +432,11 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
     fn delete_thread(id: str) fails { protocol.Error } {
         check_id(id)?
         let folder = threads_dir(shelf.places)
-        with_file(shelf, file_of(folder, id), { => remove_thread(memory, folder, id)? })?
+        with_file(shelf, file_of(folder, id), { =>
+            // Its file goes first. If we are interrupted here, the next start removes the records.
+            remove_thread(memory, folder, id)?
+            note(memory, record_folder(shelf.places, id), remove_records(shelf.places, id))
+        })?
     }
     fn settings() -> protocol.Settings fails { protocol.Error } { load_settings(shelf, memory) }
     fn save_settings(settings: protocol.Settings) fails { protocol.Error } {
@@ -374,9 +444,35 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
             fail protocol.Error { kind: .Invalid, message: "The data folder must be a full path, or start with ~/" }
         }
         if settings.idle_minutes == 0 || settings.idle_minutes > MAX_IDLE_MINUTES { fail protocol.Error { kind: .Invalid, message: "The idle time must be between 1 and $MAX_IDLE_MINUTES minutes" } }
+        let unusable: Vec<str> = []
+        try { let _ = read_settings(parse(versioned(settings))?.root(), mut unusable) } catch { Unusable { .. } => unusable.push("settings") }
+        if !unusable.is_empty() { fail protocol.Error { kind: .Invalid, message: "These settings can't be used: ${std.text.join(unusable, ", ")}" } }
         let path = config_file(shelf.places)
         with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(settings), true, { n, mut bad => let _ = read_settings(n, mut bad) })? })?
     }
     fn data_dir() -> str { shelf.places.data.clone() }
     fn problems() -> Vec<protocol.FileProblem> { find_problems(shelf, memory) }
+    fn projects() -> Vec<protocol.Project> fails { protocol.Error } { load_projects(shelf, memory)? }
+    fn save_project(project: protocol.Project) fails { protocol.Error } {
+        check_id(project.id)?
+        if !is_folder_path(project.path) { fail protocol.Error { kind: .Invalid, message: "A project needs the full path of its folder" } }
+        let path = file_of(projects_dir(shelf.places), project.id)
+        with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(project), true, { n, mut bad => let _ = read_project(n, project.id, mut bad) })? })?
+    }
+    fn delete_project(id: str) fails { protocol.Error } {
+        check_id(id)?
+        let folder = projects_dir(shelf.places)
+        with_file(shelf, file_of(folder, id), { => delete_file(folder, "$id.json")? })?
+    }
+    fn save_tool_record(thread_id: str, call_id: str, record: protocol.ToolRecord) fails { protocol.Error } {
+        check_id(thread_id)?
+        check_id(call_id)?
+        store_record(shelf, memory, thread_id, call_id, record)?
+    }
+    fn tool_record(thread_id: str, call_id: str) -> protocol.ToolRecord fails { protocol.Error } {
+        check_id(thread_id)?
+        check_id(call_id)?
+        load_record(shelf, memory, thread_id, call_id)?
+    }
+    fn restore(path: str) fails { protocol.Error } { restore_file(shelf, memory, path)? }
 }

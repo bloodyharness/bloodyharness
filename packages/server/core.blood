@@ -4,7 +4,7 @@
 /// Three locks, always taken in this order:
 /// - `editing` is held across file work by anything that changes accounts, or changes which replies
 ///   are active. So whoever holds it sees files and memory agree.
-/// - `Active.writing` is held while one working thread's file is written.
+/// - `Active.saving` is held while one working thread's file is written.
 /// - `state` is held only for moments, never during file or network work. Events are numbered and
 ///   queued under it, so a snapshot taken under it matches its event number exactly.
 namespace server
@@ -27,13 +27,17 @@ struct Work {
 struct Active {
     /// The newest copy, ending with the reply. The one on disk may be a second older.
     thread: protocol.Thread
-    /// How many bytes of the reply's text clients have been sent.
+    /// The reply's newest text part, and how many bytes of it clients have been sent. They have all of
+    /// every other part.
+    text_part: Option<u64> = .None
     sent: u64 = 0
-    /// What the reply's text takes up in a message.
+    /// More text goes into that part. Otherwise it starts a new one.
+    writing: bool = false
+    /// What the reply's parts take up in a message or a file.
     size: u64 = 0
     cancel: std.tasks.CancelSource
     /// Held while this thread's file is written, so that an old copy never lands on a newer one.
-    writing: std.sync.Shared<std.sync.Semaphore>
+    saving: std.sync.Shared<std.sync.Semaphore>
     /// Its last save has begun. Nothing may change it any more.
     ended: bool = false
 }
@@ -50,6 +54,8 @@ struct State {
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
     stopping: bool = false
+    /// Stop once no reply is active, and start no new ones.
+    quiet: bool = false
     /// Every reply has been saved after `stopping`, and no more will start.
     all_ended: bool = false
 }
@@ -59,6 +65,8 @@ pub struct Core {
     editing: std.sync.Semaphore
     /// Wakes the connection loop after anything it should look at.
     waker: std.sys.Waker
+    /// Cancelled when the server stops, for tests and syncs that wait on a provider.
+    slow_cancel: std.tasks.CancelSource
     started_at: u64
 }
 
@@ -69,21 +77,23 @@ pub fn Core.new(move waker: std.sys.Waker) -> Core needs { protocol.Store, std.s
         state: std.sync.Mutex.new(State { settings })
         editing: std.sync.Semaphore.new(1)
         waker: move waker
+        slow_cancel: std.tasks.CancelSource.new()
         started_at: std.sys.Clock.now()
     }
 }
 
 pub fn Core.release(move core: Core) {
-    let Core { state, waker, .. } = move core
+    let Core { state, waker, slow_cancel, .. } = move core
+    slow_cancel.close()
     let State { active, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
     waker.release()
 }
 
 fn Active.close(move a: Active) {
-    let Active { cancel, writing, .. } = move a
+    let Active { cancel, saving, .. } = move a
     cancel.close()
-    writing.release()
+    saving.release()
 }
 
 fn error(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
@@ -114,12 +124,12 @@ pub fn Core.remove_client(core: Core, client: u64) {
     core.state.with({ mut s => s.outboxes.retain({ b => b.client != client }) })
 }
 
-/// Greets a client and starts sending it events.
-pub fn Core.welcome(core: Core, client: u64, id: u64) {
+/// Greets a client. One that speaks our version is sent events from here on.
+pub fn Core.welcome(core: Core, client: u64, id: u64, same_version: bool) {
     core.state.with({ mut s =>
         if s.outbox(client) is .Some(i) {
             s.outboxes[i].items.push(.Reply { id, reply: .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION" } })
-            s.outboxes[i].listening = true
+            s.outboxes[i].listening = same_version
         }
     })
 }
@@ -197,7 +207,7 @@ priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provid
         match work.command {
             .Hello { .. } => core.answer(work, .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION" })
             .ListThreads => core.list_threads(work)?
-            .CreateThread { account_id, model } => core.create_thread(work, account_id, model)?
+            .CreateThread { account_id, model, .. } => core.create_thread(work, account_id, model)?
             .OpenThread { thread_id } => core.open_thread(work, thread_id)?
             .RenameThread { thread_id, title } => core.rename_thread(work, thread_id, title)?
             .DeleteThread { thread_id } => core.delete_thread(work, thread_id)?
@@ -205,6 +215,8 @@ priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provid
             .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Some(text.clone()))?
             .RetryReply { thread_id } => core.reply_to(work, thread_id, .None)?
             .StopReply { thread_id } => core.stop_reply(work, thread_id)
+            .ContinueReply { .. } | .SetThreadPermissions { .. } | .AnswerTool { .. } | .GetToolDetail { .. } | .UndoEdit { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } =>
+                fail error(.UnknownMethod, "Projects and tools aren't built yet")
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
             .SaveAccount { account } => core.save_account(work, account)?
             .DuplicateAccount { account_id } => core.duplicate_account(work, account_id)?
@@ -212,10 +224,12 @@ priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provid
             .SetKey { account_id, key } => core.set_key(work, account_id, key)?
             .TestAccount { account_id } => core.test_account(work, account_id)?
             .SyncModels { account_id } => core.sync_models(work, account_id)?
-            .GetSettings => core.answer(work, .Settings { settings: core.settings(), data_dir: protocol.Store.data_dir(), problems: protocol.Store.problems() })
+            .GetSettings => core.answer(work, core.shown_settings())
             .SaveSettings { settings } => core.save_settings(work, settings)?
             .Status => core.answer(work, core.status())
-            .Shutdown => { core.answer(work, .Done); core.stop() }
+            .RestoreFile { path } => core.restore_file(work, path)?
+            .Shutdown { when: .Now } => { core.answer(work, .Done); core.stop(.Asked) }
+            .Shutdown { when: .WhenQuiet } => core.stop_when_quiet(work)
         }
     } catch { e => core.state.with({ mut s => s.settle(work, .Failed { id: .Some(work.id), error: e.clone() }) }) }
 }
@@ -253,14 +267,44 @@ priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) 
     core.answer(work, .Done)
 }
 
-/// Refuses new replies and cancels the active ones. [[Core.end_all]] must follow, to save them.
-pub fn Core.stop(core: Core) {
+priv fn Core.shown_settings(core: Core) -> protocol.Reply needs { protocol.Store } {
+    .Settings { settings: core.settings(), data_dir: protocol.Store.data_dir(), problems: protocol.Store.problems() }
+}
+
+/// The good copy was in use already, so only the list of problems changes. The store refuses any path
+/// that isn't on it.
+priv fn Core.restore_file(core: Core, work: Work, path: str) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    protocol.Store.restore(path)?
+    core.answer(work, core.shown_settings())
+}
+
+/// Refuses new replies, and cancels the active ones and everything else that waits on a provider.
+/// [[Core.end_all]] must follow, to save the replies. Only the first call counts.
+pub fn Core.stop(core: Core, reason: protocol.StopReason) {
     core.state.with({ mut s =>
+        if s.stopping { return }
         s.stopping = true
         for a in s.active { a.cancel.cancel() }
+        s.emit(.ServerStopping { reason })
     })
+    core.slow_cancel.cancel()
     core.waker.wake()
 }
+
+/// Lets the active replies finish first. `editing` keeps a reply that is just starting from being
+/// overlooked.
+priv fn Core.stop_when_quiet(core: Core, work: Work) {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    core.state.with({ mut s => s.quiet = true })
+    core.answer(work, .Done)
+    core.stop_if_quiet()
+}
+
+/// The caller holds `editing`.
+fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.active.is_empty() }) { core.stop(.Asked) } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
@@ -291,7 +335,7 @@ fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work
 /// Queues the one answer a command gets and lets the client's next command start.
 fn State.settle(mut s: State, work: Work, outgoing: Outgoing) {
     let .Some(i) = s.outbox(work.client) else { return }
-    s.outboxes[i].items.push(outgoing.clone())
+    s.outboxes[i].items.push(for_client(outgoing))
     s.outboxes[i].unanswered = s.outboxes[i].unanswered.saturating_sub(1)
     if s.outboxes[i].current == .Some(work.id) { s.outboxes[i].current = .None }
 }
@@ -299,17 +343,19 @@ fn State.settle(mut s: State, work: Work, outgoing: Outgoing) {
 /// Numbers an event and queues it for every client.
 fn State.emit(mut s: State, event: protocol.Event) {
     s.seq += 1
-    let notice = protocol.Notice { seq: s.seq, event: event.clone() }
+    let notice = protocol.Notice { seq: s.seq, event: event_for_clients(event) }
     for box in mut s.outboxes { box.add_event(notice) }
 }
 
 /// Sends clients the reply text they don't have yet.
 fn State.send_text(mut s: State, i: u64) {
     let a = s.active[i]
+    let .Some(part) = a.text_part else { return }
     let reply = a.thread.messages[a.reply()]
-    let len = reply.text.len()
+    let .Text { text } = reply.parts[part].body else { return }
+    let len = text.len()
     if len <= a.sent { return }
-    let event: protocol.Event = .TextAdded { thread_id: a.thread.id.clone(), message_id: reply.id.clone(), at: a.sent, text: reply.text[a.sent..len].clone() }
+    let event: protocol.Event = .TextAdded { thread_id: a.thread.id.clone(), message_id: reply.id.clone(), part, at: a.sent, text: text[a.sent..len].clone() }
     s.active[i].sent = len
     s.emit(event)
 }
