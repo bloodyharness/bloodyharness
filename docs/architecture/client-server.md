@@ -25,6 +25,7 @@ Because it needs only a byte stream, the same protocol works everywhere:
 | LAN machine or cloud VM | `ssh host bloodyharness-server connect` |
 | Behind other machines | SSH through each one (below) |
 | Inside an SDK | Socket, or `bloodyharness-server connect` as a child process |
+| Any of these, from a browser | WebSocket through a small gateway (later, below) |
 
 A **Unix socket** is a file that two programs on the same machine use to talk, like a private phone line. It opens no network port. Only your user can use it (`0600`).
 
@@ -130,6 +131,24 @@ The protocol and bridge come in phase 1, so this phase adds:
 - Copying the right server program to a machine and keeping it up to date.
 - Reconnecting after sleep or a network change, with clear status.
 - Clear errors for SSH problems. Login prompts can't be answered inside the bridge, so rely on SSH keys and an agent.
+
+## Later: browsers
+
+Blood's `ui.web` package can run our interface in a browser. A browser can't open a Unix socket or run SSH, so it needs a web connection.
+
+We'll use a **WebSocket** and send exactly the same JSON messages through it. HTTP with SSE would also work, but it splits commands and events into separate channels and would need a second design.
+
+```
+browser ──WebSocket──► bloodyharness-web ──socket──► bloodyharness-server
+```
+
+`bloodyharness-web` is a separate small program that serves the page and passes messages along. The main server stays small and never opens a network port.
+
+- **Safety:** any website you visit can try to reach a port on your machine. So the gateway is off unless started, listens on `127.0.0.1` only, needs a secret token, and accepts only its own page as the origin.
+- **Remote machines:** forward the gateway's port with SSH. Opening it to a network would need audited encryption first.
+- **Limits:** a browser can't start the server by itself, and can't set sign-in commands (see [providers](providers.md#sign-in)).
+
+What phase 1 does to prepare: keeps `app` separate from `desktop`, and keeps message handling separate from the socket code.
 
 ## Later: SDKs
 

@@ -2,19 +2,69 @@
 
 Status: planned, not built. API details checked 2026-12-25; confirm again when building each adapter.
 
-## Adapters
+## Accounts
 
-We use each provider's current recommended API. See [decision 0009](../decisions/0009-current-provider-apis.md).
+You can add any number of provider accounts, including several of the same type. For example: "OpenAI work", "OpenAI personal" and "Azure Sweden".
 
-| Provider | Adapter | Chat endpoint | Auth | Default base URL |
-|---|---|---|---|---|
-| OpenAI | `openai_responses` | `POST {base}/responses` | `Authorization: Bearer` | `https://api.openai.com/v1` |
-| Ollama | `openai_responses` | same | none locally | `http://localhost:11434/v1` |
-| Custom | `openai_responses` or `openai_chat` | `/responses` or `/chat/completions` | optional Bearer | entered by the user |
-| Anthropic | `anthropic` | `POST {base}/messages` | `x-api-key`, `anthropic-version` | `https://api.anthropic.com/v1` |
-| Google | `google_interactions` | `POST {base}/interactions` | `x-goog-api-key` | `https://generativelanguage.googleapis.com/v1beta` |
+| Field | Notes |
+|---|---|
+| ID | Created by the server, never changes |
+| Label | Yours to choose and rename. Must be unique, so the picker is clear |
+| Type | OpenAI, Anthropic, Google, Ollama or Custom |
+| Hosting | Where the models run, with any extra fields it needs |
+| Sign-in | See [below](#sign-in) |
+| Models | Synced list, custom models and model settings, separate for each account |
+| Enabled | Turn an account off without deleting it |
 
-`openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose.
+- Threads and messages refer to the account ID and model, so renaming a label breaks nothing.
+- The same model in two accounts shows up under both labels.
+- **Duplicate** copies an account's settings but not its key.
+- If an account is deleted, its threads stay readable. Sending again asks you to pick another account.
+
+## Type and hosting
+
+An account has a **type**, which is the API its models speak, and a **hosting** option, which is where they run. Azure, Google Cloud and AWS are hosting options, not types.
+
+| Type | Adapter | Hosting options |
+|---|---|---|
+| OpenAI | `openai_responses` | OpenAI (default), Azure, later AWS |
+| Anthropic | `anthropic` | Anthropic (default), Azure, Google Cloud, later AWS |
+| Google | `google_interactions` | Google (default), Google Cloud |
+| Ollama | `openai_responses` | Any address |
+| Custom | `openai_responses` or `openai_chat` | Any address |
+
+Hosting only changes the address, sign-in, a few extra fields and how models are listed. Messages, streaming and errors stay with the type's adapter.
+
+| Type and hosting | Extra fields | Chat endpoint | Sign-in |
+|---|---|---|---|
+| OpenAI | | `https://api.openai.com/v1/responses` | `Authorization: Bearer` |
+| OpenAI on Azure | Resource | `https://{resource}.openai.azure.com/openai/v1/responses` | `api-key`, or a token |
+| Anthropic | | `https://api.anthropic.com/v1/messages` | `x-api-key`, plus `anthropic-version` |
+| Anthropic on Azure | Resource | `https://{resource}.services.ai.azure.com/anthropic/v1/messages` | API key, or a token |
+| Anthropic on Google Cloud | Project, location | `.../publishers/anthropic/models/{model}:streamRawPredict` | token |
+| Google | | `https://generativelanguage.googleapis.com/v1beta/interactions` | `x-goog-api-key` |
+| Google on Google Cloud | Project, location | `https://aiplatform.googleapis.com/.../projects/{project}/locations/{location}/interactions` | token |
+| Ollama | | `http://localhost:11434/v1/responses` | none locally |
+| Custom | | `{base}/responses` or `{base}/chat/completions` | optional Bearer |
+
+- The form shows only the fields the chosen hosting needs. The base URL can be changed for all of them, for company proxies.
+- One Azure resource with both OpenAI and Claude models needs two accounts, one per type. They can use the same key.
+- **Azure:** the model name in a request is your *deployment* name, not the model's own name.
+- **Google Cloud** was formerly called Vertex AI. For Claude, the version goes in the request body as `anthropic_version: "vertex-2023-10-16"`, not in a header.
+- **AWS (Bedrock)** is not in phase 1. Check its sign-in and streaming format first, since they may need more than extra fields.
+- `openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose.
+
+## Sign-in
+
+Each account uses one of:
+
+1. **A stored key** in `secrets.json`.
+2. **An environment variable**, named per account.
+3. **A command that prints a token**, such as `gcloud auth print-access-token` or `az account get-access-token`. The server keeps the token in memory, and runs the command again when it expires or is refused.
+
+The third covers Google Cloud and company sign-in on Azure without building a login flow for each. Google Cloud service account files can come later.
+
+A command runs on the server's machine with your permissions, so it can only be set in your own settings. It can't come from an opened project or a browser.
 
 ## Our files hold the conversation
 
@@ -32,7 +82,7 @@ OpenAI and Google can store conversations on their side. We send `store: false` 
 
 ## Model sync
 
-Every provider type can sync its model list.
+Every account can sync its model list, where the provider offers one.
 
 | Provider | Source | What it tells us |
 |---|---|---|
@@ -41,6 +91,8 @@ Every provider type can sync its model list.
 | Google | `GET {base}/models`, paged | ID, display name, input and output limits, supported methods |
 | Ollama | `/api/tags`, then `/api/show` per model | Installed models, context length, capabilities |
 | Custom | `GET {base}/models` if it exists | Usually IDs only |
+| Azure | To be checked: we found no documented way to list deployments with an API key | Until then, type deployment names |
+| Google Cloud | To be checked | Until then, type model names |
 
 **When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why.
 

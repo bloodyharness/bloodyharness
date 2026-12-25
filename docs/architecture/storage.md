@@ -33,7 +33,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
   run/server.sock        how clients reach the server
   data/
     lock                 held by the running server
-    providers/<id>.json  one per provider: settings, custom models, your model changes
+    providers/<id>.json  one per account: label, settings, custom models, your model changes
     models/<id>.json     synced model lists, safe to delete
     threads/<id>.json    one file per thread
 ```

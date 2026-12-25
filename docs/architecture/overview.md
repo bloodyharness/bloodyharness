@@ -19,11 +19,15 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | Package | Holds | May depend on | Builds |
 |---|---|---|---|
 | `protocol` | Commands, events and shared types. No I/O | nothing of ours | |
-| `server` | Conversations, provider adapters, storage, API | `protocol`, `http` | `bloodyharness-server` |
+| `store` | Files, config, secrets, threads | `protocol` | |
+| `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
+| `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |
 | `client` | Connects to a server, starts one if needed | `protocol` | |
-| `app` | Window, views, settings | `protocol`, `client`, `ui` | `bloodyharness` |
+| `app` | Views, view state, settings screens | `protocol`, `ui` | |
+| `desktop` | Native window, connects `app` to `client` | `app`, `client`, `ui.app` | `bloodyharness` |
+| `web` (later) | Browser version of `app`, and its gateway | `app`, `ui.web`, `http` | `bloodyharness-web` |
 
-`server` never depends on `ui`, and `app` never depends on `server`. The package manifests enforce this. `client` is separate from `app` because it is the start of a Blood SDK.
+`server`, `store` and `providers` never depend on `ui`, and nothing in the interface depends on `server`. `app` avoids desktop-only features, files and sockets, so the browser version can reuse it. The package manifests enforce this. `client` is separate from `app` because it is the start of a Blood SDK.
 
 ## Rules
 

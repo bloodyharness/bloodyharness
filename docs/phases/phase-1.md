@@ -6,7 +6,8 @@ Status: planning.
 
 **In**
 
-- Configure providers: OpenAI, Anthropic, Google, Ollama, and Custom (any OpenAI-compatible endpoint).
+- Add any number of provider accounts, each with its own label, including several of the same type.
+- Types: OpenAI, Anthropic, Google, Ollama, and Custom (any OpenAI-compatible endpoint). OpenAI and Anthropic can be hosted on Azure, and Anthropic and Google on Google Cloud.
 - Sync each provider's models, add custom ones, and configure any of them. See [providers and models](../architecture/providers.md#model-sync).
 - Create, open, rename and delete threads. They survive a restart.
 - Send a message and see the reply stream in. Stop or retry a reply.
@@ -16,16 +17,17 @@ Status: planning.
 
 **Out**
 
-Remote machines, SDKs, start at login, projects, tools, attachments, Markdown rendering, search, installers, Windows.
+Remote machines, browsers, SDKs, AWS hosting, start at login, projects, tools, attachments, Markdown rendering, search, installers, Windows.
 
 ## Done when
 
-On macOS, and on Linux by the last milestone, a new user can add each of the five provider types, chat over several turns with streaming, stop a reply midway, quit, reopen, and carry on in the same thread.
+On macOS, and on Linux by the last milestone, a new user can add an account of each type and hosting option, chat over several turns with streaming, stop a reply midway, quit, reopen, and carry on in the same thread.
 
 Also:
 
 - Ten threads can reply at once while the user switches between them, with no reply slowed, lost or mixed up.
 - Closing the app during a reply doesn't stop it. The full reply is there on reopening.
+- Two accounts of the same type work side by side, each with its own key and models.
 - The server meets its [size and speed budgets](../architecture/client-server.md#size-and-speed).
 - A syntax error in any one file leaves everything else working.
 
@@ -44,12 +46,15 @@ Also:
 
 - Enter sends and Shift+Enter adds a new line.
 - The view follows new text only if you are already at the bottom.
-- Settings lists providers, with add, edit, delete, **Test connection** and **Sync models**. It also covers model settings, the data folder and when the server stops.
+- The model picker groups models by account label.
+- Settings lists provider accounts, with add, duplicate, edit, delete, **Test connection** and **Sync models**. It also covers model settings, the data folder and when the server stops.
 - With no provider configured, the main area leads to Settings.
 - The thread list marks threads that are working, finished but unread, or failed.
 - A thread's title comes from its first message.
 
 ## Milestones
+
+The work is spread over several agents in waves, so milestones 1 to 5 overlap. See [ways of working](../ways-of-working.md#phase-1-in-waves).
 
 Each one ends with `blood check` and `blood test` passing.
 
@@ -67,12 +72,13 @@ Each one ends with `blood check` and `blood test` passing.
 
 **1. Core and storage**
 
-- [ ] Workspace with `protocol`, `server`, `client` and `app` packages.
+- [ ] Workspace with the packages in the [overview](../architecture/overview.md#packages).
 - [ ] Data folder rules, providers, secrets and threads on disk, with the lock and recovery from bad files.
 
 **2. Providers**
 
 - [ ] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
+- [ ] Azure and Google Cloud hosting, with sign-in by command.
 - [ ] Model sync, custom models and model settings.
 - [ ] Tests from recorded streams, including errors and streams cut off midway.
 
@@ -96,7 +102,7 @@ Each one ends with `blood check` and `blood test` passing.
 **6. Finish on macOS, then Linux**
 
 - [ ] Run "Done when" on macOS with real providers.
-- [ ] Set up a Linux virtual machine on the Mac. Run the server tests, then the app.
+- [ ] On a Linux machine, run the server tests, then the app.
 - [ ] Project README with setup steps.
 
 ## Risks

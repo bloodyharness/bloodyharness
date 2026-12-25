@@ -8,7 +8,7 @@ What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. 
 |---|---|---|
 | Window and widgets | `ui`, `ui.app.Runner` | In source: scroll, text field, multi-line editor, virtual list |
 | Repeating UI timer | `Shell.every` in `ui.app` | In source |
-| HTTPS | `http.Client.Host` | **Tested** on macOS: unauthenticated requests got 401 from OpenAI and Anthropic, 403 from Google, 200 from OpenRouter |
+| HTTPS | `http.Client.Host` | **Tested** on macOS: unauthenticated requests got 401 from OpenAI and Anthropic, 403 from Google, 200 from OpenRouter. Azure, Microsoft sign-in, Google Cloud and Amazon Bedrock hosts also answered |
 | Streaming replies | `http.HttpStream`, `http.SseParser` | **Tested** on macOS over plain HTTP. Cancelling with `next_sse_with_cancel` is in source |
 | Many streams at once | `scope` + `fork`, one `http.HttpStream` each | **Tested** on macOS: 40 at once, all events received. `par_map` allows only one per core |
 | HTTP server | `http.serve`, `@derive(http.Api)` | **Tested** on macOS: 0.7 MB program, about 2 MB of memory |
@@ -19,11 +19,15 @@ What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. 
 | File locks | `std.sys.Fs.with_lock`, `std.os.flock` | In source |
 | Home folder | `std.sys.home_dir` | In source |
 | Credentials | `ui.desktop.CredentialHost` | In source: macOS Keychain only, `Unsupported` on Linux |
+| Browser interface | `ui.web`: Blood code as WebAssembly plus JavaScript modules | In source. It has no networking of its own, so the page's JavaScript must connect and pass messages in |
+| WebSocket | `http.WsMessage` and related types | In source |
 | Markdown | `md.EventStream` | In source |
 | Test doubles | `http.Client.Stub`, `std.sys.MemFs`, `ui.FakeShell` | In source. The stub covers `http.Client`, not `HttpStream` |
 
 ## Limits
 
+- One file with an error blocks `blood check` and `blood test` for the whole workspace, even when you name another package. Tested. Running several checks at the same time is fine.
+- A workspace member can't be a symbolic link.
 - Building Linux programs on a Mac fails without Linux system files to link against. We tried `aarch64-unknown-linux-gnu` and `-musl`.
 - A runtime trap ends the whole process, including every request a server is handling.
 - `http.Tls` can't be shared between tasks. Provide it inside each one.
