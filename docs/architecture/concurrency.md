@@ -13,12 +13,66 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - Only Stop, deleting the thread or shutting down the server cancels a reply. Switching threads sends the server nothing that affects work.
 - One failed reply doesn't affect the others.
 - Limit active replies to 64, as a safety cap. Over that, the server gives a clear error.
-- **Stop takes effect at once.** The reply is saved and its thread is free, even if the provider takes seconds to let go. Late text is ignored.
+- **Stop takes effect at once.** Clients hear so before anything is saved. Its thread is free after the save, even if the provider takes seconds to let go. Late text is ignored.
 - One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
 
-**Known limits:** one lock covers starting and ending replies, opening threads and changing accounts, so a very slow disk delays those for everyone, though not streaming. A thread over 16 MB can't be opened, because that is the largest message. Only a file changed by hand can get that large.
+**Known limits:** changes to one thread wait for each other's saves. A thread over 16 MB can't be opened, because that is the largest message. Only a file changed by hand can get that large.
 
 In the app, the thread list shows which threads are working, finished but unread, or failed.
+
+## Locks
+
+Taken in this order, and never the other way round:
+
+1. **A thread's own lock** (`Core.hold`). Nobody ever holds two.
+2. **`accounts`**: accounts with their keys and model lists, and harness entries with what they say about themselves.
+3. **`projects`**: projects, settings, saved prompts and the drafts of threads that don't exist yet.
+4. **`Active.saving`**: one save of a reply at a time.
+5. **`state`**: everything in memory. Never held during any disk, network or tool work. Reading the store's list of threads is allowed, because that is in memory too.
+6. The store's own locks, for each file.
+
+Nobody waits for a provider, a tool, a harness or the user while holding 1 to 5.
+
+### What each part needs
+
+Before, one lock, `editing`, covered all of this. It stays only for parts that haven't moved yet, and is taken before all others. These were its users:
+
+| Where | What it protects | Lock now |
+|---|---|---|
+| `start_reply`, `queue_or_start`, `stop_and_start` | one reply per thread; nothing changes the file between reading it and the reply's start | thread |
+| the same, and `begin_idle`: the check against the limits and a quiet stop | that no more start than fit, and that no start is overlooked | none: a place is taken in `state` (see below) |
+| `usable_account` | the key belongs to the address beside it | accounts. A start reads the account or harness entry only after it has its place in `state`, so a deletion or "turned off" is either seen by the start or sees the start |
+| `finish_reply`, `end_reply`, `start_next` | one end for each reply; nobody sees a thread between a reply and the next one from its queue | thread |
+| `stop_reply`, `stop_held` | the same | none to take effect: see "Stop". Then thread, to save |
+| `add_late_thinking`, `tell_left`, `undo_edit` (its note in the thread) | reading, changing and saving a thread belong together | thread |
+| `change_thread`: rename, model, pin, archive, permissions, instructions, rating, view, title | the same | thread |
+| `edit_queued`, `remove_queued`, `move_queued` | the same, and each message in one place | thread |
+| `select_branch`, `delete_thread` | the same. Deleting a thread that works stops it first, like Stop | thread |
+| `fork_thread` | the first thread and its files stay until they are copied | the first thread's. The new one needs none, because nobody knows its ID yet |
+| `export_thread`, `get_tool_detail`, `write_title` | one state of the thread. The export has a hash, so pieces of two states never mix | as `current_thread` |
+| `open_thread`, `current_thread` | an answer holds every event up to its number | thread, and none while a reply is active: then all is in `state` |
+| `begin_idle`, the end of `compact_idle` | no reply starts while a thread is compacted | thread |
+| `create_thread` | its project isn't forgotten between check and save | projects. An account or harness entry that goes meanwhile is found by the start of its first reply |
+| `list_threads` | nothing: the store knows of a save before its event is sent | none |
+| `judge`, `ask`, `take_question` | no answer or change of permissions comes between deciding and waiting | thread for all of it. The question is saved without `projects`. Then, holding it, the permissions are read again: if they changed, it is decided again, otherwise the question is shown |
+| `answer_tool`, `answer_harness` | the first answer counts | thread. "Allow in this project" also takes projects |
+| `answer_tool` letting other threads of the project go on | that each goes on once | `state`: whoever finds the question still open. So a thread's own answer has to look again as well |
+| `save_drafts` of threads | reading, changing and saving a thread | each thread's, one after another |
+| `set_new_draft`, `save_drafts` of new threads | the project exists; the newest text wins | projects |
+| `save_account`, `duplicate_account`, `delete_account`, `set_key` | unique names; a key never stays beside a new address | accounts |
+| `test_account`, `sync_models`, `update_prices`, `store_harness`, `check_harness` | the result still fits the entry | accounts |
+| `delete_harness` | no reply goes on with a harness that is gone | accounts for the entry. Then the lock of each thread that has or is about to have a reply in `state`, one after another |
+| programs of harnesses: `note_program`, `look_after_programs`, `close_program` | they never took `editing` | none. `state` says which note belongs to which thread, and each note is one file. What a program says after its thread was deleted finds no reply and no file, and a list entry comes only from what the store knows at that moment |
+| `open_project`, `edit_project`, `forget_project`, `save_prompt`, `delete_prompt`, `save_settings` | unique names; reading, changing and saving belong together | projects |
+| `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
+| `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
+| `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together |
+
+**Stop** marks the reply in `state` at once: its request or tool is cancelled, nothing more is added, and clients hear `ReplyStopping`. Only then it waits for the thread's lock, ends the reply and saves it. The command is answered after that save, as before.
+
+**The life of a thread's lock.** It is made in `state` when the first task asks for it, and counts who holds it or waits for it. The last one to let go removes it, also in `state`. It doesn't depend on whether the thread exists. So two tasks never hold different locks for one thread, also not when a late command follows its deletion.
+
+**A place for a reply.** Between the check and the moment a reply is active lies a save. So the check notes the thread in `State.starting`, in one step with the check. It counts as active for the limits, for a quiet stop and for the end of the server, until the reply is active or couldn't start.
 
 ## Use `fork`, not `par_map`
 
