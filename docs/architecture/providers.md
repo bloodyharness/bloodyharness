@@ -115,6 +115,17 @@ Providers hand us a model's reasoning in sealed form and want it back in later t
 
 Tested with recorded replies only.
 
+## Tools
+
+All four adapters offer tools, read calls and send results back. Tested with recorded-style streams and the mock OpenAI server, not with a real account. The formats are in [tool calls](../reference/provider-tool-calls.md).
+
+- **A call is passed on only when it is complete** and the reply didn't end early. After a cut-off or a refusal, calls are dropped.
+- **Every call goes back with exactly one result.** A missing one becomes a text that says so.
+- **IDs** are the provider's own while the setup stays the same. Otherwise valid ones are made from ours.
+- **Without tools**, for example after they are turned off for a model, earlier calls and results go as marked text.
+- **Arguments that aren't valid JSON** go back as `{"INVALID_JSON": "..."}`, as Anthropic advises. Only OpenAI accounts get the original text back.
+- **`tools` in your extra JSON** are added to ours.
+
 ## Testing a connection
 
 The test uses the cheapest request that needs a valid sign-in:
