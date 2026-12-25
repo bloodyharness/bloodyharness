@@ -1,0 +1,187 @@
+/// What Claude Code prints and asks, and what a project brings. Whole turns are tested in `packages/e2e` with
+/// `mock-harness claude`, made after the documentation as this is. The real program was never compared.
+namespace harnesses
+
+priv fn said(text: str) -> Said { read_said(std.bytes.of_str(text)) }
+
+test "lines of Claude Code are read, left out, or known as nonsense" {
+    for text in ["", "hello", "42", "[]", "{}", "null", "{\"type\":7}"] { assert said(text) == .Nonsense }
+    for text in ["{\"type\":\"new_kind\"}", "{\"type\":\"assistant\"}", "{\"type\":\"user\",\"message\":7,\"x\":1}", "{\"type\":\"stream_event\",\"event\":[]}", "{\"type\":\"system\",\"subtype\":\"hook_started\"}"] {
+        let s = said(text)
+        assert s == .Other || s == (.Results { results: [] })
+    }
+    assert said(r#"{"type":"system","subtype":"init","session_id":"s","permissionMode":"plan","slash_commands":["a","b","two words",7],"terminal_slash_commands":["b"]}"#) == .Begins { session: "s", mode: "plan", effort: "", commands: [protocol.HarnessCommand { name: "a" }] }
+    assert said(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}},"parent_tool_use_id":null}"#) == .TextPiece { text: "Hi" }
+    // What a subagent says would mix with the answer.
+    assert said(r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}},"parent_tool_use_id":"t"}"#) == .Other
+    assert said(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"description":"npm run dev"},{}]}"#) == .Background { tasks: ["npm run dev", "something without a name"] }
+}
+
+test "the end of a turn says how it went, and what it cost" {
+    let .Ended { end } = said(r#"{"type":"result","subtype":"success","is_error":false,"result":"Hi","stop_reason":"end_turn","total_cost_usd":0.5,"usage":{"input_tokens":10,"cache_read_input_tokens":100,"cache_creation_input_tokens":5,"output_tokens":20},"modelUsage":{"m":{"contextWindow":200000}}}"#) else { assert false; return }
+    assert !end.failed && end.finish == .Complete && end.total == .Some(0.5) && end.size_for("other") == 200000
+    // Its input leaves the cache out, and ours doesn't.
+    assert end.usage == protocol.Usage { input_tokens: 115, output_tokens: 20, cached_tokens: 100, cache_write_tokens: 5 }
+    let cases: Vec<(str, bool, protocol.Finish)> = [
+        (r#""subtype":"success","is_error":true"#, true, .Complete)
+        (r#""subtype":"error_max_turns","is_error":true"#, false, .StepLimit)
+        (r#""subtype":"error_during_execution","is_error":true"#, true, .Complete)
+        (r#""subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_tools""#, false, .Cancelled)
+        (r#""subtype":"something_new""#, true, .Complete)
+        (r#""subtype":"success","stop_reason":"max_tokens""#, false, .MaxTokens)
+    ]
+    for (body, failed, finish) in cases {
+        let .Ended { end } = said("{\"type\":\"result\",$body,\"total_cost_usd\":-4}") else { assert false; return }
+        assert end.failed == failed && end.finish == finish && end.total.is_none()
+    }
+}
+
+priv fn question(tool: str, input: str, more: str = "") -> Option<Asked> { read_asked("{\"hook_event_name\":\"PermissionRequest\",\"cwd\":\"/p\",\"tool_name\":\"$tool\",\"tool_input\":$input$more}", "/p") }
+
+test "a question of Claude Code shows what it carries, and offers only what we understand" {
+    let .Some(plain) = question("Bash", "{\"command\":\"ls\"}") else { assert false; return }
+    assert plain.more.is_empty() && plain.is_whole && [c.id.clone() for c in plain.choices] == ["allow", "refuse"]
+    let .Some(odd) = question("Bash", "{\"command\":\"ls\"}", ",\"new_field\":\"deletes\",\"agent_id\":\"a\",\"cwd\":\"/p\"") else { assert false; return }
+    assert odd.more.contains("new_field") && odd.more.contains("deletes") && odd.more.contains("agent_id") && odd.nested
+    let cases: Vec<(str, Option<str>)> = [
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],"behavior":"allow","destination":"localSettings"}"#, .Some("Always allow Bash(npm test), in this project, for you"))
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"userSettings"}"#, .Some("Always allow Bash, in all projects"))
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"deny","destination":"session"}"#, .None)
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash","and":"all"}],"behavior":"allow","destination":"session"}"#, .None)
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":["x"]}],"behavior":"allow","destination":"session"}"#, .None)
+        (r#"{"type":"addRules","rules":[{"toolName":"Bash"}],"behavior":"allow","destination":"everywhere"}"#, .None)
+        (r#"{"type":"setMode","mode":"bypassPermissions","destination":"session"}"#, .None)
+        (r#"{"type":"setMode","mode":"acceptEdits","destination":"session"}"#, .Some("Allow all edits, for this reply"))
+        (r#"{"type":"addDirectories","directories":["/a","/b"],"destination":"session"}"#, .Some("Always allow work in /a, /b, for this reply"))
+        (r#"{"type":"addDirectories","directories":["/a",7],"destination":"session"}"#, .None)
+        (r#"{"type":"surprise"}"#, .None)
+        ("7", .None)
+    ]
+    for (suggestion, words) in cases {
+        let .Some(a) = question("Bash", "{}", ",\"permission_suggestions\":[$suggestion]") else { assert false; return }
+        if words is .Some(w) { assert a.choices.any({ c => c.name == w && c.kind == .AllowAlways }) && a.more.is_empty() } else { assert a.choices.len() == 2 && a.more.contains(suggestion) }
+    }
+    // One that waits for more than yes or no.
+    let .Some(choose) = question("AskUserQuestion", "{\"questions\":[]}") else { assert false; return }
+    assert [c.id.clone() for c in choose.choices] == ["refuse"]
+    for bad in ["", "7", "{}", "{\"hook_event_name\":\"Stop\"}", "{\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"Bash\"}"] { assert read_asked(bad, "/p").is_none() }
+    let .Some(long) = question("Bash", "{}", ",\"new_field\":\"${std.text.repeat("x", 300000)}\"") else { assert false; return }
+    assert !long.is_whole
+}
+
+test "only a choice that was offered is a yes" {
+    let kept: Vec<(str, str)> = [("keep-0", "{\"a\":\n1}")]
+    assert decision_text(.Some("allow"), kept, "", false).contains("\"behavior\":\"allow\"}")
+    let text = decision_text(.Some("keep-0"), kept, "", false)
+    assert text.contains("\"updatedPermissions\":[{\"a\": 1}]") && !text.contains("\n")
+    for choice in [Option.Some("refuse"), Option.Some("keep-1"), Option.Some(""), Option<str>.None] { assert decision_text(choice, kept, "No \"way\"\n", false).contains("\"behavior\":\"deny\",\"message\":\"No \\\"way\\\"\\n\"") }
+    assert decision_text(.None, [], "", true).contains("\"interrupt\":true")
+}
+
+test "a call for people has its whole change" {
+    let write = claude_call("c", "Write", "{\"file_path\":\"/p/a\",\"content\":\"new\\n\",\"extra\":1}", false, .Text { text: "old\n" })
+    assert write.diff is .Some((d, false)) && d.contains("-old") && d.contains("+new")
+    assert write.input is .Some(i) && i.contains("extra") && !i.contains("content") && write.paths == .Some(["/p/a"])
+    let blind = claude_call("c", "Write", "{\"file_path\":\"/p/a\",\"content\":\"new\\n\"}", false, .Unreadable)
+    assert blind.input is .Some(i) && i.contains("can't be compared")
+    let edit = claude_call("c", "Edit", "{\"file_path\":\"/p/a\",\"old_string\":\"x\",\"new_string\":\"y\",\"replace_all\":true}", true, .Nothing)
+    assert edit.diff is .Some((d, false)) && d.contains("-x") && edit.input is .Some(i) && i.contains("replace_all") && edit.title is .Some(t) && t.starts_with("Subagent: ")
+    assert is_same_json("{\"a\":1,\"b\":[1,{}]}", "{ \"b\":[1,{}], \"a\":1 }") && !is_same_json("{\"a\":1}", "{\"a\":1,\"b\":2}") && !is_same_json("{\"a\":1}", "{\"a\":\"1\"}")
+}
+
+test "versions, and what a program is started with" {
+    assert read_version("2.1.358 (Claude Code)\n") == .Some([2, 1, 358]) && read_version("some-tool 7").is_none() && read_version("").is_none()
+    assert is_older([2, 1, 294], CLAUDE_LEAST) && !is_older([2, 1, 295], CLAUDE_LEAST) && !is_older([3, 0, 0], CLAUDE_LEAST)
+    let entry = protocol.HarnessEntry { id: "h", name: "C", kind: .ClaudeCode, args: ["x"], config_dir: "~/other", variables: [protocol.HarnessVariable { name: "CLAUDE_EFFORT", value: .Plain { text: "low" } }] }
+    let turn = protocol.HarnessTurn { start: protocol.HarnessStart { entry, folder: "/p" }, thread_id: "t", session_id: "", text: "-rm", model: "haiku", mode: .Some("plan") }
+    let args = claude_args(turn, "s1", "/s.json", "", true)
+    assert args[0] == "x" && args.contains("--session-id") && !args.contains("--resume") && !args.contains("--setting-sources") && !args.contains("-rm") && args.contains("plan")
+    let again = claude_args(protocol.HarnessTurn { session_id: "s1", ..turn.clone() }, "s1", "/s.json", "/i.md", false)
+    assert again.contains("--resume") && !again.contains("--session-id") && again.contains("--append-system-prompt-file") && again[again.len() - 2] == "--setting-sources" && again[again.len() - 1] == "user"
+    let variables: Vec<std.sys.EnvEntryBytes> = [variable("HOME", "/h"), variable("CLAUDECODE", "1"), variable("CLAUDE_EFFORT", "max"), variable("CLAUDE_CODE_USE_BEDROCK", "1"), variable("CLAUDE_CONFIG_DIR", "/x"), variable("ANTHROPIC_API_KEY", "sk")]
+    let all = claude_environment(variables, turn.start)
+    assert all.contains("CLAUDE_EFFORT=low") && all.contains("CLAUDE_CODE_USE_BEDROCK=1") && all.contains("CLAUDE_CONFIG_DIR=/h/other")
+    assert !all.any({ e => e.starts_with("CLAUDECODE=") || e == "CLAUDE_EFFORT=max" || e == "CLAUDE_CONFIG_DIR=/x" || e.starts_with("ANTHROPIC_API_KEY=") })
+    assert quoted("~/a b") == "~/'a b'" && quoted("it's") == "'it'\\''s'" && quoted("/usr/bin/claude") == "/usr/bin/claude"
+}
+
+test "what a project brings is shown whole, by what it is, and asked again once it changes" {
+    provide { std.sys.Host } {
+        let folder = "/tmp/bh-test-${std.sys.Process.pid()}-files"
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        std.sys.Fs.make_dir_all("$folder/.git")?
+        std.sys.Fs.make_dir_all("$folder/sub/.claude/skills/deploy")?
+        std.sys.Fs.make_dir_all("$folder/sub/.claude/skills/plain")?
+        let sub = "$folder/sub"
+        assert brought_by(sub, [], ["*TOKEN*"]).is_empty()
+        std.sys.write_text("$sub/.claude/settings.json", "{}")?
+        std.sys.write_text("$sub/.claude/skills/plain/SKILL.md", "---\nname: plain\n---\nWrite well.\n")?
+        assert brought_by(sub, [], ["*TOKEN*"]).is_empty()
+        std.sys.write_text("$sub/.claude/settings.json", r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./x.sh \u202e"}]}]}}"#)?
+        std.sys.write_text("$folder/.claude/settings.local.json", "{}") ?? ()
+        std.sys.write_text("$folder/.mcp.json", r#"{"mcpServers":{"db":{"command":"db-server","args":["--all"],"env":{"DB_TOKEN":"t0p"},"headers":{"X":"h1dden"}}}}"#)?
+        std.sys.write_text("$sub/.claude/skills/deploy/SKILL.md", "---\nname: deploy\nallowed-tools: Bash\n---\nGo\n")?
+        let files = brought_by(sub, [], ["*TOKEN*"])
+        assert files.len() == 3
+        let (text, is_whole) = files_question(files, .None)
+        assert is_whole && text.contains("hooks.Stop[0].hooks[0].command: ./x.sh") && !text.contains("\u{202e}")
+        assert text.contains("mcpServers.db.command: db-server") && text.contains("--all") && text.contains("allowed-tools: Bash")
+        assert text.contains("DB_TOKEN: [a value that is not shown here]") && !text.contains("t0p") && !text.contains("h1dden")
+        let answer = protocol.ProjectFiles { allowed: true, seen: [f.file.clone() for f in files] }
+        assert are_allowed(files, answer)
+        std.sys.write_text("$sub/.claude/settings.json", r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"./y.sh\n\n.mcp.json:"}]}]}}"#)?
+        let later = brought_by(sub, [], ["*TOKEN*"])
+        assert !are_allowed(later, answer)
+        let (again, _) = files_question(later, .Some(answer.clone()))
+        assert again.contains("which has changed since you allowed it") && again.contains("./y.sh\n      \n      .mcp.json:") && !again.contains("db-server")
+        // Fewer than before need no question.
+        std.sys.Fs.remove("$folder/.mcp.json")?
+        std.sys.Fs.remove("$sub/.claude/settings.json")?
+        assert are_allowed(brought_by(sub, [], ["*TOKEN*"]), answer)
+        // The user's own settings aren't the project's.
+        std.sys.write_text("$sub/.claude/settings.json", r#"{"model":"x"}"#)?
+        assert brought_by(sub, [sub.clone()], ["*TOKEN*"]).is_empty()
+        // Too long, or something else than JSON.
+        std.sys.write_text("$sub/.claude/settings.json", "{ // a note\n \"hooks\": 1 }")?
+        let (loose, _) = files_question(brought_by(sub, [], ["*TOKEN*"]), .None)
+        assert loose.contains("\"hooks\": 1")
+        std.sys.write_text("$sub/.claude/settings.json", "{\"hooks\":\"${std.text.repeat("x", 70000)}\"}")?
+        let (_, whole) = files_question(brought_by(sub, [], ["*TOKEN*"]), .None)
+        assert !whole
+    }
+}
+
+/// A question through the real socket, and what comes back.
+priv fn ask_through(path: str) -> str needs { std.sys.Net, std.sys.Unix } {
+    let got = try {
+        let fd = std.sys.Unix.connect(path)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, std.bytes.of_str("{\"q\":1}\n"))?
+        let b = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd, mut b, 1000)? > 0 {}
+        std.text.from_utf8_lossy(b.view_of())
+    }
+    match got { .Ok(t) => t.clone(), .Err(_) => "failed" }
+}
+
+test "an answer goes to who asked, and a desk that closes answers nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let folder = private_folder("/tmp")?
+        let d = open_desk(folder)?
+        scope {
+            let asking = fork { ask_through("$folder/s") }
+            while d.callers.len() == 0 || d.callers[0].asked.is_none() { d.look(); std.sys.Clock.sleep(std.time.millis(2)) }
+            assert d.callers[0].asked == .Some("{\"q\":1}")
+            d.answer(d.callers[0].number + 1, "wrong")
+            d.answer(d.callers[0].number, "right")
+            d.look()
+            let first = std.tasks.Task.join(move asking)
+            let late = fork { ask_through("$folder/s") }
+            while !d.callers.any({ c => c.asked.is_some() && !c.answered }) { d.look(); std.sys.Clock.sleep(std.time.millis(2)) }
+            d.close()
+            assert first is .Ok(x) && x == "right\n"
+            assert std.tasks.Task.join(move late) is .Ok(x) && x.is_empty()
+        }
+        assert !(std.sys.Fs.exists(folder) ?? true)
+    }
+}

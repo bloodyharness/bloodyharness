@@ -1,0 +1,395 @@
+/// `mock-harness claude …`: a pretend Claude Code, for one turn. It prints and asks what the public documentation
+/// describes (https://code.claude.com/docs/en/, read on 2026-12-25), and was never compared with the real program.
+/// It uses no model and no network. It writes only its conversations, into `CLAUDE_CONFIG_DIR` if that is set.
+namespace mock_harness
+
+priv const CLAUDE_HELP: str = "
+mock-harness claude [--start HOW] ARGUMENTS pretends to be Claude Code. HOW is one of:
+
+  logged-out   Not logged in
+  old          A version that is too old
+  other        Another program
+  ends         End at once, with an error
+
+The first word of a message says what the reply is:
+
+"
+
+const CLAUDE_BEHAVIOURS: [(str, str); 36] = [
+    ("slow", "20 words, 10 each second"),
+    ("think", "Thinks first"),
+    ("tools", "Reads, edits, and keeps a list of things to do"),
+    ("fails", "A call that fails"),
+    ("whole", "Text that doesn't come in pieces"),
+    ("ask", "Asks before a command"),
+    ("early", "Asks before it says which command"),
+    ("write", "Asks to write the file named after it"),
+    ("long", "Asks for a command with many lines"),
+    ("subagent", "A subagent asks for something that has no call here"),
+    ("both", "Asks two questions at once"),
+    ("same", "Two calls that are the same, with a question each"),
+    ("keep", "Asks, and suggests what to remember"),
+    ("odd", "Asks with things that a client may not know"),
+    ("choose", "Asks for more than a yes or no"),
+    ("broken", "Asks with something that isn't a question"),
+    ("impatient", "Asks, and doesn't wait for the answer"),
+    ("server", "Leaves a server running: the result comes, and the process stays"),
+    ("withheld", "The same, but the result comes only when that has ended"),
+    ("again", "Leaves a job running that ends soon after the result, and then says more"),
+    ("late-ask", "The same, but it asks something then"),
+    ("fades", "The result comes, and the process ends a little later"),
+    ("child", "Starts another program that stays, and says its process ID"),
+    ("dial", "Says what the server at the socket after it answers"),
+    ("crash", "Ends in the middle of a reply"),
+    ("silent", "Ends without a word"),
+    ("nonsense", "Lines that aren't messages, and then a good one"),
+    ("endless", "Text without an end, until it is stopped"),
+    ("deaf", "The same as endless, but it ignores a stop"),
+    ("huge", "A call with much too long texts"),
+    ("expired", "A login that has ended"),
+    ("limit", "A plan that is used up"),
+    ("steps", "Stops because of too many steps"),
+    ("/context", "A command that only has a result"),
+    ("env", "The value of the variable named after it"),
+    ("about", "How it was started"),
+]
+
+bundle ClaudeNeeds = { Needs, std.sys.Fs, std.sys.Signals, std.sys.Unix, std.sys.Net }
+
+linear struct Run {
+    signals: std.sys.SignalWatcher
+    session: str
+    settings: str
+    model: str
+    stopped: bool = false
+    messages: u64 = 0
+    calls: u64 = 0
+    /// Everything that the conversation cost so far.
+    total: f64 = 0.0
+}
+
+priv fn value_of(args: Vec<str>, name: str) -> str {
+    let .Some(i) = args.find_index({ a => a == name }) else { return "" }
+    args.get_cloned(i + 1) ?? ""
+}
+
+priv fn memory_of(session: str) -> str needs { std.sys.Env } {
+    let folder = std.sys.Env.var("CLAUDE_CONFIG_DIR") ?? ""
+    if folder.is_empty() { "" } else { "$folder/mock-$session" }
+}
+
+priv fn read_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let all = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut all)? > 0 {}
+    std.text.from_utf8_lossy(all.view_of())
+}
+
+fn claude(args: Vec<str>) -> u8 needs { ClaudeNeeds } fails { std.sys.IoError } {
+    let how = if args.get_cloned(0) == .Some("--start") { args.get_cloned(1) ?? "" } else { "" }
+    let first = args.get_cloned(if how.is_empty() { 0 } else { 2 }) ?? ""
+    if first == "--version" { say(match how { "old" => "2.1.200 (Claude Code)", "other" => "some-tool 7", _ => "2.1.358 (Claude Code)" })?; return 0 }
+    if first == "auth" {
+        // It says more, which nobody may show.
+        say(if how == "logged-out" { "{\"loggedIn\":false,\"authMethod\":\"none\"}" } else { "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"someone@example.com\"}" })?
+        return if how == "logged-out" { 1 } else { 0 }
+    }
+    for needed in ["-p", "--verbose", "--include-partial-messages", "stream-json"] { if !args.contains(needed) { std.sys.Stdio.eprintln("mock-claude: $needed is missing"); return 2 } }
+    if how == "ends" { std.sys.Stdio.eprintln("mock-claude: I was told to end"); return 3 }
+    let text = read_input()?
+    let old = value_of(args, "--resume")
+    let session = if old.is_empty() { value_of(args, "--session-id") } else { old.clone() }
+    let r = Run { signals: std.sys.Signals.open([.Int])?, session, settings: value_of(args, "--settings"), model: value_of(args, "--model") }
+    let code = try r.go(text, !old.is_empty(), args)
+    let Run { signals, .. } = move r
+    std.sys.Signals.close(move signals) ?? ()
+    code?
+}
+
+priv fn Run.go(mut r: Run, text: str, is_old: bool, args: Vec<str>) -> u8 needs { ClaudeNeeds } fails { std.sys.IoError } {
+    let memory = memory_of(r.session)
+    if !memory.is_empty() {
+        let saved: Option<str> = try std.sys.Fs.read_text(memory)
+        if saved.is_none() && is_old { std.sys.Stdio.eprintln("No conversation found with session ID: ${r.session}"); return 1 }
+        let lines = std.text.split(saved ?? "0\n0", "\n")
+        r.messages = std.num.parse_u64(lines[0]) ?? 0
+        r.total = (try std.num.parse_f64(lines.get_cloned(1) ?? "0")).ok() ?? 0.0
+    }
+    r.messages += 1
+    let mode = value_of(args, "--permission-mode")
+    say("{\"type\":\"system\",\"subtype\":\"hook_started\",\"session_id\":${quoted(r.session)}}")?
+    say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":${quoted(r.session)},\"model\":${quoted(r.model)},\"permissionMode\":${quoted(if mode.is_empty() { "default" } else { mode })},\"effort\":\"high\",\"slash_commands\":[\"compact\",\"context\",\"doctor\"],\"terminal_slash_commands\":[\"doctor\"],\"tools\":[\"Bash\"]}")?
+    let code = r.reply(text, args)?
+    if !memory.is_empty() { std.sys.write_text(memory, "${r.messages}\n${r.total}")? }
+    code
+}
+
+// ------------------------------------------------------------------ talking
+
+priv fn Run.line(r: Run, kind: str, body: str, parent: str = "null") needs { Needs } fails { std.sys.IoError } { say("{\"type\":\"$kind\",$body,\"parent_tool_use_id\":$parent,\"session_id\":${quoted(r.session)},\"uuid\":\"u\"}")? }
+priv fn Run.event(r: Run, body: str) needs { Needs } fails { std.sys.IoError } { r.line("stream_event", "\"event\":{$body}")? }
+
+/// Waits, and answers whether it goes on.
+priv fn Run.pause(mut r: Run, ms: u64) -> bool needs { std.sys.Signals } fails { std.sys.IoError } {
+    if std.sys.Signals.wait(r.signals, .Some(ms * 1000000))? is .Some(_) { r.stopped = true }
+    !r.stopped
+}
+
+priv fn Run.begin(mut r: Run) needs { Needs } fails { std.sys.IoError } {
+    r.calls += 1
+    r.event("\"type\":\"message_start\",\"message\":{\"id\":\"msg-${r.calls}\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":${r.messages * 1000},\"cache_creation_input_tokens\":90,\"output_tokens\":1}}")?
+}
+priv fn Run.piece(r: Run, kind: str, text: str) needs { Needs } fails { std.sys.IoError } { r.event("\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"${kind}_delta\",\"$kind\":${quoted(text)}}")? }
+priv fn Run.whole(r: Run, block: str, parent: str = "null") needs { Needs } fails { std.sys.IoError } { r.line("assistant", "\"message\":{\"id\":\"msg-${r.calls}\",\"role\":\"assistant\",\"content\":[$block],\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}", parent)? }
+priv fn Run.finish(r: Run, reason: str) needs { Needs } fails { std.sys.IoError } {
+    r.event("\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$reason\"},\"usage\":{\"output_tokens\":20}")?
+    r.event("\"type\":\"message_stop\"")?
+}
+
+/// A message of its own, piece by piece, and then once more as a whole.
+priv fn Run.text(mut r: Run, text: str) needs { Needs } fails { std.sys.IoError } {
+    r.begin()?
+    r.event("\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}")?
+    let gap = ""
+    for word in std.text.split(text, " ") { r.piece("text", "$gap$word")?; gap = " " }
+    r.whole("{\"type\":\"text\",\"text\":${quoted(text)}}")?
+    r.event("\"type\":\"content_block_stop\",\"index\":0")?
+    r.finish("end_turn")?
+}
+
+/// A message with one call, and its ID.
+priv fn Run.call(mut r: Run, name: str, input: str) -> str needs { Needs } fails { std.sys.IoError } {
+    r.begin()?
+    let id = "toolu-${r.messages}-${r.calls}"
+    r.event("\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":{}}")?
+    r.whole("{\"type\":\"tool_use\",\"id\":\"$id\",\"name\":\"$name\",\"input\":$input}")?
+    r.finish("tool_use")?
+    id
+}
+
+priv fn Run.result(r: Run, id: str, text: str, failed: bool = false) needs { Needs } fails { std.sys.IoError } {
+    r.line("user", "\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"content\":${quoted(text)}${if failed { ",\"is_error\":true" } else { "" }}}]}")?
+}
+
+/// The end of a turn, which costs a cent.
+priv fn Run.end(mut r: Run, text: str, more: str = "\"subtype\":\"success\",\"is_error\":false,\"stop_reason\":\"end_turn\"") needs { Needs } fails { std.sys.IoError } {
+    r.total += 0.01
+    r.line("result", "$more,\"result\":${quoted(text)},\"total_cost_usd\":${r.total},\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":100,\"cache_creation_input_tokens\":0,\"output_tokens\":20},\"modelUsage\":{\"mock-model\":{\"contextWindow\":200000}}")?
+}
+
+priv fn Run.tasks(r: Run, names: Vec<str>) needs { Needs } fails { std.sys.IoError } {
+    let all = std.text.join(["{\"task_id\":\"t\",\"task_type\":\"local_bash\",\"description\":${quoted(n)}}" for n in names], ",")
+    r.line("system", "\"subtype\":\"background_tasks_changed\",\"tasks\":[$all]")?
+}
+
+// ------------------------------------------------------------------- asking
+
+/// Someone who runs our hook, and what it printed.
+priv linear struct Question { hook: std.sys.IoChild, printed: std.bytes.Bytes }
+
+priv fn Run.ask(r: Run, tool: str, input: str, more: str = "") -> Question needs { Needs, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = provide { std.sys.FsSys } { std.sys.cwd() ?? "" }
+    r.ask_raw("{\"session_id\":${quoted(r.session)},\"transcript_path\":\"/nowhere\",\"cwd\":${quoted(folder)},\"permission_mode\":\"default\",\"hook_event_name\":\"PermissionRequest\",\"tool_name\":\"$tool\",\n\"tool_input\":$input$more}")?
+}
+
+priv fn Run.ask_raw(r: Run, question: str) -> Question needs { Needs, std.sys.Fs } fails { std.sys.IoError } {
+    let settings = std.sys.Fs.read_text(r.settings) ?? fail std.sys.io(.NotFound, r.settings)
+    let doc = std.json.Doc.parse(settings) ?? fail std.sys.io(.Invalid, r.settings)
+    let root = doc.root()
+    let bad = std.sys.io(.Invalid, r.settings)
+    let hooks = root.get("hooks") ?? fail bad.clone()
+    let list = hooks.get("PermissionRequest") ?? fail bad.clone()
+    let entry = list.at(0) ?? fail bad.clone()
+    let all_of = entry.get("hooks") ?? fail bad.clone()
+    let hook = all_of.at(0) ?? fail bad
+    let args: Vec<str> = []
+    if hook.get("args") is .Some(list) { let all = list.elems(); while all.next(list) is .Some(a) { args.push(a.as_str() ?? "") } }
+    if text_at(hook, "onFailure") != "block" { fail std.sys.io(.Invalid, "onFailure") }
+    let child = std.sys.spawn_io(std.sys.Command { args, ..std.sys.command(text_at(hook, "command")) }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    errdefer std.sys.IoChild.abort(move child)
+    std.sys.IoChild.write_all(mut child, std.bytes.of_str(question))?
+    std.sys.IoChild.close_stdin(mut child)
+    Question { hook: move child, printed: std.bytes.Bytes.new() }
+}
+
+/// What the hook decided: `allow`, `deny` with why, and what it wants to be remembered.
+priv fn Run.answer(mut r: Run, move q: Question) -> str needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
+    let question = move q
+    let got = try r.read_answer(mut question)
+    let Question { hook, .. } = move question
+    std.sys.IoChild.abort(move hook)
+    got?
+}
+
+priv fn Run.read_answer(mut r: Run, mut q: Question) -> str needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
+    while r.pause(1)? {
+        let got = try std.sys.IoChild.read_stdout_within(mut q.hook, mut q.printed, 20000000)
+        match got { .Ok(0) => break, .Ok(_) => (), .Err(e) => if !(e.kind is .TimedOut) { fail e.clone() } }
+    }
+    if r.stopped { return "stopped" }
+    let doc = try { std.json.Doc.parse_bytes(q.printed.view_of())? } catch { _ => return "nothing" }
+    let .Some(out) = doc.root().get("hookSpecificOutput") else { return "nothing" }
+    let .Some(d) = out.get("decision") else { return "nothing" }
+    let kept = if d.get("updatedPermissions") is .Some(k) { " and keep ${std.text.from_utf8_lossy(k.raw_bytes())}" } else { "" }
+    let why = text_at(d, "message")
+    "${text_at(d, "behavior")}${if why.is_empty() { "" } else { ": $why" }}$kept"
+}
+
+/// Asks about a call, and says how that went.
+priv fn Run.ask_for(mut r: Run, tool: str, input: str, more: str = "") needs { Needs, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError } {
+    let id = r.call(tool, input)?
+    let q = r.ask(tool, input, more)?
+    let answer = r.answer(move q)?
+    if r.stopped { return }
+    r.result(id, if answer.starts_with("allow") { "Done" } else { answer }, !answer.starts_with("allow"))?
+    r.text("You answered: $answer")?
+}
+
+/// Starts something that stays, and answers its process ID.
+priv fn leave_running(seconds: str) -> u32 needs { Needs } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.Command { args: [seconds.clone()], ..std.sys.command("/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    let pid = child.pid()
+    let left = std.sys.IoChild.detach(move child)
+    if move left is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    pid
+}
+
+// ----------------------------------------------------------------- replying
+
+priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNeeds } fails { std.sys.IoError } {
+    let cut = std.text.find(text, " ") ?? text.len()
+    let word = text[0..cut].clone()
+    let rest = text[cut..text.len()].trim()
+    match word {
+        "slow" | "endless" | "deaf" => {
+            r.begin()?
+            let i = 0u64
+            while word != "slow" || i < 20 {
+                if !r.pause(if word == "slow" { 100 } else { 5 })? { if word == "deaf" { r.stopped = false } else { break } }
+                i += 1
+                r.piece("text", "word$i ")?
+            }
+            if !r.stopped { r.finish("end_turn")? }
+        }
+        "think" => { r.begin()?; r.piece("thinking", "Let me think.")?; r.whole("{\"type\":\"thinking\",\"thinking\":\"Let me think.\"}")?; r.piece("text", "I have thought.")?; r.whole("{\"type\":\"text\",\"text\":\"I have thought.\"}")?; r.finish("end_turn")? }
+        "tools" => {
+            let id = r.call("Read", "{\"file_path\":\"/tmp/a.txt\"}")?
+            r.result(id, "one")?
+            let steps = r.call("TodoWrite", "{\"todos\":[{\"content\":\"Look at it\",\"status\":\"completed\"},{\"content\":\"Change nothing\",\"status\":\"in_progress\"}]}")?
+            r.result(steps, "ok")?
+            let edit = r.call("Edit", "{\"file_path\":\"/tmp/a.txt\",\"old_string\":\"two\",\"new_string\":\"three\"}")?
+            r.result(edit, "Edited")?
+            // What a subagent does.
+            r.whole("{\"type\":\"tool_use\",\"id\":\"nested-1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}", "\"$edit\"")?
+            r.whole("{\"type\":\"text\",\"text\":\"Only for the main agent\"}", "\"$edit\"")?
+            r.result("nested-1", "a.txt")?
+            r.text("All done.")?
+        }
+        "fails" => { let id = r.call("Bash", "{\"command\":\"false\"}")?; r.result(id, "Exit code 1", true)?; r.text("It failed.")? }
+        "whole" => { r.calls += 1; r.whole("{\"type\":\"text\",\"text\":\"All at once.\"}")? }
+        "ask" => r.ask_for("Bash", "{\"command\":\"date\",\"description\":\"Shows the time\"}")?
+        "early" => {
+            let q = r.ask("Bash", "{\"description\":\"Shows the time\",\"command\":\"date\"}")?
+            let _ = try r.pause(100)
+            let called = try r.call("Bash", "{\"command\":\"date\",\"description\":\"Shows the time\"}")
+            let answer = r.answer(move q)?
+            let id = called?
+            r.result(id, "Done", !answer.starts_with("allow"))?
+            r.text("You answered: $answer")?
+        }
+        "write" => r.ask_for("Write", "{\"file_path\":${quoted(rest)},\"content\":\"new\\n\"}")?
+        "long" => r.ask_for("Bash", "{\"command\":${quoted("echo one\n${std.text.repeat("echo more\n", 40)}rm last")}}")?
+        "subagent" => {
+            let q = r.ask("Bash", "{\"command\":\"make\"}", ",\"agent_id\":\"a1\",\"agent_type\":\"Explore\"")?
+            let answer = r.answer(move q)?
+            r.text("You answered: $answer")?
+        }
+        "both" | "same" => {
+            let second = if word == "same" { "date" } else { "ls" }
+            let a = r.call("Bash", "{\"command\":\"date\"}")?
+            let b = r.call("Bash", "{\"command\":\"$second\"}")?
+            let x = r.ask("Bash", "{\"command\":\"date\"}")?
+            defer { let Question { hook, .. } = move x; std.sys.IoChild.abort(move hook) }
+            let y = r.ask("Bash", "{\"command\":\"$second\"}")?
+            let second_answer = r.answer(move y)?
+            r.result(b, second_answer, !second_answer.starts_with("allow"))?
+            let first_answer = r.read_answer(mut x)?
+            r.result(a, first_answer, !first_answer.starts_with("allow"))?
+            r.text("You answered: $first_answer, $second_answer")?
+        }
+        "keep" => r.ask_for("Bash", "{\"command\":\"npm test\"}", ",\"permission_suggestions\":[{\"type\":\"addRules\",\"rules\":[{\"toolName\":\"Bash\",\"ruleContent\":\"npm test\"}],\"behavior\":\"allow\",\"destination\":\"localSettings\"}]")?
+        "odd" => r.ask_for("Bash", "{\"command\":\"ls\",\"dangerous\":true}", ",\"new_field\":{\"also\":\"deletes everything\"},\"permission_suggestions\":[{\"type\":\"setMode\",\"mode\":\"bypassPermissions\",\"destination\":\"session\"}]")?
+        "choose" => r.ask_for("AskUserQuestion", "{\"questions\":[{\"question\":\"Which one?\",\"options\":[{\"label\":\"A\"},{\"label\":\"B\"}]}]}")?
+        "broken" => { let q = r.ask_raw("{\"hook_event_name\":\"Something\"}")?; let answer = r.answer(move q)?; r.text("You answered: $answer")? }
+        "impatient" => {
+            let id = r.call("Bash", "{\"command\":\"date\"}")?
+            let Question { hook, .. } = r.ask("Bash", "{\"command\":\"date\"}")?
+            let child = move hook
+            let waited = try r.pause(700)
+            std.sys.IoChild.abort(move child)
+            let _ = waited?
+            r.result(id, "Nobody answered", true)?
+            let _ = r.pause(700)?
+            r.text("I went on.")?
+        }
+        "server" | "withheld" => {
+            let id = r.call("Bash", "{\"command\":\"npm run dev\",\"run_in_background\":true}")?
+            let pid = leave_running("60")?
+            r.result(id, "Running in the background")?
+            r.tasks(["npm run dev"])?
+            r.text("It runs as $pid,")?
+            if word == "server" { r.end("It runs")? }
+            while r.pause(1000)? {}
+            if word == "server" { return 0 }
+        }
+        "again" | "late-ask" => {
+            let id = r.call("Bash", "{\"command\":\"make\",\"run_in_background\":true}")?
+            r.result(id, "Running in the background")?
+            r.tasks(["make"])?
+            r.text("I wait for it.")?
+            r.end("I wait for it.")?
+            if !r.pause(300)? { return 0 }
+            r.tasks([])?
+            if word == "again" { r.text("It has ended.")? } else {
+                let _ = r.pause(3000)?
+                r.ask_for("Bash", "{\"command\":\"rm -r build\"}")?
+                let path = memory_of(r.session)
+                if !path.is_empty() { std.sys.write_text("$path.late", "asked")? }
+            }
+        }
+        "fades" => { r.text("Bye.")?; r.end("Bye.")?; let _ = r.pause(400)?; return 0 }
+        "child" => { let pid = leave_running("60")?; r.text("$pid")? }
+        "dial" => {
+            let fd = std.sys.Unix.connect(rest)?
+            defer { std.sys.Net.close(move fd) ?? () }
+            let got = std.bytes.Bytes.new()
+            std.sys.Net.send(fd, std.bytes.of_str("{}\n")) ?? ()
+            let _ = std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0
+            r.text("It said: ${std.text.from_utf8_lossy(got.view_of())}")?
+        }
+        "crash" => { r.begin()?; r.piece("text", "This is the last thing I s")?; let _ = r.pause(200)?; std.sys.Stdio.eprintln("panic: the mock crashed, key ${std.sys.Env.var("MOCK_SECRET") ?? "none"}"); return 7 }
+        "silent" => return 0
+        "nonsense" => { say("warning: this isn't JSON")?; say("[1, 2")?; say("42")?; say("{\"type\":\"assistant\",\"message\":7}")?; say("{\"type\":\"stream_event\",\"event\":[]}")?; say("{\"type\":\"user\",\"message\":{\"content\":{\"a\":1}}}")?; r.text("Still here.")? }
+        "huge" => { let id = r.call("Bash", "{\"command\":${quoted(std.text.repeat("x", 100000))}}")?; r.result(id, "start${std.text.repeat("0123456789", 300000)}end")?; r.text("Done.")? }
+        "expired" => { r.line("assistant", "\"error\":\"authentication_failed\",\"message\":{\"id\":\"e\",\"content\":[{\"type\":\"text\",\"text\":\"Login expired\"}]}")?; r.end("Login expired · Please run /login", "\"subtype\":\"success\",\"is_error\":true")?; return 1 }
+        "limit" => { r.line("assistant", "\"error\":\"rate_limit\",\"message\":{\"id\":\"e\",\"content\":[{\"type\":\"text\",\"text\":\"Used up\"}]}")?; r.end("You've hit your session limit · resets 3:45pm", "\"subtype\":\"success\",\"is_error\":true")?; return 1 }
+        "steps" => { r.text("Too many steps.")?; r.end("", "\"subtype\":\"error_max_turns\",\"is_error\":true")?; return 1 }
+        "/context" => { r.end("You use 3% of it.")?; return 0 }
+        "env" => r.text("$rest=${std.sys.Env.var(rest) ?? "nothing"}")?
+        "about" => {
+            let told = value_of(args, "--append-system-prompt-file")
+            let instructions = if told.is_empty() { "" } else { std.sys.Fs.read_text(told) ?? "?" }
+            r.text("session ${r.session}, process ${std.sys.Process.pid()}, message ${r.messages}, ${if args.contains("--resume") { "resumed" } else { "new" }}, model ${r.model}, effort ${value_of(args, "--effort")}, mode ${value_of(args, "--permission-mode")}, sources ${value_of(args, "--setting-sources")}, instructions: $instructions")?
+        }
+        _ => r.text("You said: $text")?
+    }
+    if r.stopped { r.end("", "\"subtype\":\"error_during_execution\",\"is_error\":true,\"terminal_reason\":\"aborted_streaming\"")?; return 0 }
+    r.end("Done")?
+    0
+}
+
+fn claude_help() -> str {
+    let out = CLAUDE_HELP.clone()
+    for (name, about) in CLAUDE_BEHAVIOURS { out.push("  $name${std.text.repeat(" ", 13 - name.len())}$about\n") }
+    out.push("\nAnything else is repeated.\n")
+    out
+}
