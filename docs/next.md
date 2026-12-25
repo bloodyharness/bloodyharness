@@ -6,7 +6,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 1. **[Compacting](phases/compacting.md)** is built. What is left: trying it with a real model and a real Ollama.
 2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, finding, drafts, export and the macOS app and your own instructions are released.
-3. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
+3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now).
 4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 5. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
 6. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. Blood has the main parts for the terminal, which need an experiment first.
@@ -15,6 +15,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 ## Open problems
 
 - **After a crash of the server during a command**, a process of that command can run on for good. This happens when it starts another one just while we end it. The normal Stop and the time limit aren't affected. Being fixed.
+- **A test is slow:** "whatever the text size, a long command can be allowed only once its last line was on screen" once took longer than its 30 seconds on a busy computer.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
