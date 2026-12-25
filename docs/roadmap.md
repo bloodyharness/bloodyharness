@@ -7,6 +7,7 @@
 | [App after the first test](phases/app-feedback.md) | Sidebar, message layout, queue, versions, thinking, appearance | Partly built |
 | [Small features](phases/small-features.md) | Finding, tidying, writing, notifications, export, a real macOS app | First group being built |
 | [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Proposed, after that |
+| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | Being planned |
 | [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, MCP, browser, AWS | Notes |
 
 ## Order
