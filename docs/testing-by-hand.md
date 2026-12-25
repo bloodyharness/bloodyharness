@@ -148,6 +148,12 @@ A thread takes instructions once its first message is sent.
 - [ ] Settings > About: the version, where your data is and how to use another folder, and details for a problem report without anything private.
 - [ ] Without any account, the first page leads to adding one, and then to choosing a model. `BloodyHarness.app` shows it if you haven't added an account there.
 
+## New: a tool's file in Finder or your editor
+
+- [ ] Finished read, edit and write cards have "Show in Finder" and "Open in editor". Only ordinary files inside the project can be opened.
+- [ ] Settings > General > On this computer has the editor: an app, a program or a full path. When it is empty, macOS opens the file as text.
+- [ ] Reports: with a filter set, a line says that Export and Delete cover everything of these days.
+
 ## Not in this version
 
 Remote servers. The rest of the [small features](phases/small-features.md) is planned.
