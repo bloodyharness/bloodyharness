@@ -1,0 +1,74 @@
+/// Thinking that shows while it happens, in the mock and through our real provider layer.
+namespace mock_openai
+
+test "the summary is spread over the time the model thinks" {
+    let w = World {}
+    for (model, more) in [("mock-reasoning", ",\"reasoning\":{\"summary\":\"auto\"}"), ("mock-thinking", "")] {
+        for ms in [2000u64, 0, 7] {
+            w.thinking_ms = if ms == 2000 { .None } else { .Some(ms) }
+            let plan = answer(mut w, Request { method: "POST", path: "/v1/responses", authorization: .Some("Bearer sk-mock-ok"), body: "{\"model\":\"$model\",\"input\":\"Hi\",\"stream\":true$more}" }, 0)
+            let total: u64 = 0
+            let longest: u64 = 0
+            let deltas: u64 = 0
+            for p in plan.pieces {
+                if p.text.contains("event: response.output_text.delta") { break }
+                total += p.after_ms
+                longest = std.num.max(longest, p.after_ms)
+                if p.text.contains("event: response.reasoning_summary_text.delta") { deltas += 1 }
+            }
+            assert total == ms && deltas > 20 && longest <= ms / 20 + 1
+        }
+    }
+    // Without being asked, OpenAI's models only say that they think.
+    assert dig(ok(mut w, RESPONSES, r#"{"model":"mock-reasoning","input":"Hi"}"#), "output.0.summary") == "[]"
+    assert dig(ok(mut w, CHAT, r#"{"model":"mock-thinking","messages":[{"role":"user","content":"Hi"}]}"#), "choices.0.message.reasoning_content") == std.text.join(SUMMARY, "\n\n")
+    assert parse_args(["--thinking-ms", "50"]) == Parsed.Run { port: 0, speed: .Times { factor: 1 }, thinking_ms: .Some(50) }
+    for bad in ["x", "600001", "-1"] { assert parse_args(["--thinking-ms", bad.clone()]) is .Wrong { .. } }
+}
+
+/// The pieces of thinking, the text of the complete part, and how it ended with which counts. Stops at the
+/// first words of thinking if `stop`.
+priv fn think_with(account: protocol.Account, model: str, extra: Option<str>, stop: bool) -> (Vec<str>, Option<protocol.Part>, protocol.Ending) needs { protocol.Provider } fails { protocol.Error } {
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let request = protocol.ChatRequest { account: account.clone(), key: .Some(protocol.Secret { value: "sk-mock-ok" }), model: model.clone(), settings: protocol.ModelSettings { extra_json: extra.clone() }, messages: [protocol.ChatMessage { role: .User, parts: [protocol.text_part("Hi")] }] }
+    let pieces: Vec<str> = []
+    let whole: Option<protocol.Part> = .None
+    let ending = protocol.Provider.stream(request, source.token(), { p =>
+        match p {
+            .Reasoning { text } => { pieces.push(text.clone()); if stop && !text.is_empty() { source.cancel() } }
+            .Whole { part } => whole = .Some(part.clone())
+            _ => ()
+        }
+    })?
+    (pieces, whole, ending)
+}
+
+test "thinking arrives in pieces through the real adapters, with the counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            for kind in [Kind.OpenAI, Kind.CustomChat] {
+                let account = test_account(kind, mock.base_url())
+                let (pieces, whole, ending) = think_with(account, "mock-thinking", .None, false)?
+                assert pieces.len() > 20 && std.text.join(pieces, "") == std.text.join(SUMMARY, "\n\n")
+                assert whole is .Some(part) && part.body == protocol.PartBody.Reasoning { text: std.text.join(pieces, "") } && part.extra.is_some()
+                assert ending.usage is .Some(u) && u.reasoning_tokens == 64 && u.output_tokens > 64 && u.input_tokens > 0
+            }
+            let openai = test_account(.OpenAI, mock.base_url())
+            assert think_with(openai, "mock-reasoning", .None, false)?.0 == [""]
+            assert think_with(openai, "mock-reasoning", .Some("{\"reasoning\":{\"summary\":\"auto\"}}"), false)?.0.len() > 20
+        })?
+    }
+}
+
+test "thinking that is stopped keeps its text and no seal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options { speed: .Times { factor: 1 }, thinking_ms: .Some(5000) }, { mock =>
+            for kind in [Kind.OpenAI, Kind.CustomChat] {
+                let (pieces, whole, ending) = think_with(test_account(kind, mock.base_url()), "mock-thinking", .None, true)?
+                assert ending.finish == .Cancelled && pieces.len() < 20
+                assert whole == .Some(protocol.Part { body: .Reasoning { text: std.text.join(pieces, "") } })
+            }
+        })?
+    }
+}

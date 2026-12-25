@@ -14,6 +14,7 @@ build/mock-openai --port 8080
 | `--port N` | The port. 0, the default, picks a free one and prints it |
 | `--speed N` | Replies come N times as fast, from 1 (the default) to 1000 |
 | `--speed instant` | No waiting at all |
+| `--thinking-ms N` | How long the reasoning models think, from 0 to 600000. Usually 2000 |
 
 It listens on 127.0.0.1 only, writes no files, and stops with Ctrl-C. Everything it remembers is lost then.
 
@@ -48,7 +49,8 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 |---|---|
 | `mock-normal`, `mock-fast`, `mock-slow` | A short answer at different speeds |
 | `mock-long` | 300 lines |
-| `mock-reasoning` | Thinks for 2 seconds first, with sealed `encrypted_content` and a `phase` on its messages. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
+| `mock-reasoning` | Thinks for 2 seconds first. Streams a summary only with `{"reasoning": {"summary": "auto"}}`, as OpenAI does. Comes with sealed `encrypted_content` and a `phase` on its messages. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
+| `mock-thinking` | Thinks for 2 seconds and shows a summary in small pieces, without being asked. In Chat Completions it sends `reasoning_content`, as DeepSeek does. OpenAI's models do neither |
 | `mock-echo` | Repeats the last message, and says which messages and instructions it received |
 | `mock-markdown`, `mock-unicode` | Every Markdown element; many scripts and emoji |
 | `mock-refusal` | Refuses |
