@@ -1,6 +1,6 @@
 # 0010: Store a message as a list of parts
 
-Status: proposed, 2026-12-25
+Status: accepted by the lead, 2026-12-25. The user asked for tools next, and tools need this
 
 **Proposal.** Replace `Message.text` with `Message.parts`: an ordered list of text and reasoning now, and tool calls and results in phase 3. A part can carry data that only its provider's adapter reads.
 
