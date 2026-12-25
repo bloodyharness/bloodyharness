@@ -432,6 +432,11 @@ test "a command from before a crash is ended only when it surely is the same" {
         // Only programs that the shell left are there, and those of a newer session look the same.
         check_leftover(record, [Pretend { id: 11, group: 10, sessions: [10] }], .Left { processes: [11] }, false)
         check_leftover(record, [Pretend { id: 12, group: 12, sessions: [12] }], .Gone, false)
+        // Another one of it that was noted shows that it is ours, unless its number was given away as well.
+        let more = protocol.CommandRecord { others: [protocol.KnownProcess { id: 11, started: "b" }], ..record.clone() }
+        check_leftover(more, [Pretend { id: 11, group: 10, sessions: [10], started: "b" }, Pretend { id: 12, group: 12, sessions: [10], started: "c" }], .Ended, true)
+        check_leftover(more, [Pretend { id: 11, group: 10, sessions: [10], started: "z" }], .Left { processes: [11] }, false)
+        check_leftover(more, [Pretend { id: 11, group: 11, sessions: [11], started: "b" }], .Gone, false)
         // Without a start time nothing is sure.
         check_leftover(protocol.CommandRecord { session: 10, started: "" }, [Pretend { id: 10, group: 10, sessions: [10] }], .Left { processes: [10] }, false)
         for id in [0u32, 1, 4294967295] { check_leftover(protocol.CommandRecord { session: id, started: "a" }, [Pretend { id: 1, group: 1, sessions: [1] }], .Gone, false) }
@@ -631,5 +636,68 @@ test "a leftover that was held still when its server died is ended, and politely
                 assert std.sys.Fs.exists("$d/polite") ?? false
             }?
         }?
+    }
+}
+
+/// Starts one that leaves for a session of its own, says its process ID, and stays.
+priv const LEAVES: str = "perl -MPOSIX -e 'POSIX::setsid(); exec \"sleep\", \"100\"' >/dev/null & echo $$!; read x"
+
+test "a program ends with what left its session, also after its server was killed" {
+    provide { Real, Live(some_variables()) } {
+        with_folder { d =>
+            for by_record in [false, true] {
+                let .Some(p) = start_program("/bin/sh", ["-c", LEAVES.clone()], d, ["PATH=/usr/bin:/bin"], { _r => true })? else { assert false; return }
+                let out = std.bytes.Bytes.new()
+                for _ in 0u64..500 { let _ = p.read(mut out, 10000000); if out.len() > 1 { break } }
+                let id = (std.num.parse_u64((out.to_str() ?? "").trim()) ?? 0).to_i32()
+                for _ in 0u64..5000 { if in_session(id).len() == 1 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                assert in_session(id) == [id]
+                let record = p.changed_record()
+                assert record is .Some(r) && r.whole && r.others.any({ o => o.id == id.to_u32() })
+                if by_record && record is .Some(r) { assert protocol.Tools.end_leftover(r) == .Ended && in_session(id).is_empty() }
+                assert p.end(1000000000).is_none() && in_session(id).is_empty()
+                if record is .Some(r) { assert protocol.Tools.end_leftover(r) == .Gone }
+            }
+        }?
+    }
+}
+
+test "one that a program left in a session of ours is ours, whoever started it" {
+    // As OpenCode's: 11 is a helper with a session of its own, and 12 was left there by a shell that nobody saw.
+    let all: Vec<Pretend> = [
+        Pretend { id: 10, group: 10, sessions: [10], parent: 1, started: "a", own: 1 }
+        Pretend { id: 11, group: 11, sessions: [11], parent: 10, started: "b", own: 2, maker: 1 }
+        Pretend { id: 12, group: 19, sessions: [11], parent: 1, started: "c", own: 3, maker: 77 }
+        Pretend { id: 20, group: 20, sessions: [20], parent: 1, started: "z", own: 9, maker: 8 }
+    ]
+    let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World { all: move all })
+    defer std.sync.Shared.release_mutex(move world)
+    provide { std.sys.Host, Pretended(world) } {
+        let family = Family { known: Map.new() }
+        assert family.gather(.Some(10))? == [(10, 10), (11, 11), (12, 11)]
+        // It stays known when its helper has ended.
+        world.with_mutex { mut w => w.all.retain({ p => p.id != 11 }) }
+        assert family.gather(.Some(10))? == [(10, 10), (12, 11)]
+    }
+}
+
+test "a whole leftover is ended across sessions, but nobody who has only a number in common" {
+    // `makers` is what only macOS says. Without it, one whose parent has ended has to be in the note.
+    for makers in [true, false] {
+        let all: Vec<Pretend> = [
+            Pretend { id: 10, group: 10, sessions: [10], parent: 1, started: "a", own: 1 }
+            Pretend { id: 11, group: 11, sessions: [11], parent: 10, started: "b", own: 2, maker: 1 }
+            Pretend { id: 12, group: 11, sessions: [11], parent: 1, started: "c", own: 3, maker: 2 }
+            Pretend { id: 13, group: 13, sessions: [13], parent: 1, started: "d", own: 4, maker: if makers { 2 } else { 0 } }
+            // Someone else got the number of one that is noted.
+            Pretend { id: 20, group: 20, sessions: [20], parent: 1, started: "z", own: 9, maker: 8 }
+        ]
+        let world: std.sync.Shared<std.sync.Mutex<World>> = std.sync.Shared.new_mutex(World { all: move all })
+        defer std.sync.Shared.release_mutex(move world)
+        provide { std.sys.Host, Pretended(world) } {
+            let record = protocol.CommandRecord { session: 10, started: "a", others: [protocol.KnownProcess { id: 11, started: "b" }, protocol.KnownProcess { id: 13, started: if makers { "old" } else { "d" } }, protocol.KnownProcess { id: 20, started: "then" }], whole: true }
+            assert end_leftover(record, 0) == .Ended
+            assert world.with_mutex { mut w => [p.id for p in w.all] == [20] && !w.signals.any({ s => s.0 == 20 || s.0 == 0 - 20 }) }
+        }
     }
 }

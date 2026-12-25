@@ -185,6 +185,20 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Change the address of a server while there is text that isn't saved. The form warns first.
 - [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
 
+## New: the header in a narrow window, and hints in fields
+
+- [ ] Open a harness thread and make the window narrow (about 700 points). The title stays readable. The harness's mode, then the permissions, then the view become signs, and only the model's name is cut.
+- [ ] Rest the pointer on a sign. After half a second it says what is chosen, for example "Permissions: Asks", and stays while the pointer moves on the sign. A click opens the same menu as before.
+- [ ] Look at empty fields in both themes: the filter, find, the palette, renaming, settings and reports. Their hints are gray, and what you type isn't.
+
+## New: titles written by a model
+
+- [ ] Settings > General > Thread titles: nobody writes them at first, and a new thread is called by its first message.
+- [ ] Choose a model. With the mock server, `mock-limit-8000` writes "About" and your first words. The title of a new thread changes shortly after the first reply, and nothing in the list moves.
+- [ ] Rename a thread. Its title stays, whatever you send.
+- [ ] Reports says how much went into titles.
+- [ ] **With a real model:** are the titles good, and in the language you wrote in? No test can tell.
+
 ## New: several threads at once
 
 - [ ] ⌘-click some threads in the sidebar. They get a color, none opens, and nothing moves. The number is above the filter.
@@ -203,6 +217,20 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Quit with a place still empty and start again. Enter still goes to it.
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
+
+## New: other coding harnesses
+
+`build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
+
+- [ ] In **Settings > Harnesses**, add an **ACP compatible** one with the full path of `build/latest/mock-harness`. **Test** shows five steps with a check mark.
+- [ ] Start a thread in a project and choose it in the list of models. Type `/`: it offers `review` and `init`.
+- [ ] Send `think`, `plan` and `tools`. Thinking, the plan and the cards look right.
+- [ ] Send `ask`. The question can only be allowed once you could read it. Send `twice`: two cards, and each has its own answer.
+- [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
+- [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
+- [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
+- [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
 ## Not in this version
 

@@ -173,7 +173,18 @@ The design is in [compacting](../phases/compacting.md). A server that can do it 
 - The server compacts by itself in the middle of a reply, too. The same events come then.
 - `Error.is_full` says that the thread is full and that `CompactNow` can help.
 - A thread of a harness is refused: the harness compacts it by itself.
-- Usage records say in `purpose` whether a request was for a reply or for a summary. The CSV export has it in the last column.
+- Usage records say in `purpose` whether a request was for a reply, a summary or a title. The CSV export has it in the last column.
+
+## Titles
+
+A thread is called by the start of its first message. If the user chose a model for titles, the server asks it once, after the first reply that ended well. A server that can do it lists `titles`, and `Settings.titles` says which model.
+
+- The model gets the user's first message and that reply, each cut to a short length, and nothing about tools. The request runs beside the thread, so the next message doesn't wait for it.
+- `Thread.title_by` says who a title is from. The user's always stays. One from the harness of a thread comes before a model's. Threads from before this was kept count as titled by the user.
+- If the request fails or brings nothing usable, the title stays as it is. It isn't tried again.
+- The threads of a harness are left out unless `harnesses` is on, because their content would go to another provider. The server's harness code hands over a title with `Core.take_harness_title`.
+- Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
+- **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
 ## Your own instructions
 

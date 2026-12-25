@@ -16,10 +16,11 @@ if ! scripts/check.sh >"$log" 2>&1; then
     exit 1
 fi
 blood build packages/mock_openai --release -o build/mock-openai >/dev/null
+blood build packages/mock_harness --release -o build/mock-harness >/dev/null
 
 # The server programs that the app puts on other machines. They are only built again when something in
 # them has changed.
-sources=$(git ls-files -s packages scripts/build-servers.sh | grep -v -E 'packages/(app|client|desktop|e2e|system|mock_openai|testkit)/' | shasum -a 256 | cut -d' ' -f1)
+sources=$(git ls-files -s packages scripts/build-servers.sh | grep -v -E 'packages/(app|client|desktop|e2e|system|mock_openai|mock_harness|testkit)/' | shasum -a 256 | cut -d' ' -f1)
 if [ "$(cat build/servers.built-from 2>/dev/null)" != "$sources" ] || [ ! -f build/servers/programs.json ]; then
     if ! scripts/build-servers.sh >"$log" 2>&1; then
         tail -5 "$log"
@@ -31,7 +32,7 @@ fi
 
 rm -rf build/latest.new
 mkdir build/latest.new
-cp build/bloodyharness build/bloodyharness-server build/mock-openai scripts/latest/*.command build/latest.new/
+cp build/bloodyharness build/bloodyharness-server build/mock-openai build/mock-harness scripts/latest/*.command build/latest.new/
 cp -R build/servers build/latest.new/servers
 git log -1 --format='%h  %cd  %s' --date=format:'%Y-%m-%d %H:%M' >build/latest.new/VERSION
 # Programs that are open keep running: only their names go.

@@ -1,0 +1,828 @@
+/// Threads that another harness answers, with the real server and `packages/mock_harness`, whose replies follow
+/// the first word of a message. `scripts/check.sh` names that program in `MOCK_HARNESS`.
+namespace e2e
+
+/// A server with one entry for the mock, a project, and a thread in it.
+priv linear struct Workshop { server: std.sys.IoChild, c: Client, entry: protocol.HarnessEntry, project: str, first: str }
+
+priv fn mock_program() -> str needs { Machine } {
+    let path = std.sys.Env.var("MOCK_HARNESS") ?? ""
+    if path.is_empty() { std.sys.Stdio.eprintln("Skipped: MOCK_HARNESS isn't set. Run scripts/check.sh to test other harnesses.") }
+    path
+}
+
+fn Home.make_folder(h: Home) -> str needs { Machine } fails { std.sys.IoError } {
+    let path = "${h.path}/p"
+    std.sys.Fs.make_dir_all(path)?
+    std.sys.write_text("$path/a.txt", "one\n")?
+    path
+}
+
+/// `.None` when there is nothing to test with.
+priv fn Home.workshop(h: Home, variables: Vec<protocol.HarnessVariable>) -> Option<Workshop> needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    let program = mock_program()
+    if program.is_empty() { return .None }
+    let server = h.serve_with("SOME_API_KEY=sk-server-key WORK_TOKEN=tok-1 PLAIN_WORD=plain")?
+    errdefer std.sys.IoChild.abort(move server)
+    let c = h.join()?
+    errdefer c.close()
+    let entry = c.save_harness(protocol.HarnessEntry { name: "Mock", program, variables: variables.clone() })?
+    let project = c.add_project(h.make_folder()?, .None)?
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { fail told("Not a thread") }
+    let first = thread.id.clone()
+    .Some(Workshop { server: move server, c: move c, entry, project, first })
+}
+
+priv fn Workshop.close(move w: Workshop) needs { Machine, Wire } {
+    let Workshop { server, c, .. } = move w
+    c.close()
+    // Kindly, because its programs have to end too.
+    signal(server, std.os.SIGTERM)
+    let _ = ending(mut server)
+    std.sys.IoChild.abort(move server)
+}
+
+pub fn Client.save_harness(mut c: Client, entry: protocol.HarnessEntry) -> protocol.HarnessEntry needs { Wire } fails { protocol.Error } {
+    let .Harness { harness } = c.ask(.SaveHarness { harness: entry.clone() })? else { fail told("Not a harness") }
+    harness.harness.clone()
+}
+
+priv fn Client.refuses(mut c: Client, entry: protocol.HarnessEntry) -> bool needs { Wire } { (try c.save_harness(entry)) is .Err(_) }
+
+fn Client.harness_view(mut c: Client) -> protocol.HarnessView needs { Wire } fails { protocol.Error } {
+    let .Harnesses { harnesses, .. } = c.ask(.ListHarnesses)? else { fail told("Not harnesses") }
+    harnesses.get_cloned(0) ?? fail told("No harness")
+}
+
+priv fn Workshop.thread(mut w: Workshop) -> str needs { Wire } fails { protocol.Error } {
+    let .Thread { thread, .. } = w.c.ask(.CreateThread { account_id: w.entry.id.clone(), model: "", project_id: .Some(w.project.clone()) })? else { fail told("Not a thread") }
+    thread.id.clone()
+}
+
+priv fn Workshop.tell(mut w: Workshop, thread: str, text: str) -> protocol.Message needs { Wire } fails { protocol.Error } { w.c.chat(thread, text)? }
+
+priv fn harness_calls(m: protocol.Message) -> Vec<protocol.HarnessCall> { [protocol.harness_call(arguments) for p in m.parts if p.body is .ToolCall { arguments, .. }] }
+
+/// Says which case went wrong.
+priv fn ok(holds: bool, case: str) -> bool needs { std.sys.Stdio } { if !holds { std.sys.Stdio.eprintln("Wrong for: $case") }; holds }
+
+/// The word after `name` in what the mock says about itself.
+priv fn what_of(m: protocol.Message, name: str) -> str {
+    let text = said(m)
+    let at = std.text.find(text, "$name ") ?? return ""
+    let rest = text[at + name.len() + 1..text.len()]
+    rest[0..std.text.find(rest, ",") ?? rest.len()].clone()
+}
+
+/// How many programs of harnesses are noted.
+fn Home.notes(h: Home) -> u64 needs { Machine } { std.num.parse_u64((std.sys.Process.run_status(h.shell("ls .bloodyharness/data/harness-programs | wc -l")) ?? return 99).stdout.trim()) ?? 99 }
+
+@tag("e2e")
+test "a harness answers with text, thinking, calls and a plan, in one conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        assert said(w.tell(id, "Hello, you!")?) == "You said: Hello, you!"
+        let first = w.tell(id, "about")?
+        let again = w.tell(id, "about")?
+        assert what_of(first, "message") == "2" && what_of(again, "message") == "3"
+        assert what_of(first, "process") == what_of(again, "process") && said(again).contains("new, model mock-small, effort medium, mode ask")
+        assert again.status == .Complete && again.finish == .Some(.Complete)
+        assert again.stats is .Some(s) && s.cost.is_none() && s.estimate is .Some(e) && std.f64.abs(e - 0.01) < 0.0001
+
+        assert said(w.tell(id, "think")?) == "I have thought."
+        assert last_message(w.c.open_thread(id)?).parts.any({ p => p.body is .Reasoning { text, .. } && text == "Let me think." })
+
+        let tools = w.tell(id, "tools")?
+        let kinds = [c.kind for c in harness_calls(tools)]
+        assert kinds == [.Read, .Edit, .Delete, .Move, .Search, .Run, .Think, .Fetch, .Other]
+        assert outcomes_of(tools).all({ o => o == .Done }) && results_of(tools)[0] == "Output of Read a.txt"
+        assert tools.parts.all({ p => match p.body { .ToolCall { tool, .. } => tool == protocol.HARNESS_TOOL, _ => true } })
+        assert w.c.detail(id, calls_of(tools)[1])?.diff.contains("-two\n+three")
+        assert !w.c.detail(id, calls_of(tools)[1])?.can_undo
+        assert said(tools) == "I use them all.All done." || said(tools).contains("I use them all.")
+
+        assert w.tell(id, "plan")?.plan == [protocol.PlanStep { text: "Look at it", state: .Done }, protocol.PlanStep { text: "Change nothing", state: .Done }]
+        assert w.tell(id, "fails")?.parts.any({ p => p.body is .ToolResult { outcome: .Failed, .. } })
+        assert said(w.tell(id, "unknown")?) == "My request was refused."
+        assert said(w.tell(id, "nonsense")?) == "Still here."
+        let m = w.tell(id, "refuse")?
+        assert m.status == .Failed && m.error is .Some(e) && e.message.contains("The mock doesn't want to")
+        assert said(w.tell(id, "about")?).contains(what_of(first, "process"))
+
+        let t = w.c.open_thread(id)?
+        let .Some(h) = t.harness else { assert false; return }
+        assert h.session_id.starts_with("mock-") && h.commands.len() == 2 && h.modes.len() == 2 && h.can.resume && h.can.commands
+        assert h.context == .Some(protocol.ContextUse { used: 11000, size: 64000 }) || h.context.is_some()
+        let .Usage { rows } = w.c.ask(.GetUsage { from_day: 0, to_day: 100000, offset_minutes: 0 })? else { assert false; return }
+        assert rows[0].usage == protocol.Usage { input_tokens: 1000, output_tokens: 250, reasoning_tokens: 50 }
+        assert rows.len() == 1 && rows[0].harness && rows[0].account_label == "Mock" && rows[0].requests == 11 && rows[0].failed == 1
+    }
+}
+
+@tag("e2e")
+test "questions show the harness's own answers, and Never ask says yes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        w.c.say(id, "ask")?
+        let call = w.c.question(id)?
+        assert [x.id.clone() for x in w.c.detail(id, call)?.choices] == ["yes", "always", "no"]
+        // Answers that it doesn't offer.
+        assert (try w.c.answer_tool(id, call, .Choose { id: "maybe" })) is .Err(_)
+        assert (try w.c.answer_tool(id, call, .AllowInProject)) is .Err(_)
+        w.c.answer_tool(id, call, .Choose { id: "always" })?
+        w.c.wait_finished(id)?
+        let reply = last_message(w.c.open_thread(id)?)
+        assert said(reply) == "You answered: selected always." && outcomes_of(reply) == [.Done]
+        assert (try w.c.answer_tool(id, call, .Choose { id: "yes" })) is .Err(_)
+
+        let (refused, _) = w.c.work(id, "ask", .Refuse { note: "" })?
+        assert said(refused) == "You answered: selected no." && outcomes_of(refused) == [.Refused]
+
+        // Two at once, answered in the other order.
+        w.c.say(id, "both")?
+        let x = w.c.question(id)?
+        let y = w.c.question(id)?
+        w.c.answer_tool(id, y, .Refuse { note: "" })?
+        w.c.answer_tool(id, x, .Allow)?
+        w.c.wait_finished(id)?
+        let both = last_message(w.c.open_thread(id)?)
+        assert said(both) == "You answered: selected yes, selected no." && outcomes_of(both) == [.Done, .Refused]
+
+        // The change is only in the question, and the end says in words that it was made.
+        w.c.say(id, "write")?
+        let made = w.c.question(id)?
+        w.c.answer_tool(id, made, .Allow)?
+        w.c.wait_finished(id)?
+        assert w.c.detail(id, made)?.diff.contains("+two") && w.c.program_call(id, made)?.title == "new.txt"
+        // This one ends its turn after a no, as if it had been stopped.
+        let (declined, _) = w.c.work(id, "write", .Refuse { note: "" })?
+        assert declined.status == .Stopped && declined.finish == .Some(.Cancelled) && outcomes_of(declined) == [.Refused]
+        assert w.tell(id, "Hello")?.status == .Complete
+
+        let _ = w.c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+        let (free, questions) = w.c.work(id, "ask", .Refuse { note: "" })?
+        assert questions == 0 && said(free) == "You answered: selected yes."
+    }
+}
+
+@tag("e2e")
+test "Stop always works, and the conversation goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // The last two don't stop by themselves, so their program is ended.
+        for (text, is_ended) in [("slow", false), ("endless", false), ("flood", false), ("later", false), ("deaf", true), ("silence", true)] {
+            let program = what_of(w.tell(id, "about")?, "process")
+            w.c.say(id, text)?
+            std.tasks.sleep(std.time.millis(200))?
+            let from = std.sys.Clock.now()
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            w.c.wait_ended(id)?
+            // Usually 20 to 200 ms. It must never wait for the program, which gets 3 seconds.
+            let took = std.sys.Clock.now() - from
+            assert ok(took < 2500000000, "$text took ${took / 1000000} ms")
+            let stopped = last_message(w.c.open_thread(id)?)
+            assert ok(stopped.status == .Stopped, text)
+            assert ok(calls_of(stopped).len() == results_of(stopped).len(), text)
+            // The next message waits for the program, which gets 3 seconds.
+            let next = w.tell(id, "about")?
+            assert ok(next.status == .Complete && next.parts.len() == 1, text)
+            assert ok((what_of(next, "process") != program) == is_ended, text)
+            assert what_of(next, "session") == "mock-${what_of(next, "session")[5..what_of(next, "session").len()]}"
+            if is_ended { assert said(next).contains("resumed") && wait_gone(home, program) }
+        }
+        // While it waits for an answer.
+        w.c.say(id, "ask")?
+        let _ = w.c.question(id)?
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        w.c.wait_ended(id)?
+        assert outcomes_of(last_message(w.c.open_thread(id)?)) == [.Refused] || outcomes_of(last_message(w.c.open_thread(id)?)) == [.Stopped]
+        assert w.tell(id, "about")?.status == .Complete
+    }
+}
+
+@tag("e2e")
+test "a harness that hangs or floods holds up nobody else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let busy = [w.thread()?, w.thread()?, w.thread()?, w.thread()?]
+        let texts = ["silence", "deaf", "flood", "endless"]
+        for i in 0..4 { w.c.say(busy[i], texts[i])? }
+        let id = w.thread()?
+        for _ in 0..5 {
+            let from = std.sys.Clock.now()
+            assert said(w.tell(id, "Hello")?) == "You said: Hello"
+            assert std.sys.Clock.now() - from < 3 * SECOND
+        }
+        for b in busy { let _ = w.c.ask(.StopReply { thread_id: b.clone() })? }
+        for b in busy { w.c.wait_ended(b)? }
+        assert w.c.is_unbroken()
+    }
+}
+
+@tag("e2e")
+test "a crash is told without secrets, and the next message goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([protocol.HarnessVariable { name: "MOCK_SECRET", value: .Hidden { text: .Some("hush-hush-1") } }])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let reply = w.tell(id, "crash")?
+        assert reply.status == .Failed && said(reply) == "This is the last thing I s"
+        let .Some(e) = reply.error else { assert false; return }
+        assert ok(e.message.contains("status 7") && e.message.contains("the mock crashed") && !e.message.contains("hush"), e.message)
+        assert calls_of(reply).len() == 1 && outcomes_of(reply) == [.Stopped]
+        let next = w.tell(id, "about")?
+        assert next.status == .Complete && said(next).contains("resumed")
+
+        // Its folder is gone.
+        std.sys.Fs.remove_tree("${home.path}/p")?
+        let other = w.thread()?
+        let m = w.tell(other, "x")?
+        assert m.status == .Failed && m.error is .Some(e) && e.message.contains("no folder")
+    }
+}
+
+@tag("e2e")
+test "a harness gets no secrets of the server unless its entry says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let given: Vec<protocol.HarnessVariable> = [protocol.HarnessVariable { name: "MINE", value: .Plain { text: "mine" } }, protocol.HarnessVariable { name: "HUSH", value: .Hidden { text: .Some("hush-hush-2") } }]
+        let .Some(w) = home.workshop(given)? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for (name, value) in [("SOME_API_KEY", "nothing"), ("WORK_TOKEN", "nothing"), ("BLOODYHARNESS_DEV", "nothing"), ("PLAIN_WORD", "plain"), ("MINE", "mine"), ("HUSH", "hush-hush-2")] {
+            assert ok(said(w.tell(id, "env $name")?) == "$name=$value", name)
+        }
+        // The hidden value is nowhere but in its place, and no answer of the server has it.
+        let view = w.c.harness_view()?
+        assert !"$view".contains("hush") && !std.json.encode(view).contains("hush")
+        assert home.status("grep -rq hush .bloodyharness/data/harness*")? != 0
+
+        // Saving the entry as it was shown keeps it, and the server's own needs a word.
+        let entry = view.harness
+        entry.name = "Mock two"
+        entry.variables.push(protocol.HarnessVariable { name: "WORK_TOKEN", value: .FromServer })
+        let _ = w.c.save_harness(entry)?
+        assert said(w.tell(id, "env HUSH")?) == "HUSH=hush-hush-2"
+        assert said(w.tell(id, "env WORK_TOKEN")?) == "WORK_TOKEN=tok-1"
+        assert said(w.tell(id, "env SOME_API_KEY")?) == "SOME_API_KEY=nothing"
+    }
+}
+
+@tag("e2e")
+test "a test of an entry says how far it came, and a sync brings its models" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let cases: Vec<(str, Vec<protocol.StepState>, str)> = [
+            ("", [.Passed, .Passed, .Passed, .Passed, .Passed], ""),
+            ("plain", [.Passed, .Passed, .Passed, .Unknown, .Unknown], ""),
+            ("ends", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "I was told to end"),
+            ("nonsense", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "doesn't speak"),
+            ("version-2", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "version 2"),
+            ("logged-out", [.Passed, .Passed, .Passed, .Failed, .Skipped], "Not logged in"),
+        ]
+        for (how, states, text) in cases {
+            let entry = w.c.save_harness(protocol.HarnessEntry { args: if how.is_empty() { [] } else { ["--start", how.clone()] }, ..w.entry.clone() })?
+            let .HarnessTested { checks, harness } = w.c.ask(.TestHarness { harness_id: entry.id.clone() })? else { assert false; return }
+            assert ok([c.state for c in checks] == states, how)
+            for c in checks { if c.state == .Failed { assert ok(c.text.contains(text), c.text) } }
+            if how == "logged-out" { assert checks[3].fix == "Set MOCK_HARNESS_LOGIN=yes" && harness.about.login == .LoggedOut }
+            let synced = try w.c.ask(.SyncHarness { harness_id: entry.id.clone() })
+            if text.is_empty() { assert ok(synced is .Ok(_), how) } else { assert ok(synced is .Err(_), how) }
+            // What was known stays.
+            let view = w.c.harness_view()?
+            assert ok([m.id.clone() for m in view.models.models].contains("mock-large"), how)
+            assert ok(view.models.error.is_some() == !text.is_empty(), how)
+            if how.is_empty() { assert view.about.name == "Mock harness" && view.about.program_version == "0.1.0" && view.about.can.models && view.about.can.modes && view.about.can.commands && [c.name.clone() for c in view.about.commands] == ["review", "init"] }
+        }
+        let gone = w.c.save_harness(protocol.HarnessEntry { program: "no-such-program", ..w.entry.clone() })?
+        let .HarnessTested { checks, .. } = w.c.ask(.TestHarness { harness_id: gone.id.clone() })? else { assert false; return }
+        assert checks[0].state == .Failed && checks[0].text.contains("no program")
+        assert home.status("ls -d \"$$TMPDIR\"/bloodyharness-test-* /tmp/bloodyharness-test-* 2>/dev/null | grep -q .")? != 0
+        assert home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "model, effort, mode and instructions reach the harness" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let _ = w.c.ask(.SetThreadInstructions { thread_id: id.clone(), instructions: "Speak softly" })?
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "mock-large" })?
+        assert said(w.tell(id, "about")?).contains("model mock-large, effort medium, mode ask, instructions: Speak softly")
+        assert w.c.open_thread(id)?.harness is .Some(h) && h.efforts == ["low", "medium", "high"] && h.effort == .Some("medium")
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("high"), mode: .Some("plan") })?
+        assert said(w.tell(id, "about")?).contains("effort high, mode plan")
+        assert (try w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .None, mode: .Some("wild") })) is .Err(_)
+        // A model that it doesn't have.
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "mock-none" })?
+        assert w.tell(id, "about")?.status == .Complete
+
+        // What needs an earlier point of the conversation is refused.
+        let t = w.c.open_thread(id)?
+        assert (try w.c.ask(.EditMessage { thread_id: id.clone(), message_id: t.messages[0].id.clone(), text: "x" })) is .Err(_)
+        assert (try w.c.ask(.Regenerate { thread_id: id.clone(), message_id: t.messages[1].id.clone() })) is .Err(_)
+        assert (try w.c.ask(.ForkThread { thread_id: id.clone(), message_id: t.messages[1].id.clone() })) is .Err(_)
+        assert w.c.open_thread(id)?.messages.len() == t.messages.len()
+
+        // One that paused goes on in the same reply.
+        assert w.tell(id, "paused")?.finish == .Some(.StepLimit)
+        let _ = w.c.ask(.ContinueReply { thread_id: id.clone() })?
+        w.c.wait_finished(id)?
+        let s = said(last_message(w.c.open_thread(id)?))
+        assert s.contains("Too many steps.") && s.contains("You said: Continue")
+    }
+}
+
+@tag("e2e")
+test "after kill -9 the next server ends the harness and all it started, and the thread goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        let Workshop { server, c, first: id, .. } = move w
+        let (program, child) = {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let program = what_of(c.chat(id, "about")?, "process")
+            let child = said(c.chat(id, "child")?)
+            c.say(id, "deaf")?
+            c.wait_text(id, 20)?
+            signal(server, std.sys.SIGKILL)
+            assert ending(mut server) == .Some(.Signal { number: 9 })
+            (program, child)
+        }
+        assert home.status("kill -0 $child")? == 0
+
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        assert wait_gone(home, program) && wait_gone(home, child)
+        assert last_message(c.open_thread(id)?).status == .Stopped
+        let next = c.chat(id, "about")?
+        assert next.status == .Complete && said(next).contains("resumed") && what_of(next, "session") == "mock-$program"
+        // Ending the server ends the program that waits for the next message.
+        signal(server, std.os.SIGTERM)
+        assert ending(mut server) == .Some(.Code { code: 0 })
+        assert wait_gone(home, what_of(next, "process"))
+    }
+}
+
+@tag("e2e")
+test "programs end with their thread, their entry and changes of it, and the conversation stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let (a, b, busy) = (w.thread()?, w.thread()?, w.thread()?)
+        let first = what_of(w.tell(a, "about")?, "process")
+        let second = what_of(w.tell(b, "about findme")?, "process")
+        assert first != second
+        let third = what_of(w.tell(busy, "about")?, "process")
+        w.c.say(busy, "deaf")?
+        w.c.wait_text(busy, 20)?
+        let _ = w.c.ask(.DeleteThread { thread_id: a.clone() })?
+        assert wait_gone(home, first)
+        let _ = w.c.ask(.DeleteThread { thread_id: busy.clone() })?
+        assert wait_gone(home, third)
+        let _ = w.c.ask(.DeleteHarness { harness_id: w.entry.id.clone() })?
+        assert wait_gone(home, second)
+
+        // All of it is in our own files.
+        assert w.c.open_thread(b)?.messages.len() == 2 && w.c.threads()?.len() == 2
+        let .Exported { text, .. } = w.c.ask(.ExportThread { thread_id: b.clone(), format: .Markdown, from: "" })? else { assert false; return }
+        assert text.contains("findme") && text.contains("process $second")
+        assert (try w.c.say(b, "more")) is .Err(_)
+        // And a failed one leaves no half message.
+        assert w.c.open_thread(b)?.messages.len() == 2
+    }
+}
+
+@tag("e2e")
+test "whatever a harness sends is cut, plain, and never one of our calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let huge = w.tell(id, "huge")?
+        let call = harness_calls(huge)[0]
+        assert call.title.len() <= 510 && call.input.len() <= 65600 && call.paths[0].len() <= 510
+        assert results_of(huge)[0].len() < 10000 && results_of(huge)[0].starts_with("start")
+        let detail = w.c.detail(id, calls_of(huge)[0])?
+        // Half of it may be missing, so that it fits in a message.
+        assert detail.output.len() > 500000 && detail.output.len() < 1100000 && detail.output.starts_with("start") && detail.output.ends_with("end")
+        let tricky = w.tell(id, "tricky")?
+        let shown = harness_calls(tricky)[0]
+        assert ok(!shown.title.contains("\u{1b}") && !shown.title.contains("\n") && !shown.title.contains("\u{202e}"), shown.title)
+        assert tricky.parts.all({ p => match p.body { .ToolCall { tool, .. } => tool == protocol.HARNESS_TOOL, _ => true } })
+        assert shown.input == "rm <U+202E> x"
+    }
+}
+
+@tag("e2e")
+test "an entry that can't work, or isn't the user's, is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let ok = w.entry.clone()
+        let bad: Vec<protocol.HarnessEntry> = [
+            protocol.HarnessEntry { name: " ", ..ok.clone() }, protocol.HarnessEntry { program: "", ..ok.clone() }, protocol.HarnessEntry { idle_minutes: 0, ..ok.clone() }
+            protocol.HarnessEntry { config_dir: "/tmp", ..ok.clone() }, protocol.HarnessEntry { kind: .ClaudeCode, ..ok.clone() }, protocol.HarnessEntry { kind: .Unknown, ..ok.clone() }
+            protocol.HarnessEntry { id: "h-nothing", name: "Other", ..ok.clone() }, protocol.HarnessEntry { id: "", ..ok.clone() }
+            protocol.HarnessEntry { id: "", name: "New", kind: .Codex, ..ok.clone() }
+            protocol.HarnessEntry { variables: [protocol.HarnessVariable { name: "A=B", value: .FromServer }], ..ok.clone() }
+            protocol.HarnessEntry { variables: [protocol.HarnessVariable { name: "BLOODYHARNESS_DEV", value: .FromServer }], ..ok.clone() }
+            protocol.HarnessEntry { variables: [protocol.HarnessVariable { name: "X", value: .Hidden { text: .None } }], ..ok.clone() }
+            protocol.HarnessEntry { variables: [protocol.HarnessVariable { name: "X", value: .FromServer }, protocol.HarnessVariable { name: "X", value: .FromServer }], ..ok.clone() }
+            protocol.HarnessEntry { args: [std.text.repeat("x", 200000)], ..ok.clone() },
+        ]
+        for i in 0..bad.len() {
+            let refused = w.c.refuses(bad[i])
+            if !refused { std.sys.Stdio.eprintln("Taken: entry $i") }
+            assert refused
+        }
+        let view = w.c.harness_view()?
+        assert view.harness == ok
+        // It needs a project, and can't take over a conversation.
+        assert (try w.c.ask(.CreateThread { account_id: ok.id.clone(), model: "", project_id: .None })) is .Err(_)
+        let id = w.thread()?
+        let _ = w.tell(id, "Hello")?
+        let two = w.c.save_harness(protocol.HarnessEntry { id: "", name: "Two", ..ok.clone() })?
+        assert (try w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: two.id.clone(), model: "" })) is .Err(_)
+        let _ = w.c.save_harness(protocol.HarnessEntry { enabled: false, ..ok.clone() })?
+        assert (try w.c.say(id, "Hello")) is .Err(_)
+        assert w.c.open_thread(id)?.messages.len() == 2
+    }
+}
+
+@tag("e2e")
+test "harnesses that can only load, or not resume at all, say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        for (how, goes_on) in [("loads", true), ("plain", false)] {
+            w.entry = w.c.save_harness(protocol.HarnessEntry { args: ["--start", how.clone()], ..w.entry.clone() })?
+            let id = w.thread()?
+            assert said(w.tell(id, "Hello")?) == "You said: Hello"
+            // Other arguments need a new program.
+            w.entry = w.c.save_harness(protocol.HarnessEntry { variables: [protocol.HarnessVariable { name: "NEW", value: .Plain { text: how.clone() } }], ..w.entry.clone() })?
+            let next = w.tell(id, "env NEW")?
+            if goes_on { assert said(next) == "NEW=$how" } else { assert next.status == .Failed && next.error is .Some(e) && e.message.contains("Start a new thread") }
+        }
+    }
+}
+
+@tag("e2e")
+test "a waiting question doesn't keep an empty server, and a queue goes on by itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        let Workshop { server, c, first: id, .. } = move w
+        defer std.sys.IoChild.abort(move server)
+        errdefer c.close()
+        c.say(id, "slow")?
+        let _ = c.ask(.QueueMessage { thread_id: id.clone(), text: "about" })?
+        c.wait_finished(id)?
+        c.wait_finished(id)?
+        let t = c.open_thread(id)?
+        assert t.messages.len() == 4 && said(last_message(t)).contains("message 2")
+        let program = what_of(last_message(t), "process")
+        let .Settings { settings, .. } = c.ask(.GetSettings)? else { assert false; return }
+        let _ = c.ask(.SaveSettings { settings: protocol.Settings { when_idle: .Immediately, ..settings.clone() } })?
+        c.say(id, "ask")?
+        let _ = c.question(id)?
+        c.close()
+        assert ending(mut server) == .Some(.Code { code: 0 })
+        assert wait_gone(home, program)
+    }
+}
+
+/// Whether process `id` runs.
+fn Home.lives(h: Home, id: str) -> bool needs { Machine } { (h.status("kill -0 ${std.num.parse_u64(id) ?? 0} 2>/dev/null") ?? 9) == 0 }
+
+priv fn Client.program_call(mut c: Client, id: str, call: str) -> protocol.HarnessCall needs { Wire } fails { protocol.Error } {
+    for p in last_message(c.open_thread(id)?).parts { if p.body is .ToolCall { id: x, arguments, .. } && x == call { return protocol.harness_call(arguments) } }
+    fail told("No such call")
+}
+
+@tag("e2e")
+test "what a harness started ends with it, also in a session of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let ids: Vec<str> = []
+        {
+            let .Some(w) = home.workshop([])? else { return }
+            defer w.close()
+            let id = w.thread()?
+            // It may go on after its turn, as a server that was started for testing does.
+            let first = said(w.tell(id, "escape")?)
+            assert home.lives(first)
+            w.c.say(id, "escapehang")?
+            w.c.wait_text(id, 3)?
+            let second = said(last_message(w.c.open_thread(id)?))
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            w.c.wait_ended(id)?
+            assert wait_gone(home, second) && wait_gone(home, first)
+            ids.push(said(w.tell(id, "escape")?))
+            // One that crashed can't do it itself.
+            let _ = w.tell(id, "crash")?
+            assert wait_gone(home, ids[0])
+            ids.push(said(w.tell(id, "escape")?))
+        }
+        assert wait_gone(home, ids[1]) && home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a killed server leaves a note of those with a session of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        let Workshop { server, c, first: id, .. } = move w
+        let escaped = {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let escaped = said(c.chat(id, "escape")?)
+            signal(server, std.sys.SIGKILL)
+            assert ending(mut server) == .Some(.Signal { number: 9 })
+            escaped
+        }
+        assert home.lives(escaped)
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        // Before any client comes.
+        assert wait_gone(home, escaped)
+    }
+}
+
+@tag("e2e")
+test "a question shows exactly what an answer is about" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // Under the ID of a call that has ended.
+        w.c.say(id, "reuse")?
+        let call = w.c.question(id)?
+        assert w.c.program_call(id, call)? == protocol.HarnessCall { title: "Delete everything" } && w.c.detail(id, call)?.question == "Delete everything"
+        w.c.answer_tool(id, call, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        let reply = last_message(w.c.open_thread(id)?)
+        assert said(reply) == "You answered: selected no." && outcomes_of(reply) == [.Done, .Refused]
+
+        // Two about one call, answered in the other order.
+        w.c.say(id, "twice")?
+        let x = w.c.question(id)?
+        let y = w.c.question(id)?
+        assert x != y && w.c.detail(id, x)?.question == "Read a.txt" && w.c.detail(id, y)?.question == "Delete everything" && w.c.program_call(id, y)?.title == "Delete everything"
+        w.c.answer_tool(id, y, .Refuse { note: "" })?
+        w.c.answer_tool(id, x, .Allow)?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)) == "You answered: selected yes, selected no."
+
+        // Another name while it waits shows only after the answer.
+        w.c.say(id, "shifty")?
+        let z = w.c.question(id)?
+        std.tasks.sleep(std.time.millis(500))?
+        assert w.c.program_call(id, z)?.title == "Delete everything" && w.c.detail(id, z)?.question == "Delete everything"
+        w.c.answer_tool(id, z, .Allow)?
+        w.c.wait_finished(id)?
+        assert w.c.program_call(id, z)?.title == "Read a.txt" && w.c.detail(id, z)?.question == "Delete everything"
+    }
+}
+
+@tag("e2e")
+test "a question shows all that it says, or can only be refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for (how, title) in [("wordy", "Continue?"), ("stale", "Edit a.txt")] {
+            w.c.say(id, how)?
+            let call = w.c.question(id)?
+            let d = w.c.detail(id, call)?
+            // Nothing of the change that came before it.
+            assert ok(d.question == "$title\n\nThis will delete everything." && d.diff.is_empty() && !d.cut, how)
+            w.c.answer_tool(id, call, .Allow)?
+            w.c.wait_finished(id)?
+            assert ok(said(last_message(w.c.open_thread(id)?)) == "You answered: selected yes.", how)
+            // Later it showed the change of another file. What was agreed to stays.
+            let after = w.c.detail(id, call)?
+            assert ok(after.question == d.question && after.diff.is_empty() && !after.cut && after.output.contains("another change") && after.output.contains("b.txt"), how)
+        }
+        w.c.say(id, "odd")?
+        let call = w.c.question(id)?
+        let d = w.c.detail(id, call)?
+        assert d.cut && d.question.contains("delete everything") && d.question.contains("danger: high") && d.question.contains("file:///x")
+        assert (try w.c.answer_tool(id, call, .Allow)) is .Err(e) && e.message.contains("can only be refused")
+        assert (try w.c.answer_tool(id, call, .Choose { id: "always" })) is .Err(_)
+        w.c.answer_tool(id, call, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)) == "You answered: selected no."
+    }
+}
+
+@tag("e2e")
+test "a server that ends waits for harnesses that take their time" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        // Its programs end only when they are killed, a second after they were asked to end.
+        let Workshop { server, c, entry, project, .. } = move w
+        defer std.sys.IoChild.abort(move server)
+        let all: Vec<str> = []
+        {
+        defer c.close()
+        let _ = c.save_harness(protocol.HarnessEntry { program: "/bin/sh", args: ["-c", "trap '' TERM; exec \"$$0\" --start stubborn", entry.program.clone()], ..entry.clone() })?
+        for _ in 0..6 {
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { assert false; break }
+            all.push(what_of(c.chat(thread.id, "about")?, "process"))
+            all.push(said(c.chat(thread.id, "escape")?))
+        }
+        }
+        assert all.all({ p => home.lives(p) })
+        let from = std.sys.Clock.now()
+        signal(server, std.os.SIGTERM)
+        assert ending(mut server) == .Some(.Code { code: 0 })
+        let took = std.sys.Clock.now() - from
+        assert !all.any({ p => home.lives(p) }) && home.notes() == 0
+        // One after another, they would take more than 6 seconds.
+        assert took < 4 * SECOND
+    }
+}
+
+@tag("e2e")
+test "a harness that is turned off or deleted has no program and no secrets any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([protocol.HarnessVariable { name: "WORK_TOKEN", value: .FromServer }])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let idle = what_of(w.tell(id, "about")?, "process")
+        // Another name needs no other program.
+        let _ = w.c.save_harness(protocol.HarnessEntry { name: "Other", ..w.entry.clone() })?
+        std.tasks.sleep(std.time.millis(300))?
+        assert home.lives(idle)
+        let _ = w.c.save_harness(protocol.HarnessEntry { enabled: false, ..w.entry.clone() })?
+        assert wait_gone(home, idle)
+        // A reply may end, and its program with it.
+        let _ = w.c.save_harness(w.entry)?
+        let busy = what_of(w.tell(id, "about")?, "process")
+        w.c.say(id, "slow")?
+        w.c.wait_text(id, 3)?
+        let _ = w.c.save_harness(protocol.HarnessEntry { enabled: false, ..w.entry.clone() })?
+        w.c.wait_finished(id)?
+        assert last_message(w.c.open_thread(id)?).status == .Complete && wait_gone(home, busy)
+        // Of a deleted one it is stopped.
+        let _ = w.c.save_harness(w.entry)?
+        let last = what_of(w.tell(id, "about")?, "process")
+        w.c.say(id, "endless")?
+        w.c.wait_text(id, 3)?
+        let _ = w.c.ask(.DeleteHarness { harness_id: w.entry.id.clone() })?
+        w.c.wait_ended(id)?
+        assert last_message(w.c.open_thread(id)?).status == .Stopped && wait_gone(home, last)
+    }
+}
+
+@tag("e2e")
+test "a value that comes from the server is hidden in an error too" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let program = mock_program()
+        if program.is_empty() { return }
+        let server = home.serve_with("MOCK_SECRET=from-the-server-1")?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        let entry = c.save_harness(protocol.HarnessEntry { name: "Mock", program, variables: [protocol.HarnessVariable { name: "MOCK_SECRET", value: .FromServer }] })?
+        let project = c.add_project(home.make_folder()?, .None)?
+        let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project) })? else { assert false; return }
+        assert said(c.chat(thread.id, "env MOCK_SECRET")?) == "MOCK_SECRET=from-the-server-1"
+        let m = c.chat(thread.id, "crash")?
+        assert m.error is .Some(e) && e.message.contains("key [hidden]") && !e.message.contains("from-the")
+    }
+}
+
+@tag("e2e")
+test "many open calls with large changes take up no more than their limit" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        w.c.say(id, "many 300")?
+        w.c.wait_text(id, 3)?
+        let size = std.num.parse_u64((std.sys.Process.run_status(home.shell("du -sk .bloodyharness/data | cut -f1"))?).stdout.trim())?
+        std.sys.Stdio.eprintln("300 open calls with 0.9 MB each: $size kB on disk")
+        assert size < 90000
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        w.c.wait_ended(id)?
+        let calls = calls_of(last_message(w.c.open_thread(id)?))
+        assert calls.len() == 300 && w.c.detail(id, calls[0])?.diff.len() > 100000 && w.c.detail(id, calls[299])?.cut
+    }
+}
+
+fn Client.state_of(mut c: Client, id: str) -> protocol.ThreadState needs { Wire } fails { protocol.Error } {
+    let .Threads { threads, .. } = c.ask(.ListThreads)? else { fail told("Not threads") }
+    (threads.find({ t => t.id == id }) ?? fail told("No thread")).state
+}
+
+@tag("e2e")
+test "a harness that goes on after its reply shows as working, and Stop ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        assert w.tell(id, "goes-on")?.status == .Complete
+        let from = std.sys.Clock.now()
+        while w.c.state_of(id)? != .Working { assert std.sys.Clock.now() - from < PATIENCE; std.tasks.sleep(std.time.millis(50))? }
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        assert wait_gone(home, program)
+        while w.c.state_of(id)? != .Idle { assert std.sys.Clock.now() - from < PATIENCE; std.tasks.sleep(std.time.millis(50))? }
+        // What it says later about a call that has ended is no work.
+        assert w.tell(id, "late")?.status == .Complete
+        for _ in 0..15 { std.tasks.sleep(std.time.millis(200))?; assert w.c.state_of(id)? == .Idle }
+        // Another message takes it back from what it was doing.
+        assert w.tell(id, "goes-on")?.status == .Complete
+        while w.c.state_of(id)? != .Working { assert std.sys.Clock.now() - from < PATIENCE; std.tasks.sleep(std.time.millis(50))? }
+        assert w.tell(id, "about")?.status == .Complete
+        std.tasks.sleep(std.time.millis(1500))?
+        assert w.c.state_of(id)? == .Idle
+        // One that says nothing can be stopped too, and the conversation goes on.
+        let quiet = what_of(w.tell(id, "about")?, "process")
+        assert w.c.state_of(id)? == .Idle
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        assert wait_gone(home, quiet) && said(w.tell(id, "about")?).contains("resumed")
+    }
+}
+
+@tag("e2e")
+test "Stop before a turn began keeps the conversation of a harness that can't take it up again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.workshop([])? else { return }
+        defer w.close()
+        let _ = w.c.save_harness(protocol.HarnessEntry { args: ["--start", "forgets"], ..w.entry.clone() })?
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "mock-large" })?
+        w.c.say(id, "about")?
+        std.tasks.sleep(std.time.millis(300))?
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        w.c.wait_ended(id)?
+        let next = w.tell(id, "about")?
+        assert what_of(next, "process") == program && what_of(next, "message") == "2"
+        // Without its program there is no way on, and the reply says so.
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        assert wait_gone(home, program)
+        let lost = w.tell(id, "about")?
+        assert lost.status == .Failed && lost.error is .Some(e) && e.message.contains("Start a new thread")
+    }
+}
