@@ -131,7 +131,7 @@ fn Core.launch(core: Core, work: Option<Work>, p: Prepared) -> str needs { proto
     let question = thread.messages[thread.messages.len() - 2].clone()
     let reply = thread.messages[thread.messages.len() - 1].clone()
     core.state.with({ mut s =>
-        s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: p.base.clone(), size: p.size, clock: ReplyClock { began: p.began, before: reply.stats ?? protocol.Stats {}, usage: if reply.stats is .Some(old) { old.usage } else { .None } } })
+        s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: p.base.clone(), size: p.size, clock: ReplyClock { began: p.began, before: reply.stats ?? protocol.Stats {}, usage: if reply.stats is .Some(old) { old.usage } else { .None }, cost: if reply.stats is .Some(old) { old.cost } else { .Some(0.0) } } })
         if work is .Some(w) { s.answer(w, .Started { message_id: question.id.clone(), reply_id: reply.id.clone() }) }
         if p.is_rewritten { s.emit(.ThreadRewritten { thread_id: id.clone() }) }
         s.emit(.ReplyStarted { thread_id: id.clone(), question: question.clone(), reply: reply.clone(), replaces: p.replaces.clone() })
@@ -159,6 +159,8 @@ fn base_request(account: protocol.Account, key: Option<str>, thread: protocol.Th
     let known = protocol.Store.models(account.id) ?? protocol.ModelList {}
     let settings = match account.overrides.find({ o => o.model == thread.model }) { .Some(o) => o.settings, .None => protocol.ModelSettings {} }
     let info = known.models.find({ m => m.id == thread.model })
+    // Azure and Google Cloud can't list models, and elsewhere the user can type a name that isn't listed.
+    if info is .None { info = providers.known_model(account, protocol.Store.price_list(), thread.model) }
     let tools: Vec<protocol.ToolSpec> = []
     if project is .Some(p) && (settings.tools ?? true) {
         tools = protocol.Tools.specs(limits)
@@ -214,7 +216,7 @@ priv enum Next {
     /// It has ended, or waits.
     Nothing,
     /// `from` is where in the message its parts begin.
-    Step { request: protocol.ChatRequest, thread_id: str, from: u64 },
+    Step { request: protocol.ChatRequest, thread_id: str, project_id: Option<str>, from: u64 },
     Call { call: OpenCall },
     /// It has made as many steps as allowed.
     Pause,
@@ -239,7 +241,7 @@ priv fn Core.work_on_one(core: Core, reply_id: str) needs { Services } {
         while going {
             going = match core.next(reply_id) {
                 .Nothing => false
-                .Step { request, thread_id, from } => core.take_step(reply_id, request, thread_id, from, cancel)
+                .Step { request, thread_id, project_id, from } => core.take_step(reply_id, request, thread_id, project_id, from, cancel)
                 .Call { call } => core.handle_call(reply_id, call, cancel)
                 .Pause => { core.finish_reply(reply_id, .Complete, .Some(.StepLimit), .None); false }
             }
@@ -273,18 +275,23 @@ priv fn Core.next(core: Core, reply_id: str) -> Next needs { std.sys.Clock } {
         s.active[i].writing = .Nothing
         s.active[i].thinking = .None
         s.active[i].clock.piece_at = now
+        s.active[i].clock.start_request(cost_of(s.active[i].base, .None))
         let messages = [protocol.ChatMessage { role: m.role, parts: m.parts.clone(), setup: m.setup.clone() } for m in s.active[i].thread.messages if !m.parts.is_empty()]
-        .Step { request: protocol.ChatRequest { messages, ..s.active[i].base.clone() }, thread_id: s.active[i].thread.id.clone(), from: s.active[i].thread.messages[s.active[i].reply()].parts.len() }
+        .Step { request: protocol.ChatRequest { messages, ..s.active[i].base.clone() }, thread_id: s.active[i].thread.id.clone(), project_id: s.active[i].thread.project_id.clone(), from: s.active[i].thread.messages[s.active[i].reply()].parts.len() }
     })
 }
 
 /// One request to the provider. True when it ended with calls to run.
-priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest, thread_id: str, from: u64, cancel: std.tasks.CancelSource) -> bool needs { Services } {
+priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest, thread_id: str, project_id: Option<str>, from: u64, cancel: std.tasks.CancelSource) -> bool needs { Services } {
     let save_at = std.sys.Clock.now() + SAVE_EVERY_NS
     let late: Option<protocol.Part> = .None
+    let first: Option<u64> = .None
+    let began = std.sys.Clock.now()
+    let record = protocol.UsageRecord { at: wall_ms(), account_id: request.account.id.clone(), account_label: request.account.label.clone(), api: request.account.api, model: request.model.clone(), project_id: project_id.clone(), thread_id: thread_id.clone(), message_id: reply_id.clone(), cost: cost_of(request, .None) }
     let (status, finish, problem): (protocol.MessageStatus, Option<protocol.Finish>, Option<protocol.Error>) = try {
         let ending = protocol.Provider.stream(request, cancel.token(), { piece =>
             let now = std.sys.Clock.now()
+            if first.is_none() { first = .Some(now) }
             // Stopped by the user, who doesn't wait for it, but this is still coming.
             if piece is .Whole { part } && part.body is .Reasoning { .. } && !core.is_on(reply_id) { late = .Some(part.clone()) }
             if core.add_piece(reply_id, piece, now) is .Some(problem) {
@@ -296,7 +303,10 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
                 save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
             }
         })?
-        core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.add_usage(ending.usage) } })
+        record.usage = ending.usage
+        record.cost = cost_of(request, ending.usage)
+        note_request(mut record, began, first)
+        core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.end_request(record.usage, record.cost) } })
         match ending.finish {
             .Cancelled => (.Stopped, .None, .None)
             .ToolCalls => {
@@ -305,7 +315,13 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
             }
             finish => (.Complete, .Some(finish), .None)
         }
-    } catch { e => (.Failed, .None, .Some(explained(e))) }
+    } catch { e => {
+        // What a provider says after a Stop is no failure of its own.
+        record.failed = core.is_on(reply_id) && !cancel.token().is_cancelled()
+        note_request(mut record, began, first)
+        core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.end_request(.None, record.cost) } })
+        (.Failed, .None, .Some(explained(e)))
+    } }
     core.finish_reply(reply_id, status, finish, problem)
     if late is .Some(part) { let _ = try core.add_late_thinking(thread_id, reply_id, from, part) }
     false
