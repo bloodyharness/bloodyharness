@@ -39,7 +39,9 @@ fn State.refusal(s: State, id: str, instead: bool = false) -> Option<str> {
     if s.stopping || s.quiet { return .Some("The server is stopping") }
     let own = s.find(id)
     if own is .Some(i) && !instead { return .Some(if s.active[i].stage == .Waiting { "This thread is waiting for your answer" } else { "This thread is already working on a reply" }) }
-    let has_room = if own is .Some(i) { s.active[i].stage != .Waiting } else { false }
+    let compacts = s.find_idle(id).is_some()
+    if compacts && !instead { return .Some("This thread is being compacted") }
+    let has_room = if own is .Some(i) { s.active[i].stage != .Waiting } else { compacts }
     if s.busy() >= MAX_ACTIVE_REPLIES && !has_room { return .Some("Too many replies are active. Wait for one to finish") }
     if s.active.len() >= MAX_OPEN_REPLIES && own.is_none() { return .Some("Too many replies are waiting for an answer. Answer or stop some first") }
     if s.streams >= MAX_STREAMS { return .Some("Many stopped replies are still ending. Try again in a moment") }
@@ -113,6 +115,7 @@ fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepar
     // Without the reply, which has a limit of its own.
     if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Fork it or start a new one, or send a shorter message") }
     let base = base_request(account, key, thread, project_of(thread), core.settings())
+    check_fits(base, thread, core.settings().compacting())?
     // A reply has one setup for all its steps, because providers tie their reasoning to it.
     if start is .Continue && base.setup != reply.setup { fail error(.Invalid, "The model, its settings, its tools or your instructions changed since this reply paused, so it can't go on. Send a message instead") }
     reply.setup = base.setup.clone()
@@ -232,6 +235,8 @@ priv enum Next {
     /// `from` is where in the message its parts begin.
     Step { request: protocol.ChatRequest, thread_id: str, project_id: Option<str>, from: u64 },
     Call { call: OpenCall },
+    /// See [[Core.fit]].
+    Fit,
     /// It has made as many steps as allowed.
     Pause,
 }
@@ -257,6 +262,7 @@ priv fn Core.work_on_one(core: Core, reply_id: str) needs { Services } {
                 .Nothing => false
                 .Step { request, thread_id, project_id, from } => core.take_step(reply_id, request, thread_id, project_id, from, cancel)
                 .Call { call } => core.handle_call(reply_id, call, cancel)
+                .Fit => core.fit(reply_id, cancel)
                 .Pause => { core.finish_reply(reply_id, .Complete, .Some(.StepLimit), .None); false }
             }
         }
@@ -285,13 +291,16 @@ priv fn Core.next(core: Core, reply_id: str) -> Next needs { std.sys.Clock } {
         if s.active[i].stage != .Working { return .Nothing }
         if first_open_call(s.active[i].thread.messages[s.active[i].reply()].parts) is .Some(call) { return .Call { call } }
         if most > 0 && s.active[i].steps >= most { return .Pause }
+        if !s.active[i].fitting.is_ready { return .Fit }
+        s.active[i].fitting.is_ready = false
         s.active[i].steps += 1
         s.active[i].writing = .Nothing
         s.active[i].thinking = .None
         s.active[i].clock.piece_at = now
         s.active[i].clock.start_request(cost_of(s.active[i].base, .None))
-        let messages = [protocol.ChatMessage { role: m.role, parts: m.parts.clone(), setup: m.setup.clone() } for m in s.active[i].thread.messages if !m.parts.is_empty()]
-        .Step { request: protocol.ChatRequest { messages, ..s.active[i].base.clone() }, thread_id: s.active[i].thread.id.clone(), project_id: s.active[i].thread.project_id.clone(), from: s.active[i].thread.messages[s.active[i].reply()].parts.len() }
+        let request = protocol.ChatRequest { messages: history_of(s.active[i].thread), ..s.active[i].base.clone() }
+        if s.active[i].fitting.most_output is .Some(most) { request.settings.max_output_tokens = .Some(most) }
+        .Step { request, thread_id: s.active[i].thread.id.clone(), project_id: s.active[i].thread.project_id.clone(), from: s.active[i].thread.messages[s.active[i].reply()].parts.len() }
     })
 }
 
@@ -321,6 +330,11 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
         record.cost = cost_of(request, ending.usage)
         note_request(mut record, began, first)
         core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.end_request(record.usage, record.cost) } })
+        core.note_fit(reply_id, request, ending)
+        if cut_off(request, ending) is .Some(text) && core.is_on(reply_id) {
+            core.finish_reply(reply_id, .Failed, if from > 0 { .Some(.StepLimit) } else { .None }, .Some(error(.Provider, text)))
+            return false
+        }
         match ending.finish {
             .Cancelled => (.Stopped, .None, .None)
             .ToolCalls => {
@@ -334,6 +348,7 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
         record.failed = core.is_on(reply_id) && !cancel.token().is_cancelled()
         note_request(mut record, began, first)
         core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.end_request(.None, record.cost) } })
+        if core.note_refusal(reply_id, request, e, from) { return true }
         (.Failed, .None, .Some(explained(e)))
     } }
     core.finish_reply(reply_id, status, finish, problem)
@@ -389,13 +404,8 @@ priv fn put_late_in(mut messages: Vec<protocol.Message>, reply_id: str, from: u6
 
 /// Providers word this in many ways, and none says what to do about it.
 fn explained(e: protocol.Error) -> protocol.Error {
-    let words = std.text.lower(e.message)
-    for sign in ["context length", "context window", "context_length", "maximum context", "prompt is too long", "input is too long", "input token count", "too many input tokens"] {
-        if e.kind == .Provider && words.contains(sign) {
-            return protocol.Error { message: "This thread no longer fits into what the model can read at once. Start a new thread, or choose a model with a larger context window. The provider said: ${e.message}", ..e.clone() }
-        }
-    }
-    e.clone()
+    if !is_too_long(e) { return e.clone() }
+    protocol.Error { message: "This thread no longer fits into what the model can read at once. Start a new thread, or choose a model with a larger context window. The provider said: ${e.message}", ..e.clone() }
 }
 
 priv fn Core.has_open_call(core: Core, reply_id: str) -> bool {
@@ -550,6 +560,7 @@ fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus, fin
     let ending = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return Option.None }
         s.send_text(i)
+        s.set_compacting(i, false)
         let why = if status != .Stopped { "the reply ended early" } else if s.stopping { "the server stopped" } else { "the user stopped the reply" }
         s.close_calls(i, why)
         let last = s.active[i].reply()
@@ -597,6 +608,7 @@ fn Core.after_end(core: Core) {
 fn Core.stop_held(core: Core, thread_id: str) needs { protocol.Store, std.sys.Clock } {
     let reply_id = core.state.with({ mut s => match s.find(thread_id) { .Some(i) => Option.Some(s.active[i].thread.messages[s.active[i].reply()].id.clone()), .None => Option.None } })
     if reply_id is .Some(id) { let _ = core.end_reply(id, .Stopped, .None, .None, false) }
+    let _ = core.end_idle(thread_id, .None, false)
     core.after_end()
 }
 
@@ -613,6 +625,7 @@ pub fn Core.end_all(core: Core) needs { protocol.Store, std.sys.Clock } {
     core.editing.acquire(1)
     defer core.editing.release(1)
     for id in core.state.with({ mut s => [a.thread.id.clone() for a in s.active] }) { core.stop_held(id) }
+    for id in core.state.with({ mut s => [i.thread_id.clone() for i in s.idle] }) { core.stop_held(id) }
     core.state.with({ mut s => s.all_ended = true })
     core.save_drafts_held(false)
 }

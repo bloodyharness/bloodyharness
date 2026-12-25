@@ -154,6 +154,19 @@ A thread takes instructions once its first message is sent.
 - [ ] Settings > General > On this computer has the editor: an app, a program or a full path. When it is empty, macOS opens the file as text.
 - [ ] Reports: with a filter set, a line says that Export and Delete cover everything of these days.
 
+## New: long threads
+
+Sync the models of the **Mock** account first. Use a project whose permissions are "Never asks".
+
+- [ ] Choose `mock-limit-8000` and send "30 steps". It works to the end by itself, and says "Done, after 30 steps." On the way, lines such as "Compacted, 6K to 3K tokens" appear.
+- [ ] Click such a line. The summary opens, with a Copy button.
+- [ ] Set the context size of that model to 8000 in Settings. The numbers in the message box go down after each compacting.
+- [ ] "Compact now…" in the thread's menu and in ⌘K, with and without a hint. "Compacting…" may be too short to see with the mock server.
+- [ ] Stop in the middle of the steps, then send "5 steps".
+- [ ] Settings > General > Long threads: choose "Stop and tell me", then send "30 steps" again. It stops when it is full and offers Compact now. After that, Continue goes on.
+- [ ] Reports says how much went into compacting.
+- [ ] **With a real model and a context size of 64000:** let it work on something long. After compacting, does it still know what you want and what it has done? No test can tell.
+
 ## Not in this version
 
 Remote servers. The rest of the [small features](phases/small-features.md) is planned.
