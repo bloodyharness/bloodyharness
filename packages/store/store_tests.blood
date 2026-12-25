@@ -353,6 +353,120 @@ test "only one holder of a data folder" {
     }
 }
 
+priv fn lock_error(p: Places) -> Option<protocol.Error> needs { std.sys.Fs } {
+    try { DataLock.release(lock_data(p)?); .None } catch { e => .Some(e) }
+}
+
+priv fn is_busy(e: Option<protocol.Error>, folder: str) -> bool {
+    if e is .Some(x) { x.kind == .Busy && x.message.ends_with(" $folder") } else { false }
+}
+
+test "a lock covers both folders, and a refused one holds neither" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let first = lock_data(places_of(under(d, "b1"), under(d, "d1")))?
+        defer DataLock.release(move first)
+        assert is_busy(lock_error(places_of(under(d, "b1"), under(d, "d2"))), under(d, "b1"))
+        assert is_busy(lock_error(places_of(under(d, "b2"), under(d, "d1"))), under(d, "d1"))
+        assert lock_error(places_of(under(d, "b2"), under(d, "d2"))) is .None
+        // Both folders may be the same one.
+        assert lock_error(places_of(under(d, "b3"), under(d, "b3"))) is .None
+    }
+}
+
+/// The test below starts its own program again with this set, to get a second real process.
+priv const HOLDER: str = "BLOODYHARNESS_TEST_LOCK_HOLDER"
+
+priv fn holder_places(root: str) -> Places { places_of(std.path.join(root, "base"), std.path.join(root, "data")) }
+
+test "a lock holds between processes and ends when its holder is killed" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var(HOLDER) is .Some(root) {
+            let held = lock_data(holder_places(root))?
+            defer DataLock.release(move held)
+            std.sys.Stdio.write_out("held\n")?
+            // Waits to be killed; ends by itself if the parent goes away.
+            let input = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut input)? > 0 {}
+            return
+        }
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let p = holder_places(d.path())
+        let vars = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+        vars.push("$HOLDER=${d.path()}")
+        let again = std.sys.Command { args: std.os.args(), env: .Some(vars), ..std.sys.command(std.sys.Process.self_path()?) }
+        let child = std.sys.spawn_io(again, std.sys.SpawnOptions.piped())?
+        let said = std.bytes.Bytes.new()
+        let started = try {
+            while !(said.to_str() ?? "").contains("held") { if child.read_stdout_within(mut said, 10000000000)? == 0 { break } }
+            (said.to_str() ?? "").contains("held")
+        } catch { std.sys.IoError { .. } => false }
+        let while_held = lock_error(p)
+        let killed = try { std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+        let ended = try { child.wait_within(10000000000)? } catch { std.sys.IoError { .. } => .None }
+        std.sys.IoChild.abort(move child)
+        assert started && killed
+        assert is_busy(while_held, p.base)
+        assert ended is .Some(exit) && exit == .Signal { number: 9 }
+        assert lock_error(p) is .None
+    }
+}
+
+test "deleting a key never only seems to work" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let secrets = under(d, "base/secrets.json")
+        let broken = "{\"keys\":{\"a\":\"sk-secret\""
+        provide { Files(at(d)) } {
+            // Nothing stored yet, so nothing to do and nothing to create.
+            protocol.Store.set_key("a", .None)?
+            assert !std.sys.Fs.exists(secrets)?
+            protocol.Store.save_account(an_account("a"))?
+            protocol.Store.save_models("a", protocol.ModelList { synced_at: .Some(4) })?
+            // Damaged with no usable backup: refuse, and change nothing.
+            put(secrets, broken)?
+            for damaged_backup in [false, true] {
+                if damaged_backup { put("$secrets.bak", broken)? }
+                for e in [(try protocol.Store.set_key("a", .None)).err(), (try protocol.Store.delete_account("a")).err()] {
+                    assert e is .Some(x) && x.kind == .Storage && x.message.contains(secrets) && !x.message.contains("sk-secret")
+                }
+                assert std.sys.Fs.read_text(secrets)? == broken
+                assert !std.sys.Fs.exists("$secrets.broken-1")?
+                assert protocol.Store.accounts()?.len() == 1 && protocol.Store.models("a")?.synced_at == Option.Some(4)
+            }
+            // Damaged with a good copy that lacks the key: the damaged file may still hold it.
+            put("$secrets.bak", "{\"keys\":{\"b\":\"k2\"}}")?
+            protocol.Store.set_key("a", .None)?
+            for f in [secrets.clone(), "$secrets.bak"] { assert !std.sys.Fs.read_text(f)?.contains("sk-secret") }
+            assert protocol.Store.key("b")? == Option.Some("k2")
+            assert std.sys.Fs.read_text("$secrets.broken-1")? == broken
+        }
+        // The warning about the copy outlives a restart, and ends when the copy is deleted.
+        provide { Files(at(d)) } {
+            protocol.Store.set_key("b", .None)?
+            let found = protocol.Store.problems()
+            assert found.len() == 1 && found[0].path == "$secrets.broken-1"
+            assert found[0].message.contains("may still hold API keys") && !found[0].message.contains("sk-secret")
+            std.sys.Fs.remove("$secrets.broken-1")?
+            assert protocol.Store.problems().is_empty()
+            // A key left only in the backup goes too.
+            std.sys.Fs.remove(secrets)?
+            put("$secrets.bak", "{\"keys\":{\"a\":\"sk-secret\"}}")?
+            protocol.Store.set_key("a", .None)?
+            assert !std.sys.Fs.read_text("$secrets.bak")?.contains("sk-secret")
+            // An account that can't be removed keeps its key.
+            protocol.Store.set_key("a", .Some("k"))?
+            std.sys.Fs.remove(under(d, "base/data/models/a.json"))?
+            std.sys.Fs.create_dir(under(d, "base/data/models/a.json"))?
+            assert (try protocol.Store.delete_account("a")).is_err()
+            assert protocol.Store.key("a")? == Option.Some("k") && protocol.Store.accounts()?.len() == 1
+        }
+    }
+}
+
 priv fn places_of(base: str, data: str) -> Places { Places { base: base.clone(), data: data.clone() } }
 
 priv fn located(vars: [(str, str)], project: str) -> Places needs { std.sys.Fs } fails { protocol.Error, std.Malformed } {
