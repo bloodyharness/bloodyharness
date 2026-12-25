@@ -1,0 +1,159 @@
+/// Our real provider layer against the mock: every model and key, as an OpenAI account and as a
+/// custom server of either kind.
+namespace mock_openai
+
+@derive(Copy)
+priv enum Kind { OpenAI, CustomAuto, CustomChat }
+
+priv fn test_account(kind: Kind, base: str) -> protocol.Account {
+    let own: Option<str> = .Some(base.clone())
+    match kind {
+        .OpenAI => protocol.Account { label: "x", api: .OpenAI, base_url: own }
+        .CustomAuto => protocol.Account { label: "x", api: .Custom, base_url: own }
+        .CustomChat => protocol.Account { label: "x", api: .Custom, chat_api: .ChatCompletions, base_url: own }
+    }
+}
+
+/// A variant's name without its type.
+priv fn bare<T: std.Show>(x: T) -> str {
+    let parts = std.text.show(x).split(".")
+    parts.pop() ?? ""
+}
+
+/// The text, then how it ended: a finish, or an error's kind and message.
+priv fn chat_with(account: protocol.Account, key: str, model: str, settings: protocol.ModelSettings, said: Vec<str>) -> str needs { protocol.Provider } {
+    let messages = [protocol.ChatMessage { role: if i % 2 == 0 { .User } else { .Assistant }, text: said[i].clone() } for i in 0..said.len()]
+    let request = protocol.ChatRequest { account: account.clone(), key: .Some("$KEY_PREFIX$key"), model: model.clone(), settings: settings.clone(), messages }
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let text = ""
+    let half = half_text()
+    // A model that goes silent is stopped once half its text is here.
+    let end = try { bare(protocol.Provider.stream(request, source.token(), { t => text.push(t); if model == "mock-silent" && text == half { source.cancel() } })?) } catch {
+        protocol.Error { kind, message } => "${bare(kind)}: $message"
+    }
+    "$text|$end"
+}
+
+priv fn hi(account: protocol.Account, key: str, model: str) -> str needs { protocol.Provider } { chat_with(account, key, model, protocol.ModelSettings {}, ["Hi"]) }
+
+/// What a model says to "Hi", worked out without a server.
+priv fn said_by(model: str) -> str {
+    let Option.Some(m) = find_model(model) else { return "" }
+    make_answer(Ask { model: m, turns: [Turn { role: "user", text: "Hi" }] }).text()
+}
+
+priv fn half_text() -> str { said_by("mock-silent") }
+
+/// The end of a reply from each model. `chat` is for the Chat Completions API.
+priv fn expected_end(model: str, chat: bool) -> str {
+    let halfway: str = if chat { "Provider: The server had an error while processing your request. Sorry about that!" } else { "Provider: The model failed to generate a response." }
+    match model {
+        "mock-refusal" => if chat { "Complete" } else { "Refused" }
+        "mock-cutoff" => "MaxTokens"
+        "mock-filtered" => "Refused"
+        "mock-fail-first" | "mock-fail-midway" => halfway
+        "mock-error-midway" | "mock-500" => "Provider: The server had an error while processing your request. Sorry about that!"
+        "mock-drop" => "Unreachable: The connection to 127.0.0.1 broke before the reply was finished"
+        "mock-silent" => "Cancelled"
+        "mock-damaged" => "Provider: The provider sent a damaged reply"
+        "mock-503" => "Provider: The model is temporarily overloaded. Please retry your request after a brief delay."
+        _ => "Complete"
+    }
+}
+
+test "providers understand every model" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            for kind in [Kind.OpenAI, Kind.CustomAuto, Kind.CustomChat] {
+                let account = test_account(kind, mock.base_url())
+                for m in all_models() {
+                    let text = if m.behaviour is .ServerError | .Overloaded { "" } else { said_by(m.id) }
+                    assert hi(account, "ok", m.id) == "$text|${expected_end(m.id, kind is .CustomChat)}"
+                }
+            }
+        })?
+    }
+}
+
+/// The error kind of a result, or `Ok`.
+priv fn kind_of<T>(r: Result<T, protocol.Error>) -> str { match r { .Ok(_) => "Ok", .Err(e) => bare(e.kind) } }
+
+test "providers understand every key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            // Reply, then connection test, then model list. OpenAI lists models even without credit.
+            let cases: Vec<(str, str, str)> = [
+                ("ok", "Complete", "Ok"), ("credit", "Complete", "Ok"), ("no-permission", "BadKey", "BadKey"), ("no-quota", "RateLimited", "Ok"),
+                ("billing-limit", "RateLimited", "Ok"), ("limited", "RateLimited", "Ok"), ("nobody", "BadKey", "BadKey"),
+            ]
+            for kind in [Kind.OpenAI, Kind.CustomAuto, Kind.CustomChat] {
+                let account = test_account(kind, mock.base_url())
+                for c in cases {
+                    let reply = hi(account, c.0, "mock-fast")
+                    assert reply.contains("|${c.1}")
+                    // A message must never show the key.
+                    assert !reply.contains(KEY_PREFIX)
+                    let key: Option<str> = .Some("$KEY_PREFIX${c.0}")
+                    assert kind_of(try protocol.Provider.probe(account, key)) == c.2
+                    assert kind_of(try protocol.Provider.list_models(account, key)) == c.2
+                }
+            }
+            let openai = test_account(.OpenAI, mock.base_url())
+            assert hi(openai, "no-quota", "mock-fast").contains("exceeded your current quota")
+            assert hi(openai, "billing-limit", "mock-fast").contains("monthly spend limit")
+            assert hi(openai, "limited", "mock-fast").contains("Please try again in 20s")
+        })?
+    }
+}
+
+test "providers find the api and the models" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            let key: Option<str> = .Some("sk-mock-ok")
+            assert (try protocol.Provider.probe(test_account(.OpenAI, mock.base_url()), key)) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(test_account(.CustomAuto, mock.base_url()), key)) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(test_account(.CustomChat, mock.base_url()), key)) is .Ok(.ChatCompletions)
+            let ids = [m.id.clone() for m in all_models()]
+            ids.reverse()
+            assert [m.id.clone() for m in protocol.Provider.list_models(test_account(.OpenAI, mock.base_url()), key)?] == ids
+            // No key at all.
+            let keyless = protocol.Account { sign_in: .None, ..test_account(.OpenAI, mock.base_url()) }
+            assert (try protocol.Provider.list_models(keyless, .None)) is .Err(protocol.Error { kind: .BadKey, .. })
+        })?
+    }
+}
+
+test "providers send history, instructions and settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            let brief = protocol.ModelSettings { system_prompt: .Some("Be brief") }
+            let said: Vec<str> = ["One", "Two", "Three é 你好"]
+            assert chat_with(test_account(.OpenAI, mock.base_url()), "ok", "mock-echo", brief, said) == "You said: Three é 你好\nMessages received: 3 (user, assistant, user)\nInstructions: Be brief|Complete"
+            // Chat Completions has no instructions of its own, so they arrive as the first message.
+            assert chat_with(test_account(.CustomChat, mock.base_url()), "ok", "mock-echo", brief, said) == "You said: Three é 你好\nMessages received: 4 (system, user, assistant, user)\nInstructions: none|Complete"
+            for kind in [Kind.OpenAI, Kind.CustomChat] {
+                let account = test_account(kind, mock.base_url())
+                assert chat_with(account, "ok", "mock-fast", protocol.ModelSettings { max_output_tokens: .Some(16), temperature: .Some(0.5) }, ["Hi"]) == "This is a mock reply to \"Hi\". It arrives in small pieces, as a real one|MaxTokens"
+                assert hi(account, "ok", "gpt-nope") == "|UnknownModel: The model `gpt-nope` does not exist or you do not have access to it."
+                assert chat_with(account, "ok", "mock-tiny", protocol.ModelSettings {}, [std.text.repeat("word ", 100)]).starts_with("|Provider: ")
+                assert chat_with(account, "ok", "mock-reasoning", protocol.ModelSettings { temperature: .Some(0.5) }, ["Hi"]).starts_with("|Provider: Unsupported ")
+                assert chat_with(account, "ok", "mock-fast", protocol.ModelSettings { extra_json: .Some("{\"nope\":1}") }, ["Hi"]) == "|Provider: Unknown parameter: 'nope'."
+            }
+        })?
+    }
+}
+
+/// These record gaps in `packages/providers`. A test that fails here means one was closed: change it
+/// to what is right, and update `docs/reference/mock-openai.md`.
+test "known gaps in providers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            // Reasoning models refuse `max_tokens` and want `max_completion_tokens`.
+            let chat = test_account(.CustomChat, mock.base_url())
+            assert chat_with(chat, "ok", "mock-reasoning", protocol.ModelSettings { max_output_tokens: .Some(500) }, ["Hi"]).starts_with("|Provider: Unsupported parameter: 'max_tokens'")
+            // Responses takes no limit below 16, and nothing says so before the request.
+            assert chat_with(test_account(.OpenAI, mock.base_url()), "ok", "mock-fast", protocol.ModelSettings { max_output_tokens: .Some(5) }, ["Hi"]).starts_with("|Provider: Invalid 'max_output_tokens'")
+        })?
+    }
+}

@@ -1,0 +1,130 @@
+/// Sockets: framing, keep-alive, limits, many clients at once and stopping.
+namespace mock_openai
+
+priv fn dial(server: Server) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .None)? }
+
+/// Reads until `end` has arrived or the server closes the connection.
+priv fn read_until(fd: std.os.Fd, end: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text = got.to_str() ?? ""
+        if end != "" && text.contains(end) { break text }
+        if (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { break got.to_str() ?? "" }
+    }
+}
+
+/// Sends `text` on a connection of its own and returns everything up to `end`.
+priv fn exchange(server: Server, text: str, end: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(server)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+    read_until(fd, end)
+}
+
+priv fn post(model: str, more: str) -> str {
+    let body = "{\"model\":\"$model\",\"input\":\"Hi\",\"stream\":true}"
+    "POST /v1/responses HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer sk-mock-ok\r\nContent-Length: ${body.len()}\r\n$more\r\n$body"
+}
+
+priv const LIST: str = "GET /v1/models/mock-fast HTTP/1.1\r\nHost: x\r\nauthorization: bearer sk-mock-ok\r\n\r\n"
+
+test "a body that isn't text is refused" {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("POST /v1/responses HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n")
+    bytes.push_byte(255u8)
+    assert read_request(bytes) == Reading.More
+    bytes.push_byte(254u8)
+    assert read_request(bytes) == Reading.Bad { status: 400 }
+}
+
+test "one connection takes many requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(Options {}, { mock =>
+            let fd = dial(mock)?
+            defer std.sys.Net.close_quiet(move fd)
+            for _ in 0..3 {
+                std.sys.Net.send(fd, std.bytes.of_str(LIST))?
+                assert read_until(fd, "\"shutdown_date\":null}").starts_with("HTTP/1.1 200 OK\r\n")
+                std.sys.Net.send(fd, std.bytes.of_str(post("mock-fast", "")))?
+                assert read_until(fd, "\r\n0\r\n\r\n").contains("event: response.completed\n")
+            }
+            // Two at once, and then the end.
+            assert exchange(mock, "$LIST${post("mock-fast", "Connection: close\r\n")}", "")?.ends_with("\r\n0\r\n\r\n")
+        })?
+    }
+}
+
+test "unusual and broken requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(Options {}, { mock =>
+            let start = "POST /v1/responses HTTP/1.1\r\nHost: x\r\n"
+            let cases: Vec<(str, str)> = [
+                ("nonsense\r\n\r\n", "400"), ("${start}Transfer-Encoding: chunked\r\n\r\n", "411"), ("${start}Content-Length: 99999999999\r\n\r\n", "413"),
+                ("${start}Content-Length: 99999999999999999999999\r\n\r\n", "400"), ("${start}X: ${std.text.repeat("a", 40000)}", "431"),
+            ]
+            for c in cases { assert exchange(mock, c.0, "")?.starts_with("HTTP/1.1 ${c.1} ") }
+            // A client may ask before it sends the body, and send it in pieces.
+            let whole = post("mock-fast", "Expect: 100-continue\r\nConnection: close\r\n")
+            let cut = (whole.find("\r\n\r\n") ?? 0) + 4
+            let fd = dial(mock)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, std.bytes.of_str(whole[0..cut].clone()))?
+            assert read_until(fd, "\r\n\r\n") == "HTTP/1.1 100 Continue\r\n\r\n"
+            std.sys.Net.send(fd, std.bytes.of_str(whole[cut..cut + 9].clone()))?
+            std.sys.Net.send(fd, std.bytes.of_str(whole[cut + 9..whole.len()].clone()))?
+            assert read_until(fd, "").contains("event: response.completed\n")
+            // A dropped reply has no proper end.
+            assert !exchange(mock, post("mock-drop", ""), "")?.ends_with("0\r\n\r\n")
+        })?
+    }
+}
+
+test "two hundred streams at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(Options {}, { mock =>
+            let open = Vec.new_linear<std.os.Fd>()
+            defer { for fd in move open { std.sys.Net.close_quiet(move fd) } }
+            for _ in 0..200 {
+                let fd = dial(mock)?
+                std.sys.Net.send(fd, std.bytes.of_str(post("mock-silent", ""))) ?? ()
+                open.push_linear(move fd)
+            }
+            for fd in open { assert read_until(fd, "\"delta\":\" as\"").contains("response.created") }
+            // All of them are still open, and others are still served.
+            assert exchange(mock, post("mock-fast", ""), "\r\n0\r\n\r\n")?.contains("response.completed")
+        })?
+    }
+}
+
+test "a client that leaves is noted, and speed is kept to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_server(Options { speed: .Times { factor: 1 } }, { mock =>
+            let started = std.sys.Clock.now()
+            let text = exchange(mock, post("mock-fast", ""), "\r\n0\r\n\r\n")?
+            // 20 ms before the first token, then 2 ms between them.
+            assert text.contains("response.completed") && std.sys.Clock.now() - started >= 40000000
+            assert exchange(mock, post("mock-slow", ""), "response.in_progress")?.contains("response.created")
+            let log = ""
+            while !log.contains("\"outcome\":\"client left\"") { log = exchange(mock, "GET /_mock/requests HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "")? }
+            assert log.contains("\"model\":\"mock-slow\",\"stream\":true,\"status\":200,\"outcome\":\"client left\"")
+        })?
+    }
+}
+
+test "stopping cuts open streams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = Server.open(Options {})?
+        defer server.close()
+        let fd = dial(server)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str(post("mock-silent", "")))?
+        scope {
+            let running = fork { server.run() ?? () }
+            defer std.tasks.Task.join_ok(move running)
+            assert read_until(fd, "\"delta\":\" as\"").contains("response.created")
+            server.stop()
+            // The server closing the connection is what ends this.
+            let _ = read_until(fd, "")
+        }
+    }
+}

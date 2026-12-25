@@ -1,0 +1,333 @@
+/// `POST /v1/responses` and the stored responses. Shapes and event order follow OpenAI's
+/// OpenAPI document; see `docs/reference/mock-openai.md`.
+namespace mock_openai
+
+priv fn responses_fields() -> Vec<Field> {
+    [
+        Field { name: "model", want: .Text }, Field { name: "input", want: .Any }, Field { name: "instructions", want: .Text },
+        Field { name: "stream", want: .Bool }, Field { name: "stream_options", want: .Object }, Field { name: "store", want: .Bool },
+        Field { name: "previous_response_id", want: .Text }, Field { name: "max_output_tokens", want: .Whole },
+        Field { name: "temperature", want: .Number }, Field { name: "top_p", want: .Number }, Field { name: "top_logprobs", want: .Whole },
+        Field { name: "reasoning", want: .Object }, Field { name: "text", want: .Object }, Field { name: "metadata", want: .Object },
+        Field { name: "tools", want: .List }, Field { name: "tool_choice", want: .Any }, Field { name: "parallel_tool_calls", want: .Bool },
+        Field { name: "max_tool_calls", want: .Whole }, Field { name: "include", want: .List }, Field { name: "truncation", want: .Text },
+        Field { name: "user", want: .Text }, Field { name: "safety_identifier", want: .Text }, Field { name: "service_tier", want: .Text },
+        Field { name: "prompt_cache_key", want: .Text }, Field { name: "prompt_cache_retention", want: .Text }, Field { name: "prompt_cache_options", want: .Object },
+        Field { name: "background", want: .Bool }, Field { name: "background_options", want: .Object }, Field { name: "conversation", want: .Any },
+        Field { name: "context_management", want: .List }, Field { name: "prompt", want: .Object }, Field { name: "moderation", want: .Object },
+        Field { name: "access_programs", want: .Object }, Field { name: "storage_routing", want: .Any }, Field { name: "image", want: .Object },
+    ]
+}
+
+/// Input items that aren't messages. They are accepted and have no effect.
+priv const OTHER_ITEMS: Vec<str> = ["reasoning", "item_reference", "function_call", "function_call_output", "file_search_call", "web_search_call", "computer_call", "computer_call_output", "code_interpreter_call", "image_generation_call", "local_shell_call", "local_shell_call_output", "shell_call", "shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "mcp_call", "custom_tool_call", "custom_tool_call_output", "compaction"]
+
+/// Checks a request body and reads what the reply depends on. `earlier` is the conversation of
+/// `previous_response_id`.
+priv fn read_responses_ask(body: std.json.Value, move earlier: Vec<Turn>) -> Ask fails { ApiError } {
+    let id = member_text(body, "model") ?? fail missing("model")
+    let model = find_model(id) ?? fail no_such_model(id)
+    check_range(body, "temperature", 0.0, 2.0)?
+    check_range(body, "top_p", 0.0, 1.0)?
+    let max_tokens = check_at_least(body, "max_output_tokens", 16)?
+    if model.reasoning_tokens > 0 { for name in ["temperature", "top_p"] { if member(body, name).is_some() { fail unsupported_param(name) } } }
+    if member(body, "reasoning") is .Some(r) {
+        check_fields(r, [Field { name: "effort", want: .Text }, Field { name: "summary", want: .Text }, Field { name: "generate_summary", want: .Text }, Field { name: "mode", want: .Any }, Field { name: "context", want: .Text }, Field { name: "experimental", want: .Object }], "reasoning.")?
+        check_effort(model, member_text(r, "effort"), "reasoning.effort")?
+        if member_text(r, "summary") is .Some(word) {
+            if !(word == "auto" || word == "concise" || word == "detailed") { fail bad_value("reasoning.summary", word, ["auto", "concise", "detailed"]) }
+            if model.reasoning_tokens == 0 { fail unsupported_param("reasoning.summary") }
+        }
+    }
+    if member_bool(body, "background") ?? false { fail not_mocked("background") }
+    for name in ["conversation", "prompt"] { if member(body, name).is_some() { fail not_mocked(name) } }
+    if member(body, "text") is .Some(t) { check_plain_format(member(t, "format"), "text.format")? }
+    let stream = member_bool(body, "stream") ?? false
+    let obfuscate = true
+    if member(body, "stream_options") is .Some(o) {
+        if !stream { fail bad_request("invalid_value", "stream_options", "The 'stream_options' parameter is only allowed when 'stream' is enabled.") }
+        check_fields(o, [Field { name: "include_obfuscation", want: .Bool }], "stream_options.")?
+        obfuscate = member_bool(o, "include_obfuscation") ?? true
+    }
+    let turns = move earlier
+    if member(body, "input") is .Some(input) { turns.append_move(move read_input(input)?) } else if turns.is_empty() {
+        fail missing("input")
+    }
+    let ask = Ask { model, turns, instructions: member_text(body, "instructions"), max_tokens, stream, obfuscate }
+    check_length(ask, false)?
+    ask
+}
+
+/// The messages in `input`: a string, or a list of items.
+priv fn read_input(input: std.json.Value) -> Vec<Turn> fails { ApiError } {
+    if input.as_str() is .Some(text) { return [Turn { role: "user", text }] }
+    if !input.is_array() { fail wrong_type("input", "one of a string or array of objects", input) }
+    let turns: Vec<Turn> = []
+    for i in 0..input.len() {
+        let at = "input[$i]"
+        let .Some(item) = input.at_view(i) else { break }
+        if !item.is_object() { fail wrong_type(at, "an object", item) }
+        let kind = member_text(item, "type") ?? "message"
+        if kind != "message" {
+            if !OTHER_ITEMS.contains(kind) { let known: Vec<str> = ["message"]; known.append_cloned(OTHER_ITEMS); fail bad_value("$at.type", kind, known) }
+            continue
+        }
+        let role = member_text(item, "role") ?? fail missing("$at.role")
+        let roles: Vec<str> = ["assistant", "system", "developer", "user"]
+        if !roles.contains(role) { fail bad_value("$at.role", role, roles) }
+        let .Some(content) = member(item, "content") else { fail missing("$at.content") }
+        let text = if role == "assistant" { read_content(content, "$at.content", ["output_text", "refusal"], [])? } else { read_content(content, "$at.content", ["input_text"], ["input_image", "input_file"])? }
+        turns.push(Turn { role, text })
+    }
+    turns
+}
+
+/// What stays the same in every copy of one response object.
+priv struct Reply {
+    id: str
+    message_id: str
+    reasoning_id: str
+    created: u64
+    body: std.json.Value
+    ask: Ask
+    answer: Answer
+}
+
+/// What the request gave for `name`, or OpenAI's default.
+priv fn asked_or(body: std.json.Value, name: str, default: std.json.Value) -> std.json.Value {
+    if member(body, name) is .Some(given) { given.to_owned() } else { default.clone() }
+}
+
+/// The response object, at the start (`in_progress`) or at the end.
+priv fn Reply.object(r: Reply, status: str, output: Vec<std.json.Value>, error: std.json.Value) -> std.json.Value {
+    let done = status != "in_progress"
+    let thinks = r.ask.model.reasoning_tokens > 0
+    let reasoning: Option<view std.json.Value> = member(r.body, "reasoning")
+    let effort: std.json.Value = if thinks { text_value("medium") } else { .Null }
+    let summary: std.json.Value = .Null
+    if reasoning is .Some(asked) {
+        if member_text(asked, "effort") is .Some(word) { effort = text_value(word) }
+        summary = member_or_null(asked, "summary")
+    }
+    let why: std.json.Value = if status != "incomplete" { .Null } else { object_value([("reason", text_value(if r.answer.stop is .Filtered { "content_filter" } else { "max_output_tokens" }))]) }
+    object_value([
+        ("id", text_value(r.id)), ("object", text_value("response")), ("access_programs", .Null), ("created_at", number_value(r.created)),
+        ("status", text_value(status)), ("background", bool_value(false)), ("completed_at", if status == "completed" { number_value(r.created + r.duration_ms() / 1000) } else { .Null }),
+        ("error", error.clone()), ("incomplete_details", why), ("instructions", member_or_null(r.body, "instructions")),
+        ("max_output_tokens", member_or_null(r.body, "max_output_tokens")), ("model", text_value(r.ask.model.id)), ("output", list_value(output)),
+        ("parallel_tool_calls", asked_or(r.body, "parallel_tool_calls", bool_value(true))), ("previous_response_id", member_or_null(r.body, "previous_response_id")),
+        ("reasoning", object_value([("effort", effort), ("summary", summary)])), ("service_tier", text_value(if done { "default" } else { "auto" })),
+        ("store", asked_or(r.body, "store", bool_value(true))), ("temperature", asked_or(r.body, "temperature", number_value(1))),
+        ("text", object_value([("format", object_value([("type", text_value("text"))]))])), ("tool_choice", asked_or(r.body, "tool_choice", text_value("auto"))),
+        ("tools", asked_or(r.body, "tools", list_value([]))), ("top_p", asked_or(r.body, "top_p", number_value(1))), ("truncation", asked_or(r.body, "truncation", text_value("disabled"))),
+        ("usage", if done && status != "failed" { responses_usage(r.answer) } else { .Null }), ("user", member_or_null(r.body, "user")), ("metadata", asked_or(r.body, "metadata", std.json.object().finish())),
+    ])
+}
+
+priv fn responses_usage(a: Answer) -> std.json.Value {
+    object_value([
+        ("input_tokens", number_value(a.input_tokens)), ("input_tokens_details", object_value([("cached_tokens", number_value(0)), ("cache_write_tokens", number_value(0))])),
+        ("output_tokens", number_value(a.output_tokens())), ("output_tokens_details", object_value([("reasoning_tokens", number_value(a.reasoning_tokens))])),
+        ("total_tokens", number_value(a.input_tokens + a.output_tokens())),
+    ])
+}
+
+/// How long the whole reply takes at normal speed.
+priv fn Reply.duration_ms(r: Reply) -> u64 { r.ask.model.first_ms + r.answer.tokens.len() * r.ask.model.token_ms }
+
+priv fn Reply.message(r: Reply, status: str, parts: Vec<std.json.Value>) -> std.json.Value {
+    object_value([("id", text_value(r.message_id)), ("type", text_value("message")), ("status", text_value(status)), ("role", text_value("assistant")), ("content", list_value(parts))])
+}
+
+priv fn Reply.part(r: Reply, text: str) -> std.json.Value {
+    if r.answer.refused { return object_value([("type", text_value("refusal")), ("refusal", text_value(text))]) }
+    object_value([("type", text_value("output_text")), ("text", text_value(text)), ("annotations", list_value([])), ("logprobs", list_value([]))])
+}
+
+const SUMMARY: str = "Thinking about how a mock should answer."
+
+priv fn Reply.wants_summary(r: Reply) -> bool {
+    if member(r.body, "reasoning") is .Some(asked) { member(asked, "summary").is_some() } else { false }
+}
+
+priv fn Reply.reasoning_item(r: Reply, done: bool) -> std.json.Value {
+    let summary: Vec<std.json.Value> = if done && r.wants_summary() { [summary_part(SUMMARY)] } else { [] }
+    object_value([("id", text_value(r.reasoning_id)), ("type", text_value("reasoning")), ("summary", list_value(summary))])
+}
+
+/// How the response ends, as its `status`.
+priv fn Reply.final_status(r: Reply) -> str {
+    match r.answer.stop { .Complete => "completed", .MaxTokens | .Filtered => "incomplete", _ => "failed" }
+}
+
+priv fn Reply.output(r: Reply) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if r.answer.reasoning_tokens > 0 { out.push(r.reasoning_item(true)) }
+    // The limit can be reached while still thinking.
+    if !r.answer.tokens.is_empty() { out.push(r.message(if r.answer.stop is .Complete { "completed" } else { "incomplete" }, [r.part(r.answer.text())])) }
+    out
+}
+
+/// Builds the events of one stream, numbering them.
+priv struct Events {
+    out: Vec<Piece> = []
+    /// Waited before the next event.
+    wait_ms: u64 = 0
+    next: u64 = 0
+}
+
+priv fn Events.add(mut e: Events, kind: str, members: Vec<(str, std.json.Value)>) {
+    let all: Vec<(str, std.json.Value)> = [("type", text_value(kind))]
+    for m in members { all.push((m.0.clone(), m.1.clone())) }
+    all.push(("sequence_number", number_value(e.next)))
+    e.next += 1
+    e.out.push(Piece { after_ms: e.wait_ms, text: "event: $kind\ndata: ${object_value(all).encode()}\n\n" })
+    e.wait_ms = 0
+}
+
+/// Random-looking padding that hides the length of a delta. OpenAI adds it unless told not to.
+fn obfuscation(token: str, salt: u64) -> str {
+    let want = 16 - std.num.min(token.len(), 15)
+    let all = hex(scramble(salt), 16)
+    all[0..want].clone()
+}
+
+priv fn Reply.events(r: Reply) -> Vec<Piece> {
+    let e = Events {}
+    let start = r.object("in_progress", [], .Null)
+    e.add("response.created", [("response", start.clone())])
+    e.add("response.in_progress", [("response", start)])
+    e.wait_ms = r.ask.model.first_ms
+    let index: u64 = 0
+    if r.answer.reasoning_tokens > 0 {
+        let at = number_value(0)
+        let quiet = e.wait_ms
+        e.wait_ms = 0
+        e.add("response.output_item.added", [("output_index", at.clone()), ("item", r.reasoning_item(false))])
+        e.wait_ms = quiet
+        if r.wants_summary() { r.summary_events(mut e) }
+        e.add("response.output_item.done", [("output_index", at), ("item", r.reasoning_item(true))])
+        index = 1
+    }
+    if !r.answer.tokens.is_empty() { r.message_events(mut e, index) }
+    match r.answer.stop {
+        .Complete | .MaxTokens | .Filtered => {
+            let status = r.final_status()
+            e.add("response.$status", [("response", r.object(status, r.output(), .Null))])
+        }
+        .Failed => e.add("response.failed", [("response", r.object("failed", [], object_value([("code", text_value("server_error")), ("message", text_value("The model failed to generate a response."))])))])
+        .ErrorEvent => e.add("error", [("code", text_value("server_error")), ("message", text_value(server_error().message)), ("param", .Null)])
+        .Damaged => e.out.push(Piece { after_ms: 0, text: "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"${r.message_id}\",\"delta\":\"brok\n\n" })
+        .Dropped | .Silent => ()
+    }
+    e.out
+}
+
+priv fn summary_part(text: str) -> std.json.Value { object_value([("type", text_value("summary_text")), ("text", text_value(text))]) }
+
+priv fn plus(members: Vec<(str, std.json.Value)>, name: str, value: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let all = members.clone()
+    all.push((name.clone(), value.clone()))
+    all
+}
+
+/// Text events always have `logprobs`, and refusals never.
+priv fn with_logprobs(refused: bool, move members: Vec<(str, std.json.Value)>) -> Vec<(str, std.json.Value)> {
+    if !refused { members.push(("logprobs", list_value([]))) }
+    members
+}
+
+priv fn Reply.summary_events(r: Reply, mut e: Events) {
+    let place: Vec<(str, std.json.Value)> = [("item_id", text_value(r.reasoning_id)), ("output_index", number_value(0)), ("summary_index", number_value(0))]
+    e.add("response.reasoning_summary_part.added", plus(place, "part", summary_part("")))
+    for token in split_tokens(SUMMARY) { e.add("response.reasoning_summary_text.delta", plus(place, "delta", text_value(token))) }
+    e.add("response.reasoning_summary_text.done", plus(place, "text", text_value(SUMMARY)))
+    e.add("response.reasoning_summary_part.done", plus(place, "part", summary_part(SUMMARY)))
+}
+
+/// The message item, from its start to its end, or to where a broken reply stops.
+priv fn Reply.message_events(r: Reply, mut e: Events, index: u64) {
+    let at = number_value(index)
+    let place: Vec<(str, std.json.Value)> = [("item_id", text_value(r.message_id)), ("output_index", at.clone()), ("content_index", number_value(0))]
+    let kind: str = if r.answer.refused { "refusal" } else { "output_text" }
+    e.add("response.output_item.added", [("output_index", at.clone()), ("item", r.message("in_progress", []))])
+    e.add("response.content_part.added", plus(place, "part", r.part("")))
+    for token in r.answer.tokens {
+        let members = with_logprobs(r.answer.refused, move plus(place, "delta", text_value(token)))
+        if r.ask.obfuscate { members.push(("obfuscation", text_value(obfuscation(token, e.next)))) }
+        e.add("response.$kind.delta", members)
+        e.wait_ms = r.ask.model.token_ms
+    }
+    e.wait_ms = 0
+    if r.answer.stop is .Failed | .ErrorEvent | .Dropped | .Silent | .Damaged { return }
+    let text = r.answer.text()
+    e.add("response.$kind.done", with_logprobs(r.answer.refused, move plus(place, if r.answer.refused { "refusal" } else { "text" }, text_value(text))))
+    e.add("response.content_part.done", plus(place, "part", r.part(text)))
+    e.add("response.output_item.done", [("output_index", at), ("item", r.message(if r.answer.stop is .Complete { "completed" } else { "incomplete" }, [r.part(text)]))])
+}
+
+/// How the connection ends after a stream that stops this way.
+fn stream_ending(stop: Stop) -> Ending {
+    match stop { .Dropped => .Drop, .Silent => .Silent, .Damaged => .Close, _ => .Done }
+}
+
+fn create_response(mut w: World, account: u64, body: std.json.Value, now: u64, move headers: Vec<Header>) -> Plan fails { ApiError } {
+    if !body.is_object() { fail wrong_type("body", "an object", body) }
+    check_fields(body, responses_fields(), "")?
+    let earlier: Vec<Turn> = []
+    if member_text(body, "previous_response_id") is .Some(id) {
+        let at = w.find_stored(account, id) ?? fail ApiError { status: 404, message: "Previous response with id '${shorten(id, 100)}' not found.", param: .Some("previous_response_id"), code: .Some("previous_response_not_found") }
+        earlier = w.stored[at].turns.clone()
+    }
+    let ask = read_responses_ask(body, move earlier)?
+    let answer = begin_reply(mut w, account, ask)?
+    let r = Reply { id: w.new_id("resp_"), message_id: w.new_id("msg_"), reasoning_id: w.new_id("rs_"), created: now, body: body.clone(), ask, answer }
+    let whole = r.object(r.final_status(), r.output(), .Null)
+    if (member_bool(body, "store") ?? true) && r.answer.stop is .Complete | .MaxTokens | .Filtered {
+        let turns = r.ask.turns.clone()
+        turns.push(Turn { role: "assistant", text: r.answer.text() })
+        w.store(Stored { id: r.id.clone(), account, response: whole.clone(), turns })
+    }
+    if r.ask.stream { return stream_plan(move headers, r.events(), stream_ending(r.answer.stop)) }
+    whole_reply(r.answer.stop, move headers, whole, r.duration_ms())?
+}
+
+/// A reply that isn't streamed. One that breaks midway has nothing to show for it but an error.
+fn whole_reply(stop: Stop, move headers: Vec<Header>, body: std.json.Value, after_ms: u64) -> Plan fails { ApiError } {
+    headers.push(Header { name: "Content-Type", value: "application/json" })
+    let text = body.encode()
+    let plan = plain_plan(200, move headers, text, after_ms)
+    match stop {
+        .Complete | .MaxTokens | .Filtered => ()
+        .Failed | .ErrorEvent => fail server_error()
+        .Silent => { plan.pieces = []; plan.ending = .Silent }
+        .Dropped | .Damaged => {
+            let sent = plan.pieces[0].text.clone()
+            plan.pieces = [Piece { after_ms, text: sent[0..sent.floor_char_boundary(sent.len() - text.len() / 2)].clone() }]
+            plan.ending = .Drop
+        }
+    }
+    plan
+}
+
+/// Checks that the account can pay, works out the answer and adds it to the bill.
+fn begin_reply(mut w: World, account: u64, ask: Ask) -> Answer fails { ApiError } {
+    w.accounts[account].check_can_pay(ask.model.id)?
+    match ask.model.behaviour { .ServerError => fail server_error(), .Overloaded => fail overloaded(), _ => () }
+    let answer = make_answer(ask)
+    w.accounts[account].charge(answer.input_tokens, answer.output_tokens(), answer.reasoning_tokens)
+    answer
+}
+
+fn get_response(w: World, account: u64, id: str) -> std.json.Value fails { ApiError } {
+    let at = w.find_stored(account, id) ?? fail no_such_response(id)
+    w.stored[at].response.clone()
+}
+
+fn delete_response(mut w: World, account: u64, id: str) -> std.json.Value fails { ApiError } {
+    let at = w.find_stored(account, id) ?? fail no_such_response(id)
+    let _ = w.stored.try_remove(at)
+    object_value([("id", text_value(id)), ("object", text_value("response.deleted")), ("deleted", bool_value(true))])
+}
+
+priv fn no_such_response(id: str) -> ApiError { ApiError { status: 404, message: "Response with id '${shorten(id, 100)}' not found." } }
