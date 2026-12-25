@@ -33,6 +33,8 @@ A **Unix socket** is a file that two programs on the same machine use to talk, l
 
 Socket paths have a length limit of about 100 characters. If the path is too long, use a short one in a private per-user temporary folder.
 
+The exact messages are in `packages/protocol`.
+
 **Commands:** list, create, open, rename and delete threads; send, stop and retry; list, save, delete, test and sync providers; edit models; server status and shutdown.
 
 **Events:** reply started, text added, reply finished, reply failed, thread changed, providers changed.

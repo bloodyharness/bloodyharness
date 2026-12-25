@@ -23,6 +23,8 @@ bloodyharness is a native AI harness for macOS and Linux, written in Blood. You 
 
 Architecture topics: [overview](architecture/overview.md), [client and server](architecture/client-server.md), [concurrency](architecture/concurrency.md), [storage](architecture/storage.md), [providers](architecture/providers.md).
 
+Writing code: [Blood patterns that worked](reference/blood-patterns.md).
+
 ## Keeping it useful
 
 - Each fact has one home. Link to it instead of repeating it.

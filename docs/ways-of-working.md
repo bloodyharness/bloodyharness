@@ -23,7 +23,7 @@ Several agents build at the same time, each in its own Git worktree.
 
 - Finish milestone 0: window prototype, detached server, cancelling one stream.
 - Workspace, `protocol` and service interfaces.
-- Stand-ins: a scripted provider, and an in-memory client for the app.
+- Stand-ins in `packages/testkit`: an in-memory store and a scripted provider. The app builder makes its own in-memory client.
 
 **Wave 1: build the parts.**
 

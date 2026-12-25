@@ -1,6 +1,6 @@
 # Phase 1: chat
 
-Status: planning.
+Status: building.
 
 ## Scope
 
@@ -64,15 +64,15 @@ Each one ends with `blood check` and `blood test` passing.
 - [x] Stream 40 replies at once from a local test server (macOS).
 - [x] JSON lines over a Unix socket and through three nested shells (macOS).
 - [x] Bad JSON gets an error and the server carries on (macOS).
-- [ ] A window that shows events from the server and stays responsive.
-- [ ] Start the server detached, close the app, and reconnect to it.
-- [ ] Cancel one stream midway while others continue.
+- [x] A window that shows events from the server and stays responsive (macOS).
+- [x] Start the server detached, close the app, and reconnect to it (macOS).
+- [x] Cancel one stream midway while others continue (macOS).
 - [ ] Stream one real reply over TLS.
 - [ ] The bridge over real SSH.
 
 **1. Core and storage**
 
-- [ ] Workspace with the packages in the [overview](../architecture/overview.md#packages).
+- [x] Workspace with the packages in the [overview](../architecture/overview.md#packages).
 - [ ] Data folder rules, providers, secrets and threads on disk, with the lock and recovery from bad files.
 
 **2. Providers**

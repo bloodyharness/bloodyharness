@@ -2,7 +2,7 @@
 
 | Phase | Goal | Status |
 |---|---|---|
-| [1. Chat](phases/phase-1.md) | Headless server and desktop app. Set up providers, run several threads at once, streaming replies | Planning |
+| [1. Chat](phases/phase-1.md) | Headless server and desktop app. Set up providers, run several threads at once, streaming replies | Building |
 | 2. Remote server | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Idea |
 | 3. Browser | Use the same interface from a web browser | Idea |
 | 4. Projects and tools | Open a folder as a project, and let the model read, edit and run things in it | Idea |

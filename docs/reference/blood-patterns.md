@@ -1,0 +1,46 @@
+# Blood patterns that worked
+
+Lessons from the prototypes, for anyone writing code here. Tested on macOS with Blood 0.0.22.
+
+## Language
+
+- `test` is a keyword, so it can't be a function name.
+- Don't derive `Clone`. Types that aren't linear get it automatically.
+- A closure that takes ownership is written `{ move e => ... }`.
+- A `layer` can hold `let state = std.sync.Shared.new_mutex(...)`, but `defer` in a layer accepts only simple, non-generic calls.
+- Callbacks passed to a service can't be stored, only called.
+- Every package needs at least one `.blood` source file.
+
+## JSON
+
+`@derive(std.Json)` ignores unknown fields and uses struct defaults for missing ones. An unknown enum value or wrong type fails with `std.json.Bad`, which names the field. `None` is written as `null`.
+
+## Tasks
+
+- Many blocking tasks at once: `scope` + `fork`. `par_map` runs only one per core.
+- A forked task must be joined. For a changing number of tasks, keep them in a list and join them all before the scope ends:
+
+```blood
+let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+tasks.push_linear(fork { work() })
+for t in move tasks { std.tasks.Task.join_ok(move t) }
+```
+
+- A long-running server must also remove finished tasks from that list, or it grows forever.
+- A fork can't take ownership of an outer value such as a socket. Send it through a `Channel` and receive it inside the fork.
+- `http.Tls` can't be shared, so provide it inside each task. `std.sys.Net`, `Clock` and shared state can be used across tasks.
+- Shared state: `std.sync.Shared.new_mutex(value)`, then `std.sync.Shared.with_mutex(s, { mut v => ... })`. Never do I/O inside.
+
+## Sockets
+
+- `std.sys.Unix.listen_with_mode(path, 64, 0o600)`, `accept` and `connect`; then `std.sys.Net.recv`, `send`, `readable`, `shutdown_write` and `close`.
+- To stop an accept loop, make the listener non-blocking. The prototype slept 5 ms between tries; `std.sys.Poll` is better.
+- To stop a task blocked in `recv`, call `shutdown_write` so the other side closes.
+
+## Starting a detached process
+
+Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.sys.IoChild.detach`. On failure it returns the child, which must be ended with `IoChild.abort`.
+
+## Window
+
+`ui.app.Runner.next(mut state, shell, draw, update)` in a `while` loop. Declare the window and `sh.every("name", std.time.millis(33), .Tick)` in `shell`, and drain a channel with `try_recv` in `update`. Turns stayed at about 33 ms while replies streamed.

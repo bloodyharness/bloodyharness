@@ -1,6 +1,6 @@
 # Architecture overview
 
-Status: planned, not built.
+Status: the packages and shared types exist. The rest is being built.
 
 Two programs that exchange lines of JSON over a local socket, or SSH later:
 
@@ -19,6 +19,7 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | Package | Holds | May depend on | Builds |
 |---|---|---|---|
 | `protocol` | Commands, events and shared types. No I/O | nothing of ours | |
+| `testkit` | Stand-ins for the store and providers, for tests | `protocol` | |
 | `store` | Files, config, secrets, threads | `protocol` | |
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
 | `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |
