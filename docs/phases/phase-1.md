@@ -79,7 +79,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [x] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
 - [x] Azure and Google Cloud hosting, with sign-in by command.
-- [ ] Model sync, custom models and model settings.
+- [x] Model sync, custom models and model settings. Syncing in the background isn't built.
 - [x] Tests from recorded streams, including errors and streams cut off midway.
 
 **3. Headless server**
@@ -97,7 +97,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 **5. Settings UI**
 
-- [ ] Provider forms, model sync and settings, connection test, data folder, first-run screen.
+- [x] Provider forms, model sync and settings, connection test, data folder, first-run screen.
 
 **6. Finish on macOS, then Linux**
 
