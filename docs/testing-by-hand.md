@@ -105,9 +105,19 @@ Use `mock-slow` to have time.
 - [ ] Reports, above Settings in the sidebar: dates, filters, the chart and its hover, the tables. `--demo` has 76 days of made-up records.
 - [ ] Export as CSV through the save dialog. Delete the records of one day.
 
+## New: finding and tidying
+
+- [ ] The filter above the list (⌥⌘F). ⌥⌘↓ and ⌥⌘↑ go to the next and previous thread.
+- [ ] Pin and archive from a thread's menu. "Archived threads" above Settings brings them back.
+- [ ] Older threads stand under Yesterday, Last 7 days and Older.
+- [ ] ⌘K finds threads, projects, models and actions, and words in all messages. Opening a result shows the message.
+- [ ] ⌘F finds in the open thread, with Enter for the next one.
+- [ ] ⌘/ lists all shortcuts.
+- [ ] Typing Nepali in the filter, in ⌘K and in ⌘F. Shortcuts could still disturb it there.
+
 ## Not in this version
 
-Search, pinning and archiving, notifications, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+Drafts and export in the app, your own instructions, notifications, a real macOS app, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 

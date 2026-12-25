@@ -17,4 +17,8 @@ size_t bloodyharness_system_fonts(uint8_t *out, size_t cap);
 // Returns its length, or 0 when the family has none.
 size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int32_t bold, uint8_t *out, size_t cap);
 
+// How many seconds the local time is ahead of UTC at a moment, in seconds since 1970. Follows a change
+// of the time zone while the program runs.
+int32_t bloodyharness_system_utc_offset(int64_t at);
+
 #endif
