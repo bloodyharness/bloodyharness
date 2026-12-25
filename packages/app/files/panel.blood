@@ -1,0 +1,440 @@
+/// The files of the open project, beside the conversation: what we know of its folders, the file that is
+/// open, and keeping both up to date. The server reads the files, and no model learns of it.
+///
+/// Every project of a server keeps its own place. Only the one on screen is watched for changes.
+namespace app
+
+/// What one project's panel shows.
+pub struct FilesPlace {
+    project_id: str
+    folders: Map<str, FolderView> = Map.new()
+    /// Folders that the user opened, also inside closed ones.
+    open: Set<str> = Set.new()
+    pub scroll: f32 = 0.0
+    pub search: FileSearch = FileSearch {}
+    pub file: Option<FileView> = .None
+    /// Without room for both, the file covers the folders.
+    pub file_first: bool = false
+    /// What the server watches for us: folders, and files.
+    watched: Option<(Vec<str>, Vec<str>)> = .None
+}
+
+/// A folder as far as we have listed it.
+pub struct FolderView {
+    pub entries: Vec<protocol.FileEntry> = []
+    /// How many there are, and where the next page starts.
+    pub total: u64 = 0
+    next: Option<u64> = .None
+    pub known: bool = false
+    /// Our unanswered request, what came so far, and how much to ask for.
+    fetching: Option<u64> = .None
+    coming: Vec<protocol.FileEntry> = []
+    wanted: u64 = 1
+    /// It may have changed since.
+    stale: bool = true
+    pub failed: str = ""
+}
+
+/// Files by a part of their name. An empty field shows the folders.
+pub struct FileSearch {
+    pub field: ui.TextField = ui.TextField {}
+    looking: str = ""
+    asked: Option<u64> = .None
+    pub found: Vec<protocol.FoundFile> = []
+    pub partial: bool = false
+    pub problem: str = ""
+    pub at: u64 = 0
+    pub scroll: f32 = 0.0
+}
+
+/// Lines of a file that usually holds secrets wait for the user to agree.
+pub struct Adding { pub path: str, text: str }
+
+pub struct FilesPanel {
+    places: Vec<FilesPlace> = []
+    /// The project that is on screen and watched.
+    active: Option<str> = .None
+    /// A `Watch` that isn't answered yet. Nothing else is asked for meanwhile: what changes between reading
+    /// something and watching it would never be noticed, and the server may turn around two of them.
+    watching: Option<u64> = .None
+    /// There may be something to fetch or to watch.
+    changed: bool = false
+    /// Which files the open thread has changed, and by which calls, oldest first. `recount` says that
+    /// there may be more.
+    pub touched: Map<str, Vec<str>> = Map.new()
+    /// The folders around them.
+    pub touched_folders: Set<str> = Set.new()
+    recount: bool = true
+    pub adding: Option<Adding> = .None
+}
+
+/// Why we asked about files.
+@derive(Eq, Show)
+pub enum FilesAskFor { Folder { path: str }, Piece { path: str }, Names, Watch }
+
+pub enum FilesMsg {
+    /// To a file. `line` counts from 0.
+    Open { path: str, line: Option<u64> }
+    /// From the file to the folders, where there is no room for both.
+    Back
+    CloseFile
+    Toggle { path: str }
+    More { path: str }
+    /// Try once more to read what failed.
+    Again
+    ScrollTo { y: f32 }
+    /// The keyboard goes to another row, which `y` brings into view.
+    FocusRow { id: ui.Id, y: f32 }
+    FocusSearch
+    /// Empties the field, or goes back to writing if it is empty.
+    LeaveSearch
+    Type { change: ui.FieldChange }
+    Mark { at: u64, scroll: f32 }
+    /// The menu of a file or folder, at a place in the window.
+    ShowMenu { path: str, folder: bool, x: f32, y: f32 }
+    AddPath { path: str }
+    CopyPath { path: str, full: bool }
+    /// In the file manager, or in the user's editor.
+    ShowOutside { path: str, edit: bool }
+    View { msg: ViewMsg }
+    AddLines
+    AddAnyway
+    DontAdd
+    ImageReady { project_id: str, path: str, version: str, image: ui.ImageId, w: u64, h: u64, problem: str }
+}
+
+/// The most that the server watches for one window.
+priv const MOST_WATCHED: u64 = 499
+priv const PAGE_OF_FILES: u64 = 1000
+
+/// `name` in `folder`, both as the server writes them.
+pub fn inside(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else { "$folder/$name" } }
+/// The folder around `path`.
+pub fn folder_of(path: str) -> str { path[0..path.rfind("/") ?? 0].clone() }
+
+/// The panel has something to show and the user wants to see it.
+pub fn State.shows_files(s: State) -> bool { s.wants_panel(.Files) && s.has_files() }
+/// There is a project whose files can be looked at.
+pub fn State.has_files(s: State) -> bool { s.page == Page.Chat && s.can(protocol.CAN_FILES) && s.current_project().is_some() }
+
+/// The room the panel takes in a window `window` wide.
+pub fn State.files_room(s: State, window: f32) -> PanelRoom { if s.shows_files() { s.panel_room(.Files, std.num.max(window - s.side_width(), 0.0)) } else { PanelRoom {} } }
+/// How wide the part with the conversation is.
+pub fn State.main_width(s: State, window: f32) -> f32 { std.num.max(window - s.side_width() - s.beside_width(window), 200.0) }
+/// How much of the window's right the conversation leaves free.
+pub fn State.beside_width(s: State, window: f32) -> f32 { let r = s.files_room(window); if r.over { 0.0 } else { r.size } }
+
+pub fn State.files_place(s: State) -> Option<view FilesPlace> {
+    let .Some(p) = s.current_project() else { return .None }
+    let .Some(i) = s.files.places.find_index({ x => x.project_id == p.id }) else { return .None }
+    .Some(s.files.places[i])
+}
+
+/// Where the current project's place is. Makes one if there is none.
+priv fn State.place_index(mut s: State) -> Option<u64> {
+    let .Some(p) = s.current_project() else { return .None }
+    if s.files.places.find_index({ x => x.project_id == p.id }) is .Some(i) { return .Some(i) }
+    s.files.places.push(FilesPlace { project_id: p.id })
+    .Some(s.files.places.len() - 1)
+}
+
+pub fn FilesPlace.folder(p: FilesPlace, path: str) -> Option<view FolderView> { p.folders.get_view_str(path) }
+pub fn FilesPlace.is_open(p: FilesPlace, path: str) -> bool { p.open.contains(path) }
+
+@inline
+priv fn change_folder(mut p: FilesPlace, path: str, f: |mut FolderView| -> ()) {
+    if !p.folders.contains(path) { p.folders.insert(path.clone(), FolderView {}) }
+    let _ = p.folders.modify(path, f)
+}
+
+/// The folders whose content is in sight, or would be after scrolling.
+priv fn FilesPlace.shown_folders(p: FilesPlace) -> Vec<str> {
+    let out: Vec<str> = [""]
+    let i: u64 = 0
+    while i < out.len() {
+        let path = out[i].clone()
+        i += 1
+        if p.folder(path) is .Some(f) { for e in f.entries { if opens(e) { let inner = inside(path, e.name); if p.is_open(inner) { out.push(inner) } } } }
+    }
+    out
+}
+
+/// It can be opened like a folder.
+pub fn opens(e: protocol.FileEntry) -> bool { e.kind == .Folder || (e.kind == .Link && e.leads_to_folder) }
+
+// ---------------------------------------------------------------- the user
+
+fn State.update_files(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    if msg is .ImageReady { .. } { s.image_came(move msg); return }
+    let .Some(i) = s.place_index() else { return }
+    match move msg {
+        .Open { path, line } => {
+            s.menu = .None
+            if !s.wants_panel(.Files) { s.update_panels(.Show { panel: .Files, on: true }, mut cmds) }
+            s.open_file(i, path, line)
+            cmds.focus(file_view_id())
+        }
+        .Back => { s.files.places[i].file_first = false; cmds.focus(file_search_id()) }
+        .CloseFile => { s.close_file(i); cmds.focus(composer_id()) }
+        .Toggle { path } => {
+            s.menu = .None
+            if !s.files.places[i].open.remove(path) {
+                let _ = s.files.places[i].open.insert(path.clone())
+                // It wasn't watched while it was closed.
+                change_folder(mut s.files.places[i], path, { mut f => f.stale = true; f.failed = "" })
+            }
+            s.files.changed = true
+        }
+        .More { path } => {
+            change_folder(mut s.files.places[i], path, { mut f => f.wanted = f.entries.len() + PAGE_OF_FILES })
+            s.list_on(i, path)
+        }
+        .Again => {
+            for path in s.files.places[i].shown_folders() { change_folder(mut s.files.places[i], path, { mut f => if !f.failed.is_empty() { f.failed = ""; f.stale = true } }) }
+            if std.mem.take(mut s.files.places[i].file) is .Some(f) { if !f.failed.is_empty() { f.failed = ""; f.stale = true }; s.files.places[i].file = .Some(move f) }
+            s.files.changed = true
+        }
+        .ScrollTo { y } => { s.files.places[i].scroll = y }
+        .FocusRow { id, y } => { s.files.places[i].scroll = y; cmds.focus(id) }
+        .FocusSearch => {
+            s.menu = .None
+            if !s.wants_panel(.Files) { s.update_panels(.Show { panel: .Files, on: true }, mut cmds) }
+            s.files.places[i].search.field.select_all()
+            s.files.places[i].file_first = false
+            cmds.focus(file_search_id())
+        }
+        .LeaveSearch => { if s.files.places[i].search.field.value.is_empty() { cmds.focus(composer_id()) } else { s.files.places[i].search = FileSearch {} } }
+        .Type { change } => {
+            let _ = s.files.places[i].search.field.apply_change(change)
+            s.look_for_names(i)
+        }
+        .Mark { at, scroll } => { s.files.places[i].search.at = at; s.files.places[i].search.scroll = scroll }
+        .ShowMenu { path, folder, x, y } => { s.menu_x = x; s.menu_y = y; s.menu = .File { path: move path, folder }; cmds.focus(menu_item_id("path")) }
+        .AddPath { path } => { s.menu = .None; s.put_in_message("`${revealed(path)}` ", mut cmds) }
+        .CopyPath { path, full } => {
+            s.menu = .None
+            let root = if s.current_project() is .Some(p) { p.path } else { "" }
+            s.copy_text(if full { join_path(root, path) } else { path }, mut cmds)
+        }
+        .ShowOutside { path, edit } => {
+            s.menu = .None
+            // The files of another machine aren't here.
+            if s.is_far() { return }
+            if s.current_project() is .Some(p) { s.notice = .None; s.wants.push(.ShowFile { root: p.path, path, edit }) }
+        }
+        .View { msg: inner } => s.update_view(i, move inner, mut cmds)
+        .AddLines => {
+            s.menu = .None
+            let .Some(f) = s.files.places[i].file else { return }
+            let .Some(text) = f.quoted_lines() else { return }
+            let (path, secret) = (f.path.clone(), f.shown.secret)
+            if text.len() > MOST_ADDED { s.notice = .Some("That is too much for a message. Add the file's name instead, and the model can read it."); return }
+            if secret { s.files.adding = .Some(Adding { path, text }) } else { s.put_in_message(text, mut cmds) }
+        }
+        .AddAnyway => { if std.mem.take(mut s.files.adding) is .Some(a) { s.put_in_message(a.text, mut cmds) } }
+        .DontAdd => { s.files.adding = .None; cmds.focus(file_view_id()) }
+        .ImageReady { .. } => ()
+    }
+}
+
+/// Lines beyond this are better read by the model itself.
+priv const MOST_ADDED: u64 = 100000
+
+/// Puts text where the user is writing, on lines of its own if it has any.
+priv fn State.put_in_message(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) {
+    let before = s.composer.text[0..s.composer.start()].clone()
+    let many = text.contains("\n")
+    let gap = if before.is_empty() || before.ends_with("\n") { "" } else if many { "\n" } else if before.ends_with(" ") { "" } else { " " }
+    s.composer.insert("$gap$text")
+    s.drafting.typed_at = .Some(s.now_ms)
+    cmds.focus(composer_id())
+}
+
+priv fn State.look_for_names(mut s: State, i: u64) needs { protocol.Harness } {
+    let f = std.mem.replace(mut s.files.places[i].search, FileSearch {})
+    let now = f.field.value.trim()
+    if now.is_empty() { f = FileSearch { field: f.field } }
+    // One question at a time. The next one goes out with the newest text.
+    else if now != f.looking && f.asked.is_none() {
+        f.looking = now.clone()
+        f.problem = ""
+        if s.connection is .Connected { f.asked = .Some(s.ask_files(s.files.places[i].project_id, .Find { text: now }, .Names)) } else { f.problem = "Not connected to the server" }
+    }
+    s.files.places[i].search = move f
+}
+
+// -------------------------------------------------------------- the server
+
+fn State.ask_files(mut s: State, project_id: str, ask: protocol.FilesAsk, move what: FilesAskFor) -> u64 needs { protocol.Harness } {
+    s.ask(.Files { project_id: project_id.clone(), ask: ask.clone() }, .Files { project_id: project_id.clone(), what: move what })
+}
+
+/// Goes on listing a folder until it has as much as is wanted.
+priv fn State.list_on(mut s: State, i: u64, path: str) needs { protocol.Harness } {
+    let .Some(f) = s.files.places[i].folder(path) else { return }
+    if f.fetching.is_some() { return }
+    let .Some(skip) = f.next else { return }
+    let asked = s.ask_files(s.files.places[i].project_id, .List { folder: path.clone(), skip }, .Folder { path: path.clone() })
+    change_folder(mut s.files.places[i], path, { mut f => f.coming = f.entries.clone(); f.fetching = .Some(asked) })
+}
+
+/// Called after everything that happens. Fetches what is on screen and not up to date, and tells the
+/// server what to watch.
+fn State.follow_files(mut s: State) needs { protocol.Harness } {
+    if s.files.recount && s.shows_files() { s.files.recount = false; s.count_touched() }
+    let on: Option<str> = if s.shows_files() && s.connection is .Connected && s.is_shown() && s.current_project() is .Some(p) { .Some(p.id) } else { .None }
+    if s.files.watching.is_some() { return }
+    if on != s.files.active {
+        if std.mem.replace(mut s.files.active, on.clone()) is .Some(old) && s.connection is .Connected && s.project(old).is_some() {
+            s.files.watching = .Some(s.ask_files(old, .Watch { folders: [], files: [] }, .Watch))
+        }
+        if s.place_index() is .Some(i) && on.is_some() {
+            s.files.places[i].watched = .None
+            let paths = [k.clone() for k in s.files.places[i].folders.keys()]
+            for path in paths { change_folder(mut s.files.places[i], path, { mut f => f.stale = true; f.failed = "" }) }
+            if std.mem.take(mut s.files.places[i].file) is .Some(f) { f.stale = true; s.files.places[i].file = .Some(move f) }
+            s.files.changed = true
+        }
+    }
+    if !s.files.changed || on.is_none() || s.files.watching.is_some() { return }
+    let .Some(i) = s.place_index() else { return }
+    let project_id = s.files.places[i].project_id.clone()
+    let folders = s.files.places[i].shown_folders()
+    // The nearest ones, if there are more than the server takes.
+    let watched = [folders[k].clone() for k in 0..std.num.min(folders.len(), MOST_WATCHED)]
+    let files: Vec<str> = if s.files.places[i].file is .Some(f) { [f.path.clone()] } else { [] }
+    let now = (watched, files)
+    if s.files.places[i].watched != Option.Some(now.clone()) {
+        s.files.watching = .Some(s.ask_files(project_id, .Watch { folders: now.0.clone(), files: now.1.clone() }, .Watch))
+        s.files.places[i].watched = .Some(move now)
+        return
+    }
+    s.files.changed = false
+    for path in folders {
+        let waits = if s.files.places[i].folder(path) is .Some(f) { !f.stale || f.fetching.is_some() || !f.failed.is_empty() } else { false }
+        if waits { continue }
+        let asked = s.ask_files(project_id, .List { folder: path.clone() }, .Folder { path: path.clone() })
+        change_folder(mut s.files.places[i], path, { mut f => f.stale = false; f.fetching = .Some(asked); f.coming = []; f.wanted = std.num.max(f.entries.len(), 1) })
+    }
+    s.read_file(i)
+}
+
+fn State.files_answered(mut s: State, id: u64, project_id: str, what: FilesAskFor, move reply: protocol.Reply) needs { protocol.Harness } {
+    if s.files.watching == Option.Some(id) { s.files.watching = .None }
+    let .Files { answer } = move reply else { return }
+    let .Some(i) = s.files.places.find_index({ p => p.project_id == project_id }) else { return }
+    s.files.changed = true
+    match move answer {
+        .Listing { entries, total, next, .. } => {
+            let .Folder { path } = what else { return }
+            let mine = s.files.places[i].folder(path) is .Some(f) && f.fetching == Option.Some(id)
+            if !mine { return }
+            let f = s.files.places[i].folders.remove(path) ?? return
+            f.coming.append_move(move entries)
+            f.total = total
+            f.next = next
+            if next is .Some(skip) && f.coming.len() < f.wanted { f.fetching = .Some(s.ask_files(project_id, .List { folder: path.clone(), skip }, .Folder { path: path.clone() })) }
+            else { f.entries = std.mem.take(mut f.coming); f.fetching = .None; f.known = true }
+            s.files.places[i].folders.insert(path.clone(), move f)
+        }
+        .Piece { piece } => { if what is .Piece { path } { s.piece_came(i, id, path, move piece) } }
+        .Names { found, partial } => {
+            if s.files.places[i].search.asked != Option.Some(id) { return }
+            let f = std.mem.replace(mut s.files.places[i].search, FileSearch {})
+            f.asked = .None
+            f.found = move found
+            f.partial = partial
+            f.at = 0
+            f.scroll = 0.0
+            s.files.places[i].search = move f
+            s.look_for_names(i)
+        }
+        .Watching => ()
+    }
+}
+
+fn State.files_refused(mut s: State, id: u64, project_id: str, what: FilesAskFor, error: protocol.Error) needs { protocol.Harness } {
+    if s.files.watching == Option.Some(id) { s.files.watching = .None }
+    let .Some(i) = s.files.places.find_index({ p => p.project_id == project_id }) else { return }
+    let why = printable(error_words(error))
+    s.files.changed = true
+    match what {
+        .Folder { path } => change_folder(mut s.files.places[i], path, { mut f => if f.fetching == Option.Some(id) { f.fetching = .None; f.coming = []; f.failed = why.clone() } })
+        .Piece { path } => s.piece_refused(i, id, path, error)
+        .Names => {
+            if s.files.places[i].search.asked == Option.Some(id) { s.files.places[i].search.asked = .None; s.files.places[i].search.problem = why; s.files.places[i].search.found = [] }
+            s.look_for_names(i)
+        }
+        // Changes from outside won't appear by themselves then, but everything else works.
+        .Watch => ()
+    }
+}
+
+/// Something that the server watches for us has changed.
+fn State.files_changed(mut s: State, project_id: str, folders: Vec<str>, files: Vec<str>) {
+    let .Some(i) = s.files.places.find_index({ p => p.project_id == project_id }) else { return }
+    for path in folders { if s.files.places[i].folders.contains(path) { change_folder(mut s.files.places[i], path, { mut f => f.stale = true; f.failed = "" }) } }
+    if std.mem.take(mut s.files.places[i].file) is .Some(f) {
+        if files.contains(f.path) { f.stale = true; f.failed = "" }
+        s.files.places[i].file = .Some(move f)
+    }
+    s.files.changed = true
+}
+
+/// Nothing we asked will be answered any more, and nothing is watched.
+fn State.files_lost(mut s: State) {
+    s.files.active = .None
+    s.files.watching = .None
+    for i in 0..s.files.places.len() {
+        let paths = [k.clone() for k in s.files.places[i].folders.keys()]
+        for path in paths { change_folder(mut s.files.places[i], path, { mut f => f.fetching = .None; f.coming = []; f.stale = true }) }
+        s.files.places[i].watched = .None
+        s.files.places[i].search.asked = .None
+        s.files.places[i].search.looking = ""
+        if std.mem.take(mut s.files.places[i].file) is .Some(f) { f.fetching = .None; f.coming = .None; f.stale = true; s.files.places[i].file = .Some(move f) }
+    }
+}
+
+// --------------------------------------------------- what the model changed
+
+/// A path of a call as the panel writes it, if it is in the project.
+pub fn in_project(root: str, path: str) -> Option<str> {
+    let p = if path.starts_with("/") { if path.starts_with("$root/") { path[root.len() + 1..path.len()].clone() } else { return .None } } else { path.clone() }
+    let names: Vec<str> = []
+    for n in p.split("/") { if n == ".." { return .None }; if !n.is_empty() && n != "." { names.push(n.clone()) } }
+    if names.is_empty() { .None } else { .Some(std.text.join(names, "/")) }
+}
+
+/// Finds which files the calls of the open thread have changed.
+priv fn State.count_touched(mut s: State) {
+    let touched: Map<str, Vec<str>> = Map.new()
+    let folders: Set<str> = Set.new()
+    if s.thread is .Some(t) && s.open_root() is .Some(root) {
+        for m in t.messages {
+            let done: Set<str> = Set.new()
+            for p in m.parts { if p.body is .ToolResult { id, outcome: .Done, .. } { let _ = done.insert(id.clone()) } }
+            for p in m.parts {
+                let .ToolCall { id, tool, arguments, .. } = p.body else { continue }
+                if !(tool == "edit" || tool == "write" || tool == protocol.HARNESS_TOOL) || !done.contains(id) { continue }
+                let words = CallWords.of(tool, arguments)
+                let paths: Vec<str> = if words.file.is_empty() { words.touched.clone() } else if words.touched.is_empty() { [] } else { [words.file.clone()] }
+                for x in paths {
+                    let .Some(path) = in_project(root, x) else { continue }
+                    let ids = touched.lookup(path) ?? []
+                    ids.push(id.clone())
+                    let around = folder_of(path)
+                    while !around.is_empty() { let _ = folders.insert(around.clone()); around = folder_of(around) }
+                    touched.insert(path, ids)
+                }
+            }
+        }
+    }
+    s.files.touched = move touched
+    s.files.touched_folders = move folders
+}
+
+/// The calls that changed `path` in the open thread, without those that were undone.
+pub fn State.changes_of(s: State, path: str) -> Vec<str> {
+    let ids = s.files.touched.lookup(path) ?? []
+    [id.clone() for id in ids if !(s.cards.view_of(id) is .Some(c) && c.undone)]
+}
