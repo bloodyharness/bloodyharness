@@ -12,6 +12,10 @@ pub struct MemoryWorld {
     pub refusals: Vec<Refusal> = []
     active: Vec<MemoryReply> = []
     failed: Vec<str> = []
+    /// Tool calls by ID, questions that won't be asked again, and how many polls the open call has had.
+    calls: Map<str, MemoryCall> = Map.new()
+    allowed: Vec<str> = []
+    waited: u64 = 0
     outbox: Vec<protocol.Incoming> = []
     polls: u64 = 0
     requests: u64 = 0
@@ -50,10 +54,13 @@ priv struct MemoryReply {
     next: u64 = 0
     finish: protocol.Finish = .Complete
     error: Option<protocol.Error> = .None
+    /// What is still to come of a reply that uses tools. It has no `pieces`.
+    steps: Option<Vec<MemoryStep>> = .None
 }
 
 /// Models that behave in different ways: `slow` replies at length, `flaky` fails midway,
 /// `broken` fails before any text, `short` reaches its output limit and `shy` declines.
+/// `showcase` adds `handy`, which uses tools.
 priv fn demo_models() -> protocol.ModelList {
     protocol.ModelList { models: [
         protocol.ModelInfo { id: "quick", name: "Quick" }
@@ -111,12 +118,12 @@ priv fn pieces(text: str, size: u64) -> Vec<str> {
     out
 }
 
-priv fn MemoryWorld.new_id(mut w: MemoryWorld, kind: str) -> str { w.ids += 1; "$kind-${w.ids}" }
-priv fn MemoryWorld.emit(mut w: MemoryWorld, move event: protocol.Event) {
+fn MemoryWorld.new_id(mut w: MemoryWorld, kind: str) -> str { w.ids += 1; "$kind-${w.ids}" }
+fn MemoryWorld.emit(mut w: MemoryWorld, move event: protocol.Event) {
     w.seq += 1
     w.outbox.push(.Event { notice: protocol.Notice { seq: w.seq, event: move event } })
 }
-priv fn MemoryWorld.find(w: MemoryWorld, id: str) -> u64 fails { protocol.Error } {
+fn MemoryWorld.find(w: MemoryWorld, id: str) -> u64 fails { protocol.Error } {
     w.threads.find_index({ t => t.id == id }) ?? fail protocol.Error { kind: .NotFound, message: "That thread no longer exists" }
 }
 priv fn MemoryWorld.find_account(w: MemoryWorld, id: str) -> u64 fails { protocol.Error } {
@@ -127,11 +134,11 @@ priv fn MemoryWorld.label_taken(w: MemoryWorld, label: str, except: str) -> bool
 
 priv fn MemoryWorld.summary(w: MemoryWorld, i: u64) -> protocol.ThreadSummary {
     let t = w.threads[i]
-    let state: protocol.ThreadState = if w.active.find_index({ a => a.thread_id == t.id }) is .Some(_) { .Working } else if w.failed.contains(t.id) { .Failed } else { .Idle }
+    let state: protocol.ThreadState = if w.active.find_index({ a => a.thread_id == t.id }) is .Some(_) { if w.open_call(i) is .Some((_, _, .Waiting)) { .Waiting } else { .Working } } else if w.failed.contains(t.id) { .Failed } else { .Idle }
     protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
 }
 
-priv fn MemoryWorld.changed(mut w: MemoryWorld, i: u64) {
+fn MemoryWorld.changed(mut w: MemoryWorld, i: u64) {
     let thread = w.summary(i)
     w.emit(.ThreadChanged { thread })
 }
@@ -153,14 +160,14 @@ priv fn MemoryWorld.start_reply(mut w: MemoryWorld, i: u64, replaces: Option<str
     if model == "broken" { all.clear(); error = .Some(protocol.Error { kind: .BadKey, message: "401: the API key was refused (scripted)" }) }
     if model == "short" { all.truncate(all.len() / 2); finish = .MaxTokens }
     if model == "shy" { all.clear(); finish = .Refused }
-    w.active.push(MemoryReply { thread_id: thread_id.clone(), pieces: move all, finish, error: move error })
+    w.active.push(MemoryReply { thread_id: thread_id.clone(), pieces: move all, finish, error: move error, steps: if model == HANDY { .Some(handy_steps(protocol.joined_text(question.parts))) } else { .None } })
     let answer: protocol.Reply = .Started { message_id: question.id.clone(), reply_id: reply.id.clone() }
     w.emit(.ReplyStarted { thread_id, question, reply, replaces: replaces.clone() })
     w.changed(i)
     answer
 }
 
-priv fn MemoryWorld.finish_reply(mut w: MemoryWorld, thread_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, error: Option<protocol.Error>) fails { protocol.Error } {
+fn MemoryWorld.finish_reply(mut w: MemoryWorld, thread_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, error: Option<protocol.Error>) fails { protocol.Error } {
     let i = w.find(thread_id)?
     w.active.retain({ a => a.thread_id != thread_id })
     let last = w.threads[i].messages.len() - 1
@@ -177,6 +184,7 @@ priv fn MemoryWorld.finish_reply(mut w: MemoryWorld, thread_id: str, status: pro
 priv fn MemoryWorld.advance(mut w: MemoryWorld) {
     for a in w.active.clone() {
         try {
+            if a.steps is .Some(steps) { w.advance_tools(a.thread_id, steps.clone())?; continue }
             if a.next >= a.pieces.len() {
                 w.finish_reply(a.thread_id, if a.error is .Some(_) { .Failed } else { .Complete }, if a.error is .Some(_) { .None } else { .Some(a.finish) }, a.error)?
                 continue
@@ -248,7 +256,7 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
             w.start_reply(i, .None)?
         }
         .StopReply { thread_id } => {
-            if w.active.find_index({ a => a.thread_id == thread_id }) is .Some(_) { w.finish_reply(thread_id, .Stopped, .None, .None)? }
+            if w.active.find_index({ a => a.thread_id == thread_id }) is .Some(_) { w.stop_calls(w.find(thread_id)?); w.finish_reply(thread_id, .Stopped, .None, .None)? }
             .Done
         }
         .RetryReply { thread_id } => {
@@ -258,7 +266,11 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
             if replaces.is_none() { w.threads[i].messages.push(last) }
             w.start_reply(i, replaces)?
         }
-        .ContinueReply { .. } | .SetThreadPermissions { .. } | .AnswerTool { .. } | .GetToolDetail { .. } | .UndoEdit { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } =>
+        .ContinueReply { thread_id } => w.continue_reply(thread_id)?
+        .AnswerTool { thread_id, call_id, answer } => { w.answer_tool(thread_id, call_id, answer)?; .Done }
+        .GetToolDetail { call_id, .. } => .ToolDetail { detail: w.tool_detail(call_id)? }
+        .UndoEdit { thread_id, call_id } => { w.undo_edit(thread_id, call_id)?; .Done }
+        .SetThreadPermissions { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } =>
             fail protocol.Error { kind: .UnknownMethod, message: "Projects and tools aren't built yet" }
         .ListAccounts => .Accounts { accounts: w.accounts.clone() }
         .SaveAccount { account } => {

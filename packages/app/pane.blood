@@ -1,0 +1,259 @@
+/// Long plain text, such as a command's output or a diff, in a box that scrolls by itself.
+///
+/// Rows are worked out from the place the box is scrolled to and never from the start of the text,
+/// so a text of any size costs the same.
+namespace app
+
+pub const ROW_H: f32 = 18.0
+
+/// Where a pane is scrolled to: a byte at the start of a row, and what is left of a small turn of the
+/// wheel that didn't move it yet.
+@derive(Copy, Eq, Show)
+pub struct PaneAt { pub at: u64 = 0, pub rest: f32 = 0.0 }
+
+/// Part of a line that fits the width.
+@derive(Copy, Eq, Show)
+pub struct Row {
+    pub start: u64
+    pub end: u64
+    /// It goes on from the row above.
+    pub wrapped: bool
+}
+
+/// Lines without a break for this long are cut near its multiples, so that finding where a row starts
+/// never means reading all of a huge line.
+priv const STRIDE: u64 = 4096
+
+/// Whether `c` can't be seen, or changes how the text around it looks. As in `tools`, except for what
+/// emoji are made with.
+pub fn is_hidden(c: u32) -> bool {
+    if c < 0x7F { return c < 0x20 && c != 9 && c != 10 }
+    if c < 0xA0 { return true }
+    if c < 0x2000 { return c == 0xAD || c == 0x34F || c == 0x61C || c == 0x115F || c == 0x1160 || c == 0x17B4 || c == 0x17B5 || (c >= 0x180B && c <= 0x180F) }
+    if c < 0x3000 { return (c >= 0x200B && c <= 0x200F && c != 0x200D) || (c >= 0x2028 && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0x2800 }
+    if c < 0x10000 { return c == 0x3164 || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF0 && c <= 0xFFFB) }
+    (c >= 0x1D173 && c <= 0x1D17A) || (c >= 0xE0000 && c <= 0xE0FFF)
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// The code for a hidden character, such as `<U+202E>`.
+pub fn code_for(c: u32) -> str {
+    let out = "<U+"
+    let shift: u32 = if c > 0xFFFF { 20 } else { 12 }
+    loop {
+        let digit = ((c >> shift) & 15).to_u64()
+        out.push(HEX[digit..digit + 1])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.push(">")
+    out
+}
+
+/// The length of a code such as `<U+202E>` at `at`, or 0.
+priv fn code_len(text: str, at: u64) -> u64 {
+    let n = text.len()
+    if at + 8 > n || text.byte(at) != '<' || text.byte(at + 1) != 'U' || text.byte(at + 2) != '+' { return 0 }
+    let i = at + 3
+    while i < n && i < at + 9 && is_hex(text.byte(i)) { i += 1 }
+    if i >= at + 7 && i < n && text.byte(i) == '>' { i + 1 - at } else { 0 }
+}
+
+priv fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F') || (b >= 'a' && b <= 'f') }
+
+/// `text` with hidden characters as codes, for a single line.
+pub fn revealed(text: str) -> str {
+    let out = ""
+    for c in text.chars() { if is_hidden(c) { out.push(code_for(c)) } else if c == '\n' { out.push(" ↵ ") } else { out.push_char(c) } }
+    out
+}
+
+/// A long line without breaks is cut at `mark`, a multiple of [[STRIDE]].
+priv fn is_cut_at(text: str, mark: u64) -> bool {
+    if mark == 0 || mark >= text.len() { return false }
+    for i in mark - STRIDE / 2..std.num.min(mark + STRIDE / 2, text.len()) { if text.byte(i) == '\n' { return false } }
+    true
+}
+
+/// Where the piece of a line with byte `at` starts.
+priv fn piece_start(text: str, at: u64) -> u64 {
+    let next = (at + STRIDE - 1) / STRIDE * STRIDE
+    if next < at + 4 && next < text.len() && text.floor_char_boundary(next) == at && is_cut_at(text, next) { return at }
+    let i = at
+    while i > 0 {
+        if text.byte(i - 1) == '\n' { return i }
+        i -= 1
+        if i % STRIDE == 0 && is_cut_at(text, i) { return text.floor_char_boundary(i) }
+    }
+    0
+}
+
+priv fn piece_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        if text.byte(i) == '\n' { return i }
+        i += 1
+        if i % STRIDE == 0 && is_cut_at(text, i) { let end = text.floor_char_boundary(i); if end > start { return end } }
+    }
+    i
+}
+
+/// The character or code at `at`: its length and width.
+priv fn measure_at(text: str, at: u64, mut fonts: Fonts) -> (u64, f32) {
+    let b = text.byte(at)
+    if b == '<' { let n = code_len(text, at); if n > 0 { return (n, fonts.width(.Code, '0') * n.to_f32() + CHIP_PAD * 2.0) } }
+    if b >= 32 && b < 127 { return (1, fonts.width(.Code, '0')) }
+    let d = std.text.decode_char(text, at)
+    if is_hidden(d.c) { return (d.len, fonts.width(.Code, '0') * (if d.c > 0xFFFF { 10.0 } else { 8.0 }) + CHIP_PAD * 2.0) }
+    (d.len, fonts.width(.Code, d.c))
+}
+
+/// Up to `count` rows from the row that starts at `at`.
+pub fn rows_from(text: str, at: u64, count: u64, width: f32, mut fonts: Fonts) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let start = at
+    while out.len() < count && start < text.len() {
+        let end = piece_end(text, start)
+        fill_rows(text, start, end, count, width, mut fonts, mut out)
+        if out[out.len() - 1].end < end { break }
+        start = if end < text.len() && text.byte(end) == '\n' { end + 1 } else { end }
+    }
+    out
+}
+
+/// Adds the rows of `start..end`, which is part of one line, until there are `count`.
+priv fn fill_rows(text: str, start: u64, end: u64, count: u64, width: f32, mut fonts: Fonts, mut out: Vec<Row>) {
+    let from = start
+    let i = start
+    let w: f32 = 0.0
+    while i < end {
+        let (len, cw) = measure_at(text, i, mut fonts)
+        if w + cw > width && i > from {
+            out.push(Row { start: from, end: i, wrapped: !starts_line(text, from) })
+            if out.len() >= count { return }
+            from = i
+            w = 0.0
+        }
+        w += cw
+        i += len
+    }
+    out.push(Row { start: from, end, wrapped: !starts_line(text, from) })
+}
+
+priv fn starts_line(text: str, at: u64) -> bool { at == 0 || text.byte(at - 1) == '\n' }
+
+/// Where the row with byte `at` starts, and up to `up` rows above it.
+priv fn row_above(text: str, at: u64, up: u64, width: f32, mut fonts: Fonts) -> u64 {
+    let left = up
+    let from = piece_start(text, text.floor_char_boundary(std.num.min(at, text.len())))
+    let rows: Vec<Row> = []
+    fill_rows(text, from, piece_end(text, from), std.u64.MAX, width, mut fonts, mut rows)
+    let k = rows.len()
+    while k > 1 && rows[k - 1].start > at { k -= 1 }
+    loop {
+        // `k` rows are at or above the one we want to count from.
+        if left < k { return rows[k - 1 - left].start }
+        left -= k
+        if from == 0 { return 0 }
+        from = piece_start(text, text.floor_char_boundary(from - 1))
+        rows = []
+        fill_rows(text, from, piece_end(text, from), std.u64.MAX, width, mut fonts, mut rows)
+        k = rows.len()
+    }
+}
+
+/// The furthest a pane of `shown` rows can be scrolled.
+priv fn last_top(text: str, shown: u64, width: f32, mut fonts: Fonts) -> u64 {
+    if text.is_empty() { return 0 }
+    row_above(text, text.len() - 1, shown.saturating_sub(1), width, mut fonts)
+}
+
+/// The place that is on screen for `from`, which may be from another width.
+pub fn PaneAt.settled(from: PaneAt, text: str, width: f32, mut fonts: Fonts) -> u64 {
+    if from.at == 0 || text.is_empty() { 0 } else { row_above(text, std.num.min(from.at, text.len() - 1), 0, width, mut fonts) }
+}
+
+/// The most rows that one movement passes. Enough for any wheel.
+priv const MAX_JUMP: f32 = 2000.0
+
+/// Moves down by `dy`, or up if it is negative.
+pub fn PaneAt.moved(from: PaneAt, text: str, dy: f32, shown: u64, width: f32, mut fonts: Fonts) -> PaneAt {
+    let start = from.settled(text, width, mut fonts)
+    let total = from.rest + dy
+    let far = std.num.min(total.abs() / ROW_H, MAX_JUMP).to_u64()
+    let rest = if total.abs() / ROW_H > MAX_JUMP { 0.0 } else if total < 0.0 { total + far.to_f32() * ROW_H } else { total - far.to_f32() * ROW_H }
+    if total < 0.0 {
+        let to = row_above(text, start, far, width, mut fonts)
+        return PaneAt { at: to, rest: if to == 0 { 0.0 } else { rest } }
+    }
+    let end = last_top(text, shown, width, mut fonts)
+    if start >= end { return PaneAt { at: end } }
+    let rows = rows_from(text, start, far + 1, width, mut fonts)
+    let to = rows[rows.len() - 1].start
+    if to >= end { PaneAt { at: end } } else { PaneAt { at: to, rest } }
+}
+
+pub fn PaneAt.bottom(text: str, shown: u64, width: f32, mut fonts: Fonts) -> PaneAt { PaneAt { at: last_top(text, shown, width, mut fonts) } }
+
+/// How many bytes follow `end` that are more than a last line break.
+pub fn bytes_after(text: str, end: u64) -> u64 { if text.len() == end + 1 && text.byte(end) == '\n' { 0 } else { text.len().saturating_sub(end) } }
+
+pub fn size_words(bytes: u64) -> str {
+    if bytes < 1024 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    let tenths = if bytes < 1048576 { bytes * 10 / 1024 } else { bytes * 10 / 1048576 }
+    "${tenths / 10}.${tenths % 10} ${if bytes < 1048576 { "KB" } else { "MB" }}"
+}
+
+/// A piece of a row that looks the same all along.
+@derive(Eq, Show)
+pub struct Bit { pub text: str, pub code: bool }
+
+/// What to draw for a row, with the codes of hidden characters apart.
+pub fn bits_of(text: str, row: Row) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let plain = ""
+    let i = row.start
+    while i < row.end {
+        let n = code_len(text, i)
+        let d = std.text.decode_char(text, i)
+        if n > 0 || is_hidden(d.c) {
+            if !plain.is_empty() { out.push(Bit { text: std.mem.take(mut plain), code: false }) }
+            out.push(Bit { text: if n > 0 { text[i..i + n].clone() } else { code_for(d.c) }, code: true })
+            i += if n > 0 { n } else { d.len }
+        } else {
+            if d.c == '\t' { plain.push("    ") } else { plain.push_char(d.c) }
+            i += d.len
+        }
+    }
+    if !plain.is_empty() { out.push(Bit { text: move plain, code: false }) }
+    out
+}
+
+// ------------------------------------------------------------------- diffs
+
+@derive(Copy, Eq, Show)
+pub enum Change { Same, Added, Removed, Place, Head }
+
+/// The server starts a diff that it had to shorten with a line that says so.
+pub fn is_whole_diff(diff: str) -> bool { diff.is_empty() || diff.starts_with("--- ") }
+
+/// What the line with byte `at` of a diff says. A removed line can look like the head of a diff, so only
+/// what comes before the first place counts as that.
+pub fn change_at(diff: str, at: u64) -> Change {
+    let start = at
+    while start > 0 && diff.byte(start - 1) != '\n' { start -= 1 }
+    match diff.byte(start) {
+        '@' => .Place
+        '+' => if is_head(diff, start) { .Head } else { .Added }
+        '-' => if is_head(diff, start) { .Head } else { .Removed }
+        '\\' | '[' => .Head
+        _ => .Same
+    }
+}
+
+priv fn is_head(diff: str, start: u64) -> bool {
+    if start > 2 * STRIDE * 2 { return false }
+    for i in 0..start { if diff.byte(i) == '@' && starts_line(diff, i) { return false } }
+    true
+}

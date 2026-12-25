@@ -1,0 +1,335 @@
+/// Pretend tool calls for the pretend server: a thread with every kind of card, and a model that uses
+/// tools and asks before it changes anything. No file is touched and no command runs.
+namespace app
+
+/// What a pretend call does, by its ID.
+pub struct MemoryCall {
+    pub detail: protocol.ToolDetail = protocol.ToolDetail {}
+    pub output: str = ""
+    pub outcome: protocol.ToolOutcome = .Done
+    pub asks: bool = false
+    /// How many polls it runs for.
+    pub takes: u64 = 0
+    pub path: str = ""
+    /// Why it can't be undone after all.
+    pub undo_error: str = ""
+    /// How often its details fail to load first.
+    pub failures: u64 = 0
+    /// Someone else allows it after this many polls. 0 means never.
+    pub other_window: u64 = 0
+}
+
+/// Something the model does next.
+pub enum MemoryStep {
+    /// `starts` begins a new text part.
+    Say { text: str, starts: bool }
+    Think { text: str }
+    /// Calls the model makes at once. They run one after another.
+    Use { calls: Vec<MemoryUse> }
+}
+
+pub struct MemoryUse { pub tool: str, pub arguments: str, pub call: MemoryCall }
+
+/// The model that uses tools.
+pub const HANDY: str = "handy"
+
+@derive(std.Json)
+priv struct PathOnly { path: str }
+@derive(std.Json)
+priv struct EditOf { path: str, old: str, new: str }
+@derive(std.Json)
+priv struct SearchOf { pattern: str, path: str }
+@derive(std.Json)
+priv struct CommandOf { command: str }
+
+priv fn use_path(tool: str, path: str, output: str) -> MemoryUse {
+    MemoryUse { tool: tool.clone(), arguments: std.json.encode(PathOnly { path: path.clone() }), call: MemoryCall { detail: protocol.ToolDetail { question: path.clone(), output: output.clone() }, output: output.clone(), path: path.clone(), takes: 20 } }
+}
+
+priv fn use_edit(path: str, diff: str) -> MemoryUse {
+    let whole = "--- $path\n+++ $path\n$diff"
+    MemoryUse {
+        tool: "edit", arguments: std.json.encode(EditOf { path: path.clone(), old: "old", new: "new" })
+        call: MemoryCall { detail: protocol.ToolDetail { question: path.clone(), diff: whole, can_undo: true }, output: "Edited $path.", path: path.clone(), takes: 10 }
+    }
+}
+
+priv fn use_command(command: str, output: str) -> MemoryUse {
+    MemoryUse { tool: "run", arguments: std.json.encode(CommandOf { command: command.clone() }), call: MemoryCall { detail: protocol.ToolDetail { question: command.clone(), output: output.clone() }, output: output.clone(), takes: 60 } }
+}
+
+priv fn MemoryUse.asking(move u: MemoryUse, reason: str) -> MemoryUse { u.call.asks = true; u.call.detail.reason = reason.clone(); u }
+priv fn MemoryUse.ending(move u: MemoryUse, outcome: protocol.ToolOutcome) -> MemoryUse { u.call.outcome = outcome; if outcome != .Done { u.call.detail.can_undo = false }; u }
+
+priv const PARSER_DIFF: str = "@@ -41,8 +41,9 @@ static int parse_number(struct parser *p)\n \tint value = 0;\n \tint sign = 1;\n \n-\twhile (isdigit(p->at[0]))\n-\t\tvalue = value * 10 + p->at++[0] - '0';\n+\tif (p->at[0] == '-') { sign = -1; p->at++; }\n+\twhile (p->at < p->end && isdigit((unsigned char) p->at[0]))\n+\t\tvalue = value * 10 + (p->at++[0] - '0');\n \n \treturn sign * value;\n }\n"
+priv const SOURCE: str = "#include <ctype.h>\n\n#include \"parser.h\"\n\nstatic int parse_number(struct parser *p)\n{\n\tint value = 0;\n\tint sign = 1;\n\n\twhile (isdigit(p->at[0]))\n\t\tvalue = value * 10 + p->at++[0] - '0';\n\n\treturn sign * value;\n}\n"
+priv const TEST_FAILURE: str = "cc -Wall -o build/test src/parser.c test/parser_test.c\n./build/test\ntest_number ... ok\ntest_negative_number ... FAILED\n  expected -12, got 0 (test/parser_test.c:31)\nmake: *** [test] Error 1\n"
+
+/// Over 10 MB, as much as the server keeps.
+pub fn big_output() -> str {
+    let out = std.bytes.Bytes.with_capacity(10600000)
+    let n: u64 = 0
+    while out.len() < 10485760 { n += 1; out.push_str("[$n] compiling module_$n.c with a flag or two, then linking it — done\n") }
+    out.to_str() ?? ""
+}
+
+priv fn long_command() -> str {
+    let out = "set -e\ncd build\n"
+    for i in 1..60u64 { out.push("cp \"../assets/picture-$i.png\" \"./package/pictures/$i.png\"\n") }
+    out.push("curl -s https://example.com/upload --data-binary @package.tar.gz\n")
+    out
+}
+
+priv fn long_diff() -> str {
+    let out = "@@ -1,400 +1,400 @@\n"
+    for i in 1..400u64 { out.push("-\t{ \"key_$i\", $i, \"an old description of this entry\" },\n+\t{ \"key_$i\", ${i * 2}, \"a new description of this entry, which is a good deal longer than the old one was and has to wrap\" },\n") }
+    out
+}
+
+priv fn say(text: str) -> Vec<MemoryStep> { let starts = true; [MemoryStep.Say { text: p.clone(), starts: std.mem.replace(mut starts, false) } for p in pieces(text, 9)] }
+
+/// What the handy model does. Words in the message choose what it shows.
+priv fn handy_steps(question: str) -> Vec<MemoryStep> {
+    let steps: Vec<MemoryStep> = []
+    let q = std.text.lower(question)
+    if q.contains("long") {
+        steps.append_move(say("This needs a long command and a long change."))
+        steps.push(.Use { calls: [use_command(long_command(), "61 files copied\n").asking("Commands ask in this project"), use_edit("src/table.c", long_diff()).asking("Edits ask in this project")] })
+    } else if q.contains("window") {
+        steps.append_move(say("Wait a few seconds: another window will answer this one."))
+        let u = use_command("make install", "installed\n").asking("Commands ask in this project")
+        u.call.other_window = 150
+        steps.push(.Use { calls: [move u] })
+    } else if q.contains("fail") {
+        steps.append_move(say("The details of this question fail to load the first two times."))
+        let u = use_command("make clean", "").asking("Commands ask in this project")
+        u.call.failures = 2
+        steps.push(.Use { calls: [move u] })
+    } else {
+        steps.push(.Think { text: "**Finding the cause**\n\nThe test for negative numbers fails, so I'll read the parser first." })
+        steps.append_move(say("I'll look at the parser and its test first."))
+        steps.push(.Use { calls: [use_path("read", "src/parser.c", SOURCE), use_path("read", "test/parser_test.c", "assert(parse(\"-12\") == -12);\n")] })
+        steps.append_move(say("The sign is never read. This change fixes that:"))
+        steps.push(.Use { calls: [use_edit("src/parser.c", PARSER_DIFF).asking("Edits ask in this project")] })
+        steps.append_move(say("Now the tests."))
+        steps.push(.Use { calls: [use_command("make test", "test_number ... ok\ntest_negative_number ... ok\n2 passed\n").asking("Commands ask in this project")] })
+    }
+    steps.append_move(say("That is everything. Your answers are in the cards above."))
+    steps
+}
+
+/// The threads of `demo`, and two about tools: a finished one, and one that waits for an answer.
+pub fn MemoryWorld.showcase() -> MemoryWorld {
+    let w = MemoryWorld.demo()
+    // As a model that the user typed, it survives a sync.
+    w.accounts[0].account.custom_models.push(HANDY.clone())
+    w.accounts[0].models.models.push(protocol.ModelInfo { id: HANDY.clone(), name: "Handy (uses tools)" })
+    let all = w.tool_thread("Fix the negative number test", "The test for negative numbers fails. Can you fix it?")
+    w.add_part(all, .Reasoning { text: "**Finding the cause**\n\nThe test expects -12 and gets 0. I'll read the parser and run the test." })
+    w.add_part(all, .Text { text: "I'll start with the parser and its test. Send me any message to see me work and ask. With the word **long**, **window** or **fail** in it, I ask in a special way." })
+    w.add_call(all, use_path("read", "src/parser.c", SOURCE))
+    w.add_call(all, use_path("list", ".", "Makefile\nsrc/\ntest/\n"))
+    w.add_call(all, MemoryUse { tool: "search", arguments: std.json.encode(SearchOf { pattern: "parse_number", path: "src" }), call: MemoryCall { detail: protocol.ToolDetail { question: "src", output: "src/parser.c:5: static int parse_number(struct parser *p)\n" } } })
+    w.add_call(all, use_command("make test", TEST_FAILURE).ending(.Failed))
+    w.add_part(all, .Text { text: "The sign is never read. I'll fix that, and note it in the change log." })
+    w.add_call(all, use_edit("src/parser.c", PARSER_DIFF))
+    let log = use_edit("CHANGES.md", "@@ -1,2 +1,3 @@\n # Changes\n \n+- Negative numbers are read again\n")
+    log.call.undo_error = "CHANGES.md changed since this edit, so undoing it would lose that change."
+    w.add_call(all, move log)
+    let old = use_edit("src/parser.h", "@@ -3,1 +3,1 @@\n-int parse(const char *);\n+int parse(const char *text);\n")
+    old.call.detail.can_undo = false
+    w.add_call(all, move old)
+    let refused = use_command("git push --force origin main", "The user refused this. They said: I'll push it myself.").ending(.Refused)
+    refused.call.detail.output = ""
+    refused.call.detail.reason = "Commands ask in this project"
+    w.add_call(all, move refused)
+    w.add_call(all, use_command("make -j8 everything", big_output()))
+    w.add_call(all, use_command("printf 'a<U+202E>b' && tail -f server.log", "\u{1b}[32mready\u{1b}[0m\nhidden \u{202e}gnp.exe characters and a tab\there\n").ending(.Stopped))
+    w.add_call(all, MemoryUse { tool: "teleport", arguments: "not even JSON", call: MemoryCall { detail: protocol.ToolDetail { question: "" }, output: "There is no tool called teleport. The tools are: read, list, search, edit, write, run.", outcome: .Failed } })
+    w.add_part(all, .Text { text: "The parser reads the sign now. The change log is up to date, and nothing was pushed." })
+    let last = w.threads[all].messages.len() - 1
+    w.threads[all].messages[last].status = .Complete
+    w.threads[all].messages[last].finish = .Some(.StepLimit)
+    let waits = w.tool_thread("Clean up the build folder", "Please clean up the build folder")
+    w.add_part(waits, .Text { text: "These files look unused, so I'd like to remove them:" })
+    let thread_id = w.threads[waits].id.clone()
+    let u = use_command("rm -rf build/cache build/<U+202E>gpj.stluser", "").asking("Commands ask in this project")
+    w.active.push(MemoryReply { thread_id, pieces: [], steps: .Some(say("Done. The folder is clean.")) })
+    w.begin_calls(waits, [move u])
+    w
+}
+
+/// A thread with a question and the start of a reply.
+priv fn MemoryWorld.tool_thread(mut w: MemoryWorld, title: str, question: str) -> u64 {
+    let id = w.new_id("thread")
+    w.now += 60000
+    w.threads.push(protocol.Thread {
+        id: id.clone(), title: title.clone(), project_id: .Some("project-1"), account_id: "acc-1", model: HANDY.clone(), created_at: w.now, updated_at: w.now
+        messages: [
+            protocol.Message { id: "$id-1", role: .User, parts: [protocol.text_part(question)], created_at: w.now }
+            protocol.Message { id: "$id-2", role: .Assistant, status: .Streaming, account_id: "acc-1", model: HANDY.clone(), created_at: w.now }
+        ]
+    })
+    w.threads.len() - 1
+}
+
+/// Sets a part of the last message, and tells the client.
+priv fn MemoryWorld.set_part(mut w: MemoryWorld, i: u64, part: u64, move value: protocol.Part) {
+    let last = w.threads[i].messages.len() - 1
+    if part < w.threads[i].messages[last].parts.len() { w.threads[i].messages[last].parts[part] = value.clone() } else { w.threads[i].messages[last].parts.push(value.clone()) }
+    let (thread_id, message_id) = (w.threads[i].id.clone(), w.threads[i].messages[last].id.clone())
+    w.emit(.PartSet { thread_id, message_id, part, value })
+}
+
+priv fn MemoryWorld.part_count(w: MemoryWorld, i: u64) -> u64 { w.threads[i].messages[w.threads[i].messages.len() - 1].parts.len() }
+priv fn MemoryWorld.add_part(mut w: MemoryWorld, i: u64, move body: protocol.PartBody) { let n = w.part_count(i); w.set_part(i, n, protocol.Part { body: move body }) }
+
+/// A call that has already ended.
+priv fn MemoryWorld.add_call(mut w: MemoryWorld, i: u64, move u: MemoryUse) {
+    let id = w.new_id("call")
+    w.add_part(i, .ToolCall { id: id.clone(), tool: u.tool, arguments: u.arguments, state: .Finished })
+    let output = u.call.output.clone()
+    let outcome = u.call.outcome
+    w.calls.insert(id.clone(), move u.call)
+    w.add_result(i, id, output, outcome)
+}
+
+/// The most that a thread holds of a result.
+priv const RESULT_START: u64 = 4096
+
+priv fn MemoryWorld.add_result(mut w: MemoryWorld, i: u64, id: str, output: str, outcome: protocol.ToolOutcome) {
+    let cut = output.len() > RESULT_START
+    w.add_part(i, .ToolResult { id: id.clone(), output: output[0..output.floor_char_boundary(RESULT_START)].clone(), outcome, cut })
+}
+
+priv fn MemoryWorld.begin_calls(mut w: MemoryWorld, i: u64, move uses: Vec<MemoryUse>) {
+    for u in move uses {
+        let id = w.new_id("call")
+        w.add_part(i, .ToolCall { id: id.clone(), tool: u.tool, arguments: u.arguments, state: .Running })
+        w.calls.insert(id, move u.call)
+    }
+    w.ask_next(i)
+}
+
+/// The first unfinished call of the last message: its part, ID and state.
+fn MemoryWorld.open_call(w: MemoryWorld, i: u64) -> Option<(u64, str, protocol.ToolState)> {
+    let m = w.threads[i].messages[w.threads[i].messages.len() - 1]
+    for k in 0..m.parts.len() { if m.parts[k].body is .ToolCall { id, state, .. } && state != protocol.ToolState.Finished { return .Some((k, id.clone(), state)) } }
+    .None
+}
+
+priv fn MemoryWorld.set_call(mut w: MemoryWorld, i: u64, part: u64, state: protocol.ToolState) {
+    let m = w.threads[i].messages[w.threads[i].messages.len() - 1]
+    if m.parts[part].body is .ToolCall { id, tool, arguments, .. } { let body = protocol.PartBody.ToolCall { id: id.clone(), tool: tool.clone(), arguments: arguments.clone(), state }; w.set_part(i, part, protocol.Part { body }) }
+}
+
+/// Asks about the next call if it needs an answer.
+priv fn MemoryWorld.ask_next(mut w: MemoryWorld, i: u64) {
+    let .Some((part, id, _)) = w.open_call(i) else { return }
+    let .Some(c) = w.calls.lookup(id) else { return }
+    if !c.asks || w.allowed.contains(c.detail.question) { return }
+    w.set_call(i, part, .Waiting)
+    w.changed(i)
+}
+
+priv fn MemoryWorld.end_call(mut w: MemoryWorld, i: u64, part: u64, id: str, output: str, outcome: protocol.ToolOutcome) {
+    w.set_call(i, part, .Finished)
+    w.add_result(i, id, output, outcome)
+    if outcome != .Done { let _ = w.calls.modify(id, { mut c => c.detail.can_undo = false }) }
+    w.waited = 0
+}
+
+/// Moves a reply that uses tools on by one poll.
+fn MemoryWorld.advance_tools(mut w: MemoryWorld, thread_id: str, move steps: Vec<MemoryStep>) fails { protocol.Error } {
+    let i = w.find(thread_id)?
+    if w.open_call(i) is .Some((part, id, state)) {
+        w.waited += 1
+        let c = w.calls.lookup(id) ?? MemoryCall {}
+        if state == protocol.ToolState.Waiting {
+            if c.other_window > 0 && w.waited > c.other_window { w.set_call(i, part, .Running); w.changed(i); w.waited = 0 }
+        } else if w.waited > c.takes {
+            w.end_call(i, part, id, c.output, c.outcome)
+            w.ask_next(i)
+        }
+        w.keep_steps(thread_id, move steps)
+        return
+    }
+    if steps.is_empty() { w.finish_reply(thread_id, .Complete, .Some(.Complete), .None)?; return }
+    let step = steps.remove(0) ?? MemoryStep.Think { text: "" }
+    match move step {
+        .Say { text, starts } => {
+            if starts { w.add_part(i, .Text { text: "" }) }
+            let last = w.threads[i].messages.len() - 1
+            let part = w.part_count(i) - 1
+            let at = if w.threads[i].messages[last].parts[part].body is .Text { text: old } { old.len() } else { 0 }
+            w.threads[i].messages[last].parts[part].add_text(text)
+            let message_id = w.threads[i].messages[last].id.clone()
+            w.emit(.TextAdded { thread_id: thread_id.clone(), message_id, part, at, text })
+        }
+        .Think { text } => w.add_part(i, .Reasoning { text })
+        .Use { calls } => w.begin_calls(i, move calls)
+    }
+    w.keep_steps(thread_id, move steps)
+}
+
+priv fn MemoryWorld.keep_steps(mut w: MemoryWorld, thread_id: str, move steps: Vec<MemoryStep>) { for a in mut w.active { if a.thread_id == thread_id { a.steps = .Some(move steps); return } } }
+
+/// Gives open calls a result before their reply is stopped.
+fn MemoryWorld.stop_calls(mut w: MemoryWorld, i: u64) {
+    while w.open_call(i) is .Some((part, id, _)) { w.end_call(i, part, id, "Stopped by the user.", .Stopped) }
+}
+
+priv fn no_question() -> protocol.Error { protocol.Error { kind: .NotFound, message: "This question was already answered" } }
+
+fn MemoryWorld.answer_tool(mut w: MemoryWorld, thread_id: str, call_id: str, answer: protocol.Answer) fails { protocol.Error } {
+    let i = w.find(thread_id)?
+    let .Some((part, id, state)) = w.open_call(i) else { fail no_question() }
+    if id != call_id || state != protocol.ToolState.Waiting { fail no_question() }
+    if answer is .Refuse { note } {
+        w.end_call(i, part, id, if note.is_empty() { "The user refused this." } else { "The user refused this. They said: $note" }, .Refused)
+        w.ask_next(i)
+    } else {
+        if !(answer is .Allow) && w.calls.lookup(id) is .Some(c) { w.allowed.push(c.detail.question.clone()) }
+        w.set_call(i, part, .Running)
+    }
+    w.waited = 0
+    w.changed(i)
+}
+
+fn MemoryWorld.tool_detail(mut w: MemoryWorld, call_id: str) -> protocol.ToolDetail fails { protocol.Error } {
+    let broken = false
+    let known = w.calls.modify(call_id, { mut c => if c.failures > 0 { c.failures -= 1; broken = true } })
+    if !known { fail protocol.Error { kind: .NotFound, message: "That call no longer exists" } }
+    if broken { fail protocol.Error { kind: .Storage, message: "The file calls/$call_id.json can't be read (scripted)" } }
+    let .Some(c) = w.calls.get_view(call_id) else { fail protocol.Error { kind: .NotFound, message: "That call no longer exists" } }
+    let ended = false
+    for t in w.threads { for m in t.messages { for p in m.parts { if p.body is .ToolResult { id, .. } && id == call_id { ended = true } } } }
+    let d = c.detail.clone()
+    if !ended { d.output = ""; d.can_undo = false }
+    d
+}
+
+fn MemoryWorld.undo_edit(mut w: MemoryWorld, thread_id: str, call_id: str) fails { protocol.Error } {
+    let .Some(c) = w.calls.lookup(call_id) else { fail protocol.Error { kind: .NotFound, message: "That call no longer exists" } }
+    if !c.undo_error.is_empty() { fail protocol.Error { kind: .Invalid, message: c.undo_error } }
+    if !c.detail.can_undo { fail protocol.Error { kind: .Invalid, message: "This edit can't be undone" } }
+    let _ = w.calls.modify(call_id, { mut c => c.detail.can_undo = false; c.detail.undone = true })
+    w.emit(.ThreadSettingsChanged { thread_id: thread_id.clone() })
+}
+
+fn MemoryWorld.continue_reply(mut w: MemoryWorld, thread_id: str) -> protocol.Reply fails { protocol.Error } {
+    let i = w.find(thread_id)?
+    let last = w.threads[i].messages.len() - 1
+    if w.threads[i].messages[last].finish != Option.Some(protocol.Finish.StepLimit) { fail protocol.Error { kind: .Invalid, message: "This reply can't go on" } }
+    w.threads[i].messages[last].finish = .None
+    w.threads[i].messages[last].status = .Streaming
+    let steps = say("Going on: one last look at the tests.")
+    steps.push(.Use { calls: [use_command("make test", "2 passed\n").asking("Commands ask in this project")] })
+    steps.append_move(say("All tests pass."))
+    w.active.push(MemoryReply { thread_id: thread_id.clone(), pieces: [], steps: .Some(move steps) })
+    let (question, reply) = (w.threads[i].messages[last - 1].clone(), w.threads[i].messages[last].clone())
+    let answer = protocol.Reply.Started { message_id: question.id.clone(), reply_id: reply.id.clone() }
+    w.emit(.ReplyStarted { thread_id: thread_id.clone(), question, reply, replaces: .None })
+    w.changed(i)
+    answer
+}
