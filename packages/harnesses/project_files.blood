@@ -1,153 +1,482 @@
-/// What a project brings that makes Claude Code run programs of its own: hooks, MCP servers, helpers, and skills
-/// that allow themselves something. In a terminal it asks whether the folder is trusted. With `-p` it doesn't
-/// (`permissions`, "What runs before you trust a folder", read on 2026-12-25), so we ask.
+/// What a project brings for Claude Code. In a terminal it asks whether the folder is trusted. With `-p` it doesn't
+/// (`permissions`, "What runs before you trust a folder", read on 2026-12-26), so we ask.
+///
+/// The safety doesn't hang on this list. Without a yes, Claude Code leaves out the whole project by itself
+/// (`--setting-sources user`), also kinds of files that nobody here knows. A yes holds for a hash of every file here,
+/// whatever it is. What is known only decides what the question shows first, and in full.
 namespace harnesses
 
-/// A file longer than this can't be shown, so nobody can allow it.
+/// The longest file that a question shows in full. A longer one that matters can't be allowed.
 priv const MAX_FILE: u64 = 65536
-/// The most skills and commands of a project that we look at. With more, nobody can allow them.
-priv const MAX_SKILLS: u64 = 500
+/// The most that is read of a project, to find out whether it has changed. With more, nobody can allow it.
+priv const MAX_FILES: u64 = 1000
+priv const MAX_READ: u64 = 16777216
+priv const MAX_TOTAL: u64 = 67108864
+priv const MAX_DEPTH: u64 = 20
+/// How many files a question names one by one.
+priv const MAX_NAMED: u64 = 40
+/// How many files and folders are looked at for a skill below the project.
+priv const MAX_LOOKED_AT: u64 = 100000
 
 @derive(Eq, Show)
 struct Brought {
     file: protocol.ProjectFile
     /// For people, below the project where it is.
     name: str
-    /// All of it that matters, line by line.
-    text: str
+    /// It starts programs or allows something, or nobody can tell. Then `text` has what it says.
+    matters: bool = true
+    text: str = ""
     /// All of that is in `text`.
-    is_whole: bool
+    is_whole: bool = true
 }
 
-/// What the project at `folder` brings. `own` are folders whose settings are the user's in any case. A file that
-/// can't be read counts, because Claude Code may see it otherwise. `secret` are names of values not to show.
-fn brought_by(folder: str, own: Vec<str>, secret: Vec<str>) -> Vec<Brought> needs { std.sys.Fs } {
-    let found: Vec<Brought> = []
-    let places: Vec<str> = [folder.clone()]
-    // The user's own settings for the project are at the top of a repository (`settings`). Guess: so may the rest be.
+/// All that a project brings.
+@derive(Eq, Show)
+struct Bringing {
+    files: Vec<Brought> = []
+    /// Instructions for the model, such as `CLAUDE.md`. They allow nothing, and models change them often. So they
+    /// are named in the question, and don't lead to a new one.
+    notes: Vec<str> = []
+    /// Where all this may be: the `.claude` folders, and `.mcp.json` beside them.
+    places: Vec<str> = []
+}
+
+/// Looks through the places of a project.
+priv struct Look {
+    found: Bringing = Bringing {}
+    project: str
+    patterns: Vec<str>
+    seen: Set<str> = Set.new()
+    count: u64 = 0
+    total: u64 = 0
+}
+
+/// What the project at `folder` brings. `own` are folders whose settings are the user's in any case. What can't be
+/// read counts, because Claude Code may see it otherwise. `patterns` are names of values not to show.
+fn brought_by(folder: str, own: Vec<str>, patterns: Vec<str>) -> Bringing needs { std.sys.Fs } {
+    let l = Look { project: folder.clone(), patterns: patterns.clone() }
     let at = folder.clone()
-    while at.len() > 1 {
-        if (try std.sys.Fs.lstat("$at/.git")) is .Ok(_) { if !places.contains(at) { places.push(at.clone()) }; break }
+    let above: Vec<str> = []
+    let top: Option<str> = .None
+    while at.len() > 0 {
+        above.push(at.clone())
+        if top.is_none() && (try std.sys.Fs.lstat("$at/.git")) is .Ok(_) { top = .Some(at.clone()) }
+        if at == "/" { break }
         at = std.path.parent(at) ?? ""
     }
-    let seen: Set<str> = Set.new()
-    for place in places {
-        if !own.contains(place) {
-            for name in [".claude/settings.json", ".claude/settings.local.json"] { add_settings(mut found, mut seen, "$place/$name", folder, secret) }
+    let is_above_top = false
+    for place in above {
+        // Up to the top of the repository (`skills`, `sub-agents`, `settings`). Without one, nobody says where it
+        // ends. Instructions are looked for in every folder above (`memory`).
+        if !is_above_top { l.add_place(place, own.contains(place)) }
+        if !own.contains(place) { for name in ["CLAUDE.md", "CLAUDE.local.md"] { if (try std.sys.Fs.lstat("$place/$name")) is .Ok(_) { l.found.notes.push(shown_name("$place/$name", folder)) } } }
+        if top == .Some(place.clone()) {
+            is_above_top = true
+            // A linked worktree also uses what the main checkout has (`worktrees`).
+            if main_checkout(place) is .Some(main) { l.add_place(main, own.contains(main)) }
         }
-        add_settings(mut found, mut seen, "$place/.mcp.json", folder, secret)
-        if own.contains(place) { continue }
-        let count = 0u64
-        add_skills(mut found, mut seen, "$place/.claude/skills", folder, 0, mut count)
-        add_skills(mut found, mut seen, "$place/.claude/commands", folder, 0, mut count)
     }
-    found
+    l.found
+}
+
+/// Where the repository of a linked worktree is.
+priv fn main_checkout(place: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat("$place/.git") else { return .None }
+    if !(stat.kind is .File) || stat.len > MAX_FILE { return .None }
+    let text = std.sys.Fs.read_text("$place/.git") ?? ""
+    let to = std.text.find(text, "/.git/worktrees/") ?? return .None
+    if !text.starts_with("gitdir: /") { return .None }
+    let main = text[8..to].clone()
+    if main == place { .None } else { .Some(main) }
 }
 
 /// Whether the user allowed all of this as it is now.
-fn are_allowed(files: Vec<Brought>, answer: protocol.ProjectFiles) -> bool { files.all({ f => answer.seen.contains(f.file) }) }
+fn are_allowed(b: Bringing, answer: Option<protocol.ProjectFiles>) -> bool {
+    if answer is .Some(a) { return a.allowed && b.files.all({ f => a.seen.contains(f.file) }) }
+    b.files.is_empty() && b.notes.is_empty()
+}
 
-/// The question about those that weren't allowed yet, and whether it shows all that they do.
-fn files_question(files: Vec<Brought>, before: Option<protocol.ProjectFiles>) -> (str, bool) {
-    let known: Vec<protocol.ProjectFile> = if before is .Some(b) { b.seen.clone() } else { [] }
-    let parts: Vec<str> = ["In a terminal, Claude Code would ask whether you trust this folder. These files of the project start programs, or allow Claude Code more:"]
-    let is_whole = true
-    for f in files {
-        if known.contains(f.file) { continue }
-        is_whole = is_whole && f.is_whole
-        parts.push("${f.name}${if known.any({ k => k.path == f.file.path }) { ", which has changed since you allowed it" } else { "" }}:\n${f.text}")
+/// Whether it is in one of the places that Claude Code reads at the start. Others are skills below the project.
+fn Bringing.has_place_of(b: Bringing, path: str) -> bool { b.places.any({ p => path == p || path.starts_with("$p/") }) }
+
+/// What to keep after a yes to all of `b`: also what was allowed before below the project.
+fn Bringing.agreed(b: Bringing, before: Option<protocol.ProjectFiles>) -> protocol.ProjectFiles {
+    let seen = [f.file.clone() for f in b.files]
+    if before is .Some(old) && old.allowed { for f in old.seen { if !b.has_place_of(f.path) { seen.push(f.clone()) } } }
+    protocol.ProjectFiles { allowed: true, seen }
+}
+
+/// The question, and whether it shows all that matters. After a change it says first what is new, changed and gone.
+fn files_question(b: Bringing, before: Option<protocol.ProjectFiles>) -> (str, bool) {
+    let known: Vec<protocol.ProjectFile> = if before is .Some(old) && old.allowed { [f.clone() for f in old.seen if b.has_place_of(f.path)] } else { [] }
+    let is_again = !known.is_empty()
+    let asked = [f.clone() for f in b.files if !known.contains(f.file)]
+    let parts: Vec<str> = []
+    if is_again {
+        let lines: Vec<str> = []
+        for f in asked { lines.push("${if known.any({ k => k.path == f.file.path }) { "changed" } else { "new" }}: ${f.name}") }
+        for k in known { if !b.files.any({ f => f.file.path == k.path }) { lines.push("gone: ${shown_name(k.path, b.project_of())}") } }
+        parts.push("Since you allowed what this project brings for Claude Code, ${counted(lines.len(), "file")} changed:\n${folded(lines)}")
+    } else { parts.push("In a terminal, Claude Code would ask whether you trust this folder.") }
+    let is_whole = asked.all({ f => f.is_whole })
+    let serious = [f.clone() for f in asked if f.matters]
+    let others = [f.name.clone() for f in asked if !f.matters]
+    if serious.is_empty() { parts.push("Nothing in ${if is_again { "them" } else { "it" }} that we know of starts programs or allows Claude Code more.") } else {
+        parts.push("${if serious.len() == 1 { "This starts" } else { "These start" }} programs, or ${if serious.len() == 1 { "allows" } else { "allow" }} Claude Code more:")
+        for f in serious { parts.push("${f.name}:\n${f.text}") }
     }
-    parts.push("If you refuse, Claude Code leaves out what the project brings, and uses only your own settings. You can change that in the settings of the project.")
+    if !others.is_empty() && !is_again { parts.push("Other files that Claude Code may use (${others.len()}):\n${folded(others)}") }
+    if !b.notes.is_empty() && !is_again { parts.push("Instructions for Claude, which may change without a new question:\n${folded(b.notes)}") }
+    if is_again { parts.push("Unchanged: ${counted(b.files.len() - asked.len(), "file")}") }
+    parts.push("If you refuse, Claude Code uses nothing of this, not even the project's CLAUDE.md, and only your own settings. You can change that in the project's permissions.")
     let text = tools.visible(std.text.join(parts, "\n\n"))
     if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_whole) }
 }
 
-priv fn hash_of(text: str) -> str {
+priv fn Bringing.project_of(b: Bringing) -> str { if b.places.is_empty() { "" } else { std.path.parent(b.places[0]) ?? "" } }
+
+priv fn counted(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// One line for each, and for a long list how many more there are in each folder.
+priv fn folded(names: Vec<str>) -> str {
+    let lines: Vec<str> = []
+    let more: Vec<(str, u64)> = []
+    for name in names {
+        if lines.len() < MAX_NAMED { lines.push("  $name"); continue }
+        let folder = std.path.parent(name) ?? ""
+        if more.find_index({ m => m.0 == folder }) is .Some(i) { more[i].1 += 1 } else { more.push((folder, 1)) }
+    }
+    for (folder, n) in more[0..std.num.min(more.len(), MAX_NAMED)] { lines.push("  and $n more in ${if folder.is_empty() { "the project" } else { folder }}") }
+    if more.len() > MAX_NAMED { let rest = 0u64; for (_, n) in more[MAX_NAMED..more.len()] { rest += n }; lines.push("  and $rest more in ${more.len() - MAX_NAMED} other folders") }
+    std.text.join(lines, "\n")
+}
+
+priv fn hash_of(bytes: [u8]) -> str {
     let h = std.crypto.Sha256.new()
-    h.update(std.bytes.of_str(text))
+    h.update(bytes)
     let out = std.bytes.Bytes.new()
     for b in h.finish() { out.push_hex(b.to_u64(), 2, .Lower) }
     out.to_str() ?? ""
 }
 
-/// `.Err` when something is there that we can't read.
-priv fn read_file(path: str) -> Result<Option<str>, ()> needs { std.sys.Fs } {
-    let stat = try { std.sys.Fs.stat(path)? } catch { e => return if e.kind == .NotFound && (try std.sys.Fs.lstat(path)) is .Err(_) { .Ok(.None) } else { .Err(()) } }
-    // Reading a pipe could wait for ever.
-    if !(stat.kind is .File) || stat.len > MAX_FILE { return .Err(()) }
-    let text: Option<str> = try std.sys.Fs.read_text(path)
-    if text.is_some() { .Ok(text) } else { .Err(()) }
-}
-
 priv fn shown_name(path: str, folder: str) -> str { tools.visible_name(if path.starts_with("$folder/") { path[folder.len() + 1..path.len()].clone() } else { path.clone() }) }
 
-priv fn add_unread(mut found: Vec<Brought>, path: str, folder: str) { found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: "" }, name: shown_name(path, folder), text: "  It can't be shown, because it is too long or can't be read.", is_whole: false }) }
-
-priv fn add_settings(mut found: Vec<Brought>, mut seen: Set<str>, path: str, folder: str, patterns: Vec<str>) needs { std.sys.Fs } {
-    if !seen.insert(path.clone()) { return }
-    let text = match read_file(path) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => return, .Err(_) => { add_unread(mut found, path, folder); return } }
-    let lines: Vec<str> = []
-    let doc = try std.json.Doc.parse(text)
-    let is_whole = true
-    match move doc {
-        .Ok(d) => { if d.root().is_object() && d.root().len() == 0 { return }; is_whole = add_lines(mut lines, "", d.root(), false, patterns, 0) }
-        // Claude Code may read it more kindly than we do.
-        .Err(_) => for l in text.lines() { lines.push(l.clone()) }
-    }
-    found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: hash_of(text) }, name: shown_name(path, folder), text: std.text.join(["  $l" for l in lines], "\n"), is_whole })
+/// The `.claude` folder at `place`, and `.mcp.json` beside it.
+priv fn Look.add_place(mut l: Look, place: str, is_own: bool) needs { std.sys.Fs } {
+    let base = if place == "/" { "" } else { place.clone() }
+    if !is_own && !l.found.places.contains("$base/.claude") { l.found.places.push("$base/.claude"); l.add_folder("$base/.claude", "", 0) }
+    if l.found.places.contains("$base/.mcp.json") { return }
+    l.found.places.push("$base/.mcp.json")
+    if (try std.sys.Fs.lstat("$base/.mcp.json")) is .Err(e) && e.kind == .NotFound { return }
+    l.add_file("$base/.mcp.json", ".mcp.json")
 }
 
-/// One line for each value, such as `hooks.Stop[0].hooks[0].command: ./x.sh`. Values that look like secrets by their
-/// name are left out, and say so. False when it is nested too deep.
-priv fn add_lines(mut lines: Vec<str>, name: str, n: std.json.DocNode, secret: bool, patterns: Vec<str>, depth: u64) -> bool {
-    if depth > 30 { lines.push("$name: …"); return false }
+/// Something is there that can't be read, so nobody can allow it.
+priv fn Look.add_unread(mut l: Look, path: str, why: str) { l.found.files.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: "" }, name: shown_name(path, l.project), text: "  $why", is_whole: false }) }
+
+/// Everything below `path`, which is `within` the `.claude` folder.
+priv fn Look.add_folder(mut l: Look, path: str, within: str, depth: u64) needs { std.sys.Fs } {
+    if l.count > MAX_FILES { return }
+    let got = try std.sys.Fs.list_lossless(path)
+    let entries = match move got {
+        .Ok(all) => { if !all.invalid.is_empty() { l.add_unread(path, "It has files whose names can't be read.") }; all.entries.clone() }
+        .Err(e) => { if !(e.kind == .NotFound && (try std.sys.Fs.lstat(path)) is .Err(_)) { l.add_unread(path, "It can't be listed.") }; return }
+    }
+    if depth > MAX_DEPTH { if !entries.is_empty() { l.add_unread(path, "It is too deep in folders to look through.") }; return }
+    entries.sort_by({ a, b => std.Ord.cmp(a.name, b.name) })
+    for e in entries {
+        // macOS puts these everywhere.
+        if e.name == ".DS_Store" { continue }
+        let full = "$path/${e.name}"
+        let inner = if within.is_empty() { e.name.clone() } else { "$within/${e.name}" }
+        let .Ok(stat) = try std.sys.Fs.stat(full) else { l.count += 1; l.add_unread(full, "It can't be read."); continue }
+        if stat.kind is .Dir {
+            // Whole checkouts. What Claude Code would load of them counts, and the rest is ordinary work.
+            if within == "worktrees" { l.add_worktree(full) } else { l.add_folder(full, inner, depth + 1) }
+            continue
+        }
+        // What subagents noted for themselves. It is part of what a model reads (`sub-agents`), as `CLAUDE.md` is.
+        if inner.starts_with("agent-memory/") || inner.starts_with("agent-memory-local/") { if e.name.ends_with(".md") { continue } }
+        if inner == "CLAUDE.md" { l.found.notes.push(shown_name(full, l.project)); continue }
+        l.count += 1
+        if l.count > MAX_FILES { l.add_unread(path, "There are more than $MAX_FILES files, which is too many to look through."); return }
+        if stat.kind is .File { l.add_file(full, inner) } else { l.add_unread(full, "It isn't a file that can be read.") }
+    }
+}
+
+/// Claude Code can go into one without a question, and then loads what is there (`worktrees`). One that brings only
+/// the same as the project is nothing new.
+priv fn Look.add_worktree(mut l: Look, path: str) needs { std.sys.Fs } {
+    let from = l.found.files.len()
+    l.add_folder("$path/.claude", "", 1)
+    if (try std.sys.Fs.lstat("$path/.mcp.json")) is .Ok(_) { l.add_file("$path/.mcp.json", ".mcp.json") }
+    let own = std.path.parent(std.path.parent(std.path.parent(path) ?? "") ?? "") ?? ""
+    let kept = [f.clone() for f in l.found.files[0..from]]
+    for f in l.found.files[from..l.found.files.len()] {
+        let twin = "$own${f.file.path[path.len()..f.file.path.len()]}"
+        // An empty one is what couldn't be read.
+        if f.file.hash.is_empty() || hash_at(twin, mut l.total) != f.file.hash { kept.push(f.clone()) }
+    }
+    l.found.files = kept
+}
+
+priv fn hash_at(path: str, mut total: u64) -> str needs { std.sys.Fs } { if read_bytes(path, mut total) is .Some(b) { hash_of(b.view_of()) } else { "?" } }
+
+/// `.None` when it can't be read, or is too long.
+priv fn read_bytes(path: str, mut total: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let .Ok(stat) = try std.sys.Fs.stat(path) else { return .None }
+    // Reading a pipe could wait for ever.
+    if !(stat.kind is .File) || stat.len > MAX_READ || total + stat.len > MAX_TOTAL { return .None }
+    total += stat.len
+    let bytes = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_into(path, mut bytes)) is .Err(_) { return .None }
+    .Some(move bytes)
+}
+
+priv fn Look.add_file(mut l: Look, path: str, within: str) needs { std.sys.Fs } {
+    if !l.seen.insert(path.clone()) { return }
+    let .Some(bytes) = read_bytes(path, mut l.total) else { l.add_unread(path, "It can't be shown, because it is too long or can't be read."); return }
+    let file = protocol.ProjectFile { path: path.clone(), hash: hash_of(bytes.view_of()) }
+    let name = shown_name(path, l.project)
+    let text = (try bytes.to_str()).ok()
+    let low = std.text.lower(within)
+    let is_json = low == ".mcp.json" || (low.starts_with("settings") && low.ends_with(".json") && !low.contains("/"))
+    let is_markdown = low.ends_with(".md") && (low.starts_with("skills/") || low.starts_with("commands/") || low.starts_with("agents/"))
+    // Scripts that start agents (`claude-directory`).
+    let is_script = low.starts_with("workflows/")
+    if !(is_json || is_markdown || is_script) { l.found.files.push(Brought { file, name, matters: false }); return }
+    let .Some(t) = text else { l.found.files.push(Brought { file, name, text: "  It isn't text, so it can't be shown.", is_whole: false }); return }
+    let lines: Vec<str> = []
+    let is_whole = true
+    if is_json {
+        match move (try std.json.Doc.parse(t)) {
+            .Ok(d) => {
+                if d.root().is_object() && d.root().len() == 0 { l.found.files.push(Brought { file, name, matters: false }); return }
+                is_whole = add_lines(mut lines, "", d.root(), [], .Shown, l.patterns)
+            }
+            // Claude Code may read it more kindly than we do.
+            .Err(_) => for line in t.lines() { lines.push(line.clone()) }
+        }
+    } else {
+        let shown = if is_script { t.clone() } else if telling_part(t) is .Some(part) { part } else { l.found.files.push(Brought { file, name, matters: false }); return }
+        for line in shown.lines() { lines.push(line.clone()) }
+    }
+    let all = std.text.join(["  $x" for x in lines], "\n")
+    if all.len() > MAX_FILE { all = start_and_end(all, MAX_FILE); is_whole = false }
+    l.found.files.push(Brought { file, name, text: all, is_whole })
+}
+
+/// What to do with a value.
+priv enum Showing { Shown, Hidden, HiddenButMatters }
+
+/// One line for each value, such as `hooks.Stop[0].hooks[0].command: ./x.sh`. Values of variables and headers that
+/// look like secrets are left out, and say so. False when something else is, or when it is nested too deep: then
+/// nobody can tell what they allow.
+priv fn add_lines(mut lines: Vec<str>, name: str, n: std.json.DocNode, keys: Vec<str>, showing: Showing, patterns: Vec<str>) -> bool {
+    if keys.len() > 30 { lines.push("$name: …"); return false }
     let is_whole = true
     if n.is_object() && n.len() > 0 {
         let all = n.fields()
         while all.next(n) is .Some(f) {
             let key = f.key_str()
-            let hides = secret || std.text.lower(name).ends_with("headers") || tools.is_secret_name(key, patterns)
-            is_whole = add_lines(mut lines, if name.is_empty() { key } else { "$name.$key" }, f.value, hides, patterns, depth + 1) && is_whole
+            let inner = keys.clone()
+            inner.push(key.clone())
+            is_whole = add_lines(mut lines, if name.is_empty() { key } else { "$name.$key" }, f.value, inner, showing_of(keys, key, patterns), patterns) && is_whole
         }
         return is_whole
     }
-    if n.is_array() && n.len() > 0 {
+    if n.is_array() && n.len() > 0 && !(showing is .Hidden) {
         let all = n.elems()
         let i = 0u64
-        while all.next(n) is .Some(e) { is_whole = add_lines(mut lines, "$name[$i]", e, secret, patterns, depth + 1) && is_whole; i += 1 }
+        while all.next(n) is .Some(e) { is_whole = add_lines(mut lines, "$name[$i]", e, keys, showing, patterns) && is_whole; i += 1 }
         return is_whole
     }
+    let is_empty = n.is_str() && (n.as_str() ?? "").is_empty()
+    let is_hidden = !(showing is .Shown) && !is_empty && !(n.as_bool() is .Some(_)) && !n.is_null()
     // Further in than all of ours, so that a text with lines can't look like one of them.
-    let value = "$name: ${if secret && n.is_str() && (n.as_str() ?? "").len() > 0 { "[a value that is not shown here]" } else { raw_text(n, MAX_FILE) }}"
+    let value = "$name: ${if is_hidden { "[a value that is not shown here]" } else { raw_text(n, MAX_FILE) }}"
     lines.push(value.replace("\n", "\n      "))
+    !(is_hidden && showing is .HiddenButMatters)
+}
+
+/// `above` are the keys that lead to `key`. A server may have any name, also `env`.
+priv fn showing_of(above: Vec<str>, key: str, patterns: Vec<str>) -> Showing {
+    let is_server = above.len() == 1 && above[0] == "mcpServers"
+    let last = if above.is_empty() || (above.len() == 2 && above[0] == "mcpServers") { "" } else { above[above.len() - 1].clone() }
+    if last == "headers" && above.len() >= 3 { return .Hidden }
+    if is_server || !tools.is_secret_name(key, patterns) { return .Shown }
+    if last == "env" { return .Hidden }
+    // A program that brings the secret, and not the secret.
+    if std.text.lower(key).ends_with("helper") { return .Shown }
+    .HiddenButMatters
+}
+
+/// The part of a skill, a command or an agent that can start or allow something. `.None` when it has none: then it
+/// has no more than a name and a description before its text. Anything else counts, known or not.
+priv fn telling_part(whole: str) -> Option<str> {
+    let text = whole.replace("\r\n", "\n")
+    // Commands that run while it is loaded (`skills`, "Inject dynamic context").
+    let runs = text.contains("!`") || text.contains("```!")
+    let lines = std.text.split(text, "\n")
+    if lines[0].trim_end() != "---" {
+        // Something that only looks like one to us may be a head for a kinder reader.
+        let start = tools.visible(text.trim_start())
+        return if runs || start.starts_with("---") || start.starts_with("<U+") { .Some(text) } else { .None }
+    }
+    let end = 0u64
+    for i in 1..lines.len() { if lines[i].starts_with("---") { end = i; break } }
+    if end == 0 || lines[end].trim_end() != "---" || runs { return .Some(text) }
+    let head = std.text.join([x.clone() for x in lines[1..end]], "\n")
+    if tools.visible(head) == head && is_only_named([x.clone() for x in lines[1..end]]) { .None } else { .Some(head) }
+}
+
+priv fn is_only_named(lines: Vec<str>) -> bool {
+    let is_within = false
+    for line in lines {
+        if line.trim().is_empty() { continue }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            // The next lines of a description. With a colon it could be a key for a kinder reader.
+            if !is_within || line.contains(":") { return false }
+            continue
+        }
+        if !(["name:", "description:", "argument-hint:"].any({ k => line.starts_with(k) })) { return false }
+        is_within = true
+    }
     true
 }
 
-/// Skills and commands whose head allows them something, or that start a command by themselves (`hooks`, "Hooks in
-/// skills and agents").
-priv fn add_skills(mut found: Vec<Brought>, mut seen: Set<str>, folder: str, project: str, depth: u64, mut count: u64) needs { std.sys.Fs } {
-    if depth > 4 || !seen.insert(folder.clone()) { return }
-    let entries = try { std.sys.Fs.list(folder)? } catch { _ => return }
-    for e in entries {
-        let path = "$folder/${e.name}"
-        let is_folder = if (try std.sys.Fs.stat(path)) is .Ok(s) { s.kind is .Dir } else { false }
-        if is_folder { add_skills(mut found, mut seen, path, project, depth + 1, mut count); continue }
-        if !std.text.lower(e.name).ends_with(".md") { continue }
-        count += 1
-        if count > MAX_SKILLS { add_unread(mut found, folder, project); return }
-        let text = match read_file(path) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => continue, .Err(_) => { add_unread(mut found, path, project); continue } }
-        let head = head_of(text)
-        // Commands that run while it is loaded.
-        let runs = text.contains("!`") || text.contains("```!")
-        if !(head.contains("hooks") || head.contains("allowed-tools")) && !runs { continue }
-        let shown = if runs { text } else { head }
-        found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: hash_of(text) }, name: shown_name(path, project), text: std.text.join(["  $l" for l in shown.lines()], "\n"), is_whole: true })
+// ------------------------------------------------- skills below the project
+
+/// The last part of the name that a skill is called by, such as `deploy` in `apps/web:deploy`.
+priv fn plain_name(name: str) -> str {
+    let parts = std.text.split(name, ":")
+    std.text.lower(parts[parts.len() - 1])
+}
+
+/// The skills and commands of that name in folders below the project, which load once Claude works there (`skills`),
+/// and whether all of the project was looked through.
+fn skills_below(folder: str, name: str, patterns: Vec<str>) -> (Bringing, bool) needs { std.sys.Fs } {
+    let l = Look { project: folder.clone(), patterns: patterns.clone() }
+    let wanted = plain_name(name)
+    let left: Vec<str> = [folder.clone()]
+    let looked = 0u64
+    let is_all = true
+    while (try left.pop()) is .Ok(at) {
+        let .Ok(entries) = try std.sys.Fs.list(at) else { is_all = false; continue }
+        for e in entries {
+            looked += 1
+            if looked > MAX_LOOKED_AT { return (l.found, false) }
+            let path = "$at/${e.name}"
+            if e.kind is .Symlink {
+                // Not followed further, because links can go round in circles.
+                if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .Dir { l.add_skill("$path/.claude", wanted) }
+                continue
+            }
+            if !(e.kind is .Dir) || e.name == ".git" { continue }
+            // The project's own were there from the start.
+            if std.text.lower(e.name) == ".claude" && at != folder { l.add_skill(path, wanted) }
+            left.push(path)
+        }
+    }
+    (l.found, is_all)
+}
+
+priv fn Look.add_skill(mut l: Look, claude: str, wanted: str) needs { std.sys.Fs } {
+    for kind in ["skills", "commands"] {
+        for e in std.sys.Fs.list("$claude/$kind") ?? [] {
+            let low = std.text.lower(e.name)
+            if low != wanted && low != "$wanted.md" { continue }
+            let path = "$claude/$kind/${e.name}"
+            let inner = "$kind/${e.name}"
+            let from = l.found.files.len()
+            if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .File { l.add_file(path, inner) } else { l.add_folder(path, inner, 1) }
+            if l.found.files.len() == from { l.add_unread(path, "Nothing in it can be read.") }
+        }
     }
 }
 
-/// What stands between the two lines of dashes at the start.
-priv fn head_of(text: str) -> str {
-    if !text.starts_with("---") { return "" }
-    let end = std.text.find(text[3..text.len()], "\n---") ?? return text.clone()
-    text[3..3 + end].trim()
+/// What a question about a skill says that wasn't there when the turn began, and whether that is all that it can do.
+fn skill_question(name: str, below: Bringing, is_all: bool) -> (str, bool) {
+    let shown = tools.visible_name(name)
+    let parts: Vec<str> = ["The skill $shown wasn't there when this turn began, or a folder below the project has one with the same name. A skill can start programs and allow Claude Code more."]
+    for f in below.files { if f.matters { parts.push("${f.name}:\n${f.text}") } }
+    let others = [f.name.clone() for f in below.files if !f.matters]
+    if !others.is_empty() { parts.push("Files that say nothing of that kind (${others.len()}):\n${folded(others)}") }
+    if below.files.is_empty() { parts.push("Its file wasn't found in the project, so what it does can't be shown.") } else if !is_all { parts.push("The project is too large to look through all of it, so there may be more of that name.") }
+    let text = tools.visible(std.text.join(parts, "\n\n"))
+    if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_all && !below.files.is_empty() && below.files.all({ f => f.is_whole })) }
+}
+
+// ----------------------------------------------------- what the user remembers
+
+/// The settings of a project that Claude Code writes itself when the user chooses to remember a rule.
+fn settings_texts(b: Bringing) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let texts: Vec<(str, str)> = []
+    for p in b.places {
+        if !p.ends_with("/.claude") { continue }
+        for name in ["settings.json", "settings.local.json"] {
+            let total = 0u64
+            if read_bytes("$p/$name", mut total) is .Some(bytes) { if (try bytes.to_str()) is .Ok(t) { texts.push(("$p/$name", t.clone())) } }
+        }
+    }
+    texts
+}
+
+/// `answer` with the new hashes of settings that only have more of `rules` now, which the user chose in this turn: the
+/// name of the file, and the rule. `before` is what the settings said when the turn began.
+fn with_new_rules(answer: protocol.ProjectFiles, now: Bringing, before: Vec<(str, str)>, rules: Vec<(str, str)>) -> protocol.ProjectFiles needs { std.sys.Fs } {
+    let kept = answer.clone()
+    for (path, text) in settings_texts(now) {
+        let file = protocol.ProjectFile { path: path.clone(), hash: hash_of(std.bytes.of_str(text)) }
+        if kept.seen.contains(file) || !now.files.any({ f => f.file == file }) { continue }
+        let chosen: Vec<str> = [r.1.clone() for r in rules if path.ends_with("/.claude/${r.0}")]
+        let old = if before.find({ b => b.0 == path }) is .Some((_, t)) { t.clone() } else { "" }
+        // What wasn't allowed as it was can't become allowed by a rule more.
+        let was = protocol.ProjectFile { path: path.clone(), hash: hash_of(std.bytes.of_str(old)) }
+        if if old.is_empty() { kept.seen.any({ s => s.path == path }) } else { !kept.seen.contains(was) } { continue }
+        if !is_only_more_rules(old, text, chosen) { continue }
+        kept.seen.retain({ s => s.path != path })
+        kept.seen.push(file)
+    }
+    kept
+}
+
+/// Whether `after` is exactly `before` with some of `rules` added at the end of what is allowed, and nothing else.
+fn is_only_more_rules(before: str, after: str, rules: Vec<str>) -> bool {
+    let .Ok(x) = try std.json.Doc.parse(if before.trim().is_empty() { "{}" } else { before }) else { return false }
+    let .Ok(y) = try std.json.Doc.parse(after) else { return false }
+    let old = x.root()
+    let new = y.root()
+    if !old.is_object() || !new.is_object() || !are_same_but(old, new, "permissions") { return false }
+    let .Some(p) = new.get("permissions") else { return false }
+    let nothing: str = "{}"
+    let .Ok(empty) = try std.json.Doc.parse(nothing) else { return false }
+    let q = old.get("permissions") ?? empty.root()
+    if !p.is_object() || !q.is_object() || !are_same_but(q, p, "allow") { return false }
+    let .Some(now) = p.get("allow") else { return false }
+    let had: Vec<str> = []
+    if q.get("allow") is .Some(a) { if !a.is_array() { return false }; for i in 0..a.len() { had.push(if a.at(i) is .Some(e) { e.as_str() ?? return false } else { return false }) } }
+    if !now.is_array() || now.len() <= had.len() { return false }
+    for i in 0..now.len() {
+        let rule = if now.at(i) is .Some(e) { e.as_str() ?? return false } else { return false }
+        if i < had.len() { if rule != had[i] { return false } } else if !rules.contains(rule) { return false }
+    }
+    true
+}
+
+/// Whether two objects have the same fields, each once, apart from `but`.
+priv fn are_same_but(a: std.json.DocNode, b: std.json.DocNode, but: str) -> bool {
+    let keys: Vec<str> = []
+    let all = b.fields()
+    while all.next(b) is .Some(f) {
+        let key = f.key_str()
+        if keys.contains(key) { return false }
+        keys.push(key.clone())
+        if key == but { continue }
+        let .Some(old) = a.get(key) else { return false }
+        if !is_same_json(std.text.from_utf8_lossy(old.raw_bytes()), std.text.from_utf8_lossy(f.value.raw_bytes())) { return false }
+    }
+    let before = a.fields()
+    while before.next(a) is .Some(f) { if f.key_str() != but && !keys.contains(f.key_str()) { return false } }
+    true
 }

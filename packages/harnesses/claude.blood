@@ -14,7 +14,8 @@ const CLAUDE_LEAST: Vec<u64> = [2, 1, 295]
 @derive(Eq, Show)
 enum Said {
     /// The first message of a run, apart from those of hooks that run at the start.
-    Begins { session: str, mode: str, effort: str, commands: Vec<protocol.HarnessCommand> },
+    /// `skills` are the names of all that can be called now.
+    Begins { session: str, mode: str, effort: str, commands: Vec<protocol.HarnessCommand>, skills: Vec<str> },
     /// A message of the model begins, with so many tokens to read.
     Message { id: str, used: u64 },
     /// It begins to write a call, whose input comes later.
@@ -78,7 +79,18 @@ priv fn read_beginning(n: std.json.DocNode) -> Said {
     let in_terminal = texts_in(n.get("terminal_slash_commands"))
     // They are names only (`agent-sdk/typescript`, SDKSystemMessage).
     let commands = [protocol.HarnessCommand { name: name.clone() } for name in texts_in(n.get("slash_commands")) if !in_terminal.contains(name) && !name.contains(" ")]
-    .Begins { session: text_at(n, "session_id", MAX_ID), mode: text_at(n, "permissionMode", 100), effort: text_at(n, "effort", 100), commands }
+    .Begins { session: text_at(n, "session_id", MAX_ID), mode: text_at(n, "permissionMode", 100), effort: text_at(n, "effort", 100), commands, skills: all_names(n) }
+}
+
+/// As they are, because what is asked about later is compared with them.
+priv fn all_names(n: std.json.DocNode) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in ["skills", "slash_commands"] {
+        let .Some(list) = n.get(key) else { continue }
+        let all = list.elems()
+        while list.is_array() && names.len() < 5000 && all.next(list) is .Some(x) { if x.as_str() is .Some(name) { names.push(name.clone()) } }
+    }
+    names
 }
 
 /// `agent-sdk/typescript`, SDKBackgroundTasksChangedMessage.
@@ -386,6 +398,19 @@ priv fn kept_words(s: std.json.DocNode) -> Option<str> {
     if line.len() > MAX_LINE { .None } else { .Some(one_line(line)) }
 }
 
+/// The rules that a suggestion would add to the settings of the project, and the name of the file.
+fn project_rules(raw: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return found }
+    let s = doc.root()
+    let file = match text_at(s, "destination", 100) { "localSettings" => "settings.local.json", "projectSettings" => "settings.json", _ => return found }
+    if text_at(s, "type", 100) != "addRules" || text_at(s, "behavior", 100) != "allow" { return found }
+    let .Some(rules) = s.get("rules") else { return found }
+    let all = rules.elems()
+    while rules.is_array() && all.next(rules) is .Some(r) { let what = any_text(r, "ruleContent"); found.push((file.clone(), if what.is_empty() { any_text(r, "toolName") } else { "${any_text(r, "toolName")}($what)" })) }
+    found
+}
+
 /// What the hook prints. Anything but a clear yes is a no.
 fn decision_text(choice: Option<str>, kept: Vec<(str, str)>, why: str, ends: bool) -> str {
     let decision = "{\"behavior\":\"deny\",\"message\":${std.json.encode(why)}${if ends { ",\"interrupt\":true" } else { "" }}}"
@@ -432,10 +457,45 @@ priv fn is_same_node(a: std.json.DocNode, b: std.json.DocNode, depth: u64) -> bo
 // ---------------------------------------------------------------- starting
 
 /// Settings that go beside the user's own (`cli-reference`, `--settings`), so that each question starts `program`
-/// with the path of our socket. Lists of hooks are added to those that are there (`settings`).
-fn hook_settings(program: str, socket: str) -> str {
+/// with the path of our socket. Lists of hooks are added to those that are there (`settings`). With `guards`, it also
+/// asks before each skill, and doesn't take up settings, skills, commands or agents of the project that change while
+/// it runs (`hooks`, "PreToolUse" and "ConfigChange"): the user agreed to those that were there at the start.
+fn hook_settings(program: str, socket: str, guards: bool) -> str {
+    let all = hook_entry("PermissionRequest", "*", program, socket, "")
+    if guards { all = "$all,${hook_entry("PreToolUse", "Skill", program, socket, SKILL_HOOK)},${hook_entry("ConfigChange", "project_settings|local_settings|skills", program, socket, CHANGE_HOOK)}" }
+    "{\"hooks\":{$all}}"
+}
+
+priv fn hook_entry(event: str, matcher: str, program: str, socket: str, about: str) -> str {
+    let args = if about.is_empty() { std.json.encode(socket) } else { "${std.json.encode(socket)},\"$about\"" }
     // Milliseconds in 31 bits are the most that a timer of Node can wait. Without a limit of ours, it is 10 minutes.
-    "{\"hooks\":{\"PermissionRequest\":[{\"matcher\":\"*\",\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(program)},\"args\":[\"ask\",${std.json.encode(socket)}],\"timeout\":2147483,\"onFailure\":\"block\"}]}]}}"
+    "\"$event\":[{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(program)},\"args\":[\"ask\",$args],\"timeout\":2147483,\"onFailure\":\"block\"}]}]"
+}
+
+/// The skill that a `PreToolUse` question is about. `.None` when it isn't such a question, and empty when it doesn't
+/// say which. Guess: the input has the name in `skill`, as rules for this tool do (`skills`).
+fn read_skill(text: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    let n = doc.root()
+    if text_at(n, "hook_event_name", 100) != "PreToolUse" || line_at(n, "tool_name") != "Skill" { return .None }
+    .Some(if n.get("tool_input") is .Some(input) { any_text(input, "skill") } else { "" })
+}
+
+/// Answers that the usual checks may go on, without a word of ours.
+const NO_OPINION: str = "{}"
+
+/// What the hook about skills prints, for an answer as `decision_text` writes it (`hooks`, "PreToolUse decision
+/// control").
+fn skill_decision(answer: str) -> str {
+    if answer.trim() == NO_OPINION { return NO_OPINION.clone() }
+    let allowed = false
+    let why = "BloodyHarness didn't allow this skill."
+    let read = try std.json.Doc.parse(answer)
+    if read is .Ok(doc) && doc.root().get("hookSpecificOutput") is .Some(out) && out.get("decision") is .Some(d) {
+        allowed = text_at(d, "behavior", 100) == "allow"
+        if !any_text(d, "message").is_empty() { why = any_text(d, "message") }
+    }
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"${if allowed { "allow" } else { "deny" }}\"${if allowed { "" } else { ",\"permissionDecisionReason\":${std.json.encode(why)}" }}}}"
 }
 
 /// `permission-modes`, "Available modes".
