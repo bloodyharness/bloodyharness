@@ -70,6 +70,10 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 
 ## Running a command
 
+- `own_group: true` with `IoChild.abort` doesn't end everything a command started. On macOS, a process that is being started at that moment survives. Use `run_command` in `packages/tools`, which looks again until nothing is left.
+- `std.sys.peek_child_exit` takes a paused child for an ended one on macOS.
+- A library can't provide its own `extern service`. It stays in `needs` up to `main` or the test.
+- `regex` still allows very slow patterns, and `diff` has no time limit. Limit what goes in.
 Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limit how much output you read, and call `IoChild.abort` on failure. See `packages/providers/sign_in.blood`.
 
 ## Sockets

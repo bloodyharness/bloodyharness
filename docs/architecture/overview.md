@@ -24,6 +24,7 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | `e2e` | Tests of the real server program, run by `scripts/check.sh` | `protocol`, `client` | |
 | `store` | Files, config, secrets, threads | `protocol` | |
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
+| `tools` | Reading, searching and changing files, and running commands, for models. Not connected yet | `protocol` | |
 | `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |
 | `client` | Connects to a server, starts one if needed, reconnects | `protocol`, `store` (only to find the folders) | |
 | `app` | Views, view state, settings screens | `protocol`, `ui` | |

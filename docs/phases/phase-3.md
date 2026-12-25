@@ -178,30 +178,18 @@ The system prompt has no date or other changing text. It tells the model to read
 | `run` | `command`, `seconds` | Through `/bin/sh`, in the project folder. No input. 2 minutes by default, 30 at most |
 
 - **Output to the model** is at most 32 KB per call: the start and the end, with a note about what was cut. It is cut before it is first sent and never again.
-- **Full output** of a command is kept, up to 10 MB, for you and for the model to read in parts.
+- **Full output** of a command is kept, up to 10 MB, for you and for the model to read in parts. The model reads it with `read` by giving the call's ID instead of a path. The server passes the text, so the tools never look in our data folder.
 - **Edit and write** need a file that this thread has read, unless it is new. If it changed since, the tool says so and changes nothing.
 
-They live in a new package, `tools`, behind a service in `protocol`:
+They live in the package `tools`, behind the service `Tools` in `packages/protocol/tools.blood`: `specs`, `prepare`, `run` and `undo`. Built and tested on macOS, not yet connected to the server. All limits are in `ToolLimits`.
 
-```blood
-pub shareable service Tools {
-    fn specs() -> Vec<ToolSpec>
-    /// Checks a call and works out what to ask. Changes nothing.
-    fn prepare(place: ToolPlace, tool: str, arguments: str) -> ToolPlan fails { Error }
-    /// Does exactly what was planned, or fails if the file changed in between.
-    fn run(plan: ToolPlan, cancel: std.tasks.CancelToken) -> ToolRun fails { Error }
-    fn undo(place: ToolPlace, change: FileChange) fails { Error }
-}
-pub struct ToolSpec { pub name: str, pub description: str, pub schema: str }
-/// `root` is the project's real path. File tools leave it only if `outside` is set. `seen` holds the files this thread has read.
-pub struct ToolPlace { pub root: str, pub outside: bool = false, pub secret_patterns: Vec<str>, pub seen: Vec<SeenFile> }
-pub struct SeenFile { pub path: str, pub hash: str }
-/// What a call would do. The server looks up the rule for it.
-pub enum Action { Read, ReadSecret { path: str }, Edit { path: str, hidden: bool }, Command { text: str } }
-pub struct ToolPlan { pub tool: str, pub arguments: str, pub root: str, pub action: Action, pub outside: bool = false, pub diff: str = "", pub before_hash: str = "" }
-pub struct FileChange { pub path: str, pub before: Option<str>, pub after_hash: str }
-pub struct ToolRun { pub output: str, pub full: Option<str>, pub failed: bool, pub change: Option<FileChange>, pub seen: Vec<SeenFile> }
-```
+For each call, the server:
+
+1. Calls `prepare`. If that fails, the message goes to the model.
+2. Looks up the rule from the plan's `action` and `outside`.
+3. Shows the plan's `question` and `diff`, never the raw arguments.
+4. Calls `run`, which fails if the file changed since.
+5. Adds `seen` to the thread, and keeps `change` for undo.
 
 The server decides on permissions and calls the tools. `tools` knows nothing about threads, providers or rules.
 
@@ -302,7 +290,7 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 - [ ] Everything under [change now](#change-now), if it isn't done yet.
 - [ ] The tool types, `Tools` and the new commands in `protocol`.
 - [ ] In `testkit`: pretend tools, and a scripted provider that makes tool calls.
-- [ ] Prove that a command and everything it started can be stopped. Blood's own way [left some processes running](../reference/experiments.md#files-and-commands).
+- [x] Prove that a command and everything it started can be stopped. 2,800 stopped commands left nothing running on macOS. Programs that start their own session (`setsid`) still escape. Not tried on Linux.
 
 **1. Build the parts**, at the same time:
 
@@ -325,6 +313,13 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 
 - [ ] A reviewer who didn't write it tries to break the permissions and the folder limit.
 - [ ] Real providers, with a low spending limit and a copy of a project.
+
+## Known limits of the tools
+
+- If the server itself is killed, a command that is running goes on.
+- A hard link to a secret file, or a copy under another name, isn't recognised as secret. Commands can read anything.
+- Replacing a file loses its extended attributes and breaks hard links. Undoing a new file leaves the folders made for it.
+- Only the first 64 KB of a line is searched, or 2,000 bytes for patterns that need Blood's slower engine. The model is told.
 
 ## Risks
 
