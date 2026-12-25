@@ -15,6 +15,10 @@ See and change a project's files, and use a real terminal, in the app. Both work
 - [ ] **What the model changed** is marked in the tree, with its difference, and can be undone as in the cards.
 - [ ] **From file to message:** put a file or some lines into the message box, and open a file from a tool card at the right line.
 - [ ] Changes from outside appear by themselves.
+- [ ] **Preview** (asked for on 2026-12-26): Markdown as a page, with a switch to its text; pictures; the pages of a PDF. What can't be shown says so and can be opened in another app.
+- [ ] **Expand the panel** (asked for on 2026-12-26) over the conversation and back, by a button and a key, so that a project's files can be managed with room.
+
+Every button, menu entry and key has a test that uses the mouse or keyboard where it is drawn. The first release of the panel had four buttons under another layer that took their clicks, and tests that sent the messages directly didn't notice.
 
 ## Terminal
 
@@ -181,7 +185,20 @@ Commands and harness programs have a record on disk instead, and the next server
 
 **The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals. If someone ends the watcher itself, the server starts another one the next time it does anything. Until then a crash would leave programs behind.
 
-**What a program of the same user can do:** read and write the server's socket, and write to the terminal's device. That is so for every terminal program. A model's commands run as this user too, so the promise that a model can't use your terminal holds for its tools, but not against a command that you allow. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
+**If that process is paused or killed with the server,** the next server ends what is left. For that, `terminals.json` names the shell and some of what runs in it, by number and start time. The server looks every 10 seconds whether one of them still runs, so a program that began in the last seconds before both were gone can stay.
+
+**What other programs of yours can do.** This is so for every terminal on a Mac, and nothing in our code can change it:
+
+- **They can read what you type, also a password,** and print something of their own on the screen. Both go through the terminal's device, which belongs to your user. We tried it: another program got some of the typed lines. They can't type for you there, the system refuses that.
+- **They can use the server's socket,** as our app does. The server refuses the commands of our tools, harnesses, and all that they started, so a model can't list, read or type into your terminals that way. Programs that you start in a terminal are yours, so they are let in.
+- That refusal is a hurdle and not a boundary, see [the server's part of harnesses](harnesses.md#the-server). A command that you allow a model runs with your rights. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
+
+**What can stay behind:**
+
+- **A program that starts a session of its own,** as many servers do that go into the background. We don't see it. The terminal then counts as waiting, closing it asks nothing, and the program goes on, also after the server ended. The same is true for commands of a model.
+- **If the clock of the Mac is set back** while a terminal runs and the server is then killed, a program whose shell has already ended may be spared. In doubt we end too little rather than something that isn't ours.
+
+**What a hostile program can print:** nothing but text, styles, the cursor and a few modes reaches an app. Characters that turn a line around or hide in it are taken out, so a file name reads as what it is. Of what it can ask the terminal, eight questions get an answer, made only of digits and signs, so it can never have words of its own typed back. After it has ended, a shell may show a leftover such as `1;1R` at its prompt, as in every terminal.
 
 **Not tested:** Linux. The programs for Linux and Intel Macs were built but not started.
 
@@ -198,6 +215,10 @@ Built on 2026-12-26 in `packages/app/terminals`.
 
 - **Keys.** With ⌘, a key is the app's. Everything else belongs to the terminal while the keyboard is in it. On Linux the app has no key of its own like ⌘, so there Ctrl with a letter goes to the program, and the app's shortcuts work outside the terminal.
 - **⌘C** copies a selection. Ctrl+C always reaches the program.
+- **The keyboard belongs to the terminal that you chose:** with a click, its tab, a key, or by opening it. When another one takes its place on the screen, because yours ended or because someone opened or closed one elsewhere, keys go nowhere, not even into the message box, and a line above the terminal says so. Otherwise half a password could end in the wrong shell. A click or ⌘J chooses.
+- **What you type while a new terminal opens** waits for it. If it can't be opened, that is dropped.
+- **A key that is held down** goes nowhere but where it was pressed, so a long Ctrl+D ends only one shell. Letters are the exception after a click into another terminal, because the system doesn't say that they are held.
+- **What you paste** goes to the terminal in which you asked for it, whichever is shown by then.
 - **Pasting several lines** asks first, because each could run at once. A setting turns that off.
 - **Closing** asks only if a program runs, and names it. So do removing the project, stopping the server and updating it. For another computer the question names that one too. Quitting the app needs no question, because a running program keeps the server running.
 - **A shell that you leave**, with `exit` or Ctrl+D, takes its tab with it. So does one that ends without an error while you look at it. Every other end stays to be read, with the reason.

@@ -21,6 +21,8 @@ priv const QUIET_NS: u64 = 2000000000
 priv const PACK_NS: u64 = 1000000000
 /// How often others hear of a new title.
 priv const TELL_NS: u64 = 1000000000
+/// How often to look whether the note about what runs still finds it.
+priv const NOTE_NS: u64 = 10000000000
 /// How long a shell gets to say goodbye, and then all that is left.
 priv const GOODBYE_NS: u64 = 500000000
 priv const GRACE_NS: u64 = 200000000
@@ -74,6 +76,8 @@ pub linear struct Inbox {
     /// What runs in front, if it is busy.
     pub program: str = ""
     pub ended: Option<protocol.TerminalEnd> = .None
+    /// Finds what runs, if this server can't end it any more. `.None` once nothing does.
+    pub running: Option<protocol.CommandRecord> = .None
     /// It is sure that only a shell waits at its prompt, and that nothing was typed since.
     pub is_resting: bool = false
 }
@@ -181,10 +185,12 @@ struct Desk {
     idle_since: Option<u64> = .None
     told: Told = Told {}
     told_at: u64 = 0
+    running: Option<protocol.CommandRecord> = .None
+    noted_at: u64 = 0
 }
 
 @derive(Eq)
-struct Told { title: str = "", busy: bool = false, program: str = "", rests: bool = false, has_ended: bool = false }
+struct Told { title: str = "", busy: bool = false, program: str = "", rests: bool = false, has_ended: bool = false, running: Option<protocol.CommandRecord> = .None }
 
 fn run_terminal(start: Start, variables: Vec<std.sys.EnvEntryBytes>, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ()) needs { Machine } {
     let (rows, cols) = fitting(start.rows, start.cols)
@@ -238,7 +244,8 @@ priv fn Desk.run_program(mut d: Desk, start: Start, variables: Vec<std.sys.EnvEn
     let id = p.process_id().raw().to_i32()
     // If there is no watcher, it doesn't run either: a crash would leave it behind.
     let problem: Option<std.sys.IoError> = try { tools.Watching.watch(id)?; d.serve(mut p, id, box, mut poller, answer, tell)?; .None } catch { e => .Some(e) }
-    d.finish(mut p, id)
+    let is_gone = d.finish(mut p, id)
+    if is_gone { d.running = .None }
     tools.Watching.forget(id)
     let status = p.kill_and_close()
     if problem is .Some(e) { fail e }
@@ -392,6 +399,7 @@ priv fn Desk.look(mut d: Desk, p: pty.Pty, id: i32, now: u64) needs { pty.PtySys
     // own, such as a loop, has put the terminal back to normal.
     d.busy = !(mode is .RawNoEcho) || tools.others_in_session(id) != .Some(0)
     d.program = if d.busy { tools.program_in_front(id) } else { "" }
+    if d.running.is_none() || (d.busy && now >= d.noted_at + NOTE_NS) { d.running = .Some(tools.note_session(id, d.running)); d.noted_at = if d.busy { now } else { 0 } }
     d.rests = !d.busy && now >= d.active_at + QUIET_NS
     d.look_at = if d.busy { .Some(now + LOOK_AGAIN_NS) } else if d.rests { .None } else { .Some(d.active_at + QUIET_NS) }
     if !d.rests || d.rules.is_used { d.idle_since = .None } else if d.idle_since.is_none() { d.idle_since = .Some(now) }
@@ -473,7 +481,7 @@ priv fn Desk.screen(d: Desk, i: u64, text: str) -> protocol.TerminalScreen {
     }
 }
 
-priv fn Desk.news(d: Desk) -> Told { Told { title: clean_title(d.kept.term.title()), busy: d.busy, program: d.program.clone(), rests: d.rests, has_ended: d.end.is_some() } }
+priv fn Desk.news(d: Desk) -> Told { Told { title: clean_title(d.kept.term.title()), busy: d.busy, program: d.program.clone(), rests: d.rests, has_ended: d.end.is_some(), running: d.running.clone() } }
 priv fn Desk.is_news(d: Desk) -> bool { d.told != d.news() }
 
 /// Puts into the inbox what others may know.
@@ -482,12 +490,12 @@ priv fn Desk.report(mut d: Desk, box: std.sync.Shared<std.sync.Mutex<Inbox>>, no
     if !d.is_news() || (d.end.is_none() && now < d.told_at + TELL_NS) { return }
     d.told = d.news()
     d.told_at = now
-    box.with_mutex({ mut b => b.title = d.told.title.clone(); b.busy = d.busy; b.program = d.program.clone(); b.ended = d.end.clone() })
+    box.with_mutex({ mut b => b.title = d.told.title.clone(); b.busy = d.busy; b.program = d.program.clone(); b.ended = d.end.clone(); b.running = d.running.clone() })
     tell()
 }
 
 /// Ends the program with everything that it started. It can still print, and we go on reading, or it would wait.
-priv fn Desk.finish(mut d: Desk, mut p: pty.Pty, id: i32) needs { Machine } {
+priv fn Desk.finish(mut d: Desk, mut p: pty.Pty, id: i32) -> bool needs { Machine } {
     let got = std.bytes.Bytes.new()
     if !tools.has_child_ended(id) {
         // One that closed its terminal by itself is about to end.
@@ -495,10 +503,11 @@ priv fn Desk.finish(mut d: Desk, mut p: pty.Pty, id: i32) needs { Machine } {
         let until = std.sys.Clock.now() + GOODBYE_NS
         while !tools.has_child_ended(id) && std.sys.Clock.now() < until { let _ = d.read(mut p, mut got, std.sys.Clock.now()); std.sys.Clock.sleep(std.time.millis(2)) }
     }
-    let _ = tools.end_child_session(id, GRACE_NS) { ns => let _ = d.read(mut p, mut got, std.sys.Clock.now()); std.sys.Clock.sleep(std.time.nanos(ns)) }
+    let is_gone = tools.end_child_session(id, GRACE_NS) { ns => let _ = d.read(mut p, mut got, std.sys.Clock.now()); std.sys.Clock.sleep(std.time.nanos(ns)) }
     // What it printed last can still be on its way.
     for _ in 0..64u64 { let before = d.unseen; if d.read(mut p, mut got, std.sys.Clock.now()) || d.unseen == before { break } }
     d.input.clear()
+    is_gone
 }
 
 // ------------------------------------------------------------------- what to run
