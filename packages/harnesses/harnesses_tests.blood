@@ -1,0 +1,158 @@
+/// Reading what an agent sends, and starting it. Whole conversations are tested with the real server and
+/// `packages/mock_harness` in `packages/e2e`.
+namespace harnesses
+
+priv fn heard(text: str) -> Line { read_line(std.bytes.of_str(text)) }
+priv fn update(body: str) -> Line { heard("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":{$body}}}") }
+
+test "what isn't a message is told from what we don't know" {
+    for text in ["", "hello", "42", "[]", "{}", "{\"id\":1}", "null", "{\"id\":\"x\"", "\u{0}"] { assert heard(text) == .Nonsense }
+    assert heard("{\"id\":\"mine\",\"result\":{}}") == .Other
+    assert heard("{\"method\":\"other\",\"params\":{}}") == .Other
+    assert heard("{\"id\":\"x\",\"method\":\"fs/read_text_file\",\"params\":{}}") == .Unknown { id: "\"x\"" }
+    // An answer must be a message too, so the ID can't be just anything.
+    assert heard("{\"id\":{\"a\":1},\"method\":\"fs/read_text_file\",\"params\":{}}") == .Other
+    assert heard("{\"id\":3,\"error\":{\"code\":-32000,\"message\":\"no\"}}") == .Refusal { id: 3, code: -32000, message: "no" }
+    assert heard("{\"id\":3,\"result\":{\"a\":[1]},\"error\":null}") == .Answer { id: 3, result: "{\"a\":[1]}" }
+}
+
+test "news of any form is read or left out, and never more than its limits" {
+    assert update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hi\"}") == .News { session: "s", news: .Text { text: "Hi", message: "" } }
+    assert update("\"sessionUpdate\":\"agent_message_chunk\",\"content\":7") == .News { session: "s", news: .Text { text: "", message: "" } }
+    assert update("\"sessionUpdate\":\"something_new\"") == .News { session: "s", news: .Other }
+    assert update("\"sessionUpdate\":\"tool_call\",\"title\":\"no ID\"") == .News { session: "s", news: .Other }
+    let .News { news: .Call { call }, .. } = update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"c\",\"title\":\"${std.text.repeat("x", 5000)}\\n\\u001b[31m\",\"kind\":7,\"status\":\"strange\",\"locations\":[{\"path\":3},{\"path\":\"/a\"},{\"path\":\"/a\"}],\"content\":[{\"type\":\"diff\",\"path\":\"/a\",\"newText\":\"b\\n\"},5,{\"type\":\"terminal\",\"terminalId\":\"t\"}]") else { assert false; return }
+    assert call.title is .Some(t) && t.len() <= MAX_LINE + 10 && call.kind.is_none() && call.state == .Some(.Open) && call.paths == .Some(["/a"])
+    assert call.diff is .Some((d, false)) && d.contains("+b") && call.text == .Some("")
+    let .News { news: .Usage { context, cost }, .. } = update("\"sessionUpdate\":\"usage_update\",\"used\":5,\"size\":10,\"cost\":{\"amount\":0.5,\"currency\":\"EUR\"}") else { assert false; return }
+    // Not something we could add up.
+    assert context == .Some(protocol.ContextUse { used: 5, size: 10 }) && cost.is_none()
+    let .News { news: .Usage { context, cost }, .. } = update("\"sessionUpdate\":\"usage_update\",\"used\":-5,\"size\":\"x\",\"cost\":{\"amount\":-1,\"currency\":\"USD\"}") else { assert false; return }
+    assert context.is_none() && cost.is_none()
+}
+
+test "a question offers only answers whose meaning we know" {
+    let .MayI { id, choices, .. } = heard("{\"id\":\"q-1\",\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s\",\"toolCall\":{\"toolCallId\":\"c\"},\"options\":[{\"optionId\":\"a\",\"name\":\"Yes\",\"kind\":\"allow_once\"},{\"optionId\":\"b\",\"name\":\"All\",\"kind\":\"allow_everything\"},{\"optionId\":\"a\",\"name\":\"Twice\",\"kind\":\"reject_once\"},{\"name\":\"none\",\"kind\":\"reject_once\"}]}}") else { assert false; return }
+    assert id == "\"q-1\"" && choices == [protocol.AnswerChoice { id: "a", name: "Yes", kind: .AllowOnce }]
+    assert permission_text(id, .Some("a\"b")) == "{\"jsonrpc\":\"2.0\",\"id\":\"q-1\",\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"a\\\"b\"}}}\n"
+}
+
+priv fn bytes_of(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+priv fn variable(name: str, value: str) -> std.sys.EnvEntryBytes { std.sys.EnvEntryBytes { key: bytes_of(name), value: bytes_of(value) } }
+priv fn usual_variables() -> Vec<std.sys.EnvEntryBytes> { [variable("PATH", "/nowhere:/usr/bin:/bin"), variable("HOME", "/tmp"), variable("OPENAI_API_KEY", "sk"), variable("BLOODYHARNESS_DEV", "1"), variable("WORK", "w")] }
+
+test "the environment has no secrets, and the entry's own values win" {
+    let entry = protocol.HarnessEntry { name: "x", variables: [
+        protocol.HarnessVariable { name: "WORK", value: .Plain { text: "mine" } }, protocol.HarnessVariable { name: "NEW", value: .Hidden { text: .Some("n") } }
+        protocol.HarnessVariable { name: "NONE", value: .FromServer },
+    ] }
+    let start = protocol.HarnessStart { entry, folder: "/tmp" }
+    let given = environment_for(usual_variables(), start)
+    given.sort()
+    assert given == ["HOME=/tmp", "NEW=n", "PATH=/nowhere:/usr/bin:/bin", "WORK=mine"]
+    start.entry.variables = [protocol.HarnessVariable { name: "OPENAI_API_KEY", value: .FromServer }]
+    assert environment_for(usual_variables(), start).contains("OPENAI_API_KEY=sk")
+}
+
+test "a program is found as in a terminal" {
+    provide { std.sys.Host } {
+        let environment: Vec<str> = ["PATH=:.:/nowhere:/bin"]
+        assert find_program("sh", environment)? == "/bin/sh" && find_program("/bin/sh", environment)? == "/bin/sh"
+        for name in ["", "no-such", "bin/sh", "./sh", "/nowhere/sh", "/etc", "/etc/hosts", "sh -c x"] { assert (try find_program(name, environment)) is .Err(_) }
+    }
+}
+
+/// Answers everything at once. A message `wait` gets no answer until it is cancelled.
+priv const AGENT: str = r#"while read -r line; do
+    id=${line#*'"id":'}; id=${id%%,*}; body='{}'
+    case $line in
+        *'"initialize"'*) body='{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}' ;;
+        *session/new*) body='{"sessionId":"s1"}' ;;
+        *session/cancel*) id=$waits; waits=; body='{"stopReason":"cancelled"}' ;;
+        *session/prompt*)
+            case $line in *wait*) waits=$id; continue ;; esac
+            echo '{"method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'$$'"}}}}'
+            body='{"stopReason":"end_turn"}' ;;
+    esac
+    echo '{"id":'$id',"result":'$body'}'
+done"#
+
+priv fn turn_of(thread: str, session: str, text: str) -> protocol.HarnessTurn {
+    let entry = protocol.HarnessEntry { id: "h", name: "Shell", program: "/bin/sh", args: ["-c", AGENT.clone()] }
+    protocol.HarnessTurn { start: protocol.HarnessStart { entry, folder: "/tmp" }, thread_id: thread.clone(), session_id: session.clone(), text: text.clone() }
+}
+
+/// Runs a turn and answers the process ID of the agent, and what was noted: `+` for a program, `-` for its end.
+priv fn say(thread: str, session: str, mut notes: str) -> str needs { protocol.OtherHarnesses, std.tasks.Tasks } fails { protocol.Error } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let said = ""
+    let _ = protocol.OtherHarnesses.turn(turn_of(thread, session, "hello"), stop.token(), { r => notes.push(if r.is_some() { "+" } else { "-" }); true }, { e => if e is .Text { text, .. } { said.push(text) } })?
+    said
+}
+
+test "a program stays for the next turn, and ends when it is idle, closed, or not wanted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        provide { Live(usual_variables()) } {
+            let notes = ""
+            let first = say("a", "", mut notes)?
+            assert !first.is_empty() && say("a", "s1", mut notes)? == first && notes == "+"
+            let gone = ""
+            let now = std.sys.Clock.now()
+            let next = protocol.OtherHarnesses.close_idle(now, { t => gone.push(t) })
+            assert gone.is_empty() && next is .Some(at) && at > now && at <= now + 600 * SECOND
+            assert protocol.OtherHarnesses.close_idle(now + 601 * SECOND, { t => gone.push(t) }).is_none() && gone == "a"
+            assert (try std.sys.Process.kill(std.num.parse_u64(first) ?? 1, 0)) is .Err(_)
+            // It goes on in a new one.
+            let second = say("a", "s1", mut notes)?
+            assert second != first && notes == "++"
+            // Another conversation than the one that the program has.
+            assert say("a", "", mut notes)? != second && notes == "++-+"
+            let _ = say("b", "", mut notes)?
+            gone = ""
+            protocol.OtherHarnesses.close("b", { t => gone.push(t) })
+            assert gone == "b"
+            protocol.OtherHarnesses.close_entry("other", { t => gone.push(t) })
+            assert gone == "b"
+            protocol.OtherHarnesses.close_all({ t => gone.push(t) })
+            assert gone == "ba"
+            assert (try say("a", "s1", mut notes)) is .Err(_)
+        }
+    }
+}
+
+test "a program that can't be noted never runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        provide { Live(usual_variables()) } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            let result = try protocol.OtherHarnesses.turn(turn_of("a", "", "hello"), stop.token(), { r => r.is_none() }, { _e => () })
+            assert result is .Err(_)
+        }
+    }
+}
+
+priv fn wait_turn(source: std.tasks.CancelToken) -> bool needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    let result = try protocol.OtherHarnesses.turn(turn_of("a", "", "wait"), source, { _r => true }, { _e => () })
+    result is .Ok(e) && e.finish == .Cancelled
+}
+
+test "closing a thread in its turn ends the program after it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        provide { Live(usual_variables()) } {
+            let stop = std.tasks.CancelSource.new()
+            defer stop.close()
+            scope {
+                let turn = fork { wait_turn(stop.token()) }
+                std.tasks.sleep(std.time.millis(200)) ?? ()
+                let gone = ""
+                protocol.OtherHarnesses.close("a", { t => gone.push(t) })
+                assert gone.is_empty()
+                stop.cancel()
+                assert std.tasks.Task.join(move turn)?
+                // Nothing is left to wait for.
+                assert protocol.OtherHarnesses.close_idle(0, { t => gone.push(t) }).is_none() && gone.is_empty()
+            }
+        }
+    }
+}

@@ -1,0 +1,110 @@
+/// Programs that run for a long time and are talked to, such as other harnesses. They are started and ended
+/// like commands: in a session of their own, noted before they run, and with everything they started.
+namespace tools
+
+/// The most of what a program prints to its error output that is kept.
+priv const ERRORS_KEPT: u64 = 8192
+
+/// The most processes that a record names. One is enough.
+priv const MAX_KNOWN: u64 = 100
+
+/// Like [[GATE]], but the program keeps the input.
+priv const PROGRAM_GATE: str = "read -r BLOODYHARNESS_GO && exec \"$$0\" \"$$@\""
+
+pub linear struct Program {
+    priv child: std.sys.IoChild
+    priv id: i32
+    priv record: protocol.CommandRecord
+    priv errors: std.bytes.Bytes
+}
+
+/// What came of reading from a program.
+@derive(Copy, Eq, Show)
+pub enum Heard { Something, Nothing, End }
+
+/// Starts the program at the path `program`, without a shell reading any of it. `environment` is all that it
+/// gets. It only runs once `started` has answered true. `.None` otherwise.
+pub fn start_program(program: str, args: Vec<str>, folder: str, environment: Vec<str>, started: |protocol.CommandRecord| -> bool) -> Option<Program>
+    needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let all: Vec<str> = ["-c", PROGRAM_GATE.clone(), program.clone()]
+    for a in args { all.push(a.clone()) }
+    let command = std.sys.Command { program: "/bin/sh", args: all, cwd: folder.clone(), env: .Some(environment.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })?
+    let id = child.pid().to_i32()
+    let p = Program { id, record: record_of(id), child: move child, errors: std.bytes.Bytes.new() }
+    if !started(p.record) { let _ = p.end(0); return .None }
+    // If this fails, someone killed it, which reading notices.
+    p.child.write_all(b"go\n") ?? ()
+    .Some(p)
+}
+
+/// The record of it with everything that it started, if that has changed since the last call. Without that, a
+/// program that ends together with a killed server would leave nothing to know the rest by.
+pub fn Program.changed_record(mut p: Program) -> Option<protocol.CommandRecord> needs { SystemCalls, std.sys.Fs } {
+    let gone: Set<i32> = Set.new()
+    let others: Vec<protocol.KnownProcess> = []
+    provide { System } {
+        let seen = try { look(p.id, mut gone)?.alive } catch { _ => return .None }
+        for id in seen { if id != p.id && others.len() < MAX_KNOWN && Processes.about(id) is .Some(a) { others.push(protocol.KnownProcess { id: id.to_u32(), started: a.started.clone() }) } }
+    }
+    if others == p.record.others { return .None }
+    p.record.others = others
+    .Some(p.record.clone())
+}
+
+/// Adds what the program printed to `into`, waiting for some at most `wait_ns`.
+pub fn Program.read(mut p: Program, mut into: std.bytes.Bytes, wait_ns: u64) -> Heard {
+    let heard: Heard = try { if p.child.read_stdout_within(mut into, wait_ns)? == 0 { .End } else { .Something } } catch { e => if e.kind == .TimedOut { .Nothing } else { .End } }
+    // Always, or a program that prints many errors would stop, or fill our memory.
+    p.read_errors()
+    heard
+}
+
+priv fn Program.read_errors(mut p: Program) {
+    for _ in 0..64u64 { if (p.child.read_stderr_within(mut p.errors, 0) ?? 0) == 0 { break } }
+    if p.errors.len() > ERRORS_KEPT * 2 { p.errors.consume(p.errors.len() - ERRORS_KEPT) }
+}
+
+/// Writes as many bytes as the program takes now. `.None` when it takes no more input at all.
+pub fn Program.write(mut p: Program, bytes: [u8]) -> Option<u64> { try { .Some(p.child.write_some(bytes)?) } catch { e => if e.kind == .WouldBlock { .Some(0) } else { .None } } }
+
+/// The end of what it printed to its error output.
+pub fn Program.errors(mut p: Program) -> str {
+    p.read_errors()
+    let from = p.errors.len().saturating_sub(ERRORS_KEPT)
+    std.text.from_utf8_lossy(p.errors.view_range(from, p.errors.len()))
+}
+
+/// How it ended, if it has.
+pub fn Program.outcome(p: Program) -> Option<Outcome> needs { SystemCalls } {
+    match exit_of(p.id) { .Some(.Code { code }) => .Some(.Exited { code }), .Some(.Signal { number }) => .Some(.Killed { signal: number }), .Some(.Unknown) => .Some(.Unknown), .None => .None }
+}
+
+/// Ends it and everything it started, and returns when they are gone. After `grace_ns` it insists. False when
+/// something is left that the system doesn't let us end.
+pub fn Program.end(move p: Program, grace_ns: u64) -> bool needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Program { child, id, .. } = move p
+    let printed = no_output()
+    child.close_stdin()
+    let limit = grace_ns + 2000000000
+    let ending = provide { System } { try end_session(id, .None, grace_ns, limit, { ns => read_for(mut child, mut printed, ns) }) }
+    let clean = match move ending {
+        .Ok(e) => e.left.is_empty()
+        .Err(_) => { end_blindly(id, limit, { ns => read_for(mut child, mut printed, ns) }); has_ended(id) }
+    }
+    if has_ended(id) { std.sys.IoChild.abort(move child); return clean }
+    // We may not signal it, so waiting for it could take forever.
+    let let_go = std.sys.IoChild.detach(move child)
+    if move let_go is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    false
+}
+
+/// What of `variables` may be passed on, as `NAME=value`: not our own, and none with a name that matches one of
+/// `secret`.
+pub fn clean_environment(variables: Vec<std.sys.EnvEntryBytes>, secret: Vec<str>) -> Vec<str> { passed_on(variables, secret) }
+
+/// The diff of a change that someone else made or wants to make, for people, and whether some of it was left
+/// out. `old` is `.None` for a new file.
+pub fn show_change(path: str, old: Option<str>, new: str, limit: u64) -> (str, bool) {
+    diff_texts(old ?? "", new, old.is_none(), visible_name(path), limit)
+}

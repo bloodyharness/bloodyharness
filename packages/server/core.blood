@@ -19,7 +19,7 @@ priv const MAX_SLOW_COMMANDS: u64 = 16u64
 priv const TEXT_GROUP_NS: u64 = 30000000u64
 
 /// Everything that the server uses from outside.
-pub bundle Services = { protocol.Store, protocol.Provider, protocol.Tools, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+pub bundle Services = { protocol.Store, protocol.Provider, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 
 /// A command waiting for a task to run it.
 struct Work {
@@ -38,6 +38,12 @@ enum Job {
     SaveDrafts,
     /// End what a killed server left running.
     CleanUp { calls: Vec<protocol.RunningCall> },
+    /// The same for programs of harnesses, by the ID of their notes.
+    EndPrograms { programs: Vec<(str, protocol.CommandRecord)> },
+    /// See [[Core.close_idle]].
+    CloseIdle,
+    /// End the program of a thread that is gone.
+    CloseHarness { thread_id: str },
 }
 
 /// Folders that the server has to know about.
@@ -91,6 +97,9 @@ struct Active {
     /// The thread changed since a save began.
     unsaved: bool = false
     clock: ReplyClock
+    /// Whether a harness writes this reply, and what we know of it. See [[Core.run_harness]].
+    by_harness: bool = false
+    harness: HarnessReply = HarnessReply {}
 }
 
 @derive(Copy, Eq)
@@ -117,6 +126,8 @@ struct ReplyClock {
     /// The request under way, if there is one, and what it counts if the reply is stopped now.
     under_way: bool = false
     if_stopped: Option<f64> = .None
+    /// What a harness says it cost. Then nobody knows a real `cost`.
+    estimate: Option<f64> = .None
 }
 
 /// Ends the time of a question or a tool, if there is one.
@@ -156,7 +167,7 @@ fn ReplyClock.stats(c: ReplyClock, steps: u64, now: u64) -> protocol.Stats {
     protocol.Stats {
         first_ms: first, total_ms: b.total_ms + now.saturating_sub(c.began) / 1000000, thinking_ms: b.thinking_ms + c.thinking / 1000000
         waiting_ms: b.waiting_ms + c.waiting / 1000000, tools_ms: b.tools_ms + c.tools / 1000000, steps: b.steps + steps, usage: c.usage
-        cost: if c.under_way { added(c.cost, c.if_stopped) } else { c.cost }
+        cost: if c.under_way { added(c.cost, c.if_stopped) } else { c.cost }, estimate: c.estimate
     }
 }
 
@@ -190,6 +201,10 @@ struct State {
     new_drafts_unsaved: bool = false
     /// When both are due to be saved.
     drafts_at: Option<u64> = .None
+    /// The note of each harness program that runs, by its thread.
+    programs: Map<str, str> = Map.new()
+    /// When to look again for harness programs that nobody uses, on the monotonic clock.
+    close_at: Option<u64> = .None
     stopping: bool = false
     /// Stop once no reply is active, and start no new ones.
     quiet: bool = false
@@ -215,6 +230,8 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
     // Listed before any client can start a command of its own. Usually there is nothing.
     let left = protocol.Store.running_calls() ?? []
     if !left.is_empty() { state.add_job(.CleanUp { calls: left }) }
+    let programs = protocol.Store.harness_programs() ?? []
+    if !programs.is_empty() { state.add_job(.EndPrograms { programs }) }
     Core {
         folders: folders.clone()
         state: std.sync.Mutex.new(move state)
@@ -320,7 +337,7 @@ pub fn Core.is_settled(core: Core, client: u64) -> bool {
 
 // ----------------------------------------------------------------- commands
 
-fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } }
+fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } | .TestHarness { .. } | .SyncHarness { .. } }
 
 /// Accepts a command. [[Core.take_starts]] then counts it.
 pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) {
@@ -358,6 +375,9 @@ pub fn Core.run_next(core: Core) needs { Services } {
         .FindPrices => core.find_prices()
         .SaveDrafts => core.save_drafts(true)
         .CleanUp { calls } => core.clean_up(calls)
+        .EndPrograms { programs } => core.end_programs(programs)
+        .CloseIdle => core.close_idle()
+        .CloseHarness { thread_id } => protocol.OtherHarnesses.close(thread_id, { id => core.forget_program(id) })
     }
 }
 
@@ -417,7 +437,12 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .SetKey { account_id, key } => core.set_key(work, account_id, key)?
             .TestAccount { account_id } => core.test_account(work, account_id)?
             .SyncModels { account_id } => core.sync_models(work, account_id)?
-            .ListHarnesses | .SaveHarness { .. } | .DeleteHarness { .. } | .TestHarness { .. } | .SyncHarness { .. } | .SetHarnessOptions { .. } => fail error(.UnknownMethod, "This server can't do that yet")
+            .ListHarnesses => core.answer(work, .Harnesses { harnesses: harness_views()?, kinds: protocol.OtherHarnesses.kinds() })
+            .SaveHarness { harness } => core.save_harness(work, harness)?
+            .DeleteHarness { harness_id } => core.delete_harness(work, harness_id)?
+            .TestHarness { harness_id } => core.check_harness(work, harness_id, false)?
+            .SyncHarness { harness_id } => core.check_harness(work, harness_id, true)?
+            .SetHarnessOptions { thread_id, effort, mode } => core.set_harness_options(work, thread_id, effort, mode)?
             .GetSettings => core.answer(work, core.shown_settings())
             .SaveSettings { settings } => core.save_settings(work, settings)?
             .Status => core.answer(work, core.status())
@@ -504,12 +529,12 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
 /// `editing`.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_HARNESSES] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => if s.flush_at is .Some(a) && s.drafts_at is .Some(b) { .Some(std.num.min(a, b)) } else if s.flush_at.is_some() { s.flush_at } else { s.drafts_at } }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), s.close_at) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -519,6 +544,7 @@ pub fn Core.flush(core: Core, now: u64) {
             for i in 0..s.active.len() { s.send_text(i) }
         }
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
+        if s.close_at is .Some(at) && now >= at { s.close_at = .None; s.add_job(.CloseIdle) }
     })
 }
 

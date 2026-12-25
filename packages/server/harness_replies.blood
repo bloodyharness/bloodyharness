@@ -1,0 +1,405 @@
+/// Replies that a harness writes. It runs its own loop and its own tools, so a whole reply is one call of
+/// [[protocol.OtherHarnesses]], and we only write down and pass on what it says.
+///
+/// Its task stays while a question waits for the user, because the harness does too. Nothing here decides
+/// whether a call may run: the harness asks when it wants to.
+///
+/// All that it says is data from outside, whatever it looks like. Its calls become [[protocol.HARNESS_TOOL]]
+/// calls with IDs of ours, never one of our tools.
+namespace server
+
+/// The most of a call's output that goes in the thread. The rest is in its details.
+priv const SHORT_OUTPUT: u64 = 8192u64
+/// The most output and diffs that are kept of one reply.
+priv const MAX_KEPT: u64 = 67108864u64
+/// The most of a plan, and of the commands that a harness offers, in a thread.
+priv const MAX_PLAN: u64 = 65536u64
+priv const MAX_OFFERED: u64 = 131072u64
+
+/// What [[Active]] knows of a reply that a harness writes.
+struct HarnessReply {
+    /// Our IDs of its calls, by its own.
+    calls: Map<str, str> = Map.new()
+    questions: Vec<HarnessQuestion> = []
+    /// Our IDs of calls that the user refused.
+    refused: Vec<str> = []
+    /// The user chose an effort or a mode while it was written.
+    chosen: bool = false
+}
+
+struct HarnessQuestion {
+    id: str
+    /// Our ID.
+    call: str
+    choices: Vec<protocol.AnswerChoice>
+}
+
+// ---------------------------------------------------------------- starting
+
+/// [[Core.prepare_reply]] for a thread with a harness.
+fn prepare_for_harness(from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+    let thread = from.clone()
+    let entry = usable_harness(thread.account_id)?
+    if project_of(thread).is_none() { fail error(.Invalid, "This thread's project was removed, and a harness works in a folder. Start a new thread") }
+    let own = thread.harness ?? protocol.ThreadHarness {}
+    if own.session_id.is_empty() && thread.messages.any({ m => m.role == .Assistant && m.status == .Complete }) { fail error(.Invalid, "The harness's own memory of this conversation is lost. Start a new thread") }
+    let now = wall_ms()
+    let began = std.sys.Clock.now()
+    let replaces: Option<str> = .None
+    let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: entry.id.clone(), model: thread.model.clone(), created_at: now }
+    match start {
+        .Send { text } => {
+            if thread.title.is_empty() { thread.title = tidy(text, TITLE_CHARS) }
+            add_message(mut thread, text, now)?
+        }
+        .Queued { queued_id } => {
+            let next = thread.queue.messages.try_remove(find_queued(thread.queue, queued_id)?) ?? fail error(.Internal, "No message")
+            thread.queue.paused = false
+            add_message(mut thread, next.text, now)?
+        }
+        .Edit { .. } | .Again { .. } => fail error(.Invalid, "This harness can't go back to an earlier message. Send a new one")
+        // The harness remembers the first try, and gets the message once more.
+        .Retry => {
+            if thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].role == .Assistant { replaces = .Some((thread.messages.pop() ?? fail error(.Internal, "No reply")).id) }
+            if thread.messages.is_empty() { fail error(.Invalid, "There is nothing to retry") }
+            thread.queue.paused = false
+        }
+        .Continue => {
+            let last = thread.messages.len()
+            if last < 2 || thread.messages[last - 1].finish != Option.Some(protocol.Finish.StepLimit) { fail error(.Invalid, "This reply didn't pause, so it can't go on. Send a message instead") }
+            reply = thread.messages.pop() ?? fail error(.Internal, "No reply")
+            reply.status = .Streaming
+            reply.finish = .None
+            replaces = .Some(reply.id.clone())
+            thread.queue.paused = false
+        }
+    }
+    thread.archived = false
+    if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Start a new one, or send a shorter message") }
+    let size = 0u64
+    for p in reply.parts { size += part_size(p) }
+    thread.messages.push(reply)
+    thread.updated_at = now
+    // Nothing is ever sent with it.
+    let base = protocol.ChatRequest { account: protocol.Account { id: entry.id.clone(), label: entry.name.clone(), api: .Custom }, key: .None, model: thread.model.clone(), messages: [] }
+    Prepared { queue_changed: thread.queue != from.queue, thread, base, size, began, replaces, is_rewritten: false }
+}
+
+fn State.begin_harness(mut s: State, i: u64, began: u64) {
+    s.active[i].by_harness = true
+    s.active[i].steps = 1
+    s.active[i].clock.piece_at = began
+    s.active[i].clock.cost = .None
+    s.active[i].clock.estimate = s.active[i].clock.before.estimate
+}
+
+fn Core.is_for_harness(core: Core, reply_id: str) -> bool { core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].by_harness } else { false } }) }
+
+/// How many replies only wait for the user and still have a task. Without clients, they don't keep the server
+/// from ending.
+fn Core.waiting_harnesses(core: Core) -> u64 { core.state.with({ mut s => s.active.count({ a => a.by_harness && a.stage == .Waiting && !a.ended }) }) }
+
+/// What to ask of the harness.
+priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+    let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].thread.clone()), .None => Option.None } })
+    let .Some(thread) = found else { fail error(.Busy, "The reply had ended") }
+    let entry = usable_harness(thread.account_id)?
+    let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
+    let own = thread.harness ?? protocol.ThreadHarness {}
+    let last = thread.messages.len() - 1
+    // One that goes on after a pause has parts already.
+    let text = if thread.messages[last].parts.is_empty() { text_of(thread.messages[last - 1]) } else { "Continue" }
+    protocol.HarnessTurn {
+        start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), text, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone()
+        instructions: instructions([core.settings().instructions, .Some(project.instructions.clone()), .Some(thread.instructions.clone())])
+    }
+}
+
+priv fn text_of(m: protocol.Message) -> str {
+    let out = ""
+    for p in m.parts { if p.body is .Text { text } { out.push(text) } }
+    out
+}
+
+/// Has the harness write the reply, to its end.
+fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) needs { Services } {
+    let asked = try core.harness_turn(reply_id)
+    let .Ok(turn) = asked else { if asked is .Err(e) { core.finish_reply(reply_id, .Failed, .None, .Some(e)) }; return }
+    let began = std.sys.Clock.now()
+    let first: Option<u64> = .None
+    let save_at = began + SAVE_EVERY_NS
+    let kept = 0u64
+    let record = protocol.UsageRecord { at: wall_ms(), account_id: turn.start.entry.id.clone(), account_label: turn.start.entry.name.clone(), model: turn.model.clone(), thread_id: turn.thread_id.clone(), message_id: reply_id.clone(), harness: true }
+    record.project_id = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].thread.project_id.clone() } else { Option.None } })
+    // So that a server that ends waits for its program, and then kills it.
+    core.state.with({ mut s => s.tools_at_work += 1 })
+    let result = try protocol.OtherHarnesses.turn(turn, cancel.token(), { program => core.note_program(turn.thread_id, program) }, { event =>
+        let now = std.sys.Clock.now()
+        if first.is_none() && event is .Text { .. } | .Thinking { .. } | .Call { .. } { first = .Some(now) }
+        if core.is_on(reply_id) {
+            if core.take_event(reply_id, turn.thread_id, event, now, mut kept) is .Some(problem) {
+                // This also cancels the turn.
+                core.finish_reply(reply_id, .Failed, .None, .Some(problem))
+            } else if now >= save_at || event is .Session { .. } {
+                let _ = try core.save_reply(reply_id)
+                let saved = std.sys.Clock.now()
+                save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
+            }
+        }
+    })
+    let (status, finish, problem): (protocol.MessageStatus, Option<protocol.Finish>, Option<protocol.Error>) = match result {
+        .Ok(ending) => {
+            record.usage = ending.usage
+            record.estimate = ending.estimate
+            if ending.finish == .Cancelled { (.Stopped, .None, .None) } else { (.Complete, .Some(ending.finish), .None) }
+        }
+        .Err(e) => (.Failed, .None, .Some(e.clone()))
+    }
+    record.failed = status == .Failed && core.is_on(reply_id)
+    note_request(mut record, began, first)
+    core.state.with({ mut s =>
+        s.tools_at_work -= 1
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        s.active[i].clock.usage = record.usage
+        if record.estimate is .Some(more) { s.active[i].clock.estimate = .Some((s.active[i].clock.estimate ?? 0.0) + more) }
+        if status == .Complete { s.close_silent_calls(i) }
+    })
+    core.finish_reply(reply_id, status, finish, problem)
+    core.close_idle()
+}
+
+/// Calls of a turn that ended well, of which the harness never said how they ended.
+priv fn State.close_silent_calls(mut s: State, i: u64) {
+    let last = s.active[i].reply()
+    for (id, _) in open_calls(s.active[i].thread.messages[last].parts) { s.push_result(i, id, "The harness didn't say how this ended.", .Stopped) }
+}
+
+// ------------------------------------------------------------ what it says
+
+/// Adds what the harness says to its reply, and tells clients. Answers with the problem when the reply would
+/// get too long.
+priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protocol.HarnessEvent, now: u64, mut kept: u64) -> Option<protocol.Error> needs { Services } {
+    match event {
+        .Text { text, starts } => {
+            if starts { let _ = core.add_piece(reply_id, .EndText { extra: .None }, now) }
+            return core.add_piece(reply_id, .Text { text: text.clone() }, now)
+        }
+        .Thinking { text } => return core.add_piece(reply_id, .Reasoning { text: text.clone() }, now)
+        .Call { id, call, state, output, diff, cut } => return core.take_call(reply_id, thread_id, id, call, state, output, protocol.ToolDetail { question: call.title.clone(), diff: diff.clone(), cut }, now, mut kept)
+        .Question { id, call_id, choices } => core.take_question(reply_id, thread_id, id, call_id, choices, now)
+        .Plan { steps } => core.set_plan(reply_id, steps)
+        .Session { id } => core.change_harness(reply_id, { mut h, _chosen => h.session_id = id.clone() })
+        .Context { context } => core.change_harness(reply_id, { mut h, _chosen => h.context = .Some(context) })
+        .Offers { can, efforts, modes, commands, effort, mode } => core.change_harness(reply_id, { mut h, chosen =>
+            h.can = can
+            h.efforts = [e.clone() for e in efforts[0..std.num.min(efforts.len(), 50)]]
+            h.modes = [m.clone() for m in modes[0..std.num.min(modes.len(), 50)]]
+            h.commands = commands.clone()
+            while json_size(h.commands) > MAX_OFFERED { h.commands.truncate(h.commands.len() / 2) }
+            if chosen { return }
+            if effort.is_some() { h.effort = effort.clone() }
+            if mode.is_some() { h.mode = mode.clone() }
+        })
+    }
+    .None
+}
+
+priv fn Core.change_harness(core: Core, reply_id: str, change: |mut protocol.ThreadHarness, bool| -> ()) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        let old = s.active[i].thread.harness.clone() ?? protocol.ThreadHarness {}
+        let new = old.clone()
+        change(mut new, s.active[i].harness.chosen)
+        if new == old { return }
+        s.active[i].thread.harness = .Some(new.clone())
+        s.active[i].unsaved = true
+        let thread_id = s.active[i].thread.id.clone()
+        s.emit(.ThreadHarnessChanged { thread_id, harness: new })
+    })
+    core.waker.wake()
+}
+
+priv fn Core.set_plan(core: Core, reply_id: str, steps: Vec<protocol.PlanStep>) {
+    let plan = steps.clone()
+    while json_size(plan) > MAX_PLAN { plan.truncate(plan.len() / 2) }
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        let last = s.active[i].reply()
+        if s.active[i].thread.messages[last].plan == plan { return }
+        s.active[i].thread.messages[last].plan = plan.clone()
+        s.active[i].unsaved = true
+        let thread_id = s.active[i].thread.id.clone()
+        s.emit(.PlanChanged { thread_id, message_id: reply_id.clone(), plan: plan.clone() })
+    })
+    core.waker.wake()
+}
+
+/// Shows a call as it is now. When it has ended, its details are stored before clients can see that.
+priv fn Core.take_call(core: Core, reply_id: str, thread_id: str, theirs: str, call: protocol.HarnessCall, state: protocol.HarnessCallState, output: str, detail: protocol.ToolDetail, now: u64, mut kept: u64) -> Option<protocol.Error> needs { protocol.Store, std.sys.Random } {
+    let fresh = try { new_id("c")? } catch { e => return .Some(e.clone()) }
+    let arguments = std.json.encode(call)
+    let shown = core.state.with({ mut s => s.show_call(reply_id, theirs, fresh, arguments, now) })
+    core.waker.wake()
+    let id = match shown { .Shown { id } => id.clone(), .Gone => return .None, .TooLong => return .Some(too_long()) }
+    if state == .Running {
+        // For a question that may follow.
+        if !detail.diff.is_empty() { let _ = try protocol.Store.save_tool_record(thread_id, id, protocol.ToolRecord { detail: detail.clone() }) }
+        return .None
+    }
+    let short = start_and_end(output, SHORT_OUTPUT)
+    let record = protocol.ToolRecord { detail: detail.clone() }
+    if short != output { record.detail.output = output.clone() }
+    let bytes = record.detail.output.len() + record.detail.diff.len()
+    if kept + bytes > MAX_KEPT {
+        record.detail.output = ""
+        record.detail.diff = ""
+        record.detail.cut = true
+    } else { kept += bytes }
+    // Without them the conversation is still complete.
+    let _ = try protocol.Store.save_tool_record(thread_id, id, record)
+    let fits = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return true }
+        let was_refused = s.active[i].harness.refused.contains(id)
+        let outcome: protocol.ToolOutcome = if state == .Done { .Done } else if was_refused { .Refused } else { .Failed }
+        let size = json_size(short) + 100
+        if s.active[i].size + size > MAX_REPLY_BYTES + RESULT_ROOM { return false }
+        s.active[i].size += size.saturating_sub(RESULT_ROOM)
+        // It went on without waiting for the answer.
+        s.drop_question(i, id)
+        s.push_result(i, id, short, outcome)
+        s.look_at_clock(i, now)
+        true
+    })
+    core.waker.wake()
+    if fits { .None } else { .Some(too_long()) }
+}
+
+priv fn too_long() -> protocol.Error { error(.Provider, "The reply was stopped because it got too long") }
+
+priv enum Shown { Shown { id: str }, Gone, TooLong }
+
+/// Adds a call under the ID `fresh`, or changes the one we have of it.
+priv fn State.show_call(mut s: State, reply_id: str, theirs: str, fresh: str, arguments: str, now: u64) -> Shown {
+    let .Some(i) = s.find_reply(reply_id) else { return .Gone }
+    let last = s.active[i].reply()
+    let known = s.active[i].harness.calls.lookup(theirs)
+    let id = if known is .Some(k) { k.clone() } else { fresh.clone() }
+    let place = if known.is_some() { s.active[i].thread.messages[last].parts.find_index({ p => p.body is .ToolCall { id: c, .. } && c == id }) ?? return .Gone } else { s.active[i].thread.messages[last].parts.len() }
+    let state: protocol.ToolState = .Running
+    let old = 0u64
+    if known.is_some() {
+        let part = s.active[i].thread.messages[last].parts[place].clone()
+        if part.body is .ToolCall { arguments: before, state: now_in, .. } { if before == arguments { return .Shown { id } }; state = now_in }
+        old = part_size(part)
+    }
+    let part = protocol.Part { body: .ToolCall { id: id.clone(), tool: protocol.HARNESS_TOOL.clone(), arguments: arguments.clone(), state } }
+    let size = part_size(part)
+    if s.active[i].size - old + size > MAX_REPLY_BYTES { return .TooLong }
+    // Text before it that wasn't sent yet has to arrive first.
+    s.send_text(i)
+    s.active[i].size = s.active[i].size - old + size
+    s.active[i].unsaved = true
+    if known.is_some() { s.active[i].thread.messages[last].parts[place] = part.clone() } else {
+        s.active[i].thread.messages[last].parts.push(part.clone())
+        s.active[i].text_part = .None
+        s.active[i].writing = .Nothing
+        s.active[i].thinking = .None
+        s.active[i].harness.calls.insert(theirs.clone(), id.clone())
+        if s.active[i].clock.first.is_none() { s.active[i].clock.first = .Some(now.saturating_sub(s.active[i].clock.began)) }
+        s.look_at_clock(i, now)
+    }
+    let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: reply_id.clone(), part: place, value: part }
+    s.emit(event)
+    .Shown { id }
+}
+
+/// Counts the time from now on as waiting for the user, as work of tools, or as neither.
+priv fn State.look_at_clock(mut s: State, i: u64, now: u64) {
+    s.active[i].clock.close(now)
+    s.active[i].clock.piece_at = now
+    let last = s.active[i].reply()
+    if s.active[i].stage == .Waiting { s.active[i].clock.waits_since = .Some(now) } else if !open_calls(s.active[i].thread.messages[last].parts).is_empty() { s.active[i].clock.runs_since = .Some(now) }
+}
+
+// ----------------------------------------------------------------- questions
+
+/// Shows a question of the harness, or answers it with yes in the mode that never asks.
+priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: str, theirs: str, choices: Vec<protocol.AnswerChoice>, now: u64) needs { protocol.Store, protocol.OtherHarnesses } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let found = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let .Some(call) = s.active[i].harness.calls.lookup(theirs) else { return Option.None }
+        let t = s.active[i].thread
+        .Some((call, protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }))
+    })
+    let .Some((call, thread)) = found else { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
+    let project = if project_of(thread) is .Some(p) { p.permissions.clone() } else { protocol.Permissions {} }
+    if protocol.mode_for(thread.permissions, project, core.settings().tools.permissions).0 == .NeverAsk && choice_for(choices, true) is .Some(yes) {
+        protocol.OtherHarnesses.answer(thread_id, question, .Some(yes.id.clone()))
+        return
+    }
+    let record = (try protocol.Store.tool_record(thread_id, call)).ok() ?? protocol.ToolRecord {}
+    record.detail.reason = "The harness asks before it does this."
+    record.detail.choices = choices.clone()
+    // Before anyone can see that it waits, so that they find what to answer.
+    if (try protocol.Store.save_tool_record(thread_id, call, record)) is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        s.active[i].harness.questions.push(HarnessQuestion { id: question.clone(), call: call.clone(), choices: choices.clone() })
+        s.active[i].stage = .Waiting
+        s.look_at_clock(i, now)
+        s.set_call(i, call, .Waiting)
+        let summary = s.active[i].summary()
+        s.emit(.ThreadChanged { thread: summary })
+    })
+    core.waker.wake()
+    let _ = try core.save_reply(reply_id)
+    core.stop_if_quiet()
+}
+
+/// The first answer that says yes, or no, preferring one that counts only this time.
+priv fn choice_for(choices: Vec<protocol.AnswerChoice>, yes: bool) -> Option<protocol.AnswerChoice> {
+    let (once, always): (protocol.ChoiceKind, protocol.ChoiceKind) = if yes { (.AllowOnce, .AllowAlways) } else { (.RefuseOnce, .RefuseAlways) }
+    let first = choices.find({ c => c.kind == once })
+    if first.is_some() { first } else { choices.find({ c => c.kind == always }) }
+}
+
+/// Takes the question about this call off the list, and lets the reply go on when no other one is open.
+priv fn State.drop_question(mut s: State, i: u64, call: str) {
+    if !s.active[i].harness.questions.any({ q => q.call == call }) { return }
+    s.active[i].harness.questions.retain({ q => q.call != call })
+    if s.active[i].harness.questions.is_empty() { s.active[i].stage = .Working }
+    s.set_call(i, call, .Running)
+    let summary = s.active[i].summary()
+    s.emit(.ThreadChanged { thread: summary })
+}
+
+/// Answers a question of a harness. False when this thread's reply isn't written by one. The caller holds
+/// `editing`, which makes the first answer count.
+fn Core.answer_harness(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) -> bool needs { protocol.OtherHarnesses, std.sys.Clock } fails { protocol.Error } {
+    let asked = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return Option.None }
+        if s.active[i].by_harness { Option.Some(s.active[i].harness.questions.clone()) } else { Option.None }
+    })
+    let .Some(questions) = asked else { return false }
+    let .Some(q) = questions.find({ q => q.call == call_id }) else { fail error(.NotFound, "This question isn't open any more. It was answered in another window, or the reply ended") }
+    let choice: Option<protocol.AnswerChoice> = match answer {
+        .Choose { id } => .Some(q.choices.find({ c => c.id == id }) ?? fail error(.Invalid, "The harness doesn't offer this answer"))
+        .Allow => .Some(choice_for(q.choices, true) ?? fail error(.Invalid, "The harness offers no way to allow this"))
+        .Refuse { .. } => choice_for(q.choices, false)
+        .AllowInThread | .AllowInProject => fail error(.Invalid, "The harness has its own answers. Choose one of them")
+    }
+    let is_refused = if choice is .Some(c) { c.kind == .RefuseOnce || c.kind == .RefuseAlways } else { true }
+    let now = std.sys.Clock.now()
+    core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return }
+        if is_refused { s.active[i].harness.refused.push(call_id.clone()) }
+        s.answer(work, .Done)
+        s.drop_question(i, call_id)
+        s.look_at_clock(i, now)
+    })
+    protocol.OtherHarnesses.answer(thread_id, q.id, if choice is .Some(c) { .Some(c.id.clone()) } else { .None })
+    core.waker.wake()
+    true
+}
