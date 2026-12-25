@@ -128,9 +128,23 @@ Use `mock-slow` to have time.
 - [ ] "Context 21% · 26.9K of 128K tokens" in the message box, once the model's limit is known.
 - [ ] Settings > General > Notifications has the switches. Notifications themselves haven't been seen working yet.
 
+## New: drafts and export
+
+- [ ] Type without sending, go to another thread and come back. Quit and start again. The text is still there.
+- [ ] ↑ in an empty message box edits your last message.
+- [ ] "Export as Markdown…" and "Export as JSON…" in a thread's menu and in ⌘K. A line says where the file was saved.
+- [ ] Typing Nepali in the filter, ⌘K and ⌘F: in the middle of a word, shortcuts do nothing.
+
+## New: your own instructions
+
+- [ ] For everything: Settings > General > Your instructions. For a project: "Instructions…" in its menu. For a thread: "Instructions…" in its menu or in ⌘K.
+- [ ] Write "Answer in Danish" for a project and send a message in one of its threads. Then ask for another language in that thread's own instructions. This needs a real model: the mock server doesn't follow instructions.
+
+A thread takes instructions once its first message is sent.
+
 ## Not in this version
 
-Drafts and export in the app, your own instructions, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+Remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
