@@ -9,11 +9,22 @@ if [ "$(git branch --show-current)" != main ] || [ -n "$(git status --porcelain)
 fi
 log=build/latest-check.log
 mkdir -p build
-echo "Running every check. This takes about a minute, and a few more after a change to the server."
-if ! scripts/check.sh >"$log" 2>&1; then
-    tail -5 "$log"
-    echo "build/latest/ was not changed. Details: $log"
-    exit 1
+# Files and compiler exactly as in the last whole check that passed, in whichever worktree that was.
+subject="$(git rev-parse 'HEAD^{tree}') $(blood --version)"
+if [ "$(cat "$(git rev-parse --git-common-dir)/bloodyharness-checked" 2>/dev/null)" = "$subject" ]; then
+    echo "Every check has passed for exactly this version."
+    if ! scripts/build.sh >"$log" 2>&1; then
+        tail -5 "$log"
+        echo "build/latest/ was not changed. Details: $log"
+        exit 1
+    fi
+else
+    echo "Running every check. This takes some minutes."
+    if ! scripts/check.sh >"$log" 2>&1; then
+        tail -5 "$log"
+        echo "build/latest/ was not changed. Details: $log"
+        exit 1
+    fi
 fi
 blood build packages/mock_openai --release -o build/mock-openai >/dev/null
 blood build packages/mock_harness --release -o build/mock-harness >/dev/null

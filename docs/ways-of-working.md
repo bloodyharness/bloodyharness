@@ -64,7 +64,7 @@ Linux can be a real computer, a cloud machine or a virtual machine on the Mac. T
 1. The lead reads each branch and merges them one at a time, running the full checks after each.
 2. A reviewer checks the result, and real problems are fixed.
 3. The lead updates the docs, then removes the merged worktrees and branches.
-4. The lead runs `scripts/update-latest.sh`, so the user always has a working version in `build/latest/`, and updates [what to test](testing-by-hand.md).
+4. The lead runs `scripts/update-latest.sh`, which accepts a passed `scripts/check.sh` of exactly the same files and compiler instead of a second one, so the user always has a working version in `build/latest/`, and updates [what to test](testing-by-hand.md).
 
 The lead doesn't wait for the end of a wave with step 4. The user wants a new version as soon as a feature is ready in both the server and the app, if no version is running. If one is, the new version waits until it is closed.
 
