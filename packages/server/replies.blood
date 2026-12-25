@@ -2,6 +2,11 @@
 namespace server
 
 priv const SAVE_EVERY_NS: u64 = 1000000000u64
+/// Long threads take long to save. Between two saves of an unfinished reply we wait this many times as
+/// long as the last one took, so that saving never takes up more than a tenth of the time.
+priv const SAVE_REST: u64 = 10u64
+/// The longest reply, as its text appears in a message. Far more than any model writes at once.
+priv const MAX_REPLY_BYTES: u64 = 8388608u64
 /// Stopped replies whose provider hasn't let go yet count towards this, active ones too.
 priv const MAX_STREAMS: u64 = 96u64
 priv const TITLE_CHARS: u64 = 60u64
@@ -14,14 +19,19 @@ fn Core.reply_to(core: Core, work: Work, id: str, text: Option<str>) needs { pro
     let writing = std.sync.Shared.new(std.sync.Semaphore.new(1))
     defer writing.release()
     let (request, reply_id) = core.start_reply(work, id, text, cancel, writing)?
-    let saved_at = std.sys.Clock.now()
+    let save_at = std.sys.Clock.now() + SAVE_EVERY_NS
     let (status, problem): (protocol.MessageStatus, Option<str>) = try {
         let finish = protocol.Provider.stream(request, cancel.token(), { piece =>
             let now = std.sys.Clock.now()
-            core.add_text(reply_id, piece, now)
-            if now.saturating_sub(saved_at) >= SAVE_EVERY_NS {
+            if !core.add_text(reply_id, piece, now) {
+                // Ending it also cancels the provider.
+                core.editing.acquire(1)
+                defer core.editing.release(1)
+                core.end_reply(reply_id, .Failed, .Some("The reply was stopped because it got too long"))
+            } else if now >= save_at {
                 core.save_partial(reply_id, writing)
-                saved_at = std.sys.Clock.now()
+                let saved = std.sys.Clock.now()
+                save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
             }
         })?
         match finish {
@@ -64,6 +74,7 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, text: Option<str>, can
         if thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].role == .Assistant { let _ = thread.messages.pop() ?? fail error(.Internal, "No reply") }
         if thread.messages.is_empty() { fail error(.Invalid, "There is nothing to retry") }
     }
+    if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Start a new one, or send a shorter message") }
     let request = chat_request(account, key, thread)
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: thread.model.clone(), created_at: now }
     thread.messages.push(reply.clone())
@@ -94,18 +105,24 @@ priv fn chat_request(account: protocol.Account, key: Option<str>, thread: protoc
     }
 }
 
-/// Adds text from the provider. The connection loop sends it on in groups.
-priv fn Core.add_text(core: Core, reply_id: str, piece: str, now: u64) {
-    if piece.is_empty() { return }
-    let wake = core.state.with({ mut s =>
-        let .Some(i) = s.find_reply(reply_id) else { return false }
+/// Adds text from the provider. The connection loop sends it on in groups. False, adding nothing, when
+/// the reply would get too long.
+priv fn Core.add_text(core: Core, reply_id: str, piece: str, now: u64) -> bool {
+    if piece.is_empty() { return true }
+    let size = json_size(piece) - 2 // Without the quotes around it.
+    let (fits, wake) = core.state.with({ mut s =>
+        // It has ended, and what the provider still says is ignored.
+        let .Some(i) = s.find_reply(reply_id) else { return (true, false) }
+        if s.active[i].size + size > MAX_REPLY_BYTES { return (false, false) }
+        s.active[i].size += size
         let last = s.active[i].reply()
         s.active[i].thread.messages[last].text.push(piece)
-        if s.flush_at.is_some() { return false }
+        if s.flush_at.is_some() { return (true, false) }
         s.flush_at = .Some(now + TEXT_GROUP_NS)
-        true
+        (true, true)
     })
     if wake { core.waker.wake() }
+    fits
 }
 
 /// Saves the reply so far. A failure isn't reported here, because the last save will report it.

@@ -598,3 +598,74 @@ test "an account whose models can't be listed isn't marked as failing" {
         }
     }
 }
+
+/// Saving an unfinished reply takes 400 ms. The key `saves` counts how often that happened.
+layer SlowDisk: protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        if thread.messages.len() > 0 && !thread.messages[thread.messages.len() - 1].text.is_empty() && thread.messages[thread.messages.len() - 1].status == .Streaming {
+            std.tasks.sleep(std.time.millis(400)) catch { _ => () }
+            protocol.Store.set_key("saves", .Some("${protocol.Store.key("saves")? ?? ""}x"))?
+        }
+        protocol.Store.save_thread(thread)?
+    }
+    ..
+}
+
+test "partial saves that take long are made less often" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1), SlowDisk } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert is_done(t.say(b, id, "hi"))
+            // One after a second, and the next not before another four.
+            std.tasks.sleep(std.time.millis(3500)) catch { _ => () }
+            assert protocol.Store.key("saves")? == Option.Some("x")
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+        }
+    }
+}
+
+test "an endless reply is ended at 8 MiB, and its thread can still be opened" {
+    // Line breaks take two bytes each in a message.
+    for (piece, kept) in [("x", 8388608u64), ("\n", 4194304u64)] {
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider([std.text.repeat(piece, 1048576) for _ in 0..200], 5) } {
+            let b = Bench.new()?
+            defer b.close()
+            scope {
+                let pump = fork { b.pump() }
+                defer std.tasks.Task.cancel(move pump)
+                let t = b.join(1)
+                let account = t.account(b, "Work")
+                let id = t.thread(b, account, "ok")
+                let almost = std.text.repeat("y", 7000000)
+                assert is_done(t.say(b, id, almost))
+                assert t.wait_finished(b, id)
+                let opened = t.ask(b, .OpenThread { thread_id: id.clone() })
+                assert opened is .Reply { id: n, reply } && protocol.encode_reply(n, reply).len() < protocol.MAX_MESSAGE_BYTES
+                let (thread, _) = t.open(b, id)
+                assert thread.messages[1].text.len() == kept
+                assert thread.messages[1].status == protocol.MessageStatus.Failed
+                assert (thread.messages[1].error ?? "").contains("too long")
+                assert protocol.Store.thread(id)? == thread
+                // The provider was told to stop, instead of being listened to for another second.
+                std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+                assert b.core.state.with({ mut s => s.streams }) == 0
+                // It has no room for another reply, but the last one can be tried again.
+                let more = t.say(b, id, "more")
+                assert refused_with(more) == .Some(.Invalid) && more is .Failed { error, .. } && error.message.contains("too large")
+                assert protocol.Store.thread(id)? == thread
+                assert is_done(t.ask(b, .RetryReply { thread_id: id.clone() }))
+                assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+                let other = t.thread(b, account, "ok")
+                assert refused_with(t.say(b, other, std.text.repeat("z", 7400000))) == .Some(.Invalid)
+                let long_name = std.text.repeat("n", 2000)
+                assert refused_with(t.ask(b, .CreateThread { account_id: account.clone(), model: long_name.clone() })) == .Some(.Invalid)
+                assert refused_with(t.ask(b, .SetThreadModel { thread_id: other.clone(), account_id: account, model: long_name })) == .Some(.Invalid)
+            }
+        }
+    }
+}
