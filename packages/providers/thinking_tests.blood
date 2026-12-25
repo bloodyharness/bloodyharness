@@ -1,0 +1,187 @@
+/// Reasoning passed on while it arrives, and the counts of tokens.
+namespace providers
+
+/// What someone who watches sees: `<` when thinking starts, its pieces with `|` between them, then `>`
+/// with `*` if it can go back. Checks that nothing gets in between, and that the complete part follows
+/// with the same text. `changed` allows a provider to correct it. `cut` ends the stream without an end.
+priv fn watched(adapter: Adapter, events: Vec<str>, cut: bool = false, changed: bool = false) -> str fails { protocol.Error } {
+    let reader = Reader {}
+    let out = ""
+    let arrived: Option<str> = .None
+    for n in 0..events.len() + 1 {
+        let step = Step {}
+        if n < events.len() { step = live_step(adapter, mut reader, http.SseEvent { data: events[n].clone() })? } else if cut { reader.finish(mut step, false) }
+        for piece in step.pieces {
+            match piece {
+                .Reasoning { text } => {
+                    if arrived is .Some(before) { out.push("|$text"); arrived = .Some("$before$text") } else { out.push("<$text"); arrived = .Some(text.clone()) }
+                }
+                .Whole { part } => {
+                    if part.body is .Reasoning { text } {
+                        if arrived is .Some(before) { assert changed || before == text } else { out.push("<=$text") }
+                        out.push(if part.extra.is_some() { "*>" } else { ">" })
+                        arrived = .None
+                    } else { assert arrived is .None; out.push("(call)") }
+                }
+                .Text { text } => { assert arrived is .None; out.push(text) }
+                .EndText { .. } => assert arrived is .None
+            }
+        }
+        if step.ending is .Some(ending) { assert arrived is .None; return "$out ${bare(ending.finish)}" }
+    }
+    assert !cut || arrived is .None
+    out
+}
+
+priv const REASONING_ADDED: str = r#"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":""}}"#
+priv fn section(index: u64) -> str { "{\"type\":\"response.reasoning_summary_part.added\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":$index,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}" }
+priv fn summary_piece(index: u64, text: str) -> str { "{\"type\":\"response.reasoning_summary_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"summary_index\":$index,\"delta\":\"$text\"}" }
+priv fn reasoning_done() -> str { "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$OPENAI_REASONING}" }
+priv const LATER_TEXT: str = r#"{"type":"response.output_text.delta","output_index":1,"delta":"a"}"#
+
+test "openai summaries show while they arrive" {
+    let events: Vec<str> = [REASONING_ADDED, section(0), summary_piece(0, "On"), summary_piece(0, "e."), section(1), summary_piece(1, "Two."), reasoning_done()]
+    let whole = events.clone()
+    whole.append_move(move [r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message"}}"#, LATER_TEXT, COMPLETED])
+    assert watched(.Responses, whole)? == "<|On|e.|\n\n|Two.*>a Complete"
+    // Without the events that announce a section.
+    assert watched(.Responses, [REASONING_ADDED, summary_piece(0, "One."), summary_piece(1, "Two."), reasoning_done(), LATER_TEXT])? == "<|One.|\n\nTwo.*>a"
+    // No summary was asked for: the start shows, and the complete part follows although it is empty.
+    let empty = r#"{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}"#
+    assert watched(.Responses, [REASONING_ADDED, empty.clone(), LATER_TEXT])? == "<>a" && watched(.Responses, [REASONING_ADDED, empty.clone(), CUT])? == "<> MaxTokens"
+    // The end has the last word, unless it says nothing.
+    assert watched(.Responses, [REASONING_ADDED, summary_piece(0, "Onw"), reasoning_done(), LATER_TEXT], false, true)? == "<|Onw*>a"
+    assert watched(.Responses, [REASONING_ADDED, summary_piece(0, "x"), empty, LATER_TEXT])? == "<|x>a"
+    // Open models can stream the thinking itself.
+    assert watched(.Responses, [REASONING_ADDED, r#"{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"raw"}"#, r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"raw"}]}}"#, LATER_TEXT])? == "<|raw>a"
+    // A call after it, and a second one that can't be shown before what waits in front of it.
+    assert watched(.Responses, [REASONING_ADDED, summary_piece(0, "One.\\n\\nTwo."), reasoning_done(), item_event("done", 1, CALL_A), COMPLETED])? == "<|One.\n\nTwo.*>(call) ToolCalls"
+    let second = item_event("added", 1, r#"{"type":"reasoning"}"#)
+    assert watched(.Responses, [REASONING_ADDED, summary_piece(0, "One.\\n\\nTwo."), reasoning_done(), second, item_event("done", 1, OPENAI_REASONING), COMPLETED])? == "<|One.\n\nTwo.><=One.\n\nTwo.> Complete"
+}
+
+test "anthropic thinking shows while it arrives" {
+    let events = THINKING.clone()
+    events.push(claude_stop("end_turn"))
+    assert watched(.Anthropic, events)? == "<|Let me |see \"é\"*><*>Four. Complete"
+    // The signature alone, as when the text is left out.
+    assert watched(.Anthropic, [THINKING[1], THINKING[4], THINKING[5], THINKING[9]])? == "<*>Four"
+    let calls = claude_calls()
+    calls.push(claude_stop("tool_use"))
+    assert watched(.Anthropic, calls)? == "<|Let me |see \"é\"*><*>Four.(call)(call) ToolCalls"
+    // The limit came while it was thinking, with and without the end of the block.
+    assert watched(.Anthropic, [THINKING[1], THINKING[2], claude_stop("max_tokens")])? == "<|Let me > MaxTokens"
+    assert watched(.Anthropic, [THINKING[1], THINKING[2], THINKING[8], THINKING[9], THINKING[3], THINKING[5]])? == "<|Let me >Four"
+}
+
+test "google summaries show while they arrive" {
+    let start = r#"{"event_type":"step.start","index":0,"step":{"type":"thought"}}"#
+    let more = r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"A"}}}"#
+    let image = r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"image","data":"x"}}}"#
+    let sign = r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"s"}}"#
+    let stop = r#"{"event_type":"step.stop","index":0}"#
+    let text = r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"b"}}"#
+    let all: Vec<str> = [start.clone(), image.clone(), more.clone(), image, more.replace("\"A\"", "\"B\""), sign, stop.clone(), text.clone()]
+    assert watched(.Google, all)? == "<|A|\n\nB*>b"
+    assert watched(.Google, [start.clone(), stop, text])? == "<>b"
+    assert watched(.Google, [start.replace("\"thought\"", "\"thought\",\"summary\":[{\"type\":\"text\",\"text\":\"Z\"}]"), more, r#"{"event_type":"interaction.completed","interaction":{"status":"incomplete"}}"#])? == "<Z|\n\nA> MaxTokens"
+    // A blocked reply ends it too.
+    assert watched(.Google, [start, r#"{"event_type":"error","error":{"code":"safety"}}"#])? == "<> Refused"
+}
+
+test "chat servers show reasoning under several names" {
+    for name in ["reasoning_content", "reasoning"] {
+        let star = if name == "reasoning_content" { "*" } else { "" }
+        let start: Vec<str> = [chunk("{\"role\":\"assistant\",\"content\":null,\"$name\":\"\"}"), chunk("{\"content\":\"\",\"$name\":\"Hm\"}"), chunk("{\"$name\":\" é\\n\"}")]
+        let text = start.clone()
+        text.append_move(move [chunk(r#"{"content":"a"}"#), chunk_end("stop"), "[DONE]"])
+        assert watched(.Chat, text)? == "<Hm| é\n$star>a Complete"
+        let calls = start.clone()
+        calls.append_move(move [call_chunk(r#"{"index":0,"id":"1","function":{"name":"read","arguments":"{}"}}"#), chunk_end("tool_calls"), "[DONE]"])
+        assert watched(.Chat, calls)? == "<Hm| é\n$star>(call) ToolCalls"
+        let cut = start.clone()
+        cut.append_move(move [chunk_end("length"), "[DONE]"])
+        assert watched(.Chat, cut)? == "<Hm| é\n> MaxTokens"
+    }
+    // OpenRouter's form, alone and beside the text itself, and one that is sealed.
+    let details = r#""reasoning_details":[{"type":"reasoning.summary","summary":"A","index":0},{"type":"reasoning.text","text":"B","signature":null},{"type":"reasoning.encrypted","data":"xx"}]"#
+    assert watched(.Chat, [chunk("{$details}"), chunk("{\"reasoning\":\"C\",$details}"), chunk(r#"{"content":"a"}"#)])? == "<AB|C>a"
+    for odd in ["7", "null", "[]", "{}"] { assert watched(.Chat, [chunk("{\"reasoning\":$odd,\"reasoning_details\":$odd,\"content\":\"a\"}")])? == "a" }
+}
+
+test "thinking that breaks off is kept and never goes back" {
+    let cases: Vec<(Adapter, Vec<str>, str)> = [
+        (.Responses, [REASONING_ADDED, summary_piece(0, "One")], "<|One>"), (.Responses, [REASONING_ADDED], "<>"), (.Responses, [REASONING_ADDED, summary_piece(0, "One.\\n\\nTwo."), reasoning_done()], "<|One.\n\nTwo.>"),
+        (.Anthropic, [THINKING[1], THINKING[2], THINKING[4]], "<|Let me >"), (.Google, [r#"{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"s"}}"#], "<>"),
+        (.Chat, [chunk(r#"{"reasoning_content":"x"}"#)], "<x>"),
+    ]
+    for c in cases { assert watched(c.0, c.1, true)? == c.2 }
+    let partial = protocol.Part { body: .Reasoning { text: "secret plan" } }
+    for api in EVERY_API { assert !sent_history(api, [question("q"), made([partial.clone(), protocol.text_part("t")], "now"), question("r")])?.contains("secret plan") }
+}
+
+priv fn chat_body(base: str, extra: str, second: Option<str>) -> str fails { protocol.Error } {
+    let thought = protocol.Part { body: .Reasoning { text: "Hm" }, extra: if extra == "" { .None } else { .Some(extra.clone()) } }
+    let r = tool_request(.Custom, [question("q"), made([protocol.text_part("old")], "old"), question("q"), made([thought, call_part("c", "read", "{}", ""), result_part("c", "x", .Done), protocol.text_part("t")], "now"), question("r")])
+    r.account.base_url = .Some(base.clone())
+    if second is .Some(reply) { return if openai_chat_second(r, .None, std.json.Value.parse(reply) ?? std.json.Value.Null)? is .Some(call) { call.body.clone() } else { "none" } }
+    openai_chat_chat(r, .None)?.body
+}
+
+test "reasoning goes back in chat completions only where the server's documents ask for it" {
+    let kept = r#"{"type":"reasoning_content"}"#
+    for base in ["https://api.deepseek.com", "https://API.deepseek.com:443/v1", "https://api.moonshot.ai/v1", "https://api.moonshot.cn/v1"] {
+        let body = chat_body(base, kept, .None)?
+        assert body.contains(r#"{"role":"assistant","content":null,"reasoning_content":"Hm","tool_calls":["#) && body.contains(r#"{"role":"assistant","content":"t","reasoning_content":""}"#) && body.contains(r#"{"role":"assistant","content":"old","reasoning_content":""}"#)
+    }
+    for base in ["https://openrouter.ai/api/v1", "http://localhost:8000/v1", "https://notdeepseek.com/v1", "https://deepseek.com.example.org/v1", "http://box/deepseek.com"] { assert !chat_body(base, kept, .None)?.contains("reasoning") }
+    // Another server says that it needs it.
+    let refusal = r#"{"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#
+    assert chat_body("http://box/v1", kept, .Some(refusal.clone()))?.contains(r#""reasoning_content":"Hm""#)
+    assert chat_body("https://api.deepseek.com", kept, .Some(refusal))? == "none"
+}
+
+test "chat completions asks for the counts, and does without where that is refused" {
+    let first = chat_body("http://box/v1", "", .None)?
+    assert first.contains(r#""stream_options":{"include_usage":true}"#)
+    for refusal in [r#"{"error":{"message":"Unknown field stream_options","code":400}}"#, r#"{"detail":[{"type":"extra_forbidden","loc":["body","stream_options"],"msg":"Extra inputs are not permitted"}]}"#] {
+        let second = chat_body("http://box/v1", "", .Some(refusal.clone()))?
+        assert second != "none" && !second.contains("stream_options")
+    }
+    assert chat_body("http://box/v1", "", .Some(r#"{"error":{"message":"no"}}"#))? == "none"
+}
+
+/// Input, output, cached, cache write and reasoning tokens.
+priv fn counted(adapter: Adapter, events: Vec<str>) -> str fails { protocol.Error } {
+    let .Some(u) = collect(adapter, events)?.1 else { return "none" }
+    "${u.input_tokens} ${u.output_tokens} ${u.cached_tokens} ${u.cache_write_tokens} ${u.reasoning_tokens}"
+}
+
+test "every provider's counts mean the same" {
+    assert counted(.Responses, [r#"{"type":"response.completed","response":{"output":[],"usage":{"input_tokens":12000,"input_tokens_details":{"cached_tokens":4000,"cache_write_tokens":7000},"output_tokens":500,"output_tokens_details":{"reasoning_tokens":300},"total_tokens":12500}}}"#])? == "12000 500 4000 7000 300"
+    // Anthropic's own example: its three input counts don't overlap.
+    let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":50,"cache_read_input_tokens":1800,"cache_creation_input_tokens":248,"output_tokens":3}}}"#
+    let end = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":503,"output_tokens_details":{"thinking_tokens":100}}}"#
+    assert counted(.Anthropic, [start.clone(), end.clone()])? == "2098 503 1800 248 100"
+    // Its searches add input, so the end counts anew. Null is as good as missing.
+    let again = end.replace("{\"output_tokens\":503", "{\"input_tokens\":70,\"cache_read_input_tokens\":2000,\"cache_creation_input_tokens\":null,\"output_tokens\":503")
+    assert counted(.Anthropic, [start, again])? == "2318 503 2000 248 100"
+    assert counted(.Anthropic, [end])? == "0 503 0 0 100"
+    assert counted(.Google, [r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":100,"total_cached_tokens":80,"total_output_tokens":23,"total_thought_tokens":49,"total_tool_use_tokens":5,"total_tokens":177}}}"#])? == "105 72 80 0 49"
+}
+
+test "chat completions counts, wherever they are" {
+    let openai = r#""usage":{"prompt_tokens":100,"completion_tokens":60,"total_tokens":160,"prompt_tokens_details":{"cached_tokens":64,"cache_write_tokens":10},"completion_tokens_details":{"reasoning_tokens":40}}"#
+    // OpenAI: null until a last chunk without choices.
+    let text = r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null}],"usage":null}"#
+    let end = chunk_end("stop")
+    assert counted(.Chat, [text.clone(), end.clone(), "{\"choices\":[],$openai}", "[DONE]"])? == "100 60 64 10 40"
+    // With the reason for stopping, as DeepSeek does, or in every chunk.
+    assert counted(.Chat, [text.clone(), end.replace("]}", "],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":11,\"prompt_cache_hit_tokens\":6,\"prompt_cache_miss_tokens\":1}}")])? == "7 11 6 0 0"
+    assert counted(.Chat, ["{\"choices\":[],$openai}", end.clone()])? == "100 60 64 10 40"
+    // vLLM's name for what was written, and none at all.
+    assert counted(.Chat, [end.clone(), r#"{"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":2,"created_cache_tokens":3}}}"#])? == "9 1 2 3 0"
+    assert counted(.Chat, [text, end.clone(), "[DONE]"])? == "none"
+    // A part is never more than the whole.
+    assert counted(.Chat, [end, r#"{"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":8},"completion_tokens_details":{"reasoning_tokens":4}}}"#])? == "8 4 8 0 4"
+}

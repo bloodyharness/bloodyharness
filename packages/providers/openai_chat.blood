@@ -3,30 +3,64 @@ namespace providers
 
 pub fn openai_chat_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
     // The older name, because that is the one custom servers know.
-    chat_call(r, c, "max_tokens")?
+    chat_call(r, c, ChatForm { with_thinking: chat_wants_thinking(r.account) })?
 }
 
-/// The request to send after `reply` refused the first one, if another could work: OpenAI's reasoning
-/// models take the limit only under its new name, and say so with a code.
+/// DeepSeek and Moonshot (Kimi) document that `reasoning_content` must go back with a conversation that
+/// uses tools. Other servers say that it may, or nothing.
+priv fn chat_wants_thinking(a: protocol.Account) -> bool {
+    let .Some(address) = a.base_url else { return false }
+    let parts = address.split("://")
+    let rest = std.text.lower(parts.pop() ?? "")
+    let host = rest.split("/")[0].split(":")[0].clone()
+    for name in ["deepseek.com", "moonshot.ai", "moonshot.cn"] { if host == name || host.ends_with(".$name") { return true } }
+    false
+}
+
+/// What differs between servers.
+@derive(Copy)
+priv struct ChatForm {
+    /// OpenAI's reasoning models take the limit only as `max_completion_tokens`.
+    new_limit: bool = false
+    with_thinking: bool = false
+    /// Asks for the counts of tokens, which OpenAI and most others otherwise leave out.
+    with_usage: bool = true
+}
+
+/// The request to send after `reply` refused the first one, if another could work. OpenAI's reasoning
+/// models take the limit only under its new name, and say so with a code. There is no code for a server
+/// that runs DeepSeek's model and misses `reasoning_content`, or for one that doesn't know
+/// `stream_options`, so there the name in the message is the sign.
 priv fn openai_chat_second(r: protocol.ChatRequest, c: Credential, reply: std.json.Value) -> Option<Call> fails { protocol.Error } {
-    let .Some(error) = reply.get_view("error") else { return .None }
-    if r.settings.max_output_tokens is .None || hosted_text(error, "code") != "unsupported_parameter" || hosted_text(error, "param") != "max_tokens" { return .None }
-    .Some(chat_call(r, c, "max_completion_tokens")?)
+    let form = ChatForm { with_thinking: chat_wants_thinking(r.account) }
+    let error = reply.get_view("error") ?? reply
+    // Servers put the message in several places.
+    let said = reply.encode()
+    if r.settings.max_output_tokens.is_some() && hosted_text(error, "code") == "unsupported_parameter" && hosted_text(error, "param") == "max_tokens" { form.new_limit = true }
+    else if said.contains("stream_options") { form.with_usage = false }
+    else if !form.with_thinking && said.contains("reasoning_content") { form.with_thinking = true }
+    else { return .None }
+    .Some(chat_call(r, c, form)?)
 }
 
-priv fn chat_call(r: protocol.ChatRequest, c: Credential, limit_name: str) -> Call fails { protocol.Error } {
+priv fn chat_call(r: protocol.ChatRequest, c: Credential, form: ChatForm) -> Call fails { protocol.Error } {
     let s = r.settings
     let messages: Vec<std.json.Value> = []
     if s.system_prompt is .Some(v) && !v.trim().is_empty() { messages.push(openai_message("system", v)) }
-    for t in history(r, CHAT_MAX_NAME)? { chat_add(mut messages, t, r.account.api) }
+    for t in history(r, CHAT_MAX_NAME)? { chat_add(mut messages, t, r.account.api, form.with_thinking) }
     let tools = [chat_tool(t) for t in history_offers(r, CHAT_MAX_NAME)?]
     let body = std.json.object()
     body.push("model", .Str { value: r.model.clone() })
     body.push("messages", hosted_list(messages))
     if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     if s.temperature is .Some(v) { body.push("temperature", std.json.Value.from_f64(v)) }
-    if s.max_output_tokens is .Some(v) { body.push(limit_name, std.json.Value.from_u64(v)) }
+    if s.max_output_tokens is .Some(v) { body.push(if form.new_limit { "max_completion_tokens" } else { "max_tokens" }, std.json.Value.from_u64(v)) }
     body.push("stream", .Bool { value: true })
+    if form.with_usage {
+        let options = std.json.object()
+        options.push("include_usage", .Bool { value: true })
+        body.push("stream_options", options.finish())
+    }
     openai_call(r, c, "chat/completions", body.finish())?
 }
 
@@ -41,13 +75,15 @@ priv fn chat_tool(t: Offer) -> std.json.Value {
     o.finish()
 }
 
-/// Adds a turn: one message with its text and calls, or one for each result.
-priv fn chat_add(mut messages: Vec<std.json.Value>, t: Turn, api: protocol.ApiType) {
+/// Adds a turn: one message with its text and calls, or one for each result. `with_thinking` adds the
+/// reasoning to each reply, or an empty text where we have none that may go back.
+priv fn chat_add(mut messages: Vec<std.json.Value>, t: Turn, api: protocol.ApiType, with_thinking: bool) {
     let said = ""
+    let thought = ""
     let calls: Vec<std.json.Value> = []
     for item in t.items {
         match item {
-            .Reasoning { .. } => ()
+            .Reasoning { text, .. } => thought.push(text)
             .Text { text, .. } => said.push(text)
             .Call { id, tool, arguments, extra } => {
                 let function = std.json.object()
@@ -68,26 +104,33 @@ priv fn chat_add(mut messages: Vec<std.json.Value>, t: Turn, api: protocol.ApiTy
             }
         }
     }
-    if calls.is_empty() {
+    if calls.is_empty() && !(with_thinking && t.role is .Assistant) {
         if !said.is_empty() { messages.push(openai_message(if t.role is .User { "user" } else { "assistant" }, said)) }
         return
     }
     let o = std.json.object()
     o.push("role", hosted_str("assistant"))
     o.push("content", if said.is_empty() { .Null } else { hosted_str(said) })
-    o.push("tool_calls", hosted_list(calls))
+    if with_thinking { o.push("reasoning_content", hosted_str(thought)) }
+    if !calls.is_empty() { o.push("tool_calls", hosted_list(calls)) }
     messages.push(o.finish())
 }
 
-/// One chunk can hold both the last text and the reason for stopping. Calls are complete only then.
+/// One chunk can hold both the last text and the reason for stopping. Calls are complete only then. The
+/// counts can be in that chunk, or in one more without choices before `[DONE]`.
 pub fn openai_chat_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
     if event.data.trim() == "[DONE]" {
         let step = Step {}
-        step.ending = .Some(protocol.Ending { finish: chat_finish(mut reader, mut step, "") })
+        let finish = reader.ended ?? chat_finish(mut reader, mut step, "")
+        step.ending = .Some(protocol.Ending { finish, usage: reader.usage })
         return step
     }
     let .Some(data) = openai_event(event)? else { return Step {} }
     if data.get_view("error") is .Some(e) && !e.is_null() { fail failure_in_stream(data) }
+    // Some servers count along in every chunk, so only counts that come with the end or after it are the last.
+    let counted = data.get_view("usage") is .Some(u) && u.get_view("prompt_tokens").is_some()
+    if counted && data.get_view("usage") is .Some(u) { reader.usage = .Some(chat_usage(u)) }
+    if reader.ended.is_some() { return if !counted { Step {} } else { Step { ending: reader.known_end() } } }
     let .Some(choice) = chat_choice(data) else { return Step {} }
     let text = hosted_text_in(choice, "delta", "content")
     if text == "" {
@@ -95,17 +138,57 @@ pub fn openai_chat_step(mut reader: Reader, event: http.SseEvent) -> Step fails 
         text = hosted_text_in(choice, "delta", "refusal")
         if text != "" { reader.refused = true }
     }
-    let step = text_step(text)
+    let step = Step {}
+    if choice.get_view("delta") is .Some(delta) { chat_think(mut reader, mut step, delta)? }
+    if text != "" {
+        chat_end_thought(mut reader, mut step, true)
+        step.pieces.push(.Text { text })
+    }
     if choice.get_view("delta") is .Some(delta) && delta.get_view("tool_calls") is .Some(calls) {
+        if calls.len() > 0 { chat_end_thought(mut reader, mut step, true) }
         for i in 0..calls.len() { if calls.at_view(i) is .Some(piece) { chat_call_piece(mut reader, piece)? } }
     }
     let reason = hosted_text(choice, "finish_reason")
     if reason == "" { return step }
     let finish = chat_finish(mut reader, mut step, reason)
-    // The usual servers send usage in a later chunk and only when asked, and not all accept being asked.
-    let usage: Option<protocol.Usage> = if data.get_view("usage") is .Some(u) && u.is_object() { .Some(protocol.Usage { input_tokens: hosted_count(u, "prompt_tokens"), output_tokens: hosted_count(u, "completion_tokens") }) } else { .None }
-    step.ending = .Some(protocol.Ending { finish, usage })
+    reader.ended = .Some(finish)
+    if counted { step.ending = reader.known_end() }
     step
+}
+
+/// Cached tokens are part of `prompt_tokens` and reasoning part of `completion_tokens`, as OpenAI has it.
+/// DeepSeek also counts what it read from its cache under its own name, and vLLM what it wrote.
+priv fn chat_usage(u: std.json.Value) -> protocol.Usage {
+    let cached = std.num.max(hosted_count_in(u, "prompt_tokens_details", "cached_tokens"), hosted_count(u, "prompt_cache_hit_tokens"))
+    let written = std.num.max(hosted_count_in(u, "prompt_tokens_details", "cache_write_tokens"), hosted_count_in(u, "prompt_tokens_details", "created_cache_tokens"))
+    made_usage(hosted_count(u, "prompt_tokens"), hosted_count(u, "completion_tokens"), cached, written, hosted_count_in(u, "completion_tokens_details", "reasoning_tokens"))
+}
+
+/// Reads reasoning, which OpenAI doesn't have here. DeepSeek, Moonshot and llama.cpp call it
+/// `reasoning_content`, vLLM and Ollama `reasoning`, and OpenRouter documents `reasoning_details`. A server
+/// can send the same text under several of these.
+priv fn chat_think(mut reader: Reader, mut step: Step, delta: std.json.Value) fails { protocol.Error } {
+    let text = hosted_text(delta, "reasoning_content")
+    // Only what came under this name can go back under it.
+    let kept: std.json.Value = .Null
+    if text != "" { let o = std.json.object(); o.push("type", hosted_str("reasoning_content")); kept = o.finish() } else { text = hosted_text(delta, "reasoning") }
+    if text == "" && delta.get_view("reasoning_details") is .Some(details) {
+        for i in 0..details.len() {
+            if details.at_view(i) is .Some(d) { text.push(hosted_text(d, if hosted_text(d, "type") == "reasoning.summary" { "summary" } else { "text" })) }
+        }
+    }
+    if text == "" { return }
+    reader.gather(text.len())?
+    if reader.open.find({ b => !b.is_call }) is .Some(b) { reader.think(mut step, b.index, text) } else {
+        reader.start(mut step, Block { index: reader.open.len(), start: kept, text })
+    }
+}
+
+/// Nothing marks the end of reasoning but what follows it. `keep` says that this is text or a call.
+priv fn chat_end_thought(mut reader: Reader, mut step: Step, keep: bool) {
+    let i = reader.open.find_index({ b => !b.is_call }) ?? return
+    let b = reader.open.try_remove(i) ?? return
+    step.pieces.push(.Whole { part: protocol.Part { body: .Reasoning { text: b.text.clone() }, extra: if keep && b.start.is_object() { .Some(b.start.encode()) } else { .None } } })
 }
 
 /// Adds a piece of a call. `index` says which one. Some servers leave it out or always send 0, so a new ID
@@ -142,6 +225,7 @@ priv fn chat_finish(mut reader: Reader, mut step: Step, reason: str) -> protocol
         "content_filter" => .Refused
         _ => if reader.refused { .Refused } else { .Complete }
     }
+    chat_end_thought(mut reader, mut step, finish is .Complete && !reader.open.is_empty() && reader.open.any({ b => b.is_call }))
     if !(finish is .Complete) { return finish }
     for b in move std.mem.take(mut reader.open) {
         let kept = hosted_without(b.start, ["index", "function"]).finish()

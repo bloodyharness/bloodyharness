@@ -37,19 +37,18 @@ The types, commands and events are in `packages/protocol` (version 4), and the s
 
 ## 4. The queue
 
-- [ ] **Sending while a reply is being written adds to a queue (9).** It is shown above the message box.
+- [ ] **Messages can wait in a queue (9)** while a reply is being written. It is shown above the message box.
 - [ ] **For each message in it:** send now, edit in place, copy, delete, and move by dragging or with the keyboard.
-- [ ] **Send now** stops the current reply, keeps what it has written, and sends. ⌘⇧Enter does this from the message box, because it shouldn't happen by accident.
+- [ ] **Send now** stops the current reply, keeps what it has written, and sends. Enter does the same with what is in the message box.
 - [ ] **The hint under the message box goes.** Pointing at Send shows the keys instead, and what each does at that moment.
 
 | Key | No reply is being written | A reply is being written |
 |---|---|---|
-| Enter | Send | Queue. A setting changes this to send now |
-| ⌘Enter | Send | Queue, whatever the setting says |
-| ⌘⇧Enter | Send | Send now, stopping the reply |
+| Enter | Send | Stop the reply, keep what it has written, and send. A setting changes this to queue |
+| ⌘Enter | Send | Add to the queue |
 | Shift+Enter | New line | New line |
 
-On Linux it is Ctrl instead of ⌘.
+On Linux it is Ctrl instead of ⌘. Decided by the user on 2026-12-25.
 
 **The server keeps the queue**, so it goes on when the window is closed. After a reply ends well, the next message is sent. After a failure, a Stop or a pause it waits, because the next message may no longer make sense. A question about a tool also makes it wait.
 
