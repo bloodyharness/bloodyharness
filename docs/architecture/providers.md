@@ -1,6 +1,6 @@
 # Providers and models
 
-Status: the Anthropic and Google adapters and sign-in are built, but not yet tried with real accounts. The rest is being built. API details checked 2026-12-25.
+Status: chat, model lists, sign-in and the connection test are built in `packages/providers`, and tested with recorded replies and a local server. Not yet tried with real accounts. API details checked 2026-12-25, except OpenAI's event shapes, which we couldn't read in its docs.
 
 ## Accounts
 
@@ -53,7 +53,7 @@ Hosting only changes the address, sign-in, a few extra fields and how models are
 - **Google Cloud** was formerly called Vertex AI. `{host}` depends on the location: `aiplatform.googleapis.com` for `global`, `aiplatform.{us|eu}.rep.googleapis.com` for `us` and `eu`, and `{location}-aiplatform.googleapis.com` for a region. For Gemini, Google documents only `global`; the others are our assumption.
 - **Anthropic's API version** is `2026-10-21`, which no longer accepts `temperature`, `top_p` or `top_k`. If one of those is set, we send the older `2023-06-01` instead, as [Anthropic advises](https://platform.claude.com/docs/en/api/migration-2026-10-21). On Google Cloud the version goes in the request body, and the older one is called `vertex-2023-10-16`.
 - **AWS (Bedrock)** is not in phase 1. Check its sign-in and streaming format first, since they may need more than extra fields.
-- `openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose.
+- `openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose. Until it has been tested, every reply starts with one or two extra small requests to find out.
 
 ## Sign-in
 
@@ -77,9 +77,22 @@ OpenAI and Google can store conversations on their side. We send `store: false` 
 - **Ollama:** Responses needs version 0.13.3 or newer, and Ollama calls its OpenAI support experimental. Its default context window can be far smaller than the model allows, which silently cuts long chats. Show a hint.
 - **Anthropic:** `max_tokens` is required: the model's settings, else what the provider reported, else 32,000. The reason for stopping comes in `message_delta`, so the reply ends there. Text arrives in `content_block_delta`. Ignore `ping`, and handle an `error` event in the middle of a stream.
 - **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`, whose status can also say it failed or was cut short. Google asks for its thought steps to be sent back in later turns. We keep only text, so check multi-turn quality with a real account.
-- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones.
+- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones. A refusal is shown as text, but the reply is marked complete.
 - **Errors:** map to a small set (bad key, unknown model, rate limited, unreachable, timed out, provider error) and show the provider's own message.
 - **Broken streams:** keep the partial text and mark the reply failed. Never retry automatically after text has arrived.
+- **Extra request fields** can't change `model`, `messages`, `input`, `stream`, `store` or Anthropic's version. Those are ignored.
+- **Time limits:** 10 seconds to connect, then up to 10 minutes of silence, because models think and local ones load slowly.
+- **Stopping** is immediate, except while still connecting, when it can take 10 seconds or as long as the DNS lookup.
+
+## Testing a connection
+
+The test uses the cheapest request that needs a valid sign-in:
+
+| Account | Request |
+|---|---|
+| OpenAI, Anthropic, Google | The model list |
+| OpenAI on Azure, Ollama, Custom | An empty chat request, which a server should reject without generating anything. A server that checks the request before the key could hide a bad key |
+| Claude and Gemini on Azure or Google Cloud | A 16-token chat with the first custom model, so one must be added first |
 
 ## Model sync
 
@@ -90,9 +103,9 @@ Every account can sync its model list, where the provider offers one.
 | OpenAI | `GET {base}/models` | IDs only, and it includes models that can't chat |
 | Anthropic | `GET {base}/models`, paged | ID, display name, input and output limits, capabilities |
 | Google | `GET {base}/models`, paged | ID, display name, input and output limits, supported methods |
-| Ollama | `/api/tags`, then `/api/show` per model | Installed models, context length, capabilities |
+| Ollama | `/api/tags` | Installed models. Context length and capabilities need `/api/show` per model, which isn't built |
 | Custom | `GET {base}/models` if it exists | Usually IDs only |
-| OpenAI on Azure | To be checked: we found no documented way to list deployments with an API key | Until then, type deployment names |
+| OpenAI on Azure | We found no documented way to list deployments with an API key | Type deployment names |
 | Claude on Azure or Google Cloud | Not offered | Type the names |
 | Gemini on Google Cloud | No documented way found | Type model names |
 

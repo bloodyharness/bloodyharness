@@ -4,11 +4,12 @@ Lessons from the prototypes, for anyone writing code here. Tested on macOS with 
 
 ## Language
 
+- No plain type aliases, and no ranges in `match` patterns: use a guard.
 - `test` is a keyword, so it can't be a function name.
 - Don't derive `Clone`. Types that aren't linear get it automatically.
 - A closure that takes ownership is written `{ move e => ... }`.
 - A `layer` can hold `let state = std.sync.Shared.new_mutex(...)`, but `defer` in a layer accepts only simple, non-generic calls.
-- Callbacks passed to a service can't be stored, only called.
+- Callbacks passed to a service can't be stored, only called. A closure can't name the errors it fails with, so return a `Result` from it.
 - Every package needs at least one `.blood` source file.
 
 ## JSON
@@ -29,16 +30,20 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - A long-running server must also remove finished tasks from that list, or it grows forever.
 - A fork can't take ownership of an outer value such as a socket. Send it through a `Channel` and receive it inside the fork.
 - `http.Tls` can't be shared, so provide it inside each task. `std.sys.Net`, `Clock` and shared state can be used across tasks.
+- `IoChild` commands stop when their scope is cancelled. To honour a token from outside, cancel an inner scope from a small watcher task. See `live_sign_in` in `packages/providers/live.blood`.
 - Shared state: `std.sync.Shared.new_mutex(value)`, then `std.sync.Shared.with_mutex(s, { mut v => ... })`. Never do I/O inside.
 
-- A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
+## Layers
 
+- A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
 - A layer's `let` needs a written type. A layer can use `fails`, with `let x: T = f()?`.
 - A `linear` struct can't be state in a shareable layer. Hold the `Shared` directly.
 - For a lock held during I/O, use a `Semaphore` with one permit: `acquire(1)`, then `defer release(1)`.
 
 ## Tests
 
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
+- A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
 - Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.
 - To test two real processes, a test can start itself again with `std.sys.Process.self_path()`, the same arguments and a marker environment variable. See `packages/store/store_tests.blood`.
 
@@ -57,6 +62,7 @@ Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limi
 - `std.sys.Unix.listen_with_mode(path, 64, 0o600)`, `accept` and `connect`; then `std.sys.Net.recv`, `send`, `readable`, `shutdown_write` and `close`.
 - To stop an accept loop, make the listener non-blocking. The prototype slept 5 ms between tries; `std.sys.Poll` is better.
 - To stop a task blocked in `recv`, call `shutdown_write` so the other side closes.
+- On macOS an accepted socket inherits the listener's non-blocking mode.
 
 ## Starting a detached process
 
