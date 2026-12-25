@@ -46,8 +46,13 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - A `linear` struct can't be state in a shareable layer. Hold the `Shared` directly.
 - For a lock held during I/O, use a `Semaphore` with one permit: `acquire(1)`, then `defer release(1)`.
 
+- To lend something to a `fork`, use a plain struct. A `linear` struct can't be lent, though a plain one may have linear fields.
+- Put `defer { stop; join }` straight after a `fork`, or every `?` below it is refused.
+- `match` and `is` can't change what an enum or `Option` holds, and a closure can't take ownership of an outer value. Use `std.mem.replace`.
+
 ## Tests
 
+- Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
 - Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.
@@ -73,7 +78,7 @@ Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limi
 
 ## Starting a detached process
 
-Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.sys.IoChild.detach`. On failure it returns the child, which must be ended with `IoChild.abort`.
+Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.sys.IoChild.detach`. On failure it returns the child, which must be ended with `IoChild.abort`. A detached child stays a zombie while its parent lives, so keep it, call `try_wait`, and detach only at the end. See `packages/client/dial.blood`.
 
 ## Window
 

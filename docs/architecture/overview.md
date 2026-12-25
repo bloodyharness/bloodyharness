@@ -1,6 +1,6 @@
 # Architecture overview
 
-Status: the packages and shared types exist. The rest is being built.
+Status: every package is built, and the app runs on the real server. The settings screens are still being built.
 
 Two programs that exchange lines of JSON over a local socket, or SSH later:
 
@@ -23,7 +23,7 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | `store` | Files, config, secrets, threads | `protocol` | |
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
 | `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |
-| `client` | Connects to a server, starts one if needed | `protocol` | |
+| `client` | Connects to a server, starts one if needed, reconnects | `protocol`, `store` (only to find the folders) | |
 | `app` | Views, view state, settings screens | `protocol`, `ui` | |
 | `desktop` | Native window, connects `app` to `client` | `app`, `client`, `ui.app` | `bloodyharness` |
 | `web` (later) | Browser version of `app`, and its gateway | `app`, `ui.web`, `http` | `bloodyharness-web` |
