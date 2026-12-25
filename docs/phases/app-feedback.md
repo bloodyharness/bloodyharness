@@ -76,11 +76,11 @@ Questions that need your answer, errors and changed files are always shown, in e
 ## 7. Prices and reports
 
 - [x] **Prices are filled in when models are synced**, from the public list of [models.dev](https://models.dev) (open source, MIT). It is downloaded as a whole, so nothing about you is sent. The address can be changed, or the lookup turned off. Checked on 2026-12-25: it has 330 providers, among them OpenAI, Anthropic, Google and models hosted on Azure and Google Cloud, with cached tokens and higher prices for long input.
-- [ ] **Your own price** for a model counts before the list's.
-- [ ] **Local models such as Ollama's cost 0.** A model that costs money but has no known price also adds 0, and the report says how many requests that concerns, so that a total never looks complete when it isn't.
+- [x] **Your own price** for a model counts before the list's.
+- [x] **Local models such as Ollama's cost 0.** A model that costs money but has no known price also adds 0, and the report says how many requests that concerns, so that a total never looks complete when it isn't.
 - [x] **Every request is recorded** at the price of that moment: time, account, model, project, tokens, duration, and whether it failed. In files of its own, one for each month, so it stays when a thread is deleted. Never any text of the conversation.
-- [ ] **Reports**, a page of its own above Settings in the sidebar: a range of dates (today, 7 days, 30 days, this month, your own), filters for account, model and project, totals, a chart by day, and tables by model, account and project. Cost, tokens, requests, failures, and speed.
-- [ ] The records can be exported as CSV, and deleted.
+- [x] **Reports**, a page of its own above Settings in the sidebar: a range of dates (today, 7 days, 30 days, this month, your own), filters for account, model and project, totals, a chart by day, and tables by model, account and project. Cost, tokens, requests, failures, and speed.
+- [x] The records can be exported as CSV, and deleted. Both cover the whole range of dates, whatever the filters show.
 
 Costs are estimates. The provider's bill is what counts, and it may include discounts, taxes or tools that we don't know about.
 

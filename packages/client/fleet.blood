@@ -1,0 +1,551 @@
+/// All of the user's servers at once: the list, a connection to each that is in use, and testing and
+/// installing. Behind [[protocol.Servers]], and one [[protocol.Harness]] for each server.
+///
+/// ```blood
+/// let fleet = client.Fleet.open(".")?
+/// defer fleet.close()
+/// scope {
+///     let work = fork { fleet.run() }
+///     defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+///     provide { client.AllServers(fleet) } {
+///         provide { client.ConnectedTo(fleet, "here") } { update_and_draw_that_one() }
+///     }
+/// }
+/// ```
+namespace client
+
+/// How often an installation that waits for replies looks at what the server said.
+priv const WATCH_NS: u64 = 100000000u64
+priv const ASK_AGAIN_TURNS: u64 = 30u64
+
+pub struct Fleet {
+    priv here: Target
+    priv base: str
+    priv programs: str
+    priv ssh: SshSettings
+    priv asks: std.sync.Channel<Ask>
+    priv state: std.sync.Shared<std.sync.Mutex<FleetState>>
+}
+
+priv struct Ask { number: u64, request: protocol.ServerRequest }
+
+/// What the app's thread and the tasks share. Its lock is taken before that of an inbox, never after.
+priv struct FleetState {
+    next: u64 = 1
+    news: Vec<protocol.ServerNews> = []
+    /// One for each server that was ever used. It stays when its connection ends.
+    boxes: Vec<Box> = Vec.new_linear<Box>()
+    tests: Vec<Watch> = Vec.new_linear<Watch>()
+    installs: Vec<Job> = []
+    /// What the tasks that were just started have to do. A task can't be given anything larger than a number.
+    work: Vec<Work> = []
+}
+
+priv struct Work { number: u64, what: What }
+priv enum What {
+    Connect { server_id: str, target: Target },
+    Test { target: Target },
+    Plan { server: protocol.SavedServer },
+    Install { server: protocol.SavedServer, stop_replies: bool },
+}
+
+priv struct Box { id: str, inbox: std.sync.Shared<std.sync.Mutex<Inbox>> }
+priv struct Watch { number: u64, state: protocol.TestState, inbox: std.sync.Shared<std.sync.Mutex<Inbox>> }
+/// `stopped` and `hurry` are the user's wishes for a running installation.
+priv struct Job { number: u64, server_id: str, stopped: bool = false, hurry: bool = false }
+
+/// Finds everything that belongs to this app. `project` is used only when `BLOODYHARNESS_DEV=1`, and may
+/// be `.`.
+pub fn Fleet.open(project: str) -> Fleet needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { protocol.Error } {
+    Fleet {
+        here: local(project)?, base: store.locate(project)?.base, programs: programs_folder(), ssh: SshSettings.find()
+        asks: std.sync.Channel.new(0), state: std.sync.Shared.new_mutex(FleetState {})
+    }
+}
+
+/// Ends every connection. The servers and their replies carry on.
+pub fn Fleet.stop(fleet: Fleet) { std.sync.Channel.close(fleet.asks) }
+
+/// Only after [[Fleet.run]] has ended.
+pub fn Fleet.close(move fleet: Fleet) {
+    let Fleet { asks, state, .. } = move fleet
+    std.sync.Channel.release(move asks)
+    std.sync.Shared.release_mutex_with(move state, { move s =>
+        let FleetState { boxes, tests, .. } = move s
+        for b in move boxes { b.close() }
+        for t in move tests { t.close() }
+    })
+}
+
+priv fn release(move inbox: std.sync.Shared<std.sync.Mutex<Inbox>>) { std.sync.Shared.release_mutex_with(move inbox, { move b => b.close() }) }
+priv fn Box.close(move b: Box) { let Box { inbox, .. } = move b; release(move inbox) }
+priv fn Watch.close(move w: Watch) { let Watch { inbox, .. } = move w; release(move inbox) }
+
+/// The real layer for [[protocol.Servers]]. Works while [[Fleet.run]] runs in another task.
+pub layer AllServers(fleet: Fleet): protocol.Servers {
+    fn ask(request: protocol.ServerRequest) -> u64 { fleet.ask(request) }
+    fn poll() -> Vec<protocol.ServerNews> { fleet.poll() }
+}
+
+/// The connection to one server, which `Connect` starts. Until then, commands fail as not sent.
+pub layer ConnectedTo(fleet: Fleet, server_id: str): protocol.Harness {
+    fn send(command: protocol.Command) -> u64 { std.sync.Shared.with_mutex(fleet.state, { mut s => s.send(server_id, command) }) }
+    fn poll() -> Vec<protocol.Incoming> { std.sync.Shared.with_mutex(fleet.state, { mut s => s.take(server_id) }) }
+}
+
+fn Fleet.ask(fleet: Fleet, request: protocol.ServerRequest) -> u64 {
+    let number = std.sync.Shared.with_mutex(fleet.state, { mut s => s.next += 1; s.next - 1 })
+    let sent = fleet.asks.try_send(Ask { number, request: request.clone() })
+    if sent is .Err(_) { fleet.tell(.Refused { request: number, message: "The app is closing." }) }
+    number
+}
+
+fn Fleet.tell(fleet: Fleet, move news: protocol.ServerNews) {
+    // A closure can't take ownership, but it can empty this.
+    let one: Option<protocol.ServerNews> = .Some(move news)
+    std.sync.Shared.with_mutex(fleet.state, { mut s => if std.mem.replace(mut one, .None) is .Some(n) { s.tell(n) } })
+}
+
+/// Of the progress of one installation, only the newest is kept.
+priv fn FleetState.tell(mut s: FleetState, move news: protocol.ServerNews) {
+    if news is .Installing { request, state: .Sending { .. } } {
+        let last = s.news.len().saturating_sub(1)
+        if s.news.get_view(last) is .Some(.Installing { request: before, state: .Sending { .. } }) && before == request { s.news.try_remove(last) }
+    }
+    s.news.push(move news)
+}
+
+fn Fleet.poll(fleet: Fleet) -> Vec<protocol.ServerNews> {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        s.follow_tests()
+        std.mem.take(mut s.news)
+    })
+}
+
+/// Where the inbox of a server is in `boxes`, making one if needed.
+priv fn FleetState.place(mut s: FleetState, id: str) -> u64 {
+    for i in 0..s.boxes.len() { if s.boxes[i].id == id { return i } }
+    s.boxes.push_linear(Box { id: id.clone(), inbox: std.sync.Shared.new_mutex(Inbox { finished: true }) })
+    s.boxes.len() - 1
+}
+
+priv fn FleetState.send(mut s: FleetState, id: str, command: protocol.Command) -> u64 {
+    let i = s.place(id)
+    std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => b.send(command) })
+}
+
+priv fn FleetState.take(mut s: FleetState, id: str) -> Vec<protocol.Incoming> {
+    let i = s.place(id)
+    std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => b.take() })
+}
+
+// ------------------------------------------------------------------ the task
+
+priv bundle Machine = { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random }
+
+priv struct Running { id: str, target: Target, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Does what the app asks for, until [[Fleet.stop]]. Run it in a task of its own, once.
+pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
+    fleet.tell(.List { list: store.load_servers(fleet.base) })
+    scope {
+        let links = Vec.new_linear<Running>()
+        let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let ask = fleet.asks.recv() catch { _ => break }
+            let number = ask.number
+            match ask.request {
+                .Connect { server_id } => {
+                    if links.find_index({ l => l.id == server_id }).is_none() {
+                        let target = fleet.target(server_id)
+                        match target {
+                            .Ok(t) => {
+                                fleet.hand_over(number, .Connect { server_id: server_id.clone(), target: t.to_copy() })
+                                links.push_linear(Running { id: server_id.clone(), target: t.to_copy(), task: fork { fleet.do_work(number) } })
+                            }
+                            .Err(message) => { fleet.refuse(number, message); continue }
+                        }
+                    }
+                    fleet.tell(.Done { request: number })
+                }
+                .Disconnect { server_id } => { fleet.disconnect(server_id, mut links); fleet.tell(.Done { request: number }) }
+                .TryNow { server_id } => { fleet.hurry(server_id); fleet.tell(.Done { request: number }) }
+                .Test { server } => match fleet.reach(server) {
+                    .Ok(t) => { fleet.hand_over(number, .Test { target: t.to_copy() }); others.push_linear(fork { fleet.do_work(number) }) }
+                    .Err(message) => fleet.refuse(number, message)
+                }
+                .PlanInstall { server_id } => match fleet.server(server_id) {
+                    .Ok(server) => { fleet.hand_over(number, .Plan { server: server.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
+                    .Err(message) => fleet.refuse(number, message)
+                }
+                .Install { server_id, stop_replies } => match fleet.server(server_id) {
+                    .Ok(server) => {
+                        if !fleet.begin_install(number, server_id, stop_replies) { continue }
+                        fleet.hand_over(number, .Install { server: server.clone(), stop_replies })
+                        others.push_linear(fork { fleet.do_work(number) })
+                    }
+                    .Err(message) => fleet.refuse(number, message)
+                }
+                .Cancel { request } => { fleet.cancel(request); fleet.tell(.Done { request: number }) }
+                .Save { server } => fleet.save(number, server, mut links)
+                .Remove { server_id } => fleet.remove(number, server_id, mut links)
+                .Use { server_id } => fleet.use(number, server_id)
+            }
+            // Those that have ended.
+            fleet.end_tests(false)
+        }
+        fleet.end_tests(true)
+        fleet.stop_all()
+        for l in move links { l.join() }
+        for t in move others { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
+    let Running { task, .. } = move r
+    std.tasks.Task.join_ok(move task)
+}
+
+fn Fleet.hand_over(fleet: Fleet, number: u64, what: What) {
+    let copy: What = match what {
+        .Connect { server_id, target } => .Connect { server_id: server_id.clone(), target: target.to_copy() }
+        .Test { target } => .Test { target: target.to_copy() }
+        .Plan { server } => .Plan { server: server.clone() }
+        .Install { server, stop_replies } => .Install { server: server.clone(), stop_replies }
+    }
+    let one: Option<Work> = .Some(Work { number, what: copy })
+    std.sync.Shared.with_mutex(fleet.state, { mut s => if std.mem.replace(mut one, .None) is .Some(w) { s.work.push(w) } })
+}
+
+fn Fleet.do_work(fleet: Fleet, number: u64) needs { Machine, std.tasks.Tasks } {
+    let found = std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let i = s.work.find_index({ w => w.number == number }) ?? 0
+        s.work.try_remove(i)
+    })
+    let .Some(work) = found else { return }
+    match work.what {
+        .Connect { server_id, target } => run_link(fleet.link(server_id, target))
+        .Test { target } => run_link(fleet.watched(number, target))
+        .Plan { server } => fleet.plan(number, server)
+        .Install { server, stop_replies } => fleet.install(number, server, stop_replies)
+    }
+}
+
+priv fn run_link(move link: Link) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    link.run()
+    link.close()
+}
+
+fn Fleet.refuse(fleet: Fleet, number: u64, message: str) { fleet.tell(.Refused { request: number, message: message.clone() }) }
+
+// ------------------------------------------------------------------ the list
+
+fn Fleet.server(fleet: Fleet, id: str) -> Result<protocol.SavedServer, str> needs { std.sys.Fs } {
+    let list = store.load_servers(fleet.base)
+    let .Some(i) = list.servers.find_index({ s => s.id == id }) else { return .Err("This server isn't in your list any more.") }
+    .Ok(list.servers[i].clone())
+}
+
+fn Fleet.target(fleet: Fleet, id: str) -> Result<Target, str> needs { std.sys.Fs } {
+    match fleet.server(id) { .Ok(server) => fleet.reach(server), .Err(why) => .Err(why) }
+}
+
+fn Fleet.reach(fleet: Fleet, server: protocol.SavedServer) -> Result<Target, str> {
+    if protocol.mistake_in(server) is .Some(why) { return .Err(why) }
+    match server.reach {
+        .Here => .Ok(fleet.here.to_copy())
+        .Ssh { host, jumps } => try { .Ok(through_ssh(fleet.ssh, host, jumps)?) } catch { e => .Err(e.message) }
+        .Command { program, args } => .Ok(through(program, args))
+    }
+}
+
+/// Changes the list as it is on disk now, since another app may have changed it too.
+@inline
+fn Fleet.change(fleet: Fleet, number: u64, change: |mut protocol.ServerList| -> Option<str>) -> bool needs { std.sys.Fs } {
+    let list = store.load_servers(fleet.base)
+    if change(mut list) is .Some(why) { fleet.refuse(number, why); return false }
+    let saved = try { store.save_servers(fleet.base, list)?; Option<str>.None } catch { e => .Some(e.message) }
+    if saved is .Some(why) { fleet.refuse(number, why); return false }
+    fleet.tell(.List { list: store.load_servers(fleet.base) })
+    true
+}
+
+fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, mut links: Vec<Running>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let wanted = server.clone()
+    if wanted.id.is_empty() {
+        let id = std.bytes.of_str("s")
+        for b in std.sys.Random.bytes(8) catch { _ => { fleet.refuse(number, "No random numbers for an ID."); return } } { id.push_hex(b.to_u64(), 2, .Lower) }
+        wanted.id = id.to_str() ?? ""
+    }
+    let is_new = server.id.is_empty()
+    let done = fleet.change(number, { mut list =>
+        if wanted.id == protocol.HERE_ID || wanted.reach is .Here { return .Some("The server on this computer can't be changed.") }
+        if protocol.mistake_in(wanted) is .Some(why) { return .Some(why) }
+        if is_new { list.servers.push(wanted.clone()); return .None }
+        let .Some(i) = list.servers.find_index({ s => s.id == wanted.id }) else { return .Some("This server isn't in your list any more.") }
+        list.servers[i] = wanted.clone()
+        .None
+    })
+    if !done { return }
+    // A connection to the place it had before is of no use. The app connects again.
+    if links.find_index({ l => l.id == wanted.id }) is .Some(i) && fleet.reach(wanted) is .Ok(t) && !t.is_same(links[i].target) { fleet.disconnect(wanted.id, mut links) }
+    fleet.tell(.Saved { request: number, server_id: wanted.id.clone() })
+}
+
+fn Fleet.remove(fleet: Fleet, number: u64, id: str, mut links: Vec<Running>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let done = fleet.change(number, { mut list =>
+        if id == protocol.HERE_ID { return .Some("The server on this computer can't be removed.") }
+        list.servers.retain({ s => s.id != id })
+        if list.last == id { list.last = protocol.HERE_ID.clone() }
+        .None
+    })
+    if !done { return }
+    fleet.disconnect(id, mut links)
+    fleet.tell(.Done { request: number })
+}
+
+fn Fleet.use(fleet: Fleet, number: u64, id: str) needs { std.sys.Fs } {
+    let done = fleet.change(number, { mut list =>
+        if !list.servers.any({ s => s.id == id }) { return .Some("This server isn't in your list any more.") }
+        list.last = id.clone()
+        .None
+    })
+    if done { fleet.tell(.Done { request: number }) }
+}
+
+// --------------------------------------------------------------- connections
+
+/// A new connection that goes on with the inbox the app already reads.
+fn Fleet.link(fleet: Fleet, id: str, target: Target) -> Link {
+    let inbox = std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let i = s.place(id)
+        std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => b.open_again() })
+        std.sync.Shared.share(s.boxes[i].inbox)
+    })
+    Link { target: target.to_copy(), inbox: move inbox }
+}
+
+fn Fleet.disconnect(fleet: Fleet, id: str, mut links: Vec<Running>) needs { std.tasks.Tasks } {
+    let .Some(i) = links.find_index({ l => l.id == id }) else { return }
+    fleet.with_inbox(id, { mut b => b.stopping = true; b.wake() })
+    if links.try_remove(i) is .Some(l) { l.join() }
+}
+
+fn Fleet.hurry(fleet: Fleet, id: str) { fleet.with_inbox(id, { mut b => b.hurry = true; b.wake() }) }
+
+fn Fleet.with_inbox(fleet: Fleet, id: str, change: |mut Inbox|) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let i = s.place(id)
+        std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => change(mut b) })
+    })
+}
+
+fn Fleet.stop_all(fleet: Fleet) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        for i in 0..s.boxes.len() { std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => b.stopping = true; b.wake() }) }
+        for i in 0..s.installs.len() { s.installs[i].stopped = true }
+    })
+}
+
+// --------------------------------------------------------------------- tests
+
+/// A connection only for a test. [[Fleet.poll]] follows it.
+fn Fleet.watched(fleet: Fleet, number: u64, target: Target) -> Link {
+    let link = Link.new(target.to_copy())
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        s.tests.push_linear(Watch { number, state: protocol.TestState {}, inbox: std.sync.Shared.share(link.inbox) })
+        s.tell(.Testing { request: number, state: protocol.TestState {} })
+    })
+    link
+}
+
+priv fn FleetState.follow_tests(mut s: FleetState) {
+    for i in 0..s.tests.len() {
+        if s.tests[i].state.finished { continue }
+        let before = s.tests[i].state.clone()
+        let now = std.sync.Shared.with_mutex(s.tests[i].inbox, { mut b =>
+            let now = before.clone()
+            if b.logged_in { now.done = std.num.max(now.done, 2) }
+            for item in b.take() {
+                if now.finished { break }
+                if item is .Connection { state: .Connected { .. } } { now.done = protocol.TEST_STEPS.len(); now.finished = true }
+                if item is .Connection { state: .Lost { trouble, .. } } {
+                    now.finished = true
+                    now.trouble = .Some(trouble.clone() ?? protocol.Trouble { problem: .Other })
+                    if trouble is .Some(t) { now.done = std.num.max(now.done, steps_before(t.problem)) }
+                }
+            }
+            if !b.server.is_empty() { now.server = .Some(b.server.clone()) }
+            if now.finished { b.stopping = true; b.wake() }
+            now
+        })
+        if now != before {
+            s.tell(.Testing { request: s.tests[i].number, state: now.clone() })
+            s.tests[i].state = now
+        }
+    }
+}
+
+/// How many steps of a test went well if this went wrong.
+priv fn steps_before(problem: protocol.Problem) -> u64 {
+    match problem {
+        .NameNotFound { .. } | .ConnectionRefused { .. } | .NoAnswer { .. } | .NoSuchCommand { .. } | .Other | .Dropped => 0
+        .UnknownHost { .. } | .ChangedHost { .. } | .LoginRefused { .. } => 1
+        .NoProgram { .. } | .NoProgramFor { .. } | .CantRun | .NotInstalled { .. } => 2
+        .ServerIsOlder | .ServerIsNewer => 3
+    }
+}
+
+/// Lets go of tests that are over, or of all.
+fn Fleet.end_tests(fleet: Fleet, all: bool) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let i = 0u64
+        while i < s.tests.len() {
+            if !all && !s.tests[i].state.finished { i += 1; continue }
+            std.sync.Shared.with_mutex(s.tests[i].inbox, { mut b => b.stopping = true; b.wake() })
+            if s.tests.try_remove(i) is .Some(w) { w.close() }
+        }
+    })
+}
+
+fn Fleet.cancel(fleet: Fleet, number: u64) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        for i in 0..s.tests.len() {
+            if s.tests[i].number == number && !s.tests[i].state.finished {
+                s.tests[i].state.finished = true
+                s.tests[i].state.trouble = .Some(protocol.Trouble { problem: .Other, said: "You stopped the test." })
+                let state = s.tests[i].state.clone()
+                s.tell(.Testing { request: number, state })
+            }
+        }
+        for i in 0..s.installs.len() { if s.installs[i].number == number { s.installs[i].stopped = true } }
+    })
+}
+
+// ------------------------------------------------------------- installations
+
+/// Notes an installation. When one for the same server is under way, that one may be told not to wait for
+/// replies any longer, and the new one is not needed.
+fn Fleet.begin_install(fleet: Fleet, number: u64, id: str, hurry: bool) -> bool {
+    let is_new = std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let .Some(i) = s.installs.find_index({ j => j.server_id == id }) else { s.installs.push(Job { number, server_id: id.clone(), hurry }); return true }
+        if hurry { s.installs[i].hurry = true }
+        false
+    })
+    if !is_new { fleet.refuse(number, if hurry { "The update that is under way won't wait for replies now." } else { "An installation is under way there." }) }
+    is_new
+}
+
+/// The user's wishes: whether to stop, and whether not to wait for replies.
+fn Fleet.wishes(fleet: Fleet, number: u64) -> (bool, bool) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let .Some(i) = s.installs.find_index({ j => j.number == number }) else { return (true, false) }
+        (s.installs[i].stopped, s.installs[i].hurry)
+    })
+}
+
+fn Fleet.has_stopped(fleet: Fleet, number: u64) -> bool { let (stopped, _) = fleet.wishes(number); stopped }
+
+fn Fleet.plan(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let .Ssh { host, jumps } = server.reach else { fleet.refuse(number, only_ssh(server)); return }
+    // It can be cancelled like an installation.
+    std.sync.Shared.with_mutex(fleet.state, { mut s => s.installs.push(Job { number, server_id: "" }) })
+    let found = look_there(fleet.ssh, host, jumps, { => fleet.has_stopped(number) })
+    let news: protocol.ServerNews = match found {
+        .Ok(f) => match plan_there(fleet.programs, f) { .Ok(p) => .Plan { request: number, plan: p.plan.clone() }, .Err(t) => .NoPlan { request: number, trouble: t.clone() } }
+        .Err(t) => .NoPlan { request: number, trouble: t.clone() }
+    }
+    fleet.end_install(number, news)
+}
+
+priv fn only_ssh(server: protocol.SavedServer) -> str {
+    if server.reach is .Here { "The server on this computer comes with the app." } else { "The app can only install through SSH. Update this server the way you installed it." }
+}
+
+fn Fleet.end_install(fleet: Fleet, number: u64, news: protocol.ServerNews) {
+    std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        s.installs.retain({ j => j.number != number })
+        s.tell(news.clone())
+    })
+}
+
+fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool) needs { Machine, std.tasks.Tasks } {
+    let last: protocol.InstallState = match fleet.put(number, server, stop_replies) {
+        .Ok(version) => .Done { version }
+        .Err(t) => .Failed { trouble: t }
+    }
+    fleet.end_install(number, .Installing { request: number, state: last.clone() })
+    if last is .Done { .. } { fleet.hurry(server.id) }
+}
+
+fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
+    let .Ssh { host, jumps } = server.reach else { return .Err(not_installed(only_ssh(server))) }
+    fleet.tell(.Installing { request: number, state: .Looking })
+    let found: Found = match look_there(fleet.ssh, host, jumps, { => fleet.has_stopped(number) }) { .Ok(f) => f, .Err(t) => return .Err(t) }
+    let program: Program = match plan_there(fleet.programs, found) { .Ok(p) => p, .Err(t) => return .Err(t) }
+    let before: protocol.InstallState = .Looking
+    let failed = put_there(fleet.ssh, host, jumps, program, found.version, { state =>
+        if state != before { before = state.clone(); fleet.tell(.Installing { request: number, state: state.clone() }) }
+        fleet.has_stopped(number)
+    })
+    if failed is .Some(t) { return .Err(t) }
+    let version = program.version.text()
+    // Nothing of ours can be running where nothing was.
+    if found.version.is_none() { return .Ok(version) }
+    fleet.tell(.Installing { request: number, state: .WaitingForReplies })
+    let target: Target = match fleet.reach(server) { .Ok(t) => t, .Err(why) => return .Err(not_installed(why)) }
+    if fleet.replace_running(number, target, stop_replies) is .Some(t) { .Err(t) } else { .Ok(version) }
+}
+
+/// Asks the server that runs there to end, and waits until it has. The next connection starts the new one.
+fn Fleet.replace_running(fleet: Fleet, number: u64, target: Target, stop_replies: bool) -> Option<protocol.Trouble> needs { Machine, std.tasks.Tasks } {
+    let link = Link.new(target.to_copy())
+    defer link.close()
+    std.sync.Shared.with_mutex(link.inbox, { mut b => b.awaits_update = true })
+    let result: Option<protocol.Trouble> = .None
+    scope {
+        let work = fork { link.run() }
+        defer { link.stop(); std.tasks.Task.join_ok(move work) }
+        result = fleet.wait_for_new(number, link, stop_replies)
+    }
+    result
+}
+
+fn Fleet.wait_for_new(fleet: Fleet, number: u64, link: Link, stop_replies: bool) -> Option<protocol.Trouble> needs { std.tasks.Tasks } {
+    provide { Connected(link) } {
+        let hurried = stop_replies
+        let asked = protocol.Harness.send(.Shutdown { when: if stop_replies { .Now } else { .WhenQuiet } })
+        let was_told = false
+        // Turns to wait before asking again, so that a broken network isn't tried without a pause.
+        let pause: Option<u64> = .None
+        loop {
+            if pause is .Some(n) { pause = if n > 0 { .Some(n - 1) } else { asked = protocol.Harness.send(.Shutdown { when: .WhenQuiet }); .None } }
+            let (stopped, hurry) = fleet.wishes(number)
+            if stopped { return .Some(not_installed("The new server is in place, but the old one still runs until its replies are done. You stopped waiting for it.")) }
+            for item in protocol.Harness.poll() {
+                match item {
+                    .Reply { id, .. } => { if id == asked { was_told = true } }
+                    .Failed { id, error } => {
+                        if id != asked { continue }
+                        // Lost on the way. Asking twice does no harm.
+                        if error.kind == .Unreachable { pause = .Some(ASK_AGAIN_TURNS); continue }
+                        return .Some(protocol.Trouble { problem: .NotInstalled { why: "The new server is in place, but the old one didn't agree to end." }, said: short(one_line(error.message), 300) })
+                    }
+                    // One of our version, after one that wasn't and has agreed to end.
+                    .Connection { state: .Connected { .. } } => { if was_told { return .None } }
+                    .Connection { state: .Lost { trouble, .. } } => {
+                        // It ended because we asked.
+                        if trouble.is_none() { return .None }
+                        let .Some(t) = trouble else { continue }
+                        // The connection broke, so we don't know which one answers next. It may be the old one.
+                        if was_told && t.problem == .Dropped { was_told = false; pause = .Some(ASK_AGAIN_TURNS) }
+                        if !may_pass(t.problem) && !(t.problem is .ServerIsOlder) { return .Some(t.clone()) }
+                    }
+                    _ => ()
+                }
+            }
+            if hurry && !hurried { hurried = true; asked = protocol.Harness.send(.Shutdown { when: .Now }); was_told = false }
+            std.tasks.sleep(std.time.nanos(WATCH_NS)) catch { _ => return .Some(not_installed("The app was closed.")) }
+        }
+    }
+}

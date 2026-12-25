@@ -99,9 +99,24 @@ Use `mock-slow` to have time.
 - [ ] Opening your home folder as a project shows a warning.
 - [ ] Rename a project's folder in Finder. Its tools refuse and say to open it again.
 
+## New: prices and reports
+
+- [ ] Settings, on a model's page: its effort, and the list's price or your own.
+- [ ] Reports, above Settings in the sidebar: dates, filters, the chart and its hover, the tables. `--demo` has 76 days of made-up records.
+- [ ] Export as CSV through the save dialog. Delete the records of one day.
+
 ## Not in this version
 
-Prices and effort in Settings, the reports page, search, pinning and archiving, notifications, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+Search, pinning and archiving, notifications, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+
+## On Linux
+
+This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
+
+1. On the Mac, make one file with the whole project and its history: `git bundle create bloodyharness.bundle main`. It doesn't contain `.bloodyharness/`, so none of your keys.
+2. Copy it to the Linux machine and run `git clone -b main bloodyharness.bundle bloodyharness`.
+3. Install Blood there, and `openssh-server`, `netcat-openbsd` and `procps`.
+4. Run `scripts/test-on-linux.sh` in the new folder. It takes a few minutes, and prints a few lines with PASS or FAIL. Send those back, and `/tmp/bloodyharness-linux.log` if something failed.
 
 ## Reporting a problem
 

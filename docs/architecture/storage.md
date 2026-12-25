@@ -39,6 +39,9 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     threads/<id>.json    one file per thread
     projects/<id>.json   one per project: name, folder, permissions
     calls/<thread>/<call>.json  what a tool call did: question, diff, full output, and the file before an edit
+    usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
+    prices.json          the synced price list, safe to delete
+    drafts.json          what you typed under New thread, by project
 ```
 
 Keys sit outside `data/`, so you can put that folder in a backup or synced drive without sharing them. See [decision 0003](../decisions/0003-api-keys-in-a-file.md).
@@ -112,4 +115,8 @@ In a damaged list of parts, each good part is kept, and the file is reported. A 
 
 A small `threads/index.json` holds titles, dates and status, so startup doesn't read every conversation. It can always be rebuilt from the thread files, and is if missing or damaged. Each entry records the file's size, date and inode, so edits made by hand are noticed.
 
-Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and about 1 second to rebuild a missing list. A thread with 200 tool calls of 32 KB opens in 25–42 ms and saves in 62–110 ms, so rewriting the whole file is fast enough. A tool record of 22 MB saves in about 0.1 s. macOS doesn't take the memory for that back at once, so the server can show over 100 MB for a while.
+Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and about 1 second to rebuild a missing list. A thread with 200 tool calls of 32 KB opens in 25–42 ms and saves in 62–110 ms, so rewriting the whole file is fast enough. A tool record of 22 MB saves in about 0.1 s.
+
+An entry also says whether the thread is pinned or archived. Its version is 3, so the first start after an update rebuilds the list once.
+
+**Drafts** are written about 2 seconds after the last change, and when the server stops. A crash can lose those 2 seconds. A thread's draft is in its own file.

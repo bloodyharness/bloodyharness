@@ -1,6 +1,6 @@
 # Phase 2: remote servers
 
-Status: proposed. We recommend building this [after phase 3](../roadmap.md#order).
+Status: being built since 2026-12-25. Connecting, installing and updating work and were tested with temporary SSH servers on one Mac. The screens are next. A real network, real sleep, a full disk and Linux are untested.
 
 ## Goal
 
@@ -76,7 +76,7 @@ ssh -T -a -x -e none
 
 The start script runs through `/bin/sh -c`, because the login shell may be another one. It starts `~/.bloodyharness/bin/bloodyharness-server connect`, or prints a marker with the system and processor type if the program isn't there. The full path matters, since SSH commands often get a short `PATH`.
 
-Some machines print a greeting first. Until hello is answered, the client skips up to 64 KB of lines that aren't ours.
+Some machines print a greeting first. The client ignores up to 64 KB of lines before our start script runs, even if they look like our messages.
 
 This path was [tested over real SSH](../reference/experiments.md#the-bridge-over-real-ssh) with up to two jumps, but only on one Mac.
 
@@ -116,7 +116,8 @@ This needs changes to `Hello` and `Shutdown`, listed under [change now](phase-3.
 
 - Replies carry on and are saved on the server, as they do today when the app closes.
 - The app keeps showing what it has, marked "Reconnecting". You can read and type, but not send.
-- It tries again after 0.25 seconds and then less often, up to every 30 seconds for SSH, and at once when the computer wakes or you click **Try now**.
+- It tries again after 0.25 seconds and then less often, up to every 30 seconds for SSH, and at once when the computer wakes or you click **Try now**. A connection that keeps breaking within 10 seconds counts as failed, so it is tried less often too.
+- Problems that need you aren't tried again by themselves: a refused login, an unknown or changed key, no program, or a wrong version. SSH servers can lock out a computer after repeated failed logins.
 - After reconnecting, it fetches the thread list and the open thread again, as now.
 - A message that may or may not have arrived is compared with the fetched thread. If it isn't there, it goes back into the message box. Nothing is sent twice.
 
@@ -169,9 +170,9 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 
 **0. Shared parts first.** Lead only.
 
-- [ ] `SavedServer`, `Reach`, `app.Servers`, and the list of connection problems as an enum, so the app and `client` agree.
-- [ ] The user has a Linux machine and tests on it by hand. Give them one script that runs the server tests and reports the result.
-- [ ] Decide how the Linux programs are built. x86-64 [builds on a Mac](../reference/experiments.md#building-the-linux-server-on-a-mac), but hasn't been run yet.
+- [x] `SavedServer`, `Reach`, the service `Servers` (in `protocol`), and the list of connection problems as an enum, so the app and `client` agree.
+- [x] The user has a Linux machine and tests on it by hand. `scripts/test-on-linux.sh` is the one script that runs the server tests and reports the result.
+- [x] `scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on a Mac, in about 6 minutes. The Linux ones are static. Only the one for Apple Silicon has been run so far. Shipping the others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with LLVM exception).
 
 **1. Build the parts**, at the same time:
 
@@ -193,7 +194,7 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 | Risk | Plan |
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Test on common systems. If it happens, explain `loginctl enable-linger`. Starting at login solves it properly |
-| ARM Linux can't be built on a Mac yet | Build on an ARM machine |
+| The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
 | Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
