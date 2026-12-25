@@ -16,18 +16,18 @@ Numbers in brackets are the user's points.
 ## 2. Messages
 
 - [x] **Your messages are on the right (7)**, in a bubble with room to its left. Replies use the full width.
-- [ ] **Buttons below a message (6)**, not above: copy, regenerate, versions, like, dislike, fork, numbers. For your own messages: copy and edit. They show on hover, and always under the last reply. They never move the text.
-- [ ] **Selecting text (5)** with the mouse, across paragraphs, code and tables of one message. Copy with ⌘C.
-- [ ] **Right-click (5)** on text: copy, copy as Markdown, quote in reply, select all. On a link: open, copy address. On code: copy code.
-- [ ] **Quote in reply** puts the text into the message box as a Markdown quote.
+- [x] **Buttons below a message (6)**, not above: copy, regenerate, versions, like, dislike, fork, numbers. For your own messages: copy and edit. They show on hover, and always under the last reply. They never move the text.
+- [x] **Selecting text (5)** with the mouse, across paragraphs, code and tables of one message. Copy with ⌘C.
+- [x] **Right-click (5)** on text: copy, copy as Markdown, quote in reply, select all. On a link: open, copy address. On code: copy code.
+- [x] **Quote in reply** puts the text into the message box as a Markdown quote.
 
 ## 3. Changing a conversation
 
-- [ ] **Edit and send again (7).** The new message takes the old one's place, and a new reply is made.
-- [ ] **Regenerate (6)** keeps the reply before it. `‹ 2/3 ›` switches between versions, of replies and of edited messages.
-- [ ] **Fork (6)** copies everything up to a message into a new thread.
-- [ ] **Like and dislike (6)** are kept in the thread. They are sent to nobody.
-- [ ] **Numbers (6):** time to the first word, total time, words per second, tokens in and out. Cost, at the [price](#7-prices-and-reports) of that moment.
+- [x] **Edit and send again (7).** The new message takes the old one's place, and a new reply is made.
+- [x] **Regenerate (6)** keeps the reply before it. `‹ 2/3 ›` switches between versions, of replies and of edited messages.
+- [x] **Fork (6)** copies everything up to a message into a new thread.
+- [x] **Like and dislike (6)** are kept in the thread. They are sent to nobody.
+- [x] **Numbers (6):** time to the first word, total time, words per second, tokens in and out. Cost, at the [price](#7-prices-and-reports) of that moment.
 
 **How versions are kept.** `Thread.messages` stays the conversation you see, and the only thing a provider gets. What an edit or a new reply replaces moves to `Thread.branches`: the message it followed, and everything after that. Switching swaps the two. So each version is a path of its own: after regenerating the third-last reply, the last two are gone from view, and going back to the first version brings them back. There is no undo for the conversation, only this choice. So nothing is lost, and the rest of the code goes on working with one list. This keeps [history only grows](../decisions/0011-history-only-grows.md) true within each branch.
 
@@ -37,10 +37,10 @@ The types, commands and events are in `packages/protocol` (version 4), and the s
 
 ## 4. The queue
 
-- [ ] **Messages can wait in a queue (9)** while a reply is being written. It is shown above the message box.
-- [ ] **For each message in it:** send now, edit in place, copy, delete, and move by dragging or with the keyboard.
-- [ ] **Send now** stops the current reply, keeps what it has written, and sends. Enter does the same with what is in the message box.
-- [ ] **The hint under the message box goes.** Pointing at Send shows the keys instead, and what each does at that moment.
+- [x] **Messages can wait in a queue (9)** while a reply is being written. It is shown above the message box.
+- [x] **For each message in it:** send now, edit in place, copy, delete, and move by dragging or with the keyboard.
+- [x] **Send now** stops the current reply, keeps what it has written, and sends. Enter does the same with what is in the message box.
+- [x] **The hint under the message box goes.** Pointing at Send shows the keys instead, and what each does at that moment.
 
 | Key | No reply is being written | A reply is being written |
 |---|---|---|
@@ -55,7 +55,7 @@ On Linux it is Ctrl instead of ⌘. Decided by the user on 2026-12-25.
 ## 5. Thinking and how much is shown
 
 - [x] **Thinking (10)** has one line that stays: "Thinking…" with the time while it runs, "Thought for 12 s" afterwards. It opens to show the text, also while it is being written. It never appears and disappears.
-- [ ] **View (10)**, for everything in Settings and for one thread from its header:
+- [x] **View (10)**, for everything in Settings and for one thread from its header:
 
 | View | Thinking | Tool calls |
 |---|---|---|
@@ -68,17 +68,17 @@ Questions that need your answer, errors and changed files are always shown, in e
 
 ## 6. Appearance
 
-- [ ] **Theme (11):** dark, light, or the same as the system. Blood doesn't tell us the system's setting, so find a proper way for macOS and for Linux first.
-- [ ] **Fonts (11):** one for text and one for code, from those on the computer.
-- [ ] **Sizes (11):** one for everything, and separately for your messages, replies, headings, code and the sidebar.
-- [ ] A preview beside the settings, and a button that goes back to the defaults.
+- [x] **Theme (11):** dark, light, or the same as the system. Blood doesn't tell us the system's setting, so find a proper way for macOS and for Linux first.
+- [x] **Fonts (11):** one for text and one for code, from those on the computer.
+- [x] **Sizes (11):** one for everything, and separately for your messages, replies, headings, code and the sidebar.
+- [x] A preview beside the settings, and a button that goes back to the defaults.
 
 ## 7. Prices and reports
 
-- [ ] **Prices are filled in when models are synced**, from the public list of [models.dev](https://models.dev) (open source, MIT). It is downloaded as a whole, so nothing about you is sent. The address can be changed, or the lookup turned off. Checked on 2026-12-25: it has 330 providers, among them OpenAI, Anthropic, Google and models hosted on Azure and Google Cloud, with cached tokens and higher prices for long input.
+- [x] **Prices are filled in when models are synced**, from the public list of [models.dev](https://models.dev) (open source, MIT). It is downloaded as a whole, so nothing about you is sent. The address can be changed, or the lookup turned off. Checked on 2026-12-25: it has 330 providers, among them OpenAI, Anthropic, Google and models hosted on Azure and Google Cloud, with cached tokens and higher prices for long input.
 - [ ] **Your own price** for a model counts before the list's.
 - [ ] **Local models such as Ollama's cost 0.** A model that costs money but has no known price also adds 0, and the report says how many requests that concerns, so that a total never looks complete when it isn't.
-- [ ] **Every request is recorded** at the price of that moment: time, account, model, project, tokens, duration, and whether it failed. In files of its own, one for each month, so it stays when a thread is deleted. Never any text of the conversation.
+- [x] **Every request is recorded** at the price of that moment: time, account, model, project, tokens, duration, and whether it failed. In files of its own, one for each month, so it stays when a thread is deleted. Never any text of the conversation.
 - [ ] **Reports**, a page of its own above Settings in the sidebar: a range of dates (today, 7 days, 30 days, this month, your own), filters for account, model and project, totals, a chart by day, and tables by model, account and project. Cost, tokens, requests, failures, and speed.
 - [ ] The records can be exported as CSV, and deleted.
 
