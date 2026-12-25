@@ -2,7 +2,7 @@
 
 Everything we know, plan and decide about the project lives here.
 
-bloodyharness is a native AI harness for macOS and Linux, written in Blood. You chat with models from several providers in threads. Later, it will also work on your project folders, on this machine or a remote one.
+bloodyharness is a native AI harness for macOS and Linux, written in Blood. You chat with models from several providers in threads. They can also work on your project folders, on this machine or a remote one.
 
 ## Where things are
 
@@ -21,7 +21,7 @@ bloodyharness is a native AI harness for macOS and Linux, written in Blood. You 
 2. [Roadmap](roadmap.md)
 3. [Architecture overview](architecture/overview.md)
 
-Being built: [projects and tools](phases/phase-3.md), [changes after the first test](phases/app-feedback.md) and [small features](phases/small-features.md). Then [remote servers](phases/phase-2.md). Ideas after that: [later](phases/later.md).
+Being built: [projects and tools](phases/phase-3.md), [changes after the first test](phases/app-feedback.md) and [small features](phases/small-features.md). Built, but not tried with a real machine yet: [remote servers](phases/phase-2.md). Ideas after that: [later](phases/later.md).
 
 Architecture topics: [overview](architecture/overview.md), [client and server](architecture/client-server.md), [concurrency](architecture/concurrency.md), [storage](architecture/storage.md), [providers](architecture/providers.md).
 

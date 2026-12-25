@@ -5,17 +5,32 @@ namespace app
 /// More than this can't be stepped through anyway.
 priv const MAX_HITS: u64 = 10000
 
-/// The matches in one message, and what it was like when we looked.
-priv struct Searched { id: str, sign: u64, ranges: Vec<Range> }
+/// How much to do in one turn, so that a long thread doesn't hold up the window: about one for each byte of a
+/// message that is read. Searching it once it was read is cheaper, and each match costs something too.
+priv const WORK: u64 = 400000
+
+/// A paragraph, code block or table cell in small letters, and where it stands.
+priv struct Words { part: u64, section: u64, at: u64, low: str, plain: bool }
+
+/// One message: its words, what it was like when we read them, and the matches for search `turn`, which is never 0.
+priv struct Searched { id: str, sign: u64, words: Vec<Words>, ranges: Vec<Range> = [], turn: u64 = 0 }
 
 pub struct FindBar {
     pub field: ui.TextField = ui.TextField {}
-    /// What `messages` were searched for.
+    /// What `messages` were searched for, and how many times that changed.
     needle: str = ""
+    turn: u64 = 0
     messages: Vec<Searched> = []
     /// Every match: which message, and where in it.
     pub hits: Vec<(u64, Range)> = []
     pub at: u64 = 0
+    /// Some messages are still to be read.
+    pub reading: bool = false
+    /// The next piece is on its way.
+    called: bool = false
+    /// The match to begin with is still to be chosen: in this message, or else the nearest one.
+    fresh: bool = false
+    goal: Option<str> = .None
     /// How many more times to try and scroll to the match. Distances are only known once a message was laid out.
     sight: u64 = 0
 }
@@ -37,6 +52,8 @@ pub enum FindMsg {
     Close
     Type { change: ui.FieldChange }
     Step { down: bool }
+    /// Read on in a long thread.
+    More
     /// The match is in sight, or will be after scrolling there.
     Seen { scroll: Option<Scroll> }
 }
@@ -55,6 +72,7 @@ pub fn State.update_find(mut s: State, move msg: FindMsg, mut cmds: ui.Cmds<Msg>
             s.find = .Some(move f)
             cmds.focus(find_field_id())
         }
+        .More => { if std.mem.take(mut s.find) is .Some(f) { f.called = false; s.find = .Some(move f) } }
         .Close => { s.find = .None; cmds.focus(composer_id()) }
         .Type { change } => { if std.mem.take(mut s.find) is .Some(f) { let _ = f.field.apply_change(change); s.find = .Some(move f) } }
         .Step { down } => {
@@ -83,48 +101,78 @@ priv fn sign_of(m: protocol.Message, cards: Cards) -> u64 {
     sign * 2 + if cards.view == protocol.View.Focus { 1 } else { 0 }
 }
 
-/// Looks again in messages that have changed. Cheap when nothing has.
-pub fn State.follow_find(mut s: State) {
-    let Option.Some(f) = std.mem.take(mut s.find) else { return }
+/// Looks again in messages that have changed. Cheap when nothing has. True if it should be called again
+/// soon, because there is more to read.
+pub fn State.follow_find(mut s: State) -> bool {
+    let Option.Some(f) = std.mem.take(mut s.find) else { return false }
+    let close = false
     if s.thread is .Some(t) {
-        let needle = if f.field.value.trim().is_empty() { "" } else { f.field.value.clone() }
-        let asked = needle != f.needle
-        if asked { f.messages.clear(); f.needle = needle.clone() }
-        let before = if f.at < f.hits.len() && f.hits[f.at].0 < f.messages.len() { Option.Some((f.messages[f.hits[f.at].0].id.clone(), f.hits[f.at].1)) } else { Option<(str, Range)>.None }
-        let changed = asked || f.messages.len() > t.messages.len()
+        let needle = if f.field.value.trim().is_empty() { "" } else { std.text.lower(f.field.value) }
+        let changed = f.messages.len() > t.messages.len()
+        // With a letter added, only what had a match can still have one.
+        let narrower = !f.needle.is_empty() && !f.reading && needle.starts_with(f.needle)
+        if needle != f.needle { f.needle = needle.clone(); f.turn += 1; f.fresh = true; changed = true } else { narrower = false }
+        let before = if !f.fresh && f.at < f.hits.len() && f.hits[f.at].0 < f.messages.len() { Option.Some((f.messages[f.hits[f.at].0].id.clone(), f.hits[f.at].1)) } else { Option<(str, Range)>.None }
         f.messages.truncate(t.messages.len())
+        let work: u64 = 0
+        f.reading = false
         for i in 0..t.messages.len() {
             let sign = sign_of(t.messages[i], s.cards)
-            if i < f.messages.len() && f.messages[i].id == t.messages[i].id && f.messages[i].sign == sign { continue }
-            let found = Searched { id: t.messages[i].id.clone(), sign, ranges: if needle.is_empty() { [] } else { ranges_of(passages(t.messages[i], s.cards), needle) } }
-            if i < f.messages.len() { f.messages[i] = move found } else { f.messages.push(move found) }
+            let known = i < f.messages.len() && f.messages[i].id == t.messages[i].id && f.messages[i].sign == sign
+            if known {
+                if f.messages[i].turn == f.turn { continue }
+                if narrower && f.messages[i].ranges.is_empty() { f.messages[i].turn = f.turn; continue }
+            }
+            if work >= WORK {
+                f.reading = true
+                if !known && i < f.messages.len() { f.messages[i].turn = 0 }
+                break
+            }
+            if !known {
+                let x = Searched { id: t.messages[i].id.clone(), sign, words: words_in_message(passages(t.messages[i], s.cards)) }
+                for w in x.words { work += w.low.len() }
+                if i < f.messages.len() { f.messages[i] = move x } else { f.messages.push(move x) }
+            }
+            f.messages[i].ranges = ranges_of(f.messages[i].words, needle)
+            f.messages[i].turn = f.turn
+            for w in f.messages[i].words { work += w.low.len() / 3 }
+            work += f.messages[i].ranges.len() * 20
             changed = true
         }
         if changed {
             f.hits.clear()
-            for i in 0..f.messages.len() { for r in f.messages[i].ranges { if f.hits.len() < MAX_HITS { f.hits.push((i, r)) } } }
-            // The same match as before, or else the first one from what the page shows.
-            let same: Option<u64> = if asked || before.is_none() { .None } else if before is .Some((id, r)) { f.hits.find_index({ h => h.1 == r && f.messages[h.0].id == id }) } else { .None }
+            for i in 0..f.messages.len() { if f.messages[i].turn == f.turn { for r in f.messages[i].ranges { if f.hits.len() < MAX_HITS { f.hits.push((i, r)) } } } }
+            // The same match as before.
+            let same: Option<u64> = if before is .Some((id, r)) { f.hits.find_index({ h => h.1 == r && f.messages[h.0].id == id }) } else { .None }
+            f.at = same ?? std.num.min(f.at, f.hits.len().saturating_sub(1))
+        }
+        if f.fresh && !f.reading {
+            f.fresh = false
+            f.sight = 3
             let from = if s.scroll is .At { message, .. } { message } else { t.messages.len().saturating_sub(1) }
-            let last = f.hits.len().saturating_sub(1)
-            f.at = same ?? (if asked { f.hits.find_index({ h => h.0 >= from }) ?? last } else { std.num.min(f.at, last) })
-            if asked { f.sight = 3 }
+            f.at = f.hits.find_index({ h => h.0 >= from }) ?? f.hits.len().saturating_sub(1)
+            if std.mem.take(mut f.goal) is .Some(id) {
+                // Markdown can come between words that the server found next to each other. Then the message has to do.
+                if f.hits.find_index({ h => f.messages[h.0].id == id }) is .Some(k) { f.at = k } else { close = true }
+            }
         }
     }
-    s.find = .Some(move f)
+    let call = f.reading && !f.called
+    if call { f.called = true }
+    if !close { s.find = .Some(move f) }
+    call
 }
 
-/// The text of each paragraph, code block and table cell with where it starts, in search of `needle`.
-fn ranges_of(all: Vec<Passage>, needle: str) -> Vec<Range> {
-    let out: Vec<Range> = []
+fn words_in_message(all: Vec<Passage>) -> Vec<Words> {
+    let out: Vec<Words> = []
     for p in all {
         for x in p.sections {
             let at: u64 = 0
             for b in x.parts {
                 match b.block {
-                    .Text { body, .. } => find_in(body.text, needle, p.part, x.start, at, mut out)
-                    .Code { text, .. } => find_in(text, needle, p.part, x.start, at, mut out)
-                    .Table { rows, .. } => { let cell = at; for r in rows { for c in r { find_in(c.text, needle, p.part, x.start, cell, mut out); cell += c.text.len() + 1 } } }
+                    .Text { body, .. } => out.push(small(body.text, p.part, x.start, at))
+                    .Code { text, .. } => out.push(small(text, p.part, x.start, at))
+                    .Table { rows, .. } => { let cell = at; for r in rows { for c in r { out.push(small(c.text, p.part, x.start, cell)); cell += c.text.len() + 1 } } }
                     .Rule | .Empty => ()
                 }
                 at += b.block.size()
@@ -134,17 +182,25 @@ fn ranges_of(all: Vec<Passage>, needle: str) -> Vec<Range> {
     out
 }
 
-priv fn find_in(text: str, needle: str, part: u64, section: u64, start: u64, mut out: Vec<Range>) {
+/// A few letters have another length as a small letter. Then only plain letters are compared freely.
+priv fn small(text: str, part: u64, section: u64, at: u64) -> Words {
     let low = std.text.lower(text)
-    let want = std.text.lower(needle)
-    // A few letters have another length as a small letter. Then only plain letters are compared freely.
-    if low.len() != text.len() { low = std.text.ascii_lower_str(text); want = std.text.ascii_lower_str(needle) }
-    let from: u64 = 0
-    loop {
-        let at = low.find_from(want, from) ?? break
-        out.push(Range { from: Place { part, section, at: start + at }, to: Place { part, section, at: start + at + want.len() } })
-        from = at + want.len()
+    if low.len() == text.len() { Words { part, section, at, low, plain: false } } else { Words { part, section, at, low: std.text.ascii_lower_str(text), plain: true } }
+}
+
+/// `needle` in small letters.
+fn ranges_of(all: Vec<Words>, needle: str) -> Vec<Range> {
+    let out: Vec<Range> = []
+    if needle.is_empty() { return out }
+    for w in all {
+        let from: u64 = 0
+        loop {
+            let at = w.low.find_from(needle, from) ?? break
+            from = at + needle.len()
+            out.push(Range { from: Place { part: w.part, section: w.section, at: w.at + at }, to: Place { part: w.part, section: w.section, at: w.at + from } })
+        }
     }
+    out
 }
 
 // ------------------------------------------------------------------ marking
@@ -158,7 +214,7 @@ pub struct Marked { pub range: Range, pub shade: Shade }
 /// What is marked in message `index` of the open thread.
 pub fn State.marks_of(s: State, index: u64) -> Vec<Marked> {
     let out: Vec<Marked> = []
-    if s.find is .Some(f) && index < f.messages.len() {
+    if s.find is .Some(f) && index < f.messages.len() && f.messages[index].turn == f.turn {
         let now: Option<Range> = if f.at < f.hits.len() && f.hits[f.at].0 == index { .Some(f.hits[f.at].1) } else { .None }
         for r in f.messages[index].ranges { out.push(Marked { range: r, shade: if now == .Some(r) { .Current } else { .Found } }) }
     }
@@ -215,14 +271,10 @@ pub fn State.go_on(mut s: State, copy: u64) needs { protocol.Harness } {
     if g.waiting || (g.after > 0 && copy < g.after) || s.thread.is_none() { s.going = .Some(move g); return }
     let at: Option<u64> = if s.thread is .Some(t) { t.messages.find_index({ m => m.id == g.message_id }) } else { .None }
     if at is .Some(i) {
-        let f = FindBar {}
+        let f = FindBar { goal: .Some(g.message_id.clone()), fresh: true }
         f.field.set(g.text)
         s.find = .Some(move f)
         s.scroll = .At { message: i, offset: 0.0 - EDGE }
-        s.follow_find()
-        let Option.Some(bar) = std.mem.take(mut s.find) else { return }
-        // Markdown can come between words that the server found next to each other. Then the message has to do.
-        if bar.hits.find_index({ h => h.0 == i }) is .Some(k) { bar.at = k; bar.sight = 3; s.find = .Some(move bar) }
         return
     }
     if g.branches.is_empty() { s.notice = .Some("That message isn't there any more"); return }

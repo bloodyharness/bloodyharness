@@ -33,9 +33,8 @@ enum Step { Looking, Question { plan: protocol.InstallPlan }, Working { state: p
 pub enum Panel { Closed, Menu, Form, Advice, Job }
 
 enum Why {
-    /// `moved` when it leads to another place than before.
-    Save { moved: bool }
-    Test, Plan, Install, Hurry, Disconnect { server_id: str }, Other,
+    Save
+    Test, Plan, Install, Hurry, Disconnect { server_id: str }, Move { server_id: str }, Other,
 }
 
 pub struct State {
@@ -197,20 +196,42 @@ priv fn State.mark(mut d: State) {
     }
 }
 
+/// The server is somewhere else now, maybe on another machine. Nothing of the old one goes there: not its
+/// threads, and not what was typed for it.
+priv fn State.begin_anew(mut d: State, id: str, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    let .Some(i) = d.find(id) else { return }
+    provide { protocol.At(id.clone()) } { let _ = protocol.Harness.poll() }
+    d.rooms[i].app = d.rooms[i].app.another()
+    if !d.rooms[i].is_off { d.connect(i) }
+    if i == d.at && d.panel is .Closed { cmds.focus(app.composer_id()) }
+}
+
+// ------------------------------------------------------------- drafts
+
+/// Sends what was typed for this server, to this server, without waiting for a pause.
+priv fn State.save_draft(mut d: State, id: str) needs { protocol.Servers } {
+    if d.find(id) is .Some(i) { provide { protocol.At(id.clone()) } { d.rooms[i].app.follow_drafts(true) } }
+}
+
+/// The same for every server, before the window closes.
+pub fn State.save_drafts(mut d: State) needs { protocol.Servers } { for id in [r.server_id.clone() for r in d.rooms] { d.save_draft(id) } }
+
 // ----------------------------------------------------- notifications
 
-/// What the platform should do now. A notification may come from any server, so its ID says which one: ours
+/// What the platform should do now, and for which server. The answer goes back in an `At`. A notification may come from any server, so its ID says which one: ours
 /// never have a slash, and a thread's is only ever looked up on its own server.
-pub fn State.take_wants(mut d: State) -> Vec<app.Want> {
-    let all: Vec<app.Want> = []
+pub fn State.take_wants(mut d: State) -> Vec<(str, app.Want)> {
+    let all: Vec<(str, app.Want)> = []
     for i in 0..d.rooms.len() {
         let id = d.rooms[i].server_id.clone()
         let later: Vec<app.Want> = []
         for want in move std.mem.take(mut d.rooms[i].app.wants) {
             match move want {
-                .Alert { thread_id, title, body } => all.push(.Alert { thread_id: "$id/$thread_id", title, body })
-                .ClearAlert { thread_id } => all.push(.ClearAlert { thread_id: "$id/$thread_id" })
-                other => if i == d.at { all.push(move other) } else { later.push(move other) }
+                .Alert { thread_id, title, body } => all.push((id.clone(), .Alert { thread_id: "$id/$thread_id", title, body }))
+                .ClearAlert { thread_id } => all.push((id.clone(), .ClearAlert { thread_id: "$id/$thread_id" }))
+                // An export that was asked for goes on when another server is shown.
+                .SaveFile { name, text, of } => all.push((id.clone(), .SaveFile { name, text, of }))
+                other => if i == d.at { all.push((id.clone(), move other)) } else { later.push(move other) }
             }
         }
         d.rooms[i].app.wants = later
@@ -242,6 +263,7 @@ priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs
         .Disconnect => {
             d.close(mut cmds)
             let id = d.shown()
+            d.save_draft(id)
             d.rooms[d.at].is_off = true
             d.rooms[d.at].trouble = .None
             let _ = d.ask(.Disconnect { server_id: id.clone() }, .Disconnect { server_id: id })
@@ -266,10 +288,18 @@ priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs
         }
         .Save => {
             if !d.check_form() || d.form.saving { return }
-            d.form.saving = true
             let server = d.form.server()
-            let moved = d.server(server.id) is .Some(old) && old.reach != server.reach
-            let _ = d.ask(.Save { server }, .Save { moved })
+            // Another address may be another machine, which must not get what was meant for this one.
+            if d.server(server.id) is .Some(old) && old.reach != server.reach && d.find(server.id) is .Some(i) {
+                d.save_draft(server.id)
+                if d.rooms[i].app.has_unsaved() && !d.form.warned {
+                    d.form.warned = true
+                    d.form.error = .Some("Something you typed for this server isn't saved there. With another address it is lost. Copy it first, or press Save again.")
+                    return
+                }
+            }
+            d.form.saving = true
+            let _ = d.ask(.Save { server }, .Save)
         }
         .AskRemove { on } => { d.form.removing = on; if on { cmds.focus(form_button_id("keep")) } }
         .Remove => { let id = d.form.id.clone(); d.close(mut cmds); let _ = d.ask(.Remove { server_id: id }, .Other) }
@@ -337,6 +367,8 @@ priv fn State.open(mut d: State, id: str, asked: bool, mut cmds: ui.Cmds<app.Msg
         d.rooms[i].app.sidebar_collapsed = collapsed
         d.rooms[i].app.settings.computer = computer
         d.rooms[was].app.menu = .None
+        d.rooms[was].app.palette = .None
+        d.save_draft(d.rooms[was].server_id.clone())
         d.rooms[i].app.look_again()
     }
     let _ = d.ask(.Use { server_id: id.clone() }, .Other)
@@ -380,22 +412,25 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
     match move news {
         .List { list } => d.set_list(move list, mut cmds)
         .Saved { request, server_id } => {
-            let .Some(.Save { moved }) = d.asks.remove(request) else { return }
+            let .Some(.Save) = d.asks.remove(request) else { return }
             d.form = Form {}
             d.panel = .Closed
-            let .Some(i) = d.find(server_id) else { d.open(server_id, true, mut cmds); return }
-            if moved && !d.rooms[i].is_off { d.cut(server_id, mut cmds); d.connect(i) }
+            if d.find(server_id) is .None { d.open(server_id, true, mut cmds) }
         }
-        .Done { request } => { if d.asks.remove(request) is .Some(.Disconnect { server_id }) { if d.find(server_id) is .Some(i) && d.rooms[i].is_off { d.cut(server_id, mut cmds) } } }
+        .Done { request } => match d.asks.remove(request) ?? .Other {
+            .Disconnect { server_id } => { if d.find(server_id) is .Some(i) && d.rooms[i].is_off { d.cut(server_id, mut cmds) } }
+            .Move { server_id } => d.begin_anew(server_id, mut cmds)
+            _ => ()
+        }
         .Refused { request, message } => {
             let .Some(why) = d.asks.remove(request) else { return }
             match why {
-                .Save { .. } => { d.form.saving = false; d.form.error = .Some(message) }
+                .Save => { d.form.saving = false; d.form.error = .Some(message) }
                 .Test => { if d.form.testing == request { d.form.result = .None; d.form.error = .Some(message) } }
                 .Plan | .Install => d.job_news(request, .Failed { trouble: protocol.Trouble { problem: .NotInstalled { why: message } } })
                 // The one that is under way was told, which this answer says.
                 .Hurry => ()
-                .Disconnect { .. } | .Other => d.rooms[d.at].app.notice = .Some(app.printable(message))
+                .Disconnect { .. } | .Move { .. } | .Other => d.rooms[d.at].app.notice = .Some(app.printable(message))
             }
         }
         .Testing { request, state } => {
@@ -433,7 +468,9 @@ priv fn State.set_list(mut d: State, move list: protocol.ServerList, mut cmds: u
     let shown = d.shown()
     if list.problem is .Some(what) && list.problem != d.list.problem { d.rooms[d.at].app.notice = .Some(app.printable(what)) }
     let last = list.last.clone()
+    let moved = [r.server_id.clone() for r in d.rooms if d.server(r.server_id) is .Some(old) && list.servers.any({ s => s.id == old.id && s.reach != old.reach })]
     d.list = move list
+    for id in moved { d.save_draft(id); let _ = d.ask(.Disconnect { server_id: id.clone() }, .Move { server_id: id.clone() }) }
     let gone = [r.server_id.clone() for r in d.rooms if r.server_id != protocol.HERE_ID && d.server(r.server_id) is .None]
     for id in gone { let _ = d.ask(.Disconnect { server_id: id.clone() }, .Other); if id == shown && !(d.panel is .Closed) { d.close(mut cmds) } }
     d.rooms.retain({ r => !gone.contains(r.server_id) })

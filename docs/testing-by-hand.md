@@ -128,9 +128,41 @@ Use `mock-slow` to have time.
 - [ ] "Context 21% · 26.9K of 128K tokens" in the message box, once the model's limit is known.
 - [ ] Settings > General > Notifications has the switches. Notifications themselves haven't been seen working yet.
 
+## New: drafts and export
+
+- [ ] Type without sending, go to another thread and come back. Quit and start again. The text is still there.
+- [ ] ↑ in an empty message box edits your last message.
+- [ ] "Export as Markdown…" and "Export as JSON…" in a thread's menu and in ⌘K. A line says where the file was saved.
+- [ ] Typing Nepali in the filter, ⌘K and ⌘F: in the middle of a word, shortcuts do nothing.
+
+## New: your own instructions
+
+- [ ] For everything: Settings > General > Your instructions. For a project: "Instructions…" in its menu. For a thread: "Instructions…" in its menu or in ⌘K.
+- [ ] Write "Answer in Danish" for a project and send a message in one of its threads. Then ask for another language in that thread's own instructions. This needs a real model: the mock server doesn't follow instructions.
+
+A thread takes instructions once its first message is sent.
+
+## New: servers on other machines
+
+`build/latest/bloodyharness --demo` shows pretend servers without any real machine: `build-box` works, `off-pi` is turned off, and `new-box` asks to install.
+
+You need a machine that `ssh` reaches from a terminal without asking for a password. Connect once in a terminal first, so that your computer knows it. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
+
+- [ ] With only this computer, the app looks as before, apart from "Add a server…" at the bottom of the sidebar.
+- [ ] Add a server. Test shows each step. After saving, the app asks before it installs, and shows the progress.
+- [ ] Add an account there in Settings, which says whose settings they are, and get a reply.
+- [ ] A machine behind another one, with "Jumps".
+- [ ] Type on one server without sending, switch to another and come back. The text is still there, and only there.
+- [ ] Turn off Wi-Fi during a reply. Within a minute it says "Reconnecting", and you can still read and type. Turn it on again: the reply is complete.
+- [ ] Close the laptop for ten minutes during a reply. Same result.
+- [ ] Restart the other machine. The app finds it again.
+- [ ] A wrong name, a machine that is off, and one your computer doesn't know: each says what to do.
+- [ ] Change the address of a server while there is text that isn't saved. The form warns first.
+- [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
+
 ## Not in this version
 
-Drafts and export in the app, your own instructions, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 

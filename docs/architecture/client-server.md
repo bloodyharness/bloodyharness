@@ -1,6 +1,6 @@
 # Client and server
 
-Status: the server and the `connect` bridge are built in `packages/server`. The client is in `packages/client`. Tested on macOS, with stand-in providers. Remote machines and SDKs come later but use the same server.
+Status: the server and the `connect` bridge are built in `packages/server`. The client is in `packages/client`. Tested on macOS, with stand-in providers. Remote machines use the same server, and [their screens](../phases/phase-2.md) are built. SDKs come later.
 
 ## Who owns what
 
@@ -8,8 +8,9 @@ Status: the server and the `connect` bridge are built in `packages/server`. The 
 |---|---|
 | Threads and messages | Window and view state, including which thread is open |
 | Provider settings and API keys | Which servers it knows about |
-| Calls to LLM providers | Unsent draft text |
-| Later: projects, file tools, commands | |
+| Calls to LLM providers | Which one is shown |
+| Unsent draft text, once you pause | What you are typing right now |
+| Projects, file tools, commands | How the app looks |
 
 So work continues when you switch threads, close the window or lose the connection.
 
@@ -63,7 +64,7 @@ With the first, the machines in the middle only pass along encrypted traffic. Wi
 
 A saved server is a name plus how to reach it: this machine, an SSH host with optional hops, or a custom command for anything else (containers, cloud tools). The custom command runs on your machine, so it can only come from your own settings.
 
-The bridge has been tested through three nested shells on a Mac: 18 ms to connect and get a reply, then 0.02 ms per message. It hasn't been tested over real SSH yet, where network delay will dominate.
+The bridge has been tested through three nested shells on a Mac: 18 ms to connect and get a reply, then 0.02 ms per message. Over real SSH it was tested with up to two jumps, but only on one Mac. On a real network the delay will dominate.
 
 We don't open a network port. Without SSH that would need our own login and encryption, and [Blood's TLS isn't audited](../decisions/0004-blood-tls-for-development.md).
 
@@ -111,7 +112,16 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
 - Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
 
-A broken SSH link is noticed only when `ssh` exits, so set `ServerAliveInterval` in your SSH settings.
+The app starts `ssh` with `ServerAliveInterval=15`, so a dead link is noticed after about 45 seconds. With a command of your own, that is up to the command.
+
+### Several servers
+
+- **`protocol.Servers`** is what the app uses to list, save, connect, test and install servers. Its `send` and `receive` carry the commands and events of one server, chosen by its ID.
+- **`protocol.At(id)`** makes a `protocol.Harness` for one server from that. So the screens don't know that there is more than one.
+- **`client.Fleet`** does the work, in one task and one more for each connection, test and installation.
+- **A request is noted before its task starts.** A task may begin much later than `fork`. A stop that came in between was once forgotten, and the app then waited forever when closing.
+- **Every answer goes back to the server that asked:** a saved file, pasted text, a timer or a click on a notification. A notification's ID is `server/thread`.
+- **Nothing meant for one address goes to another.** After a change of the address, what the old connection still had is thrown away and the screens start afresh.
 
 ## Size and speed
 
@@ -135,14 +145,11 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 4. The protocol has a version. Within a version, only add commands, optional fields and kinds of events that older clients can do without: a client skips an event whose name it doesn't know. Everything else that the server sends raises the version, such as a new reply or a new value inside an event, because an older client can't read that message at all. `hello`, `server.status` and `server.shutdown` never change, so any two versions can talk about upgrading.
 5. Clients must cope with slow, failed and dropped connections.
 
-## Later: remote machines
+## Programs for other machines
 
-The protocol and bridge come in phase 1, so this phase adds:
+`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version, size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
 
-- A screen to add servers and switch between them.
-- Copying the right server program to a machine and keeping it up to date.
-- Reconnecting after sleep or a network change, with clear status.
-- Clear errors for SSH problems. Login prompts can't be answered inside the bridge, so rely on SSH keys and an agent.
+Handing the Linux programs to others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with the LLVM exception).
 
 ## What a server can do
 
@@ -150,7 +157,7 @@ The protocol and bridge come in phase 1, so this phase adds:
 
 **Long answers come in pieces.** Search and exports start with an empty `from`. Each answer has a `next` for the following piece, until it has none. To cancel, stop asking. A piece of a search without results isn't the end.
 
-**Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it.
+**Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it. The app sends a draft 0.8 seconds after the last key, at the latest after 5 seconds of steady typing, and at once when you leave the thread or close the window. A draft from another window never replaces what was typed here in the last 3 seconds. After that, the last one to type wins.
 
 **`Reload`** means that any event may be missing, also the end of a reply. A server drops events when more than 1 MB waits for a client that reads too slowly. The client then loads the thread list and its open thread again. Answers to commands are never dropped.
 
@@ -160,6 +167,8 @@ They exist for everything (in Settings), for a model, a project and a thread. Th
 
 - A change counts from the next reply. A running reply keeps what it began with.
 - A reply that paused after many steps can't go on after a change. It can be tried again.
+- Settings has the ones for everything and for a model. The menus of a project and a thread have theirs.
+- An app leaves them out of `SaveSettings` unless you changed them there. Otherwise it could undo a change from another window.
 - Only the user writes them. Nothing from a project's files gets in by itself.
 
 ## Search and exports

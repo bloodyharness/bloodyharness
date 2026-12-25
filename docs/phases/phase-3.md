@@ -209,7 +209,7 @@ Each edit keeps the file as it was. **Undo** puts it back if the file is still a
 
 ## Long threads
 
-The provider reports how many tokens it read. Above 80% of a known limit, the thread shows a warning and offers **Continue in a new thread**, which asks the model for a summary and starts a thread with it. Nothing is trimmed quietly, because that would change earlier history.
+When the context gets full, the server [compacts](compacting.md) the conversation by itself. This replaces the earlier idea of a warning and a new thread.
 
 ## Milestones
 
