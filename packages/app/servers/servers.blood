@@ -1,0 +1,396 @@
+/// All of the user's servers in one window: which one is shown, and connecting, adding, installing and
+/// updating them.
+///
+/// Each server has an [[app.State]] of its own and is only ever updated with its own connection, since
+/// IDs and event numbers mean something only on the server they came from. What a server's screens ask for
+/// later comes back marked with that server, by [[app.Msg.At]].
+namespace app.servers
+
+pub struct Room {
+    pub server_id: str
+    pub app: app.State
+    is_off: bool = false
+    trouble: Option<protocol.Trouble> = .None
+    /// The user just asked for this server, so a problem that needs them is shown at once.
+    asked: bool = false
+    job: Option<Job> = .None
+}
+
+/// Installing or updating the server on one machine.
+struct Job {
+    /// The request whose news counts.
+    request: u64
+    step: Step = .Looking
+    is_update: bool = false
+    /// The user has said yes. Until then nothing changes on the machine.
+    agreed: bool = false
+}
+
+enum Step { Looking, Question { plan: protocol.InstallPlan }, Working { state: protocol.InstallState }, Failed { trouble: protocol.Trouble } }
+
+/// What lies over the window. Only one thing at a time.
+@derive(Copy, Eq, Show)
+pub enum Panel { Closed, Menu, Form, Advice, Job }
+
+enum Why {
+    /// `moved` when it leads to another place than before.
+    Save { moved: bool }
+    Test, Plan, Install, Hurry, Disconnect { server_id: str }, Other,
+}
+
+pub struct State {
+    /// Never empty. The first is the server on this computer.
+    pub rooms: Vec<Room>
+    /// The one that is shown.
+    pub at: u64 = 0
+    pub list: protocol.ServerList = protocol.ServerList {}
+    pub panel: Panel = .Closed
+    pub form: Form = Form {}
+    /// The list has arrived.
+    began: bool = false
+    asks: Map<u64, Why> = Map.new()
+}
+
+pub enum Msg {
+    ShowMenu
+    /// Closes whatever lies over the window. An installation goes on.
+    Close
+    FocusOn { id: ui.Id }
+    Open { server_id: str }
+    Connect
+    Disconnect
+    TryNow
+    WhatToDo
+    Add
+    /// Opens the form for the server that is shown.
+    Change
+    ChooseWay { by_command: bool }
+    Type { slot: Slot, change: ui.FieldChange }
+    Test
+    Save
+    AskRemove { on: bool }
+    Remove
+    /// Finds out what an installation would do, to ask the user.
+    Prepare
+    Install
+    ShowJob
+    StopJob
+    /// Doesn't wait for replies any longer.
+    UpdateNow
+}
+
+/// `here` shows the server on this computer.
+pub fn State.new(move here: app.State) -> State {
+    let d = State { rooms: [Room { server_id: protocol.HERE_ID.clone(), app: move here }] }
+    d.mark()
+    d
+}
+
+pub fn State.shown(d: State) -> str { d.rooms[d.at].server_id.clone() }
+
+/// Connects to the server on this computer. Once, before anything else.
+pub fn State.begin(mut d: State) needs { protocol.Servers } { let _ = d.ask(.Connect { server_id: protocol.HERE_ID.clone() }, .Other) }
+
+/// Whether news is expected, so the platform should send `Tick` often.
+pub fn State.is_active(d: State) -> bool { d.rooms[d.at].app.is_active() || d.asks.len() > 0 || d.rooms.any({ r => r.job is .Some(j) && j.step is .Looking | .Working { .. } }) }
+
+priv fn State.ask(mut d: State, request: protocol.ServerRequest, move why: Why) -> u64 needs { protocol.Servers } {
+    let id = protocol.Servers.ask(request)
+    d.asks.insert(id, move why)
+    id
+}
+
+fn State.find(d: State, id: str) -> Option<u64> { d.rooms.find_index({ r => r.server_id == id }) }
+fn State.server(d: State, id: str) -> Option<protocol.SavedServer> { for s in d.list.servers { if s.id == id { return .Some(s.clone()) } }; .None }
+/// The one that is shown, if it isn't gone from the list.
+fn State.current(d: State) -> Option<protocol.SavedServer> { d.server(d.rooms[d.at].server_id) }
+
+pub fn update(mut d: State, move msg: app.Msg, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    match move msg {
+        .Tick => {
+            for news in move protocol.Servers.poll() { d.hear(move news, mut cmds) }
+            for id in [r.server_id.clone() for r in d.rooms] { d.pass(id, .Tick, mut cmds) }
+            d.look(mut cmds)
+        }
+        .At { server_id, msg: inner } => d.pass(server_id, move inner, mut cmds)
+        .Servers { msg: inner } => d.act(move inner, mut cmds)
+        other => { let id = d.shown(); d.pass(id, move other, mut cmds) }
+    }
+    d.mark()
+}
+
+/// Gives a message to the screens of one server, with the connection to that server and no other.
+priv fn State.pass(mut d: State, id: str, move msg: app.Msg, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    // It may be gone, with a message to it still on its way.
+    let .Some(i) = d.find(id) else { return }
+    let own = ui.Cmds.new<app.Msg>()
+    provide { protocol.At(id.clone()) } { app.update(mut d.rooms[i].app, move msg, mut own) }
+    d.send_on(i, move own, mut cmds)
+}
+
+/// The keyboard stays with what is shown, and with what lies over it.
+priv fn State.send_on(d: State, i: u64, move own: ui.Cmds<app.Msg>, mut cmds: ui.Cmds<app.Msg>) {
+    let id = d.rooms[i].server_id.clone()
+    let may_focus = i == d.at && d.panel is .Closed
+    own.drain({ move effect => match move effect {
+        .Send { msg } => cmds.send(.At { server_id: id.clone(), msg: move msg })
+        .After { delay_ns, msg } => cmds.push(.After { delay_ns, msg: .At { server_id: id.clone(), msg: move msg } })
+        .Focus { key } => { if may_focus { cmds.focus(key) } }
+        other => cmds.push(move other)
+    } })
+}
+
+/// Tells the screens of a server that its connection has ended, which nobody else does when we end it.
+priv fn State.cut(mut d: State, id: str, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    // What came before the end comes first.
+    d.pass(id, .Tick, mut cmds)
+    let .Some(i) = d.find(id) else { return }
+    let own = ui.Cmds.new<app.Msg>()
+    provide { protocol.At(id.clone()) } { d.rooms[i].app.receive(.Connection { state: .Lost { reason: "", other_version: .None } }, mut own) }
+    d.send_on(i, move own, mut cmds)
+}
+
+/// Notes how each connection is doing.
+priv fn State.look(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    let explain = false
+    for i in 0..d.rooms.len() {
+        if d.rooms[i].app.connection is .Connected { .. } { d.rooms[i].trouble = .None; d.rooms[i].asked = false; continue }
+        if d.rooms[i].is_off { continue }
+        let .Lost { trouble: .Some(t), .. } = d.rooms[i].app.connection else { continue }
+        d.rooms[i].trouble = .Some(t.clone())
+        if !d.rooms[i].asked { continue }
+        if t.problem.may_pass() { continue }
+        d.rooms[i].asked = false
+        if i == d.at && d.rooms[i].server_id != protocol.HERE_ID && d.panel is .Closed && d.rooms[i].job is .None { explain = true }
+    }
+    if explain { d.explain(mut cmds) }
+}
+
+/// Puts into each server's screens what they show about where they are.
+priv fn State.mark(mut d: State) {
+    let looks = d.rooms[0].app.prefs.appearance.clone()
+    let is_only = d.list.servers.len() <= 1
+    let unread = [r.app.has_unread() for r in d.rooms]
+    for i in 0..d.rooms.len() {
+        let id = d.rooms[i].server_id.clone()
+        let is_here = id == protocol.HERE_ID
+        let name = if d.server(id) is .Some(s) { s.name } else { "This computer" }
+        let job: Doing = if d.rooms[i].job is .Some(j) { match j.step { .Failed { .. } => .Failed, .Looking | .Question { .. } if !j.agreed => .Asking, _ => if j.is_update { .Updating } else { .Installing } } } else { .Nothing }
+        let others_unread = false
+        for k in 0..unread.len() { if k != i && unread[k] { others_unread = true } }
+        let place = Place { id, name, is_here, is_only, is_shown: i == d.at, is_off: d.rooms[i].is_off, trouble: d.rooms[i].trouble.clone(), job, others_unread }
+        d.rooms[i].app.settings.server_name = if is_only { "" } else { app.printable(place.name) }
+        d.rooms[i].app.settings.is_far = !is_here
+        d.rooms[i].app.server = .Some(place)
+        // How things look is a matter of this computer, whatever other servers say.
+        d.rooms[i].app.looks = if is_here { .None } else { .Some(looks.clone()) }
+    }
+}
+
+// ---------------------------------------------------------------- the user
+
+priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    match move msg {
+        .ShowMenu => { d.close_menus(); d.panel = .Menu; cmds.focus(menu_id(d.shown())) }
+        .Close => d.close(mut cmds)
+        .FocusOn { id } => cmds.focus(id)
+        .Open { server_id } => { d.panel = .Closed; d.open(server_id, true, mut cmds) }
+        .Connect => { d.panel = .Closed; d.connect(d.at) }
+        .Disconnect => {
+            d.close(mut cmds)
+            let id = d.shown()
+            d.rooms[d.at].is_off = true
+            d.rooms[d.at].trouble = .None
+            let _ = d.ask(.Disconnect { server_id: id.clone() }, .Disconnect { server_id: id })
+        }
+        .TryNow => {
+            d.close(mut cmds)
+            let id = d.shown()
+            d.rooms[d.at].asked = true
+            d.rooms[d.at].trouble = .None
+            let _ = d.ask(.TryNow { server_id: id }, .Other)
+        }
+        .WhatToDo => d.explain(mut cmds)
+        .Add => { d.close_menus(); d.form = Form {}; d.panel = .Form; cmds.focus(field_id(.Name)) }
+        .Change => { d.close(mut cmds); if d.current() is .Some(s) && !(s.reach is .Here) { d.close_menus(); d.form = Form.of(s); d.panel = .Form; cmds.focus(field_id(.Name)) } }
+        .ChooseWay { by_command } => { d.end_test(); d.form.by_command = by_command; d.form.error = .None }
+        .Type { slot, change } => { d.form.type_in(slot, change); if d.form.result is .None { d.end_test() } }
+        .Test => {
+            if !d.check_form() { return }
+            d.end_test()
+            d.form.result = .Some(protocol.TestState {})
+            d.form.testing = d.ask(.Test { server: d.form.server() }, .Test)
+        }
+        .Save => {
+            if !d.check_form() || d.form.saving { return }
+            d.form.saving = true
+            let server = d.form.server()
+            let moved = d.server(server.id) is .Some(old) && old.reach != server.reach
+            let _ = d.ask(.Save { server }, .Save { moved })
+        }
+        .AskRemove { on } => { d.form.removing = on; if on { cmds.focus(form_button_id("keep")) } }
+        .Remove => { let id = d.form.id.clone(); d.close(mut cmds); let _ = d.ask(.Remove { server_id: id }, .Other) }
+        .Prepare => d.prepare(mut cmds)
+        .Install => {
+            // Only what the user was asked about.
+            if !(d.rooms[d.at].job is .Some(j) && j.step is .Question { .. }) { return }
+            let id = d.shown()
+            let .Some(j) = std.mem.take(mut d.rooms[d.at].job) else { return }
+            let request = d.ask(.Install { server_id: id }, .Install)
+            d.rooms[d.at].job = .Some(Job { request, is_update: j.is_update, agreed: true })
+            cmds.focus(app.confirm_id("cancel"))
+        }
+        .ShowJob => { d.close_menus(); d.panel = .Job; cmds.focus(app.confirm_id("cancel")) }
+        .StopJob => {
+            if std.mem.take(mut d.rooms[d.at].job) is .Some(j) { if j.step is .Looking | .Working { .. } { let _ = d.ask(.Cancel { request: j.request }, .Other) } }
+            d.close(mut cmds)
+        }
+        .UpdateNow => { let id = d.shown(); let _ = d.ask(.Install { server_id: id, stop_replies: true }, .Hurry) }
+    }
+}
+
+priv fn State.close(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    if d.panel is .Form { d.end_test(); d.form = Form {} }
+    // A question that is closed is answered with no, and a failure that was read is done with.
+    if d.panel is .Job && d.rooms[d.at].job is .Some(j) && !(j.step is .Working { .. }) && !(j.agreed && j.step is .Looking) {
+        if j.step is .Looking { let _ = d.ask(.Cancel { request: j.request }, .Other) }
+        d.rooms[d.at].job = .None
+    }
+    d.panel = .Closed
+    if d.rooms[d.at].app.page == app.Page.Chat { cmds.focus(app.composer_id()) }
+}
+
+priv fn State.close_menus(mut d: State) { d.rooms[d.at].app.menu = .None }
+
+priv fn State.end_test(mut d: State) needs { protocol.Servers } {
+    if d.form.testing != 0 && d.form.result is .Some(t) && !t.finished { let _ = d.ask(.Cancel { request: d.form.testing }, .Other) }
+    d.form.result = .None
+    d.form.testing = 0
+}
+
+/// Shows what is wrong with the form, if anything.
+priv fn State.check_form(mut d: State) -> bool {
+    d.form.tried = true
+    d.form.error = protocol.mistake_in(d.form.server())
+    d.form.error is .None
+}
+
+/// Shows a server, connecting to it if needed.
+priv fn State.open(mut d: State, id: str, asked: bool, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    if d.server(id) is .None && id != protocol.HERE_ID { return }
+    let was = d.at
+    let is_new = false
+    let i: u64 = match d.find(id) {
+        .Some(i) => i
+        .None => { d.rooms.push(Room { server_id: id.clone(), app: d.rooms[was].app.another() }); is_new = true; d.rooms.len() - 1 }
+    }
+    d.at = i
+    // The window is the same.
+    if i != was {
+        let (collapsed, computer) = (d.rooms[was].app.sidebar_collapsed, d.rooms[was].app.settings.computer.clone())
+        d.rooms[i].app.sidebar_collapsed = collapsed
+        d.rooms[i].app.settings.computer = computer
+        d.rooms[was].app.menu = .None
+        d.rooms[i].app.look_again()
+    }
+    let _ = d.ask(.Use { server_id: id.clone() }, .Other)
+    if is_new || d.rooms[i].is_off { d.connect(i) }
+    d.rooms[i].asked = asked && !(d.rooms[i].app.connection is .Connected { .. })
+    // A problem that is known already is worth saying again.
+    if d.rooms[i].asked { d.look(mut cmds) }
+    if d.panel is .Closed && d.rooms[i].app.page == app.Page.Chat { cmds.focus(app.composer_id()) }
+}
+
+priv fn State.connect(mut d: State, i: u64) needs { protocol.Servers } {
+    d.rooms[i].is_off = false
+    d.rooms[i].trouble = .None
+    d.rooms[i].asked = true
+    let _ = d.ask(.Connect { server_id: d.rooms[i].server_id.clone() }, .Other)
+}
+
+/// Shows what the user can do about the problem with the shown server.
+priv fn State.explain(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    let .Some(t) = d.rooms[d.at].trouble.clone() else { return }
+    let .Some(server) = d.current() else { return }
+    d.close_menus()
+    // Only this looks at the machine. Nothing changes before the user says yes.
+    if server.reach is .Ssh { .. } && t.problem is .NoProgram { .. } | .ServerIsOlder { d.prepare(mut cmds); return }
+    d.panel = .Advice
+    cmds.focus(app.confirm_id("cancel"))
+}
+
+priv fn State.prepare(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    let is_update = d.rooms[d.at].trouble is .Some(t) && t.problem == protocol.Problem.ServerIsOlder
+    let id = d.shown()
+    let request = d.ask(.PlanInstall { server_id: id }, .Plan)
+    d.rooms[d.at].job = .Some(Job { request, is_update })
+    d.panel = .Job
+    cmds.focus(app.confirm_id("cancel"))
+}
+
+// ---------------------------------------------------------------- the news
+
+priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    match move news {
+        .List { list } => d.set_list(move list, mut cmds)
+        .Saved { request, server_id } => {
+            let .Some(.Save { moved }) = d.asks.remove(request) else { return }
+            d.form = Form {}
+            d.panel = .Closed
+            let .Some(i) = d.find(server_id) else { d.open(server_id, true, mut cmds); return }
+            if moved && !d.rooms[i].is_off { d.cut(server_id, mut cmds); d.connect(i) }
+        }
+        .Done { request } => { if d.asks.remove(request) is .Some(.Disconnect { server_id }) { if d.find(server_id) is .Some(i) && d.rooms[i].is_off { d.cut(server_id, mut cmds) } } }
+        .Refused { request, message } => {
+            let .Some(why) = d.asks.remove(request) else { return }
+            match why {
+                .Save { .. } => { d.form.saving = false; d.form.error = .Some(message) }
+                .Test => { if d.form.testing == request { d.form.result = .None; d.form.error = .Some(message) } }
+                .Plan | .Install => d.job_news(request, .Failed { trouble: protocol.Trouble { problem: .NotInstalled { why: message } } })
+                // The one that is under way was told, which this answer says.
+                .Hurry => ()
+                .Disconnect { .. } | .Other => d.rooms[d.at].app.notice = .Some(app.printable(message))
+            }
+        }
+        .Testing { request, state } => {
+            if state.finished { let _ = d.asks.remove(request) }
+            if d.panel is .Form && d.form.testing == request { d.form.result = .Some(move state) }
+        }
+        .Plan { request, plan } => { let _ = d.asks.remove(request); d.job_news(request, .Question { plan }) }
+        .NoPlan { request, trouble } => { let _ = d.asks.remove(request); d.job_news(request, .Failed { trouble }) }
+        .Installing { request, state } => {
+            if state is .Done { .. } | .Failed { .. } { let _ = d.asks.remove(request) }
+            match move state {
+                .Done { .. } => {
+                    let .Some(i) = d.rooms.find_index({ r => r.job is .Some(j) && j.request == request }) else { return }
+                    d.rooms[i].job = .None
+                    // It connects by itself now.
+                    d.rooms[i].trouble = .None
+                    if i == d.at && d.panel is .Job { d.close(mut cmds) }
+                }
+                .Failed { trouble } => d.job_news(request, .Failed { trouble })
+                state => d.job_news(request, .Working { state })
+            }
+        }
+    }
+}
+
+priv fn State.job_news(mut d: State, request: u64, move step: Step) {
+    let .Some(i) = d.rooms.find_index({ r => r.job is .Some(j) && j.request == request }) else { return }
+    let .Some(j) = std.mem.take(mut d.rooms[i].job) else { return }
+    j.step = move step
+    d.rooms[i].job = .Some(move j)
+}
+
+/// Another window may have changed it too.
+priv fn State.set_list(mut d: State, move list: protocol.ServerList, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    let shown = d.shown()
+    if list.problem is .Some(what) && list.problem != d.list.problem { d.rooms[d.at].app.notice = .Some(app.printable(what)) }
+    let last = list.last.clone()
+    d.list = move list
+    let gone = [r.server_id.clone() for r in d.rooms if r.server_id != protocol.HERE_ID && d.server(r.server_id) is .None]
+    for id in gone { let _ = d.ask(.Disconnect { server_id: id.clone() }, .Other); if id == shown && !(d.panel is .Closed) { d.close(mut cmds) } }
+    d.rooms.retain({ r => !gone.contains(r.server_id) })
+    d.at = d.find(shown) ?? 0
+    if !d.began { d.began = true; if last != protocol.HERE_ID { d.open(last, false, mut cmds) } }
+}
