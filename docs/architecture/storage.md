@@ -1,6 +1,6 @@
 # Storage
 
-Status: planned, not built.
+Status: built in `packages/store`, tested on macOS only. Still to do: a **Restore last good copy** action.
 
 Plain files only: no database and no cache server. See [decision 0001](../decisions/0001-files-only-storage.md).
 
@@ -30,6 +30,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
 .bloodyharness/
   config.json            settings, including data_dir
   secrets.json           API keys, readable only by you (0600)
+  server.lock            held by the running server
   run/server.sock        how clients reach the server
   data/
     lock                 held by the running server
@@ -44,13 +45,14 @@ Keys sit outside `data/`, so you can put that folder in a backup or synced drive
 
 ## Rules
 
-- **One server per data folder.** It holds `data/lock` while running, and a second one exits. Only the server reads or writes the data folder.
+- **One server per base folder and per data folder.** It holds `server.lock` and `data/lock` while running, and a second one exits. The system releases both if the server is killed. Only the server writes these files.
 - **One writer per thread file.** Several replies can be saving at once, each to its own file.
 - **Whole-file, atomic writes** with `std.sys.AtomicFile`, so a crash leaves the old or new version and never half of one.
 - **Save when it matters:** when the user sends, about once a second during a reply, and when it ends. A reply found unfinished at startup is marked stopped.
 - **Every file has a `version` number** for later upgrades.
 - **Bad files never crash anything.** See below.
-- **IDs are safe file names**, created by the server.
+- **IDs are safe file names**, created by the server: 1–64 of `a-z`, `0-9`, `-` and `_`. No upper case, because a Mac treats `A` and `a` as the same file.
+- **Private:** files are `0600`, and folders we create are `0700`. A data folder you already had keeps its permissions.
 - **Keys never appear** in other files, logs, events or error messages.
 
 ## When a file has a mistake
@@ -64,7 +66,10 @@ We use JSON for everything. Other formats can also have syntax errors, so what m
 | One bad value, such as text where a number belongs | Use the default for that value and show a warning |
 | Unknown field | Ignore it, but keep it when saving |
 
-- **Never overwrite a broken file by ourselves.** The user fixes it or picks **Restore last good copy**.
+- **Never lose a broken file.** Loading never changes it. If the user saves over it, it is first copied to `<name>.broken-<n>`, which is listed as a problem until deleted.
+- **Deleting a key** removes it from `secrets.json` and its `.bak`. If `secrets.json` is damaged with no good copy, deleting fails and says so, because the key may still be in there. Any `secrets.json.broken-*` copy is reported, since it may still hold keys.
+- **An account whose type, hosting, sign-in or address can't be read is loaded disabled.** Guessing could send a key to the wrong company.
+- **A missing file is not a broken one:** its `.bak` is ignored, because the user may have deleted it.
 - The `.bak` copy is updated only after a file has loaded or saved correctly. The copy of `secrets.json` is also `0600`.
 - One file per provider and thread limits any damage to that one.
 - Tests cover each row, plus empty, cut-off and non-text files.
@@ -73,4 +78,6 @@ A prototype confirmed that Blood's JSON decoder reports bad input as an ordinary
 
 ## Thread list
 
-A small `threads/index.json` holds titles, dates and status, so startup doesn't read every conversation. It can always be rebuilt from the thread files, and is if missing or damaged.
+A small `threads/index.json` holds titles, dates and status, so startup doesn't read every conversation. It can always be rebuilt from the thread files, and is if missing or damaged. Each entry records the file's size, date and inode, so edits made by hand are noticed.
+
+Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and about 1 second to rebuild a missing list.

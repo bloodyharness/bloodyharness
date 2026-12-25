@@ -1,0 +1,209 @@
+namespace providers
+
+priv fn openai_account(api: protocol.ApiType, move base_url: Option<str>) -> protocol.Account {
+    protocol.Account { label: "x", api, base_url }
+}
+
+priv fn openai_ask(move account: protocol.Account, move settings: protocol.ModelSettings) -> protocol.ChatRequest {
+    protocol.ChatRequest { account, key: .None, model: "m1", settings, messages: [
+        protocol.ChatMessage { role: .User, text: "Say \"hi\"\nnow" },
+        protocol.ChatMessage { role: .Assistant, text: "hé 你好" },
+        protocol.ChatMessage { role: .User, text: "again" },
+    ] }
+}
+
+priv fn openai_sse(data: str) -> http.SseEvent { http.SseEvent { data: data.clone() } }
+
+/// A variant's name without its type.
+priv fn bare<T: std.Show>(x: T) -> str {
+    let parts = std.text.show(x).split(".")
+    parts.pop() ?? ""
+}
+
+/// Runs a recorded stream through an adapter: the text, then how it ended.
+priv fn openai_replay(chat: bool, raw: str) -> str fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let out = ""
+    let at = 0u64
+    loop {
+        let .Some(e) = parser.step(raw, mut at)? else { out.push("|cut off"); break }
+        let step = try { if chat { openai_chat_step(e)? } else { openai_responses_step(e)? } } catch {
+            protocol.Error { kind, message } => { out.push("|${bare(kind)}: $message"); break }
+        }
+        match step {
+            .Ignore => ()
+            .Text { text } => out.push(text)
+            .Done { finish } => { out.push("|${bare(finish)}"); break }
+        }
+    }
+    out
+}
+
+priv fn refused_kind(result: Result<Call, protocol.Error>) -> Option<protocol.ErrorKind> {
+    match result { .Ok(_) => .None, .Err(e) => .Some(e.kind) }
+}
+
+priv fn model_ids(body: str) -> Vec<str> fails { protocol.Error } { [m.id.clone() for m in openai_model_page(body)?.models] }
+
+priv fn cut_short(reason: str) -> str fails { http.BadReply } {
+    openai_replay(false, "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"$reason\"}}}\n\n")?
+}
+
+priv fn status_error(status: u64, body: str) -> str {
+    let e = failure_of_status(status, .Some(body.clone()))
+    "${bare(e.kind)}: ${e.message}"
+}
+
+test "responses request" {
+    let call = openai_responses_chat(openai_ask(openai_account(.OpenAI, .None), protocol.ModelSettings {
+        temperature: .Some(0.5), max_output_tokens: .Some(100), system_prompt: .Some("Be brief"),
+        extra_json: .Some(r#"{"stream": false, "store": true, "model": "z", "input": [], "temperature": 1, "reasoning": {"effort": "low"}}"#),
+    }), .Key { value: "k1" })?
+    assert call.post && call.url == "https://api.openai.com/v1/responses"
+    assert call.headers == [Header { name: "authorization", value: "Bearer k1" }]
+    let body = std.json.Value.parse(call.body)?
+    assert body.get("stream")?.as_bool() == Option.Some(true)
+    assert body.get("store")?.as_bool() == Option.Some(false)
+    assert hosted_text(body, "model") == "m1"
+    assert hosted_text(body, "instructions") == "Be brief"
+    assert body.get("max_output_tokens")?.as_u64() == Option.Some(100u64)
+    assert body.get("temperature")?.encode() == "1"
+    assert body.get("reasoning")?.encode() == r#"{"effort":"low"}"#
+    assert body.get("input")?.encode() == r#"[{"role":"user","content":"Say \"hi\"\nnow"},{"role":"assistant","content":"hé 你好"},{"role":"user","content":"again"}]"#
+    assert body.len() == 8
+}
+
+test "chat request" {
+    let call = openai_chat_chat(openai_ask(openai_account(.Custom, .Some(" http://box:8000/v1// ")), protocol.ModelSettings {
+        max_output_tokens: .Some(9), system_prompt: .Some("S"), extra_json: .Some(r#"{"stream":false,"messages":[]}"#),
+    }), .None)?
+    assert call.url == "http://box:8000/v1/chat/completions" && call.headers.is_empty()
+    let body = std.json.Value.parse(call.body)?
+    assert body.get("stream")?.as_bool() == Option.Some(true)
+    assert body.get("max_tokens")?.as_u64() == Option.Some(9u64)
+    assert body.get("messages")?.len() == 4
+    assert body.get("messages")?.at(0)?.encode() == r#"{"role":"system","content":"S"}"#
+}
+
+test "extra fields must be an object" {
+    for extra in ["[1]", "{", "1", "null", "{}x"] {
+        let settings = protocol.ModelSettings { extra_json: .Some(extra.clone()) }
+        assert refused_kind(try openai_responses_chat(openai_ask(openai_account(.OpenAI, .None), settings), .None)) == Option.Some(protocol.ErrorKind.Invalid)
+    }
+}
+
+test "azure address and headers" {
+    let azure = protocol.Account { hosting: .Azure { resource: "my-res" }, ..openai_account(.OpenAI, .None) }
+    let call = openai_responses_chat(openai_ask(azure.clone(), protocol.ModelSettings {}), .Key { value: "k" })?
+    assert call.url == "https://my-res.openai.azure.com/openai/v1/responses"
+    assert call.headers == [Header { name: "api-key", value: "k" }]
+    assert openai_headers(azure, .Token { value: "t" })? == [Header { name: "authorization", value: "Bearer t" }]
+    assert refused_kind(try openai_responses_models(azure, .None, .None)) == Option.Some(protocol.ErrorKind.Invalid)
+    for bad in ["", "evil.com/", "a b", "a\r\nX: y", "a@b"] {
+        let account = protocol.Account { hosting: .Azure { resource: bad.clone() }, ..openai_account(.OpenAI, .None) }
+        assert refused_kind(try openai_responses_chat(openai_ask(account, protocol.ModelSettings {}), .None)) == Option.Some(protocol.ErrorKind.Invalid)
+    }
+}
+
+test "unusable addresses and keys are refused" {
+    for bad in ["example.com/v1", "ftp://x/v1", "http://a\r\nHost: b/v1", "http://a b/v1", "http://user:pw@a/v1", "http://a/v1?x=1", "http://a/v1#x", "https://"] {
+        assert refused_kind(try openai_chat_chat(openai_ask(openai_account(.Custom, .Some(bad.clone())), protocol.ModelSettings {}), .None)) == Option.Some(protocol.ErrorKind.Invalid)
+    }
+    assert refused_kind(try openai_chat_chat(openai_ask(openai_account(.Custom, .None), protocol.ModelSettings {}), .None)) == Option.Some(protocol.ErrorKind.Invalid)
+    for bad in ["", "a\r\nX: y", "a\nb", "a b", "clé"] {
+        assert refused_kind(try openai_responses_chat(openai_ask(openai_account(.OpenAI, .None), protocol.ModelSettings {}), .Key { value: bad.clone() })) == Option.Some(protocol.ErrorKind.BadKey)
+    }
+}
+
+test "model list addresses" {
+    assert openai_responses_models(openai_account(.OpenAI, .None), .None, .None)?.url == "https://api.openai.com/v1/models"
+    assert openai_responses_models(openai_account(.Ollama, .None), .None, .None)?.url == "http://localhost:11434/api/tags"
+    for typed in ["http://box:1", "http://box:1/", "http://box:1/v1", "http://box:1/v1/"] {
+        let account = openai_account(.Ollama, .Some(typed.clone()))
+        assert openai_responses_models(account, .None, .None)?.url == "http://box:1/api/tags"
+        assert openai_responses_chat(openai_ask(account.clone(), protocol.ModelSettings {}), .None)?.url == "http://box:1/v1/responses"
+    }
+}
+
+test "model lists" {
+    assert model_ids(r#"{"object":"list","data":[{"id":"gpt-5","object":"model","created":1,"owned_by":"openai"},{"id":"b"}]}"#)? == ["gpt-5", "b"]
+    assert model_ids(r#"{"models":[{"name":"llama3:8b","model":"llama3:8b","size":1}]}"#)? == ["llama3:8b"]
+    assert model_ids(r#"[{"id":"a"},{"nope":1},7,null,{"id":5}]"#)? == ["a"]
+    assert model_ids(r#"{"data":[]}"#)?.is_empty()
+    assert openai_model_page(r#"{"data":[{"id":"a","name":"A","context_length":4096}]}"#)?.models == [protocol.ModelInfo { id: "a", name: "A", context_tokens: .Some(4096) }]
+    for bad in ["", "<html>", "{}", r#"{"data":{}}"#, "{\"data\":["] {
+        assert (try openai_model_page(bad)).is_err()
+    }
+}
+
+test "responses stream" {
+    let start = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{}}\n\n: ping\n\n"
+    let hello = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"H\\u00e9 \"}\r\n\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"你好 😀\"}\n\n"
+    let done = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\"},{\"content\":[{\"type\":\"output_text\",\"text\":\"x\"}]}]}}\n\n"
+    assert openai_replay(false, "$start$hello$done")? == "Hé 你好 😀|Complete"
+    assert openai_replay(false, "$start$hello")? == "Hé 你好 😀|cut off"
+    assert openai_replay(false, "event: response.output_text.delta\ndata: {\"delta\":\"a\"}\n\n$done")? == "a|Complete"
+    assert openai_replay(false, "data: {\"type\":\"response.refusal.delta\",\"delta\":\"No.\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"content\":[{\"type\":\"refusal\",\"refusal\":\"No.\"}]}]}}\n\n")? == "No.|Refused"
+    assert cut_short("max_output_tokens")? == "|MaxTokens"
+    assert cut_short("content_filter")? == "|Refused"
+    assert cut_short("steered")? == "|Provider: The provider stopped the reply early: steered"
+}
+
+test "responses failures" {
+    assert openai_replay(false, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Slow down\"}}}\n\n")? == "|RateLimited: Slow down"
+    assert openai_replay(false, "data: {\"type\":\"response.failed\",\"response\":{\"error\":null}}\n\n")?.starts_with("|Provider: ")
+    assert openai_replay(false, "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"Oops\",\"param\":null}\n\n")? == "|Provider: Oops"
+    assert openai_replay(false, "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_api_key\",\"message\":\"Bad\"}}\n\n")? == "|BadKey: Bad"
+    for damaged in ["{\"type\":\"response.output_te", "{\"type\":", "<html>", "{\"type\":\"response.output_text.delta\",\"delta\":\"\\ud800"] {
+        assert openai_replay(false, "data: $damaged\n\n")? == "|Provider: The provider sent a damaged reply"
+    }
+    // Valid JSON of the wrong shape must not end the program.
+    for odd in ["[]", "null", "7", "{}", "{\"type\":7}", "{\"type\":\"response.output_text.delta\",\"delta\":{}}", "{\"type\":\"response.created\"}"] {
+        assert openai_responses_step(openai_sse(odd))? == Step.Ignore
+    }
+    assert openai_responses_step(openai_sse("{\"type\":\"response.completed\",\"response\":{\"output\":{\"a\":1}}}"))? == Step.Done { finish: .Complete }
+    let deep = std.text.repeat("[", 100000)
+    assert (try openai_responses_step(openai_sse(deep))).is_err()
+}
+
+test "chat stream" {
+    let piece = "data: {\"id\":\"1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"é你\"}}]}\n\n"
+    assert openai_replay(true, "${piece}data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n")? == "é你|Complete"
+    assert openai_replay(true, "${piece}data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n")? == "é你|MaxTokens"
+    assert openai_replay(true, "${piece}data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\n")? == "é你|Refused"
+    assert openai_replay(true, piece)? == "é你|cut off"
+    assert openai_replay(true, "data: {\"error\":\"model crashed\"}\n\n")? == "|Provider: model crashed"
+    assert openai_replay(true, "data: {\"error\":{\"message\":\"Busy\",\"code\":429}}\n\n")? == "|RateLimited: Busy"
+    assert openai_replay(true, "data: {\"choices\":[{\"delta\"\n\n")? == "|Provider: The provider sent a damaged reply"
+    for odd in ["{}", "[]", "{\"choices\":null}", "{\"choices\":[null]}", "{\"choices\":[{\"delta\":\"x\"}]}", "{\"choices\":[{\"delta\":{\"content\":[1]}}],\"error\":null}"] {
+        assert openai_chat_step(openai_sse(odd))? == Step.Ignore
+    }
+    // Some servers put the last text and the reason in one chunk.
+    let both = openai_sse("{\"choices\":[{\"delta\":{\"content\":\"end\"},\"finish_reason\":\"length\"}]}")
+    assert openai_chat_step(both)? == Step.Text { text: "end" }
+    assert openai_chat_finish(both) == Option.Some(protocol.Finish.MaxTokens)
+}
+
+test "status errors" {
+    assert status_error(401, r#"{"error":{"message":"Incorrect API key","type":"invalid_request_error","code":"invalid_api_key"}}"#) == "BadKey: Incorrect API key"
+    assert status_error(403, "") == "BadKey: The provider refused the key (HTTP 403)"
+    assert status_error(404, r#"{"error":{"message":"The model `x` does not exist","code":"model_not_found"}}"#) == "UnknownModel: The model `x` does not exist"
+    assert status_error(404, r#"{"error":{"code":"DeploymentNotFound","message":"No such thing"}}"#) == "UnknownModel: No such thing"
+    assert status_error(404, "<html>404</html>") == "Provider: Nothing at this address (HTTP 404). Check the base URL"
+    assert status_error(400, r#"{"error":{"message":"x","code":"model_not_found"}}"#) == "UnknownModel: x"
+    assert status_error(429, r#"{"error":{"message":"Quota"}}"#) == "RateLimited: Quota"
+    assert status_error(500, "upstream died") == "Provider: upstream died"
+    assert status_error(504, "") == "TimedOut: The provider answered with HTTP 504"
+    assert status_error(302, "") == "Provider: The address redirects elsewhere (HTTP 302). Check the base URL"
+    assert status_error(422, r#"{"detail":[{"msg":"field required"}]}"#) == "Provider: The provider answered with HTTP 422"
+    assert status_error(400, r#"[{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}]"#) == "Provider: API key not valid"
+}
+
+test "messages never hold the key and stay short" {
+    let long = std.text.repeat("é", 1000)
+    let e = live_clean(protocol.Error { kind: .BadKey, message: "Bad key sk-123, sk-123! $long" }, .Key { value: "sk-123" })
+    assert e.message.starts_with("Bad key [key], [key]! é") && e.message.len() <= MAX_MESSAGE + 3 && e.message.ends_with("é...")
+    // A key across the cut must not leave its first half behind.
+    let pad = std.text.repeat("a", MAX_MESSAGE - 3)
+    assert !live_clean(protocol.Error { kind: .BadKey, message: "${pad}sk-123" }, .Token { value: "sk-123" }).message.contains("sk")
+}

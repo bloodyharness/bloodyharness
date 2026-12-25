@@ -1,0 +1,116 @@
+namespace providers
+
+priv fn signing(sign_in: protocol.SignIn) -> protocol.Account { protocol.Account { id: "a", label: "x", api: .Anthropic, sign_in: sign_in.clone() } }
+priv fn command(program: str, args: Vec<str>) -> protocol.Account { signing(.Command { program: program.clone(), args: args.clone() }) }
+
+/// The credential, or the error, as text.
+priv fn resolved(a: protocol.Account, key: Option<str>, refresh: bool) -> str needs { std.sys.Process, std.sys.Clock, SignInMemory } {
+    try {
+        match resolve_sign_in(a, key, refresh)? { .None => "none", .Key { value } => "key $value", .Token { value } => "token $value" }
+    } catch { e => "${e.kind}: ${e.message}".replace("ErrorKind.", "") }
+}
+
+test "stored keys and environment variables" {
+    let env = std.sys.EnvMap.from([("_MY_KEY", "k2")])?
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, LiveSignInMemory(env) } {
+        assert resolved(signing(.None), .None, false) == "none"
+        assert resolved(signing(.StoredKey), .Some(" k1\n"), false) == "key k1"
+        assert resolved(signing(.StoredKey), .None, false) == "BadKey: This account has no key yet"
+        for bad in ["", " \n", "k1\r\nx: y", "k 1", "kéy"] {
+            let shown = resolved(signing(.StoredKey), .Some(bad.clone()), false)
+            assert shown.starts_with("BadKey: The stored key") && !shown.contains("k1")
+        }
+        assert resolved(signing(.Env { name: "_MY_KEY" }), .None, false) == "key k2"
+        assert resolved(signing(.Env { name: "OTHER" }), .None, false) == "BadKey: The environment variable OTHER is not set on the server"
+        for bad in ["", "A=B", "A\nB"] { assert resolved(signing(.Env { name: bad.clone() }), .None, false).starts_with("Invalid: ") }
+    }
+}
+
+test "commands print a token, without a shell" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, LiveSignInMemory(std.sys.EnvMap.empty()) } {
+        assert resolved(command("/bin/echo", ["t1"]), .None, false) == "token t1"
+        assert resolved(command("/bin/echo", ["$$HOME;ls"]), .None, true) == "token $$HOME;ls"
+        // A bare name is looked up on the server's PATH.
+        assert resolved(command("echo", ["t1"]), .None, true) == "token t1"
+        assert resolved(command("/bin/echo", []), .None, true) == "BadKey: The sign-in command's output is empty"
+        for bad in ["secret-a secret-b", "secret-a\nsecret-b", "secret-é"] {
+            assert resolved(command("/bin/echo", [bad.clone()]), .None, true) == "BadKey: The sign-in command's output is not a single key or token on one line"
+        }
+        assert resolved(command("/usr/bin/false", []), .None, false).starts_with("BadKey: The sign-in command failed with exit code 1.")
+        assert resolved(command("/no/such/program", ["secret"]), .None, false) == "BadKey: The sign-in command was not found on the server"
+        assert resolved(command(" ", []), .None, false) == "Invalid: The sign-in command is empty"
+        // Endless output is cut off instead of filling memory.
+        assert resolved(command("/usr/bin/yes", ["secret"]), .None, false) == "BadKey: The sign-in command printed too much. It should print only a token"
+    }
+}
+
+test "a slow command is stopped" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let before = std.sys.Clock.now()
+        // Waiting for output, and waiting for a program that has closed its output already.
+        for script in ["sleep 20", "exec >&-; sleep 20"] {
+            let shown = try { sign_in_run("/bin/sh", ["-c", script.clone()], 200000000)? } catch { e => "${e.kind}: ${e.message}".replace("ErrorKind.", "") }
+            assert shown == "TimedOut: The sign-in command took too long"
+        }
+        assert std.sys.Clock.now() - before < 10000000000
+    }
+}
+
+test "tokens are remembered per account until shortly before expiry" {
+    provide { std.sys.Clock.Test, std.sys.SystemProcess, LiveSignInMemory(std.sys.EnvMap.empty()) } {
+        // `mktemp -u` prints a new name each time, so a repeat shows the token was remembered.
+        let a = command("/usr/bin/mktemp", ["-u"])
+        let first = resolved(a, .None, false)
+        assert first.starts_with("token /")
+        assert resolved(a, .None, false) == first
+        let other = a.clone()
+        other.id = "b"
+        assert resolved(other, .None, false) != first
+        let second = resolved(a, .None, true)
+        assert second != first && resolved(a, .None, false) == second
+        std.sys.Clock.Test.advance(std.time.seconds(299))
+        assert resolved(a, .None, false) == second
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert resolved(a, .None, false) != second
+        // A changed command never gets the old token.
+        a.sign_in = .Command { program: "/bin/echo", args: ["t2"] }
+        assert resolved(a, .None, false) == "token t2"
+        SignInMemory.forget("a")
+        assert SignInMemory.token(a, 0) is .None
+    }
+}
+
+test "token expiry" {
+    let claims = std.enc.base64_str(std.bytes.of_str("{\"aud\":\"x?>\",\"exp\":5000}"), .UrlNoPad)
+    assert sign_in_until("eyJh.$claims.sig", 1000) == 4940
+    for bad in ["{\"exp\":\"5000\"}", "{\"exp\":-1}", "{\"exp\":99999999999999999999}", "{}", "nonsense"] {
+        assert sign_in_until("eyJh.${std.enc.base64_str(std.bytes.of_str(bad), .UrlNoPad)}.sig", 1000) == 1300
+    }
+    assert sign_in_until("eyJh.${std.enc.base64_str(std.bytes.of_str("{\"exp\":5}"), .UrlNoPad)}.sig", 1000) == 0
+    for opaque in ["ya29.abc", "a.!!.b", "..", ""] { assert sign_in_until(opaque, 1000) == 1300 }
+}
+
+/// Stands in for the live provider, to show a shareable layer can sign in from many tasks.
+priv shareable service Signer { fn sign(id: str) -> str }
+priv layer LiveSigner: Signer needs { std.sys.Process, std.sys.Clock, SignInMemory } {
+    fn sign(id: str) -> str {
+        let a = command("/bin/echo", ["token-$id"])
+        a.id = id.clone()
+        resolved(a, .None, false)
+    }
+}
+
+test "signs in from many tasks at once" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.SystemProcess, LiveSignInMemory(std.sys.EnvMap.empty()), LiveSigner } {
+        let done: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..24 {
+                tasks.push_linear(fork { if Signer.sign("${i % 6}") == "token token-${i % 6}" { let _ = std.sync.Shared.with(done, { n => n.fetch_add(1, .SeqCst) }) } })
+            }
+            for t in move tasks { std.tasks.Task.join_ok(move t) }
+        }
+        assert std.sync.Shared.with(done, { n => n.load(.SeqCst) }) == 24
+        std.sync.Shared.release_atomic(move done)
+    }
+}
