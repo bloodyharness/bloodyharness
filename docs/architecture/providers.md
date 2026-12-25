@@ -1,6 +1,6 @@
 # Providers and models
 
-Status: planned, not built. API details checked 2026-12-25; confirm again when building each adapter.
+Status: the Anthropic and Google adapters and sign-in are built, but not yet tried with real accounts. The rest is being built. API details checked 2026-12-25.
 
 ## Accounts
 
@@ -40,17 +40,18 @@ Hosting only changes the address, sign-in, a few extra fields and how models are
 | OpenAI | | `https://api.openai.com/v1/responses` | `Authorization: Bearer` |
 | OpenAI on Azure | Resource | `https://{resource}.openai.azure.com/openai/v1/responses` | `api-key`, or a token |
 | Anthropic | | `https://api.anthropic.com/v1/messages` | `x-api-key`, plus `anthropic-version` |
-| Anthropic on Azure | Resource | `https://{resource}.services.ai.azure.com/anthropic/v1/messages` | API key, or a token |
-| Anthropic on Google Cloud | Project, location | `.../publishers/anthropic/models/{model}:streamRawPredict` | token |
+| Anthropic on Azure | Resource | `https://{resource}.services.ai.azure.com/anthropic/v1/messages` | `api-key`, or a token |
+| Anthropic on Google Cloud | Project, location | `https://{host}/v1/projects/{project}/locations/{location}/publishers/anthropic/models/{model}:streamRawPredict` | token |
 | Google | | `https://generativelanguage.googleapis.com/v1beta/interactions` | `x-goog-api-key` |
-| Google on Google Cloud | Project, location | `https://aiplatform.googleapis.com/.../projects/{project}/locations/{location}/interactions` | token |
+| Google on Google Cloud | Project, location | `https://{host}/v1/projects/{project}/locations/{location}/interactions` | token |
 | Ollama | | `http://localhost:11434/v1/responses` | none locally |
 | Custom | | `{base}/responses` or `{base}/chat/completions` | optional Bearer |
 
 - The form shows only the fields the chosen hosting needs. The base URL can be changed for all of them, for company proxies.
 - One Azure resource with both OpenAI and Claude models needs two accounts, one per type. They can use the same key.
 - **Azure:** the model name in a request is your *deployment* name, not the model's own name.
-- **Google Cloud** was formerly called Vertex AI. For Claude, the version goes in the request body as `anthropic_version: "vertex-2023-10-16"`, not in a header.
+- **Google Cloud** was formerly called Vertex AI. `{host}` depends on the location: `aiplatform.googleapis.com` for `global`, `aiplatform.{us|eu}.rep.googleapis.com` for `us` and `eu`, and `{location}-aiplatform.googleapis.com` for a region. For Gemini, Google documents only `global`; the others are our assumption.
+- **Anthropic's API version** is `2026-10-21`, which no longer accepts `temperature`, `top_p` or `top_k`. If one of those is set, we send the older `2023-06-01` instead, as [Anthropic advises](https://platform.claude.com/docs/en/api/migration-2026-10-21). On Google Cloud the version goes in the request body, and the older one is called `vertex-2023-10-16`.
 - **AWS (Bedrock)** is not in phase 1. Check its sign-in and streaming format first, since they may need more than extra fields.
 - `openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose.
 
@@ -60,7 +61,7 @@ Each account uses one of:
 
 1. **A stored key** in `secrets.json`.
 2. **An environment variable**, named per account.
-3. **A command that prints a token**, such as `gcloud auth print-access-token` or `az account get-access-token`. The server keeps the token in memory, and runs the command again when it expires or is refused.
+3. **A command that prints a token**, such as `gcloud auth print-access-token` or `az account get-access-token --query accessToken -o tsv`. It must print only the token, within 30 seconds. The server keeps the token in memory until shortly before it expires, or for 5 minutes if it doesn't say, and runs the command again if the provider refuses it.
 
 The third covers Google Cloud and company sign-in on Azure without building a login flow for each. Google Cloud service account files can come later.
 
@@ -74,8 +75,8 @@ OpenAI and Google can store conversations on their side. We send `store: false` 
 
 - **OpenAI Responses:** text arrives in `response.output_text.delta`. The end is `response.completed`, `response.incomplete` or `response.failed`. An `error` event can also arrive.
 - **Ollama:** Responses needs version 0.13.3 or newer, and Ollama calls its OpenAI support experimental. Its default context window can be far smaller than the model allows, which silently cuts long chats. Show a hint.
-- **Anthropic:** `max_tokens` is required, so take it from the model's settings. Text arrives in `content_block_delta`. Ignore `ping`, and handle an `error` event in the middle of a stream.
-- **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`.
+- **Anthropic:** `max_tokens` is required: the model's settings, else what the provider reported, else 32,000. The reason for stopping comes in `message_delta`, so the reply ends there. Text arrives in `content_block_delta`. Ignore `ping`, and handle an `error` event in the middle of a stream.
+- **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`, whose status can also say it failed or was cut short. Google asks for its thought steps to be sent back in later turns. We keep only text, so check multi-turn quality with a real account.
 - **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones.
 - **Errors:** map to a small set (bad key, unknown model, rate limited, unreachable, timed out, provider error) and show the provider's own message.
 - **Broken streams:** keep the partial text and mark the reply failed. Never retry automatically after text has arrived.
@@ -91,8 +92,9 @@ Every account can sync its model list, where the provider offers one.
 | Google | `GET {base}/models`, paged | ID, display name, input and output limits, supported methods |
 | Ollama | `/api/tags`, then `/api/show` per model | Installed models, context length, capabilities |
 | Custom | `GET {base}/models` if it exists | Usually IDs only |
-| Azure | To be checked: we found no documented way to list deployments with an API key | Until then, type deployment names |
-| Google Cloud | To be checked | Until then, type model names |
+| OpenAI on Azure | To be checked: we found no documented way to list deployments with an API key | Until then, type deployment names |
+| Claude on Azure or Google Cloud | Not offered | Type the names |
+| Gemini on Google Cloud | No documented way found | Type model names |
 
 **When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why.
 

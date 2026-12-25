@@ -1,0 +1,211 @@
+namespace providers
+
+priv const ANTHROPIC_JSON_HEADER: str = "content-type: application/json"
+
+/// Every step but `Ignore` in a recorded stream, then the error if it failed.
+priv fn replay(stream: str, google: bool) -> str {
+    let parser = http.SseParser.new()
+    let bytes = std.bytes.of_str(stream)
+    let at: u64 = 0
+    let out = ""
+    try {
+        while parser.step(bytes, mut at)? is .Some(event) {
+            match if google { google_interactions_step(event)? } else { anthropic_step(event)? } {
+                .Ignore => {},
+                .Text { text } => out.push(text),
+                .Done { finish } => out.push("[$finish]"),
+            }
+        }
+    } catch {
+        protocol.Error { kind, message } => out.push("[$kind: $message]"),
+        http.BadReply { .. } => out.push("[bad stream]"),
+    }
+    out.replace("ErrorKind.", "").replace("Finish.", "")
+}
+
+priv fn lines(headers: Vec<Header>) -> Vec<str> { ["${h.name}: ${h.value}" for h in headers] }
+
+priv fn error_of(move r: Result<Call, protocol.Error>) -> str {
+    match move r { .Ok(_) => "ok", .Err(e) => "${e.kind}: ${e.message}".replace("ErrorKind.", "") }
+}
+
+priv fn claude(hosting: protocol.Hosting, settings: protocol.ModelSettings) -> protocol.ChatRequest {
+    protocol.ChatRequest {
+        account: protocol.Account { id: "a", label: "x", api: .Anthropic, hosting: hosting.clone() }, key: .None, model: "claude-opus-5-6", settings: settings.clone(),
+        messages: [
+            protocol.ChatMessage { role: .User, text: "Hi" }, protocol.ChatMessage { role: .Assistant, text: "Hello \"you\"" },
+            protocol.ChatMessage { role: .Assistant, text: " " }, protocol.ChatMessage { role: .User, text: "Grüße 👋\n" },
+        ]
+    }
+}
+
+priv const CLAUDE_HISTORY: str = r#""messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello \"you\""},{"role":"user","content":"Grüße 👋\n"}],"stream":true"#
+
+test "anthropic direct request" {
+    let call = anthropic_chat(claude(.Direct, protocol.ModelSettings {}), .Key { value: "k1" })?
+    assert call.post && call.url == "https://api.anthropic.com/v1/messages"
+    assert lines(call.headers) == ["x-api-key: k1", "anthropic-version: 2026-10-21", ANTHROPIC_JSON_HEADER]
+    assert call.body == "{\"model\":\"claude-opus-5-6\",\"max_tokens\":32000,$CLAUDE_HISTORY}"
+    let token = anthropic_chat(claude(.Direct, protocol.ModelSettings {}), .Token { value: "t1" })?
+    assert lines(token.headers) == ["authorization: Bearer t1", "anthropic-version: 2026-10-21", ANTHROPIC_JSON_HEADER]
+}
+
+test "anthropic on azure request" {
+    let azure: protocol.Hosting = .Azure { resource: "my-res" }
+    let call = anthropic_chat(claude(azure, protocol.ModelSettings {}), .Key { value: "k1" })?
+    assert call.url == "https://my-res.services.ai.azure.com/anthropic/v1/messages"
+    assert lines(call.headers) == ["api-key: k1", "anthropic-version: 2026-10-21", ANTHROPIC_JSON_HEADER]
+    assert call.body == "{\"model\":\"claude-opus-5-6\",\"max_tokens\":32000,$CLAUDE_HISTORY}"
+    let token = anthropic_chat(claude(azure, protocol.ModelSettings {}), .Token { value: "t1" })?
+    assert lines(token.headers)[0] == "authorization: Bearer t1"
+}
+
+test "anthropic on google cloud request" {
+    let call = anthropic_chat(claude(.GoogleCloud { project: "p-1", location: "global" }, protocol.ModelSettings {}), .Token { value: "t1" })?
+    assert call.url == "https://aiplatform.googleapis.com/v1/projects/p-1/locations/global/publishers/anthropic/models/claude-opus-5-6:streamRawPredict"
+    assert lines(call.headers) == ["authorization: Bearer t1", ANTHROPIC_JSON_HEADER]
+    assert call.body == "{\"anthropic_version\":\"2026-10-21\",\"max_tokens\":32000,$CLAUDE_HISTORY}"
+    let old = claude(.GoogleCloud { project: "p-1", location: "us-east5" }, protocol.ModelSettings { temperature: .Some(0.5) })
+    old.model = "claude-haiku-4-5@20251001"
+    let regional = anthropic_chat(old, .Token { value: "t1" })?
+    assert regional.url == "https://us-east5-aiplatform.googleapis.com/v1/projects/p-1/locations/us-east5/publishers/anthropic/models/claude-haiku-4-5@20251001:streamRawPredict"
+    assert regional.body.starts_with("{\"anthropic_version\":\"vertex-2023-10-16\"")
+    let multi = anthropic_chat(claude(.GoogleCloud { project: "p-1", location: "eu" }, protocol.ModelSettings {}), .None)?
+    assert multi.url.starts_with("https://aiplatform.eu.rep.googleapis.com/v1/projects/p-1/locations/eu/")
+    assert error_of(try anthropic_chat(claude(.GoogleCloud { project: "p-1", location: "eu" }, protocol.ModelSettings {}), .Key { value: "k1" })).starts_with("BadKey: Google Cloud needs a token")
+    old.model = "../x"
+    assert error_of(try anthropic_chat(old, .None)).starts_with("UnknownModel")
+}
+
+test "anthropic settings, limits and extra fields" {
+    let r = claude(.Direct, protocol.ModelSettings { system_prompt: .Some("Be brief"), temperature: .Some(0.5), extra_json: .Some(r#"{"stream":false,"messages":[],"model":"x","anthropic_version":"x","top_k":5,"thinking":{"type":"disabled"}}"#) })
+    r.info = .Some(protocol.ModelInfo { id: "m", max_output_tokens: .Some(64000) })
+    let call = anthropic_chat(r, .None)?
+    assert call.body == "{\"model\":\"claude-opus-5-6\",\"max_tokens\":64000,\"system\":\"Be brief\",\"temperature\":0.5,$CLAUDE_HISTORY,\"top_k\":5,\"thinking\":{\"type\":\"disabled\"}}"
+    assert lines(call.headers) == ["anthropic-version: 2023-06-01", ANTHROPIC_JSON_HEADER]
+    r.settings = protocol.ModelSettings { max_output_tokens: .Some(100), extra_json: .Some("  ") }
+    assert anthropic_chat(r, .None)?.body.contains("\"max_tokens\":100,")
+    for bad in ["[1]", "{", "3"] {
+        r.settings.extra_json = .Some(bad.clone())
+        assert error_of(try anthropic_chat(r, .None)).starts_with("Invalid: The extra request fields")
+    }
+    r.settings.extra_json = .None
+    r.messages = [protocol.ChatMessage { role: .User, text: " " }]
+    assert error_of(try anthropic_chat(r, .None)) == "Invalid: There is no message to send"
+}
+
+test "addresses and secrets cannot break out" {
+    let r = claude(.Direct, protocol.ModelSettings {})
+    for bad in ["", "a\r\nx: y", "a b", "a\tb", "é", "a\n"] {
+        assert error_of(try anthropic_chat(r, .Key { value: bad.clone() })).starts_with("BadKey: The key")
+        assert error_of(try anthropic_chat(r, .Token { value: bad.clone() })).starts_with("BadKey: The token")
+    }
+    for bad in ["", "a.b", "evil.com/", "a#", "a@b", "-a", "a-", "a\n", "ü"] {
+        r.account.hosting = .Azure { resource: bad.clone() }
+        assert error_of(try anthropic_chat(r, .None)).starts_with("Invalid: The Azure resource")
+        r.account.hosting = .GoogleCloud { project: "p", location: bad.clone() }
+        assert error_of(try anthropic_chat(r, .None)).starts_with("Invalid: The Google Cloud location")
+    }
+    for bad in ["", "a/b", "..", "a?b", "a\r\n"] {
+        r.account.hosting = .GoogleCloud { project: bad.clone(), location: "global" }
+        assert error_of(try anthropic_chat(r, .None)).starts_with("Invalid: The Google Cloud project")
+    }
+    r.account.hosting = .Direct
+    for bad in ["ftp://a", "a.com", "https://", "https:///v1", "https://a/v1?x=1", "https://a/#", "https://a b", "https://u:p@a/v1", "https://a\r\nb", "https://a\\b"] {
+        r.account.base_url = .Some(bad.clone())
+        assert error_of(try anthropic_chat(r, .None)).starts_with("Invalid: The base URL")
+    }
+    r.account.base_url = .Some(" http://proxy.local:8080/v1// ")
+    assert anthropic_chat(r, .None)?.url == "http://proxy.local:8080/v1/messages"
+    r.account.hosting = .GoogleCloud { project: "example.com:p", location: "global" }
+    assert anthropic_chat(r, .None)?.url.starts_with("http://proxy.local:8080/v1/projects/example.com:p/locations/global/publishers/")
+}
+
+priv const CLAUDE_START: str = r#"event: message_start
+data: {"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-5-6", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 25, "output_tokens": 1}}}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+
+event: ping
+data: {"type": "ping"}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "I need to find"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "EqQBCgIYAhIM"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "! é\ud83d\udc4b👋"}}
+
+event: something_new
+data: {"type": "something_new", "delta": 3}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 0}
+
+"#
+
+priv fn claude_ending(delta: str) -> str { "${CLAUDE_START}event: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": $delta, \"usage\": {\"output_tokens\": 15}}\n\n" }
+
+test "anthropic recorded streams" {
+    let text = "Hello! é👋👋"
+    assert replay("${claude_ending("{\"stop_reason\": \"end_turn\", \"stop_sequence\":null}")}event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n", false) == "$text[Complete][Complete]"
+    for case in [("max_tokens", "[MaxTokens]"), ("model_context_window_exceeded", "[MaxTokens]"), ("refusal", "[Refused]"), ("stop_sequence", "[Complete]"), ("new_reason", "[Complete]"), ("tool_use", "[Provider: Anthropic stopped before the reply was finished (tool_use)]")] {
+        assert replay(claude_ending("{\"stop_reason\": \"${case.0}\"}"), false) == "$text${case.1}"
+    }
+    // Cut off: no ending is reported, so the caller can tell.
+    assert replay(claude_ending("{\"stop_reason\": null}"), false) == text
+}
+
+test "anthropic errors and malformed events" {
+    let error = "${CLAUDE_START}event: error\ndata: {\"type\": \"error\", \"error\": {\"type\": \"overloaded_error\", \"message\": \"Overloaded\"}}\n\n"
+    assert replay(error, false) == "Hello! é👋👋[Provider: Anthropic: Overloaded]"
+    for case in [("authentication_error", "BadKey"), ("permission_error", "BadKey"), ("not_found_error", "UnknownModel"), ("rate_limit_error", "RateLimited"), ("timeout_error", "TimedOut")] {
+        assert replay("data: {\"type\":\"error\",\"error\":{\"type\":\"${case.0}\"}}\n\n", false) == "[${case.1}: Anthropic: the reply failed]"
+    }
+    for bad in ["{\"type\": \"content_block_del", "[]", "null", "nonsense"] {
+        assert replay("data: $bad\n\n", false) == "[Provider: Anthropic sent a reply that could not be read]"
+    }
+    for odd in ["{}", "{\"type\":7}", "{\"type\":\"content_block_delta\"}", "{\"type\":\"content_block_delta\",\"delta\":[]}", "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":5}}", "{\"type\":\"message_delta\",\"delta\":null}"] {
+        assert replay("data: $odd\n\n", false) == ""
+    }
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200000 { deep.push_byte('[') }
+    assert replay("data: {\"type\":${deep.to_str()?}\n\n", false) == "[Provider: Anthropic sent a reply that could not be read]"
+}
+
+test "provider messages are bounded and hide keys" {
+    assert hosted_message("Bad key sk-ant-api03-REDACTED00!\r\nTry \u{1b}again", "P", "x") == "P: Bad key [hidden]!  Try  again"
+    assert hosted_message("AIzaSyA1234567890abcdef and 0123456789abcdef0123456789abcdef", "P", "x") == "P: [hidden] and [hidden]"
+    let kept = "claude-haiku-4-5-20251001 req_011CSHoEeqs5C35K2UUqR7Fy gemini-2.5-flash-preview-native-audio-dialog"
+    assert hosted_message(kept, "P", "x") == "P: $kept"
+    assert hosted_message(" \n", "P", "failed") == "P: failed"
+    let long = ""
+    for _ in 0..3000 { long.push("é ") }
+    let shown = hosted_message(long, "P", "x")
+    assert shown.len() <= 506 && shown.ends_with("...")
+}
+
+test "anthropic model list" {
+    let a = protocol.Account { label: "x", api: .Anthropic }
+    let first = anthropic_models(a, .Key { value: "k1" }, .None)?
+    assert !first.post && first.body == "" && first.url == "https://api.anthropic.com/v1/models?limit=1000"
+    assert lines(first.headers) == ["x-api-key: k1", "anthropic-version: 2026-10-21"]
+    assert anthropic_models(a, .None, .Some("a&b=/\n"))?.url == "https://api.anthropic.com/v1/models?limit=1000&after_id=a%26b%3D%2F%0A"
+    let page = anthropic_read_models(r#"{"data":[{"id":"claude-opus-5-5","capabilities":{"batch":{"supported":true}},"display_name":"Claude Opus 5.5","max_input_tokens":1000000,"max_tokens":128000,"type":"model"},{"id":"b","max_input_tokens":null,"max_tokens":-1},{"display_name":"no id"},7],"first_id":"claude-opus-5-5","has_more":true,"last_id":"b"}"#)?
+    assert page.models == [protocol.ModelInfo { id: "claude-opus-5-5", name: "Claude Opus 5.5", context_tokens: .Some(1000000), max_output_tokens: .Some(128000) }, protocol.ModelInfo { id: "b" }]
+    assert page.next == Option.Some("b")
+    assert anthropic_read_models(r#"{"data":[],"has_more":false,"last_id":"b"}"#)?.next is .None
+    for bad in ["", "{", "{}", "[]", "{\"data\":3}"] {
+        assert try { let _ = anthropic_read_models(bad)?; false } catch { protocol.Error { kind, .. } => kind == protocol.ErrorKind.Provider }
+    }
+    a.hosting = .Azure { resource: "r" }
+    assert error_of(try anthropic_models(a, .None, .None)).starts_with("Invalid: Azure can't list")
+    a.hosting = .GoogleCloud { project: "p", location: "global" }
+    assert error_of(try anthropic_models(a, .None, .None)).starts_with("Invalid: Google Cloud can't list")
+}

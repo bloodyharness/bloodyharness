@@ -31,6 +31,18 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - `http.Tls` can't be shared, so provide it inside each task. `std.sys.Net`, `Clock` and shared state can be used across tasks.
 - Shared state: `std.sync.Shared.new_mutex(value)`, then `std.sync.Shared.with_mutex(s, { mut v => ... })`. Never do I/O inside.
 
+- A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
+
+## Untrusted data
+
+- `Value.get_view`, `at_view` and the `as_*` functions return `.None` instead of trapping.
+- `Vec` has `contains`, but a slice `[T]` doesn't.
+- `"$e"` on a derived enum includes the type name, such as `ErrorKind.BadKey`. Don't show it to people.
+
+## Running a command
+
+Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limit how much output you read, and call `IoChild.abort` on failure. See `packages/providers/sign_in.blood`.
+
 ## Sockets
 
 - `std.sys.Unix.listen_with_mode(path, 64, 0o600)`, `accept` and `connect`; then `std.sys.Net.recv`, `send`, `readable`, `shutdown_write` and `close`.

@@ -1,7 +1,135 @@
 /// Anthropic Messages, direct or hosted on Azure and Google Cloud.
 namespace providers
 
-pub fn anthropic_chat(_r: protocol.ChatRequest, _c: Credential) -> Call fails { protocol.Error } { fail not_built("anthropic") }
-pub fn anthropic_step(_event: http.SseEvent) -> Step fails { protocol.Error } { fail not_built("anthropic") }
-pub fn anthropic_models(_a: protocol.Account, _c: Credential, _page: Option<str>) -> Call fails { protocol.Error } { fail not_built("anthropic") }
-pub fn anthropic_read_models(_body: str) -> ModelPage fails { protocol.Error } { fail not_built("anthropic") }
+/// The API version sent with a request. It has no `temperature`, `top_p` or `top_k`.
+priv const ANTHROPIC_VERSION: str = "2026-10-21"
+/// Anthropic's advice for a request that does set those is to stay on the version before.
+priv const ANTHROPIC_SAMPLING_VERSION: str = "2023-06-01"
+priv const ANTHROPIC_CLOUD_SAMPLING_VERSION: str = "vertex-2023-10-16"
+
+/// `max_tokens` when neither the settings nor the provider give a limit, as on Azure and Google
+/// Cloud. It is required, and every current model allows at least this much.
+priv const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 32000u64
+
+priv fn anthropic_base(a: protocol.Account) -> str fails { protocol.Error } {
+    if a.hosting is .Azure { resource } {
+        hosted_check_name("Azure resource", resource, 63, "-")?
+        return hosted_base_url(a)? ?? "https://$resource.services.ai.azure.com/anthropic/v1"
+    }
+    hosted_base_url(a)? ?? "https://api.anthropic.com/v1"
+}
+
+priv fn anthropic_headers(a: protocol.Account, c: Credential, version: str) -> Vec<Header> fails { protocol.Error } {
+    let headers = hosted_auth(c, .Some(if a.hosting is .Azure { .. } { "api-key" } else { "x-api-key" }))?
+    headers.push(Header { name: "anthropic-version", value: version.clone() })
+    headers
+}
+
+pub fn anthropic_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
+    let on_cloud = r.account.hosting is .GoogleCloud { .. }
+    let messages = [anthropic_message(m) for m in hosted_history(r)?]
+    let from_info: Option<u64> = if r.info is .Some(info) { info.max_output_tokens } else { .None }
+    let body = std.json.object()
+    if !on_cloud { body.push("model", .Str { value: r.model.clone() }) }
+    body.push("max_tokens", std.json.Value.from_u64(r.settings.max_output_tokens ?? from_info ?? ANTHROPIC_DEFAULT_MAX_TOKENS))
+    if r.settings.system_prompt is .Some(system) { if !system.trim().is_empty() { body.push("system", .Str { value: system.clone() }) } }
+    if r.settings.temperature is .Some(t) { body.push("temperature", std.json.Value.from_f64(t)) }
+    body.push("messages", hosted_list(messages))
+    body.push("stream", .Bool { value: true })
+    let full = hosted_with_extra(body.finish(), r.settings, ["model", "messages", "stream", "anthropic_version"])?
+    let sampling = full.get_view("temperature").is_some() || full.get_view("top_p").is_some() || full.get_view("top_k").is_some()
+
+    if r.account.hosting is .GoogleCloud { project, location } {
+        // The model is part of the address here, and the version part of the body.
+        if !hosted_is_name(r.model, 200, "-._@") { fail hosted_error(.UnknownModel, "The model name is missing or has characters that are not allowed") }
+        let place = hosted_cloud_url(r.account, project, location)?
+        let version = std.json.object()
+        version.push("anthropic_version", .Str { value: if sampling { ANTHROPIC_CLOUD_SAMPLING_VERSION } else { ANTHROPIC_VERSION } })
+        let headers = hosted_auth(c, .None)?
+        headers.push(Header { name: "content-type", value: "application/json" })
+        return Call { post: true, url: "$place/publishers/anthropic/models/${r.model}:streamRawPredict", headers, body: hosted_merge(version.finish(), full, []).encode() }
+    }
+    let headers = anthropic_headers(r.account, c, if sampling { ANTHROPIC_SAMPLING_VERSION } else { ANTHROPIC_VERSION })?
+    headers.push(Header { name: "content-type", value: "application/json" })
+    Call { post: true, url: "${anthropic_base(r.account)?}/messages", headers, body: full.encode() }
+}
+
+priv fn anthropic_message(m: protocol.ChatMessage) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", .Str { value: if m.role == protocol.Role.User { "user" } else { "assistant" } })
+    o.push("content", .Str { value: m.text.clone() })
+    o.finish()
+}
+
+/// The reply is `Done` at the `message_delta` that gives the stop reason: all text has arrived by
+/// then, and the `message_stop` after it no longer says why. Callers stop at the first `Done`.
+pub fn anthropic_step(event: http.SseEvent) -> Step fails { protocol.Error } {
+    if event.data.trim().is_empty() { return .Ignore }
+    let v = hosted_parse(event.data, "Anthropic")?
+    let kind = hosted_text(v, "type")
+    if kind == "content_block_delta" {
+        if hosted_text_in(v, "delta", "type") != "text_delta" { return .Ignore }
+        return hosted_text_step(hosted_text_in(v, "delta", "text"))
+    }
+    if kind == "content_block_start" {
+        if hosted_text_in(v, "content_block", "type") != "text" { return .Ignore }
+        return hosted_text_step(hosted_text_in(v, "content_block", "text"))
+    }
+    if kind == "message_delta" { return anthropic_stop(hosted_text_in(v, "delta", "stop_reason"))? }
+    if kind == "message_stop" { return .Done { finish: .Complete } }
+    if kind == "error" {
+        let error = hosted_text_in(v, "error", "type")
+        fail hosted_error(anthropic_error_kind(error), hosted_message(hosted_text_in(v, "error", "message"), "Anthropic", "the reply failed"))
+    }
+    .Ignore
+}
+
+priv fn hosted_text_step(text: str) -> Step { if text.is_empty() { .Ignore } else { .Text { text: text.clone() } } }
+
+/// Reasons added later count as complete, so they don't break chats.
+priv fn anthropic_stop(reason: str) -> Step fails { protocol.Error } {
+    if reason.is_empty() { return .Ignore }
+    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return .Done { finish: .MaxTokens } }
+    if reason == "refusal" { return .Done { finish: .Refused } }
+    if reason == "tool_use" || reason == "pause_turn" || reason == "server_timeout" || reason == "schema_enforcement_failed" {
+        fail hosted_error(.Provider, "Anthropic stopped before the reply was finished ($reason)")
+    }
+    .Done { finish: .Complete }
+}
+
+priv fn anthropic_error_kind(kind: str) -> protocol.ErrorKind {
+    if kind == "authentication_error" || kind == "permission_error" { return .BadKey }
+    if kind == "not_found_error" { return .UnknownModel }
+    if kind == "rate_limit_error" { return .RateLimited }
+    if kind == "timeout_error" { return .TimedOut }
+    .Provider
+}
+
+pub fn anthropic_models(a: protocol.Account, c: Credential, page: Option<str>) -> Call fails { protocol.Error } {
+    if a.hosting is .Azure { .. } { fail hosted_error(.Invalid, "Azure can't list Claude models. Type your deployment names instead") }
+    if a.hosting is .GoogleCloud { .. } { fail hosted_error(.Invalid, "Google Cloud can't list Claude models. Type the model names instead") }
+    let url = "${anthropic_base(a)?}/models?limit=1000"
+    if page is .Some(after) {
+        url.push("&after_id=")
+        std.enc.push_percent(mut url, after, .Component)
+    }
+    Call { post: false, url, headers: anthropic_headers(a, c, ANTHROPIC_VERSION)? }
+}
+
+pub fn anthropic_read_models(body: str) -> ModelPage fails { protocol.Error } {
+    let v = hosted_parse(body, "Anthropic")?
+    let .Some(data) = v.get_view("data") else { fail hosted_error(.Provider, "Anthropic sent a model list that could not be read") }
+    if !data.is_array() { fail hosted_error(.Provider, "Anthropic sent a model list that could not be read") }
+    let models: Vec<protocol.ModelInfo> = []
+    for i in 0..data.len() {
+        if data.at_view(i) is .Some(m) {
+            let id = hosted_text(m, "id")
+            if !id.is_empty() {
+                models.push(protocol.ModelInfo { id, name: hosted_text(m, "display_name"), context_tokens: hosted_limit(m, "max_input_tokens"), max_output_tokens: hosted_limit(m, "max_tokens") })
+            }
+        }
+    }
+    let more = if v.get_view("has_more") is .Some(b) { b.as_bool() ?? false } else { false }
+    let last = hosted_text(v, "last_id")
+    ModelPage { models, next: if more && !last.is_empty() { .Some(last) } else { .None } }
+}
