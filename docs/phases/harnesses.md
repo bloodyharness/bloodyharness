@@ -112,7 +112,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 **A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.
 
-1. The hook is our server program, `bloodyharness-server ask`, started without a shell. It gets the question as JSON, and passes it on through a socket that exists only for this turn, in a folder that only this user can open.
+1. The hook is our server program, `bloodyharness-server ask`, started without a shell. It gets the question as JSON, and passes it on through a socket that exists only for this turn, in a folder that only this user can open. After `kill -9` of our server that folder stays, until the next turn of Claude Code removes it.
 2. The server shows the question, and the answer goes back over the same connection. That is the only way an answer can go.
 3. **If anything breaks, it is a no.** Without our server, or when the connection ends before a whole answer, the hook answers "deny". If the hook itself fails or can't start, `"onFailure": "block"` makes that a no (`hooks`, needs version 2.1.295). Without any hook, `-p` refuses what it would have asked (`headless`). That also happens when the user's settings turn all hooks off.
 4. **A program that a model started can't answer.** Through the turn's socket it could only ask, never answer. Our main socket refuses harnesses and the commands of our tools, with all that they started. That is a hurdle and not a boundary, see [the server](#the-server). So a question is no sandbox.
