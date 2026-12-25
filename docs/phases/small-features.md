@@ -38,7 +38,7 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 - [ ] **Saved prompts**, inserted by typing `/`.
 - [ ] **Name a file** of the project by typing `@`, with a list to choose from.
 - [ ] **Attach files and images** by dropping or pasting, as planned under [later](later.md#attachments-and-images).
-- [ ] **Your own instructions** for everything, for a project and for a thread.
+- [x] **Your own instructions** for everything, for a project and for a thread.
 
 ## 5. While it works
 
