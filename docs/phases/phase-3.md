@@ -150,7 +150,7 @@ Each rule is **allow**, **ask** or **never**:
 | Rule | Ask | Allow edits | Never ask |
 |---|---|---|---|
 | Read, list and search in the project | allow | allow | allow |
-| Read files that usually hold secrets: `.env*`, `*.pem`, `*.key`, `id_*` | ask | ask | allow |
+| Read files that usually hold secrets, such as `.env*`, `*.key`, `id_*` or anything in `.ssh`. The list is `SECRET_PATTERNS` | ask | ask | allow |
 | Edit or write | ask | allow | allow |
 | Edit or write hidden files, such as `.git/hooks` or `.github` | ask | ask | allow |
 | Run a command | ask | ask | allow |
@@ -241,10 +241,12 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 
 ## Known limits of the tools
 
-- If the server itself is killed, a command that is running goes on.
-- A hard link to a secret file, or a copy under another name, isn't recognised as secret. Commands can read anything.
+- **A command can read your keys**, from our `secrets.json` or, if they are in environment variables, from the server's own environment (`ps eww`). We leave such variables out of the command's environment, but it runs as you. That is why commands ask.
+- **A program that starts its own session** (`setsid`) goes on after Stop. If we saw it leave, the result says so.
+- **If the server is killed** while a command runs, the next start ends that command. If only its background programs are left, we can't be sure they are the same ones, so they are reported and not stopped.
+- A hard link to a secret file, or a copy under another name, isn't recognised as secret. `list` shows names in secret folders, not contents.
 - Replacing a file loses its extended attributes and breaks hard links. Undoing a new file leaves the folders made for it.
-- Only the first 64 KB of a line is searched, or 2,000 bytes for patterns that need Blood's slower engine. The model is told.
+- Only the first 64 KB of a line is searched, or 2,000 bytes for patterns that need Blood's slower engine. Ignore files that are links or very large aren't used. The model is told.
 
 ## Risks
 
