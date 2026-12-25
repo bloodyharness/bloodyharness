@@ -49,7 +49,7 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 ## 6. Taking things out
 
 - [x] **Export a thread** as Markdown or JSON.
-- [ ] **Show a file in Finder**, or open it in your editor, from a tool card.
+- [x] **Show a file in Finder**, or open it in your editor, from a tool card.
 - [ ] **All changes of a thread** in one list.
 
 ## 7. The app itself
