@@ -15,6 +15,7 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - Limit active replies to 64, as a safety cap. Over that, the server gives a clear error.
 - **Stop takes effect at once.** The reply is saved and its thread is free, even if the provider takes seconds to let go. Late text is ignored.
 - One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
+- Each [terminal](../phases/files-and-terminal.md#plan-for-the-terminal) has a task of its own, which alone reads the program and keeps the screen. Others leave their wishes in its inbox and never wait for it. Looking at a terminal and typing into it need no other task.
 
 **Known limits:** one lock covers starting and ending replies, opening threads and changing accounts, so a very slow disk delays those for everyone, though not streaming. A thread over 16 MB can't be opened, because that is the largest message. Only a file changed by hand can get that large.
 

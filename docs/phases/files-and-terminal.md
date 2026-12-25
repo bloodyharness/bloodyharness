@@ -1,6 +1,6 @@
 # Files and terminal
 
-Status: in the pipeline, 2026-12-25. Asked for by the user. The terminal was tried in an experiment: it works, and [its plan](#plan-for-the-terminal) is below. Editing long files still needs one.
+Status: in the pipeline, 2026-12-25. Asked for by the user. The server's part of the terminal is [built and tested](#the-server-part). The app can't show one yet. Editing long files still needs an experiment.
 
 ## Goal
 
@@ -37,7 +37,7 @@ To reach another machine you use that machine's server in the app, or type `ssh`
 
 ## What Blood has for this
 
-Read in the descriptions of version 0.0.22. `pty`, `vt` and `ui.terminal` were tried in the experiment, but none of it is in our app yet.
+Read in the descriptions of version 0.0.22. The server uses `pty` and `vt`. `ui.terminal` was tried in the experiment.
 
 | Package | What it does |
 |---|---|
@@ -57,7 +57,7 @@ Read in the descriptions of version 0.0.22. `pty`, `vt` and `ui.terminal` were t
 
 ## Result of the terminal experiment
 
-The code is in `experiments/terminal/`, a workspace of its own that isn't part of the app. A small stand-in server runs a program with `pty`, keeps its screen with `vt` and sends changes. A test client stands in for the app. Measured on 2026-12-25 on an Apple Silicon Mac that was busy with other work (load 20 to 26 on 8 cores), so expect better numbers on a quiet one.
+A small stand-in server ran a program with `pty`, kept its screen with `vt` and sent changes. A test client stood in for the app. The code is gone from the project: its screen and tests moved to `packages/terminals`, and the rest is in Git at 56bf433. Measured on 2026-12-25 on an Apple Silicon Mac that was busy with other work (load 20 to 26 on 8 cores), so expect better numbers on a quiet one.
 
 **The packages are good enough, and the server should keep the screen.**
 
@@ -112,23 +112,22 @@ Five programs were started in an interactive shell: one in front, one in the bac
 
 ### Protocol
 
-All of it belongs to one feature, `terminal`, so an older server simply doesn't offer it.
+All of it belongs to one feature, `terminal`, so an older server simply doesn't offer it. `packages/protocol/terminals.blood` has the types.
 
-| Message | From | Meaning |
-|---|---|---|
-| open | app | Project, rows and columns. The answer is the terminal's ID |
-| list | app | All terminals with title, project, and whether they ended |
-| watch, unwatch | app | Start or stop getting changes. The first one is the whole screen with up to 500 lines of the past |
-| type | app | Bytes from keys, a paste or the mouse. Never logged |
-| size | app | New rows and columns. The whole screen is sent again |
-| changes | server | Text for the screen, title, whether it asks for a password, and whether it ended |
-| seen | app | The last changes were shown |
-| past | app | Older lines, when you scroll up |
-| close | app | End the program and all it started |
+| Command | Meaning |
+|---|---|
+| `OpenTerminal` | A shell in a project's folder. The answer has its ID and its number in that project |
+| `ListTerminals` | All of them, with title, whether something runs, and how they ended |
+| `LookAtTerminal` | Asks for what is new since the last answer. It is answered as soon as there is something, so an app always has one of these waiting. It also carries the size, and how many past lines a new look should bring |
+| `TypeInTerminal` | Bytes from keys, a paste or the mouse. Never logged |
+| `CloseTerminal` | Ends the shell and all it started, and forgets the terminal |
 
-- **One message at a time.** The server sends the next changes only after `seen`. A slow connection gets fewer screens and never a queue.
-- **A program that prints too much waits.** After 1 MB that nobody has seen, the server stops reading until it can send again. Without a watching app it goes on reading, or a build would stand still.
-- **Several apps** can watch the same terminal, each with its own `seen`. The size is that of the app that typed last.
+The event `TerminalsChanged` says that the list is worth reading again. `Status` says how many programs run in terminals.
+
+- **One screen at a time.** A slow connection gets fewer screens and never a queue. The app's other commands don't wait for a look.
+- **A program that prints too much waits.** After 1 MB that nobody has seen, the server stops reading until it can send again. An app that hasn't looked for 2 seconds no longer counts, and without an app the server goes on reading, or a build would stand still.
+- **Several apps** can look at the same terminal. The size is that of the app that typed last.
+- **After a lost connection** the app looks anew and gets the whole screen.
 
 ### Limits
 
@@ -136,8 +135,8 @@ Each is a setting, except where marked.
 
 | Limit | Default |
 |---|---|
-| Lines of the past | 10,000 for each terminal |
-| Terminals at once | 20 |
+| Lines of the past | 5,000 for each terminal, at most 100,000 |
+| Terminals at once | 20, at most 50. Up to 20 ended ones are remembered |
 | Screens a second | 60, fixed |
 | One message | 256 KB, fixed. A larger change is sent in parts |
 | Holding back the picture on a program's request | 1 second, fixed. Otherwise a program could freeze the screen for good |
@@ -147,22 +146,41 @@ Each is a setting, except where marked.
 ### What remains when the app closes
 
 - **The app closes or the connection breaks:** the program goes on. The next app gets the screen at once.
-- **A running terminal keeps the server alive**, as a reply does. A shell that only waits at its prompt doesn't count for ever: after the server's usual idle time it is ended. The time is a setting.
-- **The server stops, is replaced by a new version, or crashes:** its terminals end. The app says so, and offers a new one in the same folder. Before stopping it by hand, the app names what still runs.
-- **Past output is only in memory** and is gone with the server.
+- **A running program keeps the server alive**, as a reply does, and is never ended because nobody is there.
+- **A shell that only waits at its prompt is ended** when no app is connected for the server's usual idle time. The terminal settings can give another time, or never. It counts as waiting when it is alone in its session, it reads keys itself as shells do at the prompt, and nothing was typed or printed for 2 seconds. A shell that doesn't edit its line, such as `dash`, always counts as work.
+- **The server stops, is replaced by a new version, or crashes:** its terminals end. The next server still lists them with the reason, so that the app can say so. "Stop after the replies" waits for replies only. The app should name what still runs before it asks for that: `Status` has the number.
+- **Past output is only in memory** and is gone with the server. On disk are only the list of terminals and how they ended.
 
 ### Steps
 
 Each can be merged by itself.
 
-1. **Keep a screen.** Move `screen.blood` and its tests into a new package `terminals`: limit of 0 for pictures, clean titles, 1 second for held pictures, compressing when idle, large changes in parts.
-2. **Run a program.** Open, type, size and close in the server, with the watcher. Tests with stop, kill and crash.
-3. **Protocol** with the feature `terminal`, several apps, reconnecting, and `past`. Test it with the stand-in SSH.
+1. **Done. Keep a screen.** Move `screen.blood` and its tests into a new package `terminals`: limit of 0 for pictures, clean titles, 1 second for held pictures, compressing when idle, large changes in parts.
+2. **Done. Run a program.** Open, type, size and close in the server, with the watcher. Tests with stop, kill and crash.
+3. **Done. Protocol** with the feature `terminal`, several apps, reconnecting, and `past`. Test it with the stand-in SSH.
 4. **One terminal in the app** below the conversation: keys, paste with its question, copy, colours from our look. Only four of `ui.terminal`'s requests are carried out: send bytes, change the size, copy what you selected, and paste.
 5. **Tabs**, titles, ended terminals, reopening, and the settings.
 6. **Search, links and "put into message".** Links are found in the visible text only, and open after a click with ⌘, showing the full address.
 7. **One command with live output**, on the same base.
 8. **Linux**, by the user: leftovers, `vim`, `top` and the size of the program.
+
+### The server part
+
+Built on 2026-12-25 in `packages/terminals`, `packages/server/terminals.blood` and `packages/tools/watcher.blood`.
+
+| Question | Answer |
+|---|---|
+| Size of the server | SIZE_LINE |
+| Memory without a terminal | 1,073 KB, the same as before |
+| Memory with terminals | about 0.4 MB for each. 2.3 MB for the whole server with one full past of 5,000 long lines, and 1.9 MB after closing it |
+| The watcher | nothing while there is no terminal, because it doesn't run then. Otherwise one process of about 0.95 MB for all of them, which sleeps |
+| `yes` in three terminals | an app that looked at all three got an answer to another command within 6 ms, and a reply arrived whole |
+
+**The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals, so commands and harness programs could use it too. If someone ends the watcher itself, the server starts another one the next time a terminal opens or closes. Until then a crash would leave programs behind.
+
+**What a program of the same user can do:** read and write the server's socket, and write to the terminal's device. That is so for every terminal program. A model's commands run as this user too, so the promise that a model can't use your terminal holds for its tools, but not against a command that you allow. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
+
+**Not tested:** Linux. The programs for Linux and Intel Macs were built but not started.
 
 ### What isn't solved
 

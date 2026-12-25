@@ -90,6 +90,8 @@ See [decision 0007](../decisions/0007-server-lifecycle.md).
 | `immediately` | Exit as soon as the last client leaves and active replies finish |
 | `never` | Keep running |
 
+A program that runs in a terminal counts as work. A shell that only waits doesn't.
+
 **Stop server now** in Settings stops everything, saving partial replies. `Shutdown` can also wait: with `WhenQuiet` active replies finish first, and new ones are refused. The button is still to be built.
 
 Also needed:
