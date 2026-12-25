@@ -243,6 +243,8 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Select with the pointer, also with a double and a triple click. ⌘C copies. Without a selection, ⌘C does nothing to the program.
 - [ ] Paste one line: it isn't run by itself. Paste several: a question comes first.
 - [ ] ⌘⇧T opens a second one. ⌥⌘→ and ⌥⌘← change between them.
+- [ ] With two open, end one with `exit` and go on typing. The other one is shown, a line above it says that keys go nowhere, and nothing arrives, also not in the message box. A click or ⌘J, and you type there.
+- [ ] Press ⌘⇧T and type `echo hello` at once. All of it arrives in the new one.
 - [ ] Run `sleep 300` and close that tab. The question names `sleep`. Close one that only waits at its prompt: no question.
 - [ ] Hide the terminals with ⌘⇧J while something runs, and show them again. It went on.
 - [ ] Quit the app while something runs, and start it again. The terminal is there with what it printed. The height is as you left it.

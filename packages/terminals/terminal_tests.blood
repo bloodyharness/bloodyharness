@@ -12,6 +12,8 @@ struct Eye {
     cols: u64 = 80
     term: vt.Terminal = vt.Terminal.new(24, 80)
     last: protocol.TerminalScreen = protocol.TerminalScreen { number: 0, text: "", rows: 1, cols: 1 }
+    /// Everything that was sent.
+    all: str = ""
 }
 
 priv fn Eye.ask(mut e: Eye, box: std.sync.Shared<std.sync.Mutex<Inbox>>) {
@@ -32,6 +34,7 @@ priv fn Eye.answer(mut e: Eye, answers: std.sync.Shared<std.sync.Mutex<Vec<Answe
             e.term.feed_str(s.text)
             e.number = .Some(s.number)
             e.last = s.clone()
+            e.all.push(s.text)
             return true
         }
         if std.sys.Clock.now() > until { return false }
@@ -297,3 +300,88 @@ test "typed text that nobody takes is limited" {
 }
 
 priv fn raw(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+
+// ------------------------------------------------ what a hostile program tries
+
+/// What is in `text` besides letters, line breaks, and the few sequences that we send ourselves.
+priv fn strange_in(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = ""
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes[at] == 27 && at + 1 < bytes.len() && bytes[at + 1] == '[' {
+            let end = at + 2
+            while end < bytes.len() && (bytes[end] >= '0' && bytes[end] <= '9' || bytes[end] == ';' || bytes[end] == ':' || bytes[end] == '?' || bytes[end] == ' ' || bytes[end] == '=') { end += 1 }
+            let last: u8 = if end < bytes.len() { bytes[end] } else { 0 }
+            if !"HJKhlmuq".contains(std.text.from_scalar(last.to_u32())) { out.push("CSI ${text[at + 2..std.num.min(end + 1, bytes.len())]} ") }
+            at = end + 1
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        if c < 32 && c != 13 && c != 10 && c != 8 || c >= 127 && c < 160 || c == 0x200b || c == 0x202e { out.push("$c ") }
+        at += d.len
+    }
+    out
+}
+
+test "of what a program prints, only text, styles, the cursor and our modes reach an app" {
+    assert strange_in("a\x1b[1;31mb\x1b[0m\r\n\x1b[2;3H\x1b[?25l\x1b[4 qé").is_empty()
+    assert strange_in("\x1b]0;x\x07") == "27 7 " && strange_in("\x1b[18t") == "CSI 18t " && strange_in("\x1bP") == "27 " && strange_in("\u{9b}1m") == "155 "
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        let tries: Vec<str> = [
+            // Clipboard, a link with another address, notifications, the folder, fonts, colours, sizes, printing.
+            "\x1b]52;c;aGVsbG8=\x07", "\x1b]52;c;?\x07", "\x1b]1337;Copy=:aGVsbG8=\x07", "\x1b]1337;SetMark\x07", "\x1b]8;;http://evil.example\x07link\x1b]8;;\x07"
+            "\x1b]9;note\x07", "\x1b]777;notify;a;b\x07", "\x1b]99;;a\x1b\\", "\x1b]7;file:///etc\x07", "\x1b]50;x\x07", "\x1b]4;1;red\x07", "\x1b]11;#000000\x07"
+            "\x1b]0;ti\u{202e}tle\x07", "\x1b[8;500;1000t", "\x1b[21t", "\x1b[5i", "\x1b[8mHIDDEN\x1b[0m"
+            // Pictures, tmux, control characters of 8 bits, letters that hide or turn the text around.
+            "\x1bP+q544e\x1b\\", "\x1b_Gf=100;AAAA\x1b\\", "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\", "\u{9b}31mC1", "\u{9d}52;c;eHh4\u{9c}", "bidi\u{202e}abc\u{200b}zw\x7f\x00"
+            // On the other screen, and one that never ends.
+            "\x1b[?1049h\x1b]52;c;aGVsbG8=\x07x\x1b[?1049l", "end-marker\n", "\x1b]52;c;aGVsbG8="
+        ]
+        std.sys.write_text("$folder/bad", std.text.join(tries, ""))?
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "cat bad\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("end-marker") })
+            let late = Eye { client: 2 }
+            late.ask(box)
+            assert late.answer(answers, 10000000000)
+            for all in [e.all, late.all] {
+                let strange = strange_in(all)
+                if !strange.is_empty() { std.sys.Stdio.eprintln(strange) }
+                assert strange.is_empty() && all.contains("link")
+                for hidden in ["evil.example", "aGVsbG8", "SetMark", "notify", "etc", "544e"] { if all.contains(hidden) { std.sys.Stdio.eprintln(hidden) }; assert !all.contains(hidden) }
+            }
+        }
+    }
+}
+
+test "what is typed back to a program that asks has none of its own words" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        // First the title that it would like to have typed, and at the end where the cursor is, whose answer ends in R.
+        let asks = "\x1b]0;rm -rf x\x07\x1b[21t\x1b[20t\x1b[18t\x1b[14t\x1b[5n\x1b[c\x1b[>c\x1b[=c\x1b[?2004$$p\x1b[999$$p\x1b[?u\x1b[>q\x1b[?996n\x1b[?15n\x1b[?26n\x1b[x\x1b[1;1;1;1;1;1*y\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]52;c;?\x07\x1bP$$qm\x1b\\\x1bP+q544e\x1b\\\x05\x1b_Gi=1,a=q;AAAA\x1b\\\x1b]1337;ReportVariable=bmFtZQ==\x07\x1b[6n"
+        std.sys.write_text("$folder/asks", asks)?
+        std.sys.write_text("$folder/ask.sh", "stty raw -echo; cat asks; IFS= read -r -d R got; stty sane; printf %s \"$$got\" >got; echo ov''er\n")?
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "bash ask.sh\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("over") })
+            let got = std.sys.Fs.read_text("$folder/got") ?? ""
+            let parts = std.text.split(got, "\x1b[")
+            // Eight answers, each of numbers and signs with one letter at its end.
+            if parts.len() != 9 { std.sys.Stdio.eprintln(std.json.encode(got)) }
+            assert parts.len() == 9 && parts[0].is_empty()
+            for i in 1..parts.len() {
+                let p = parts[i]
+                for k in 0..p.len() { let b = p.byte(k); assert b >= '0' && b <= '9' || b == ';' || b == '?' || b == '>' || b == '$' || k + 1 == p.len() && b >= 'a' && b <= 'z' }
+            }
+        }
+    }
+}

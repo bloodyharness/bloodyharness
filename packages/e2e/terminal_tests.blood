@@ -180,6 +180,127 @@ test "however the server ends, nothing that runs in a terminal is left" {
 }
 
 @tag("e2e")
+test "what a paused watcher leaves in a terminal is ended by the next server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let left = 0i32
+        {
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.use_sh(.Never, .None)?
+            let t = c.open_terminal(c.add_project(home.path, .None)?)?
+            c.type_in(t, "nohup sleep 1000 >/dev/null 2>&1 & echo $$! >left\n")?
+            left = home.noted("left")
+            // Its note names it once the server has looked.
+            let until = std.sys.Clock.now() + PATIENCE
+            while !(std.sys.Fs.read_text(home.file("data/terminals.json")) ?? "").contains("$left") { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(20)) }
+            assert home.status("pkill -STOP -f \"$$0 watch\"")? == 0
+            signal(server, std.sys.SIGKILL)
+            assert ending(mut server).is_some()
+        }
+        defer { let _ = home.status("pkill -CONT -f \"$$0 watch\"") ?? 0 }
+        assert !home.is_gone(left, 700000000)
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        assert home.is_gone(left, PATIENCE)
+        assert c.terminals()?.any({ i => i.ended == .Some(.ServerGone) })
+        let until = std.sys.Clock.now() + PATIENCE
+        while (std.sys.Fs.read_text(home.file("data/terminals.json")) ?? "").contains("$left") { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}
+
+@tag("e2e")
+test "a project that is forgotten meanwhile keeps no terminal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        let other = home.join()?
+        defer other.close()
+        c.use_sh(.Never, .None)?
+        let (opened, forgotten) = (0u64, 0u64)
+        for i in 0..40u64 {
+            std.sys.Fs.make_dir_all("${home.path}/p$i")?
+            let id = c.add_project("${home.path}/p$i", .None)?
+            // Whichever comes first by a hair.
+            let early = if i % 2 == 0 { other.send(.ForgetProject { project_id: id.clone() }) } else { 0 }
+            let opening = c.send(.OpenTerminal { project_id: id.clone(), rows: 24, cols: 80 })
+            let forgetting = if i % 2 == 0 { early } else { other.send(.ForgetProject { project_id: id.clone() }) }
+            if (try c.answer(opening)).is_ok() { opened += 1 }
+            let was_forgotten = (try other.answer(forgetting)).is_ok()
+            if was_forgotten { forgotten += 1 }
+            let there = c.terminals()?
+            assert !was_forgotten || !there.any({ t => t.project_id == id })
+            for t in there { let _ = c.ask(.CloseTerminal { terminal_id: t.id.clone() })? }
+        }
+        std.sys.Stdio.eprintln("Of 40, $opened were opened and $forgotten forgotten")
+    }
+}
+
+/// Requests of a program, one on each line.
+priv fn lines_of(commands: Vec<protocol.Command>) -> str {
+    let out = protocol.encode_request(protocol.Request { id: 1, command: .Hello { version: protocol.VERSION, client: "test" } })
+    for i in 0..commands.len() { out.push("\n${protocol.encode_request(protocol.Request { id: i + 2, command: commands[i].clone() })}") }
+    "$out\n"
+}
+
+@tag("e2e")
+test "a command of a model gets into no terminal, and what the user starts in one gets to the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let p = home.make_project("p")?
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.use_sh(.Never, .None)?
+            let project = c.add_project(p, .Some(.NeverAsk))?
+            let t = c.open_terminal(project)?
+            c.type_in(t, "echo sec''ret-5\n")?
+            c.look_for(mut t, "secret-5")?
+            let asks: Vec<protocol.Command> = [
+                .ListTerminals
+                .LookAtTerminal { terminal_id: t.id.clone(), after: .None, rows: 24, cols: 80 }
+                .TypeInTerminal { terminal_id: t.id.clone(), data: protocol.Secret { value: std.enc.base64_str(std.bytes.of_str("touch typed\n"), .Standard) } }
+                .OpenTerminal { project_id: project.clone(), rows: 24, cols: 80 }
+                .CloseTerminal { terminal_id: t.id.clone() }
+            ]
+            std.sys.write_text("$p/words", lines_of(asks))?
+            let dial = "(cat words; sleep 1) | nc -U ${home.file("run/server.sock")}"
+            let account = c.add_account("Work", provider.url, "key-1")?
+            let thread = c.add_tool_thread(account, project)?
+            let said = results_of(c.chat(thread, run(dial))?)[0]
+            // Each of the six is refused, and nothing of the terminal is in there.
+            assert said.split("started by a command or a harness").len() == 7 && !said.contains("secret-5") && !said.contains(t.id)
+            assert c.terminals()?.len() == 1
+            c.type_in(t, "echo still-$$((40+2)); ls typed\n")?
+            c.look_for(mut t, "still-42")?
+            assert !(std.sys.Fs.exists("$p/typed")?)
+            // The user, in that terminal.
+            std.sys.write_text("$p/own", lines_of([.ListTerminals]))?
+            c.type_in(t, "(cat own; sleep 1) | ${home.path}/bloodyharness-server connect >said; echo $$? >over\n")?
+            assert wait_for_file("$p/over")
+            let answer = std.sys.Fs.read_text("$p/said")?
+            assert ok(answer.contains(t.id) && !answer.contains("started by a command"), answer)
+        }
+    }
+}
+
+@tag("e2e")
 test "replies, commands and terminals all end within the server's 5 s, and each is saved" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let .Some(home) = Home.open()? else { return }
