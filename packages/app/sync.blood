@@ -53,6 +53,8 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         s.threads_seq = 0
         s.thread_seq = 0
         s.refetch()
+        s.renew_archive()
+        s.search_again()
         let _ = s.ask(.ListAccounts, .Accounts)
         let _ = s.ask(.GetSettings, .Prefs)
         s.reports_connected()
@@ -72,6 +74,8 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         s.reports_lost()
         s.fetching_threads = .None
         s.fetching_thread = .None
+        s.archive.fetching = .None
+        s.going = .None
         s.held.clear()
     }
 }
@@ -99,7 +103,9 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .Threads => { if s.fetching_threads == Option.Some(id) && move reply is .Threads { threads, seq } { s.set_threads(move threads, seq) } }
         .Accounts => { if move reply is .Accounts { accounts } { s.accounts = move accounts; s.accounts_loaded = true; s.count_report() } }
         .Prefs => { if move reply is .Settings { settings, .. } { s.prefs = move settings; s.follow_view() } }
-        .Open { .. } => { if s.fetching_thread == Option.Some(id) && move reply is .Thread { thread, seq } { s.set_thread(move thread, seq) } }
+        .Open { .. } => { if s.fetching_thread == Option.Some(id) && move reply is .Thread { thread, seq } { s.set_thread(move thread, seq); s.go_on(id) } }
+        .GoTo => s.version_chosen()
+        .Search => s.search_answered(id, move reply)
         .Create { text, project_id, rules } => {
             s.creating = false
             let .Thread { thread, seq } = move reply else { s.restore(new_draft_key(project_id), text); return }
@@ -121,6 +127,7 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         }
         .NewRules { thread_id, text } => { s.creating = false; s.send_to(thread_id, text) }
         .Projects => { if move reply is .Projects { projects } { s.set_projects(id, move projects); s.count_report() } }
+        .Archive => { if move reply is .Threads { threads, seq } { s.set_archive(id, move threads, seq) } }
         .Folders => s.show_folder(id, move reply)
         .StopOther => s.other_answered("")
         .Send { thread_id } => {
@@ -171,6 +178,9 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Other => s.refetch()
         // The defaults do.
         .Prefs => return
+        .Archive => s.archive_refused(id)
+        .GoTo => { s.going = .None }
+        .Search => { s.search_refused(id, error_words(error)); return }
         .Accounts | .Fork { .. } => ()
     }
     s.notice = .Some(printable(error_words(error)))
@@ -194,7 +204,7 @@ priv fn State.set_threads(mut s: State, move threads: Vec<protocol.ThreadSummary
         let was_working = s.summary(t.id) is .Some(old) && is_busy(old.state)
         if was_working && !is_busy(t.state) { s.mark_unread(t.id) }
     }
-    s.threads = move threads
+    s.threads = [t.clone() for t in threads if !t.archived]
     s.sort_threads()
     s.threads_loaded = true
     s.threads_seq = seq
@@ -258,6 +268,7 @@ priv fn State.advance(mut s: State, seq: u64, reload: bool) -> bool needs { prot
         s.retrying.clear()
         s.held.clear()
         s.refetch()
+        s.renew_archive()
     }
     true
 }
@@ -273,6 +284,7 @@ priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.H
     let changed = match n.event { .ThreadRewritten { thread_id } | .ThreadSettingsChanged { thread_id } => thread_id.clone(), _ => "" }
     if !changed.is_empty() && s.open == Option.Some(changed) && n.seq > s.thread_seq { s.fetch_thread() }
     if n.event is .ServerStopping { reason: .Asked } { s.settings.server_state = .Stopped }
+    s.apply_to_archive(n)
     if n.seq > s.threads_seq { s.apply_to_list(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.reply_began(thread_id) }
     if n.seq > s.thread_seq { s.apply_to_thread(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.retrying.retain({ x => x != thread_id }) }
 }
@@ -288,7 +300,8 @@ priv fn State.apply_to_list(mut s: State, event: protocol.Event) {
             s.mark_unread(thread_id)
         }
         .ThreadChanged { thread } => {
-            if s.threads.find_index({ t => t.id == thread.id }) is .Some(i) { s.threads[i] = thread.clone() } else { s.threads.push(thread.clone()) }
+            if thread.archived { s.threads.retain({ t => t.id != thread.id }) }
+            else if s.threads.find_index({ t => t.id == thread.id }) is .Some(i) { s.threads[i] = thread.clone() } else { s.threads.push(thread.clone()) }
             s.sort_threads()
         }
         .ThreadDeleted { thread_id } => s.forget(thread_id)
@@ -314,6 +327,7 @@ priv fn State.sort_threads(mut s: State) { s.threads.sort_by({ a, b => std.Ord.c
 /// Drops a deleted thread.
 priv fn State.forget(mut s: State, thread_id: str) {
     s.threads.retain({ t => t.id != thread_id })
+    s.archive.all.retain({ t => t.id != thread_id })
     s.sending.retain({ x => x.thread_id != thread_id })
     s.queue.pending.retain({ p => p.thread_id != thread_id })
     s.edits.retain({ e => e.thread_id != thread_id })
@@ -327,6 +341,7 @@ priv fn State.forget(mut s: State, thread_id: str) {
         s.fetching_thread = .None
         s.composer = s.drafts.remove(s.draft_key()) ?? Editor {}
         s.scroll = .Follow
+        s.find = .None
     }
 }
 
