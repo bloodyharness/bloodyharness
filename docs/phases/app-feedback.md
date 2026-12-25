@@ -31,6 +31,8 @@ Numbers in brackets are the user's points.
 
 **How versions are kept.** `Thread.messages` stays the conversation you see, and the only thing a provider gets. What an edit or a new reply replaces moves to `Thread.branches`: the message it followed, and everything after that. Switching swaps the two. So nothing is lost, and the rest of the code goes on working with one list. This keeps [history only grows](../decisions/0011-history-only-grows.md) true within each branch.
 
+The types, commands and events are in `packages/protocol` (version 4), and the store keeps the new fields. The server and the app don't use them yet.
+
 **Files are not versions.** If a reply changed files, editing or regenerating doesn't change them back. The app says so, and offers undo for each edit.
 
 ## 4. The queue
