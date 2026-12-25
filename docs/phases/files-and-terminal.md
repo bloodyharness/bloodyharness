@@ -170,13 +170,15 @@ Built on 2026-12-25 in `packages/terminals`, `packages/server/terminals.blood` a
 
 | Question | Answer |
 |---|---|
-| Size of the server | SIZE_LINE |
+| Size of the server | 5.34 MB to 6.59 MB on Apple Silicon. Intel Mac 7.73 MB, Linux 7.66 MB (Intel) and 6.46 MB (ARM). The limit is 10 MB |
 | Memory without a terminal | 1,073 KB, the same as before |
 | Memory with terminals | about 0.4 MB for each. 2.3 MB for the whole server with one full past of 5,000 long lines, and 1.9 MB after closing it |
 | The watcher | nothing while there is no terminal, because it doesn't run then. Otherwise one process of about 0.95 MB for all of them, which sleeps |
 | `yes` in three terminals | an app that looked at all three got an answer to another command within 6 ms, and a reply arrived whole |
 
-**The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals, so commands and harness programs could use it too. If someone ends the watcher itself, the server starts another one the next time a terminal opens or closes. Until then a crash would leave programs behind.
+Commands and harness programs have a record on disk instead, and the next server ends what is left of them. Both use the same rules for ending, in `packages/tools/processes.blood`.
+
+**The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals. If someone ends the watcher itself, the server starts another one the next time a terminal opens or closes. Until then a crash would leave programs behind.
 
 **What a program of the same user can do:** read and write the server's socket, and write to the terminal's device. That is so for every terminal program. A model's commands run as this user too, so the promise that a model can't use your terminal holds for its tools, but not against a command that you allow. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
 
