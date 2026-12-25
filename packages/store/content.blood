@@ -2,6 +2,10 @@
 /// keeping the fields we don't know.
 namespace store
 
+/// Raise it when an older version would misread our files. Version 1 had a message's text in `text`,
+/// where 2 has `parts`.
+priv const FILE_VERSION: u64 = 2
+
 /// The value of `name`, or `fallback` when it is absent or, noted in `bad`, unusable.
 priv fn value_or<T: std.Json>(n: std.json.DocNode, name: str, move fallback: T, mut bad: Vec<str>) -> T {
     let .Some(v) = n.get(name) else { return fallback }
@@ -26,7 +30,7 @@ priv fn list_or_empty<T>(n: std.json.DocNode, name: str, mut bad: Vec<str>, read
 
 /// A file from a newer version is read as well as we can, but not silently.
 priv fn check_version(n: std.json.DocNode, mut bad: Vec<str>) {
-    if value_or<u64>(n, "version", 1, mut bad) > protocol.VERSION { bad.push("version (made by a newer version of this program)") }
+    if value_or<u64>(n, "version", 1, mut bad) > FILE_VERSION { bad.push("version (made by a newer version of this program)") }
 }
 
 priv const MAX_IDLE_MINUTES: u64 = 525600
@@ -89,6 +93,7 @@ priv fn read_models(n: std.json.DocNode, mut bad: Vec<str>) -> protocol.ModelLis
         models: list_or_empty(n, "models", mut bad, { item, _i, mut inner => read_model(item, mut inner) }),
         synced_at: value_or<Option<i64>>(n, "synced_at", .None, mut bad),
         error: value_or<Option<str>>(n, "error", .None, mut bad),
+        note: value_or<Option<str>>(n, "note", .None, mut bad),
     }
 }
 
@@ -124,13 +129,39 @@ priv fn read_message(n: std.json.DocNode, i: u64, mut bad: Vec<str>) -> Option<p
     .Some(protocol.Message {
         id: value_or(n, "id", "message-$i", mut bad),
         role: value_or(n, "role", protocol.Role.User, mut bad),
-        text: value_or<str>(n, "text", "", mut bad),
+        parts: read_parts(n, mut bad),
         status: value_or(n, "status", protocol.MessageStatus.Complete, mut bad),
-        error: value_or<Option<str>>(n, "error", .None, mut bad),
+        error: read_error(n, mut bad),
+        finish: value_or<Option<protocol.Finish>>(n, "finish", .None, mut bad),
+        setup: value_or<str>(n, "setup", "", mut bad),
         account_id: value_or<str>(n, "account_id", "", mut bad),
         model: value_or<str>(n, "model", "", mut bad),
         created_at: value_or<i64>(n, "created_at", 0, mut bad),
     })
+}
+
+/// One damaged part costs only itself.
+priv fn read_parts(n: std.json.DocNode, mut bad: Vec<str>) -> Vec<protocol.Part> {
+    if n.get("parts").is_some() { return list_or_empty(n, "parts", mut bad, { item, _i, mut inner => read_part(item, mut inner) }) }
+    // Written by version 1.
+    let text = value_or<str>(n, "text", "", mut bad)
+    if text.is_empty() { [] } else { [protocol.text_part(text)] }
+}
+
+/// Without a usable `extra` the text is still worth keeping.
+priv fn read_part(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol.Part> {
+    let body = value_or<Option<protocol.PartBody>>(n, "body", .None, mut bad)
+    let extra = value_or<Option<str>>(n, "extra", .None, mut bad)
+    if body is .Some(b) { return .Some(protocol.Part { body: b, extra }) }
+    if bad.is_empty() { bad.push("body") }
+    .None
+}
+
+priv fn read_error(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol.Error> {
+    let .Some(e) = n.get("error") else { return .None }
+    // Version 1 kept only the message.
+    if e.as_str() is .Some(message) { return .Some(protocol.Error { kind: .Provider, message }) }
+    value_or<Option<protocol.Error>>(n, "error", .None, mut bad)
 }
 
 /// Account IDs and their keys. `bad` gets no names, in case a key was pasted in the wrong place.
@@ -149,7 +180,7 @@ priv fn read_keys(n: std.json.DocNode, mut bad: Vec<str>) -> Map<str, str> {
 /// `value` as JSON, with our file version in front.
 priv fn versioned<T: std.Json>(value: T) -> str {
     let body = std.json.encode(value)
-    "{\"version\":${protocol.VERSION},${body[1..body.len()]}"
+    "{\"version\":$FILE_VERSION,${body[1..body.len()]}"
 }
 
 /// How fields that only the old JSON has are treated.
@@ -157,6 +188,8 @@ priv fn versioned<T: std.Json>(value: T) -> str {
 priv enum Keep {
     /// They are unknown to us, so they stay.
     Unknown,
+    /// The same for a message, except that version 1's `text` goes: it is in `parts` now.
+    Message,
     /// An enum such as `{"Azure":{..}}`: the old variant goes, but unknown fields inside the same
     /// variant stay.
     Variant,
@@ -180,11 +213,11 @@ priv fn put_object(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.jso
         put_name(mut out, name, mut first)
         if old.get(name) is .Some(before) { put_value(mut out, name, f.value, before, keep) } else { out.push_bytes(f.value.raw_bytes()) }
     }
-    if keep is .Unknown {
+    if !(keep is .Variant) {
         let rest = old.fields()
         while rest.next(old) is .Some(f) {
             let name = f.key_str()
-            if new.get(name).is_some() { continue }
+            if new.get(name).is_some() || (keep is .Message && name == "text") { continue }
             put_name(mut out, name, mut first)
             out.push_bytes(f.value.raw_bytes())
         }
@@ -195,8 +228,11 @@ priv fn put_object(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.jso
 priv fn put_value(mut out: std.bytes.Bytes, name: str, value: std.json.DocNode, before: std.json.DocNode, keep: Keep) {
     if keep is .Variant { put_object(mut out, value, before, .Unknown); return }
     match name {
-        "messages" | "models" => put_list(mut out, value, before, "id")
-        "overrides" => put_list(mut out, value, before, "model")
+        "messages" => put_list(mut out, value, before, "id", .Message)
+        "models" => put_list(mut out, value, before, "id", .Unknown)
+        "parts" => put_parts(mut out, value, before)
+        "body" => put_object(mut out, value, before, .Variant)
+        "overrides" => put_list(mut out, value, before, "model", .Unknown)
         "hosting" | "sign_in" => put_object(mut out, value, before, .Variant)
         "settings" => put_object(mut out, value, before, .Unknown)
         _ => out.push_bytes(value.raw_bytes())
@@ -210,8 +246,23 @@ priv fn put_name(mut out: std.bytes.Bytes, name: str, mut first: bool) {
     out.push_byte(58)
 }
 
+/// Matches parts by their place, which never changes.
+priv fn put_parts(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode) {
+    if !old.is_array() { out.push_bytes(new.raw_bytes()); return }
+    out.push_byte(91)
+    let first = true
+    let items = new.elems()
+    let before = old.elems()
+    while items.next(new) is .Some(item) {
+        if !first { out.push_byte(44) }
+        first = false
+        if before.next(old) is .Some(earlier) { put_object(mut out, item, earlier, .Unknown) } else { out.push_bytes(item.raw_bytes()) }
+    }
+    out.push_byte(93)
+}
+
 /// Matches elements by their `key`, so reordering and removing work.
-priv fn put_list(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode, key: str) {
+priv fn put_list(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode, key: str, keep: Keep) {
     let known: Map<str, std.json.DocNode> = Map.new()
     let before = old.elems()
     while before.next(old) is .Some(item) {
@@ -224,7 +275,7 @@ priv fn put_list(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.
         if !first { out.push_byte(44) }
         first = false
         let name = if item.get(key) is .Some(k) { k.as_str() ?? "" } else { "" }
-        if known.lookup(name) is .Some(earlier) { put_object(mut out, item, earlier, .Unknown) } else { out.push_bytes(item.raw_bytes()) }
+        if known.lookup(name) is .Some(earlier) { put_object(mut out, item, earlier, keep) } else { out.push_bytes(item.raw_bytes()) }
     }
     out.push_byte(93)
 }

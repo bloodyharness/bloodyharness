@@ -2,7 +2,8 @@
 namespace providers
 
 pub fn google_interactions_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
-    let steps = [google_interactions_message(m) for m in hosted_history(r)?]
+    let steps: Vec<std.json.Value> = []
+    for t in hosted_history(r)? { google_interactions_add(mut steps, t) }
     let config = std.json.object()
     if r.settings.max_output_tokens is .Some(n) { config.push("max_output_tokens", std.json.Value.from_u64(n)) }
     if r.settings.temperature is .Some(t) { config.push("temperature", std.json.Value.from_f64(t)) }
@@ -30,43 +31,112 @@ priv fn google_interactions_base(a: protocol.Account) -> str fails { protocol.Er
     }
 }
 
-/// One turn as a `user_input` or `model_output` step.
-priv fn google_interactions_message(m: protocol.ChatMessage) -> std.json.Value {
+/// Adds one turn as `user_input` or `model_output`, with the reply's thoughts exactly as they came.
+priv fn google_interactions_add(mut steps: Vec<std.json.Value>, t: Turn) {
+    let .Some(parts) = t.exact else { steps.push(google_interactions_text(if t.role is .User { "user_input" } else { "model_output" }, t.text)); return }
+    for part in parts {
+        match part.body {
+            .Reasoning { .. } => if hosted_extra(part) is .Some(thought) { steps.push(thought) }
+            .Text { text } => if !text.trim().is_empty() { steps.push(google_interactions_text("model_output", text)) }
+        }
+    }
+}
+
+priv fn google_interactions_text(kind: str, text: str) -> std.json.Value {
     let part = std.json.object()
-    part.push("type", .Str { value: "text" })
-    part.push("text", .Str { value: m.text.clone() })
+    part.push("type", hosted_str("text"))
+    part.push("text", hosted_str(text))
     let step = std.json.object()
-    step.push("type", .Str { value: if m.role == protocol.Role.User { "user_input" } else { "model_output" } })
+    step.push("type", hosted_str(kind))
     step.push("content", hosted_list([part.finish()]))
     step.finish()
 }
 
-pub fn google_interactions_step(event: http.SseEvent) -> Step fails { protocol.Error } {
+pub fn google_interactions_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
     let data = event.data.trim()
     // `[DONE]` follows `interaction.completed`, which has already ended the reply.
-    if data.is_empty() || data == "[DONE]" { return .Ignore }
+    if data.is_empty() || data == "[DONE]" { return Step {} }
     let v = hosted_parse(data, "Google")?
-    let kind = hosted_text(v, "event_type")
-    if kind == "step.delta" {
-        // Thoughts have delta types of their own, so `text` is always part of the answer.
-        if hosted_text_in(v, "delta", "type") != "text" { return .Ignore }
-        return hosted_text_step(hosted_text_in(v, "delta", "text"))
+    match hosted_text(v, "event_type") {
+        "step.delta" => {
+            let .Some(delta) = v.get_view("delta") else { return Step {} }
+            match hosted_text(delta, "type") {
+                "text" => {
+                    let text = hosted_text(delta, "text")
+                    if reader.held.is_empty() { return text_step(text) }
+                    let step = Step {}
+                    reader.release(mut step, !reader.incomplete)
+                    if text != "" { step.pieces.push(.Text { text }) }
+                    return step
+                }
+                "thought_summary" => {
+                    reader.gather(data.len())?
+                    // Each delta is documented as a new entry of the summary, not more text for the last one.
+                    if delta.get_view("content") is .Some(entry) { for b in mut reader.open { b.summary.push(entry.to_owned()) } }
+                }
+                "thought_signature" => {
+                    let signature = hosted_text(delta, "signature")
+                    reader.gather(signature.len())?
+                    for b in mut reader.open { b.signature = signature.clone() }
+                }
+                _ => ()
+            }
+            Step {}
+        }
+        "step.start" => {
+            let step = Step {}
+            let .Some(start) = v.get_view("step") else { return step }
+            match hosted_text(start, "type") {
+                "thought" => {
+                    reader.gather(data.len())?
+                    let summary: Vec<std.json.Value> = []
+                    if start.get_view("summary") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(entry) { summary.push(entry.to_owned()) } } }
+                    reader.open = [Block { start: start.to_owned(), signature: hosted_text(start, "signature"), summary }]
+                }
+                "model_output" => reader.release(mut step, !reader.incomplete)
+                _ => { reader.incomplete = true; reader.release(mut step, false) }
+            }
+            step
+        }
+        "step.stop" => {
+            let b = reader.open.pop() ?? return one_piece(.EndText { extra: .None })
+            reader.held.push(google_interactions_thought(b))
+            Step {}
+        }
+        "interaction.completed" => {
+            let step = Step {}
+            reader.release(mut step, false)
+            let finish: protocol.Finish = .Complete
+            let usage: Option<protocol.Usage> = .None
+            if v.get_view("interaction") is .Some(interaction) {
+                finish = google_interactions_end(interaction)?
+                // Google counts thinking apart from the answer. The others count it as output.
+                if interaction.get_view("usage") is .Some(u) && u.is_object() { usage = .Some(protocol.Usage { input_tokens: hosted_count(u, "total_input_tokens"), output_tokens: hosted_count(u, "total_output_tokens").saturating_add(hosted_count(u, "total_thought_tokens")) }) }
+            }
+            step.ending = .Some(protocol.Ending { finish, usage })
+            step
+        }
+        "error" => {
+            if v.get_view("error") is .Some(error) { return ending_step(google_interactions_failure(error)?) }
+            fail hosted_error(.Provider, "Google: the reply failed")
+        }
+        _ => Step {}
     }
-    if kind == "interaction.completed" {
-        if v.get_view("interaction") is .Some(interaction) { return google_interactions_end(interaction)? }
-        return .Done { finish: .Complete }
-    }
-    if kind == "error" {
-        if v.get_view("error") is .Some(error) { return google_interactions_failure(error)? }
-        fail hosted_error(.Provider, "Google: the reply failed")
-    }
-    .Ignore
+}
+
+/// A complete thought. Without a signature it can't go back.
+priv fn google_interactions_thought(b: Block) -> protocol.Part {
+    let said = [hosted_text(entry, "text") for entry in b.summary if hosted_text(entry, "type") == "text"]
+    let kept = hosted_without(b.start, ["summary", "signature"])
+    kept.push("signature", hosted_str(b.signature))
+    if !b.summary.is_empty() { kept.push("summary", hosted_list(b.summary)) }
+    protocol.Part { body: .Reasoning { text: std.text.join(said, "\n\n") }, extra: if b.signature.is_empty() { .None } else { .Some(kept.finish().encode()) } }
 }
 
 /// How a completed interaction ended. A status added later counts as complete.
-priv fn google_interactions_end(interaction: std.json.Value) -> Step fails { protocol.Error } {
+priv fn google_interactions_end(interaction: std.json.Value) -> protocol.Finish fails { protocol.Error } {
     let status = hosted_text(interaction, "status")
-    if status == "incomplete" { return .Done { finish: .MaxTokens } }
+    if status == "incomplete" { return .MaxTokens }
     if status == "failed" {
         if interaction.get_view("errors") is .Some(errors) { if errors.at_view(0) is .Some(first) { return google_interactions_failure(first)? } }
         fail hosted_error(.Provider, "Google: the reply failed")
@@ -74,14 +144,14 @@ priv fn google_interactions_end(interaction: std.json.Value) -> Step fails { pro
     if status == "cancelled" || status == "requires_action" || status == "requires_continuation" {
         fail hosted_error(.Provider, "Google stopped before the reply was finished ($status)")
     }
-    .Done { finish: .Complete }
+    .Complete
 }
 
 /// Reads `{code, message}`. The codes for blocked content mean a refusal, not a failure.
-priv fn google_interactions_failure(error: std.json.Value) -> Step fails { protocol.Error } {
+priv fn google_interactions_failure(error: std.json.Value) -> protocol.Finish fails { protocol.Error } {
     let code = hosted_text(error, "code")
     for blocked in ["safety", "recitation", "language", "prohibited_content", "spii", "blocklist", "content_blocked"] {
-        if code == blocked { return .Done { finish: .Refused } }
+        if code == blocked { return .Refused }
     }
     fail hosted_error(google_interactions_error_kind(code), hosted_message(hosted_text(error, "message"), "Google", "the reply failed"))
 }
@@ -89,6 +159,7 @@ priv fn google_interactions_failure(error: std.json.Value) -> Step fails { proto
 priv fn google_interactions_error_kind(code: str) -> protocol.ErrorKind {
     if code == "authentication" || code == "permission_denied" { return .BadKey }
     if code == "model_not_found" || code == "not_found" { return .UnknownModel }
+    if code == "payment_required" { return .OutOfCredit }
     if code == "rate_limit_exceeded" || code == "quota_exceeded" || code == "too_many_requests" { return .RateLimited }
     if code == "deadline_exceeded" || code == "gateway_timeout" { return .TimedOut }
     .Provider

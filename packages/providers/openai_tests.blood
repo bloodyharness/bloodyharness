@@ -6,9 +6,9 @@ priv fn openai_account(api: protocol.ApiType, move base_url: Option<str>) -> pro
 
 priv fn openai_ask(move account: protocol.Account, move settings: protocol.ModelSettings) -> protocol.ChatRequest {
     protocol.ChatRequest { account, key: .None, model: "m1", settings, messages: [
-        protocol.ChatMessage { role: .User, text: "Say \"hi\"\nnow" },
-        protocol.ChatMessage { role: .Assistant, text: "hé 你好" },
-        protocol.ChatMessage { role: .User, text: "again" },
+        protocol.ChatMessage { role: .User, parts: [protocol.text_part("Say \"hi\"\nnow")] },
+        protocol.ChatMessage { role: .Assistant, parts: [protocol.text_part("hé 你好")] },
+        protocol.ChatMessage { role: .User, parts: [protocol.text_part("again")] },
     ] }
 }
 
@@ -20,23 +20,33 @@ priv fn bare<T: std.Show>(x: T) -> str {
     parts.pop() ?? ""
 }
 
+/// The text of a step's pieces.
+priv fn piece_text(step: Step) -> str {
+    let out = ""
+    for p in step.pieces { if p is .Text { text } { out.push(text) } }
+    out
+}
+
 /// Runs a recorded stream through an adapter: the text, then how it ended.
 priv fn openai_replay(chat: bool, raw: str) -> str fails { http.BadReply } {
     let parser = http.SseParser.new()
+    let reader = Reader {}
     let out = ""
     let at = 0u64
     loop {
         let .Some(e) = parser.step(raw, mut at)? else { out.push("|cut off"); break }
-        let step = try { if chat { openai_chat_step(e)? } else { openai_responses_step(e)? } } catch {
-            protocol.Error { kind, message } => { out.push("|${bare(kind)}: $message"); break }
+        let step = try { if chat { openai_chat_step(mut reader, e)? } else { openai_responses_step(mut reader, e)? } } catch {
+            protocol.Error { kind, message, .. } => { out.push("|${bare(kind)}: $message"); break }
         }
-        match step {
-            .Ignore => ()
-            .Text { text } => out.push(text)
-            .Done { finish } => { out.push("|${bare(finish)}"); break }
-        }
+        out.push(piece_text(step))
+        if step.ending is .Some(ending) { out.push("|${bare(ending.finish)}"); break }
     }
     out
+}
+
+priv fn one_step(chat: bool, data: str) -> Step fails { protocol.Error } {
+    let reader = Reader {}
+    if chat { openai_chat_step(mut reader, openai_sse(data))? } else { openai_responses_step(mut reader, openai_sse(data))? }
 }
 
 priv fn refused_kind(result: Result<Call, protocol.Error>) -> Option<protocol.ErrorKind> {
@@ -159,11 +169,11 @@ test "responses failures" {
     }
     // Valid JSON of the wrong shape must not end the program.
     for odd in ["[]", "null", "7", "{}", "{\"type\":7}", "{\"type\":\"response.output_text.delta\",\"delta\":{}}", "{\"type\":\"response.created\"}"] {
-        assert openai_responses_step(openai_sse(odd))? == Step.Ignore
+        assert one_step(false, odd)? == Step {}
     }
-    assert openai_responses_step(openai_sse("{\"type\":\"response.completed\",\"response\":{\"output\":{\"a\":1}}}"))? == Step.Done { finish: .Complete }
+    assert one_step(false, "{\"type\":\"response.completed\",\"response\":{\"output\":{\"a\":1}}}")? == ending_step(.Complete)
     let deep = std.text.repeat("[", 100000)
-    assert (try openai_responses_step(openai_sse(deep))).is_err()
+    assert (try one_step(false, deep)).is_err()
 }
 
 test "chat stream" {
@@ -171,17 +181,20 @@ test "chat stream" {
     assert openai_replay(true, "${piece}data: {\"choices\":[],\"usage\":{}}\n\ndata: [DONE]\n\n")? == "é你|Complete"
     assert openai_replay(true, "${piece}data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n")? == "é你|MaxTokens"
     assert openai_replay(true, "${piece}data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\n")? == "é你|Refused"
+    // A refusal ends like any other reply, with or without a reason.
+    let no = "data: {\"choices\":[{\"delta\":{\"refusal\":\"No.\"}}]}\n\n"
+    assert openai_replay(true, "${no}data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n")? == "No.|Refused"
+    assert openai_replay(true, "${no}data: [DONE]\n\n")? == "No.|Refused"
     assert openai_replay(true, piece)? == "é你|cut off"
     assert openai_replay(true, "data: {\"error\":\"model crashed\"}\n\n")? == "|Provider: model crashed"
     assert openai_replay(true, "data: {\"error\":{\"message\":\"Busy\",\"code\":429}}\n\n")? == "|RateLimited: Busy"
     assert openai_replay(true, "data: {\"choices\":[{\"delta\"\n\n")? == "|Provider: The provider sent a damaged reply"
     for odd in ["{}", "[]", "{\"choices\":null}", "{\"choices\":[null]}", "{\"choices\":[{\"delta\":\"x\"}]}", "{\"choices\":[{\"delta\":{\"content\":[1]}}],\"error\":null}"] {
-        assert openai_chat_step(openai_sse(odd))? == Step.Ignore
+        assert one_step(true, odd)? == Step {}
     }
     // Some servers put the last text and the reason in one chunk.
-    let both = openai_sse("{\"choices\":[{\"delta\":{\"content\":\"end\"},\"finish_reason\":\"length\"}]}")
-    assert openai_chat_step(both)? == Step.Text { text: "end" }
-    assert openai_chat_finish(both) == Option.Some(protocol.Finish.MaxTokens)
+    let both = "{\"choices\":[{\"delta\":{\"content\":\"end\"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}"
+    assert one_step(true, both)? == Step { pieces: [.Text { text: "end" }], ending: .Some(protocol.Ending { finish: .MaxTokens, usage: .Some(protocol.Usage { input_tokens: 3, output_tokens: 4 }) }) }
 }
 
 test "status errors" {
@@ -197,6 +210,28 @@ test "status errors" {
     assert status_error(302, "") == "Provider: The address redirects elsewhere (HTTP 302). Check the base URL"
     assert status_error(422, r#"{"detail":[{"msg":"field required"}]}"#) == "Provider: The provider answered with HTTP 422"
     assert status_error(400, r#"[{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}]"#) == "Provider: API key not valid"
+}
+
+test "running out of credit is not the same as being asked to slow down" {
+    for code in ["credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "api_key_spend_limit_exceeded", "organization_usage_limit_exceeded"] {
+        assert status_error(429, "{\"error\":{\"message\":\"m\",\"type\":\"insufficient_quota\",\"code\":\"$code\"}}") == "OutOfCredit: m"
+        assert openai_replay(false, "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"$code\",\"message\":\"m\"}}}\n\n")? == "|OutOfCredit: m"
+    }
+    assert status_error(429, r#"{"error":{"message":"m","type":"insufficient_quota","code":null}}"#) == "OutOfCredit: m"
+    for code in ["rate_limit_exceeded", "slow_down"] { assert status_error(429, "{\"error\":{\"message\":\"m\",\"type\":\"rate_limit_error\",\"code\":\"$code\"}}") == "RateLimited: m" }
+    // Anthropic, then Google.
+    assert status_error(402, r#"{"type":"error","error":{"type":"billing_error","message":"m"}}"#) == "OutOfCredit: m"
+    assert status_error(429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"m","details":{"error_code":"enforced_spend_limit_reached"}}}"#) == "OutOfCredit: m"
+    assert status_error(429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"m"}}"#) == "RateLimited: m"
+    assert status_error(402, r#"{"error":{"code":"payment_required","message":"m"}}"#) == "OutOfCredit: m"
+    assert status_error(429, r#"{"error":{"code":"quota_exceeded","message":"m"}}"#) == "RateLimited: m"
+}
+
+test "how long to wait" {
+    assert failure_wait(.None, .Some("20")) == .Some(20u64) && failure_wait(.None, .Some(" 7 ")) == .Some(7u64)
+    assert failure_wait(.Some("1500"), .Some("20")) == .Some(2u64) && failure_wait(.Some("1"), .None) == .Some(1u64) && failure_wait(.Some("x"), .Some("3")) == .Some(3u64)
+    for odd in ["", "0", "-1", "1.5", "soon", "Wed, 21 Oct 2026 07:28:00 GMT", "99999999999", "99999999999999999999999"] { assert failure_wait(.None, .Some(odd.clone())) is .None }
+    assert failure_wait(.None, .None) is .None && failure_wait(.Some("18446744073709551615"), .None) is .None
 }
 
 test "messages never hold the key and stay short" {

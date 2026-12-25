@@ -27,7 +27,7 @@ priv fn anthropic_headers(a: protocol.Account, c: Credential, version: str) -> V
 
 pub fn anthropic_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
     let on_cloud = r.account.hosting is .GoogleCloud { .. }
-    let messages = [anthropic_message(m) for m in hosted_history(r)?]
+    let messages = [anthropic_message(t) for t in hosted_history(r)?]
     let from_info: Option<u64> = if r.info is .Some(info) { info.max_output_tokens } else { .None }
     let body = std.json.object()
     if !on_cloud { body.push("model", .Str { value: r.model.clone() }) }
@@ -54,47 +54,120 @@ pub fn anthropic_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { pr
     Call { post: true, url: "${anthropic_base(r.account)?}/messages", headers, body: full.encode() }
 }
 
-priv fn anthropic_message(m: protocol.ChatMessage) -> std.json.Value {
+/// Reasoning goes back exactly as it came, between the same pieces of text.
+priv fn anthropic_message(t: Turn) -> std.json.Value {
     let o = std.json.object()
-    o.push("role", .Str { value: if m.role == protocol.Role.User { "user" } else { "assistant" } })
-    o.push("content", .Str { value: m.text.clone() })
+    o.push("role", hosted_str(if t.role is .User { "user" } else { "assistant" }))
+    let .Some(parts) = t.exact else { o.push("content", hosted_str(t.text)); return o.finish() }
+    let blocks: Vec<std.json.Value> = []
+    for part in parts {
+        match part.body {
+            .Reasoning { text } => if hosted_extra(part) is .Some(kept) {
+                let block = hosted_without(kept, [])
+                if hosted_text(kept, "type") == "thinking" { block.push("thinking", hosted_str(text)) }
+                blocks.push(block.finish())
+            }
+            .Text { text } => if !text.trim().is_empty() {
+                let block = std.json.object()
+                block.push("type", hosted_str("text"))
+                block.push("text", hosted_str(text))
+                blocks.push(block.finish())
+            }
+        }
+    }
+    o.push("content", hosted_list(blocks))
     o.finish()
 }
 
-/// The reply is `Done` at the `message_delta` that gives the stop reason: all text has arrived by
-/// then, and the `message_stop` after it no longer says why. Callers stop at the first `Done`.
-pub fn anthropic_step(event: http.SseEvent) -> Step fails { protocol.Error } {
-    if event.data.trim().is_empty() { return .Ignore }
-    let v = hosted_parse(event.data, "Anthropic")?
-    let kind = hosted_text(v, "type")
-    if kind == "content_block_delta" {
-        if hosted_text_in(v, "delta", "type") != "text_delta" { return .Ignore }
-        return hosted_text_step(hosted_text_in(v, "delta", "text"))
-    }
-    if kind == "content_block_start" {
-        if hosted_text_in(v, "content_block", "type") != "text" { return .Ignore }
-        return hosted_text_step(hosted_text_in(v, "content_block", "text"))
-    }
-    if kind == "message_delta" { return anthropic_stop(hosted_text_in(v, "delta", "stop_reason"))? }
-    if kind == "message_stop" { return .Done { finish: .Complete } }
-    if kind == "error" {
-        let error = hosted_text_in(v, "error", "type")
-        fail hosted_error(anthropic_error_kind(error), hosted_message(hosted_text_in(v, "error", "message"), "Anthropic", "the reply failed"))
-    }
-    .Ignore
+/// The request to send after `reply` refused the first one, if another could work. We never change
+/// earlier messages, so Anthropic shouldn't find reasoning out of place. If it does, the thread would be
+/// stuck forever, so its reasoning is left out. Anthropic documents this sentence as the only sign.
+priv fn anthropic_second(r: protocol.ChatRequest, c: Credential, reply: std.json.Value) -> Option<Call> fails { protocol.Error } {
+    if r.setup.is_empty() || !hosted_text_in(reply, "error", "message").contains("The block is bound to a different conversation") { return .None }
+    .Some(anthropic_chat(protocol.ChatRequest { setup: "", ..r.clone() }, c)?)
 }
 
-priv fn hosted_text_step(text: str) -> Step { if text.is_empty() { .Ignore } else { .Text { text: text.clone() } } }
+/// The reply ends at the `message_delta` that gives the stop reason: all text has arrived by
+/// then, and the `message_stop` after it no longer says why.
+pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
+    if event.data.trim().is_empty() { return Step {} }
+    let v = hosted_parse(event.data, "Anthropic")?
+    match hosted_text(v, "type") {
+        "content_block_delta" => {
+            let .Some(delta) = v.get_view("delta") else { return Step {} }
+            match hosted_text(delta, "type") {
+                "text_delta" => return text_step(hosted_text(delta, "text"))
+                "thinking_delta" => {
+                    let text = hosted_text(delta, "thinking")
+                    reader.gather(text.len())?
+                    for b in mut reader.open { b.text.push(text) }
+                }
+                "signature_delta" => {
+                    let signature = hosted_text(delta, "signature")
+                    reader.gather(signature.len())?
+                    for b in mut reader.open { b.signature = signature.clone() }
+                }
+                _ => ()
+            }
+            Step {}
+        }
+        "content_block_start" => {
+            let .Some(block) = v.get_view("content_block") else { return Step {} }
+            match hosted_text(block, "type") {
+                "text" => return text_step(hosted_text(block, "text"))
+                "thinking" | "redacted_thinking" => {
+                    reader.gather(event.data.len())?
+                    reader.open = [Block { start: block.to_owned(), text: hosted_text(block, "thinking"), signature: hosted_text(block, "signature") }]
+                }
+                _ => reader.incomplete = true
+            }
+            Step {}
+        }
+        "content_block_stop" => {
+            let b = reader.open.pop() ?? return one_piece(.EndText { extra: .None })
+            let cut = v.get_view("incomplete") is .Some(i) && i.as_bool() == .Some(true)
+            let step = Step {}
+            reader.held.push(anthropic_reasoning(b))
+            reader.release(mut step, !cut && !reader.incomplete)
+            step
+        }
+        "message_start" => {
+            if v.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { reader.input_tokens = hosted_count(u, "input_tokens") }
+            Step {}
+        }
+        "message_delta" => {
+            let .Some(finish) = anthropic_stop(hosted_text_in(v, "delta", "stop_reason"))? else { return Step {} }
+            // These counts are totals, not additions.
+            let usage: Option<protocol.Usage> = if v.get_view("usage") is .Some(u) { .Some(protocol.Usage { input_tokens: hosted_limit(u, "input_tokens") ?? reader.input_tokens, output_tokens: hosted_count(u, "output_tokens") }) } else { .None }
+            Step { ending: .Some(protocol.Ending { finish, usage }) }
+        }
+        "message_stop" => ending_step(.Complete)
+        "error" => {
+            let error = v.get_view("error") ?? v
+            let kind: protocol.ErrorKind = if failure_known_kind(error) is .Some(.OutOfCredit) { .OutOfCredit } else { anthropic_error_kind(hosted_text(error, "type")) }
+            fail hosted_error(kind, hosted_message(hosted_text(error, "message"), "Anthropic", "the reply failed"))
+        }
+        _ => Step {}
+    }
+}
+
+/// A complete block. Without a signature it can't go back.
+priv fn anthropic_reasoning(b: Block) -> protocol.Part {
+    if hosted_text(b.start, "type") == "redacted_thinking" { return protocol.Part { body: .Reasoning { text: "" }, extra: .Some(b.start.encode()) } }
+    let kept = hosted_without(b.start, ["thinking", "signature"])
+    kept.push("signature", hosted_str(b.signature))
+    protocol.Part { body: .Reasoning { text: b.text.clone() }, extra: if b.signature.is_empty() { .None } else { .Some(kept.finish().encode()) } }
+}
 
 /// Reasons added later count as complete, so they don't break chats.
-priv fn anthropic_stop(reason: str) -> Step fails { protocol.Error } {
-    if reason.is_empty() { return .Ignore }
-    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return .Done { finish: .MaxTokens } }
-    if reason == "refusal" { return .Done { finish: .Refused } }
+priv fn anthropic_stop(reason: str) -> Option<protocol.Finish> fails { protocol.Error } {
+    if reason.is_empty() { return .None }
+    if reason == "max_tokens" || reason == "model_context_window_exceeded" { return .Some(.MaxTokens) }
+    if reason == "refusal" { return .Some(.Refused) }
     if reason == "tool_use" || reason == "pause_turn" || reason == "server_timeout" || reason == "schema_enforcement_failed" {
         fail hosted_error(.Provider, "Anthropic stopped before the reply was finished ($reason)")
     }
-    .Done { finish: .Complete }
+    .Some(.Complete)
 }
 
 priv fn anthropic_error_kind(kind: str) -> protocol.ErrorKind {

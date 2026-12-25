@@ -2,44 +2,55 @@
 namespace providers
 
 pub fn openai_chat_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
+    // The older name, because that is the one custom servers know.
+    chat_call(r, c, "max_tokens")?
+}
+
+/// The request to send after `reply` refused the first one, if another could work: OpenAI's reasoning
+/// models take the limit only under its new name, and say so with a code.
+priv fn openai_chat_second(r: protocol.ChatRequest, c: Credential, reply: std.json.Value) -> Option<Call> fails { protocol.Error } {
+    let .Some(error) = reply.get_view("error") else { return .None }
+    if r.settings.max_output_tokens is .None || hosted_text(error, "code") != "unsupported_parameter" || hosted_text(error, "param") != "max_tokens" { return .None }
+    .Some(chat_call(r, c, "max_completion_tokens")?)
+}
+
+priv fn chat_call(r: protocol.ChatRequest, c: Credential, limit_name: str) -> Call fails { protocol.Error } {
     let s = r.settings
     let messages: Vec<std.json.Value> = []
     if s.system_prompt is .Some(v) && !v.trim().is_empty() { messages.push(openai_message("system", v)) }
-    messages.append_move(move openai_messages(r)?)
+    for t in hosted_history(r)? { messages.push(openai_turn(t)) }
     let body = std.json.object()
     body.push("model", .Str { value: r.model.clone() })
     body.push("messages", hosted_list(messages))
     if s.temperature is .Some(v) { body.push("temperature", std.json.Value.from_f64(v)) }
-    // The older name, because that is the one custom servers know.
-    if s.max_output_tokens is .Some(v) { body.push("max_tokens", std.json.Value.from_u64(v)) }
+    if s.max_output_tokens is .Some(v) { body.push(limit_name, std.json.Value.from_u64(v)) }
     body.push("stream", .Bool { value: true })
     openai_call(r, c, "chat/completions", body.finish())?
 }
 
-/// One chunk can hold both the last text and the reason for stopping. This returns the text, and
-/// [[openai_chat_finish]] the reason.
-pub fn openai_chat_step(event: http.SseEvent) -> Step fails { protocol.Error } {
-    if event.data.trim() == "[DONE]" { return .Done { finish: .Complete } }
-    let .Some(data) = openai_event(event)? else { return .Ignore }
+/// One chunk can hold both the last text and the reason for stopping.
+pub fn openai_chat_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
+    if event.data.trim() == "[DONE]" { return ending_step(if reader.refused { .Refused } else { .Complete }) }
+    let .Some(data) = openai_event(event)? else { return Step {} }
     if data.get_view("error") is .Some(e) && !e.is_null() { fail failure_in_stream(data) }
-    if chat_choice(data) is .Some(choice) && choice.get_view("delta") is .Some(delta) {
-        let text = hosted_text(delta, "content")
-        if text == "" { text = hosted_text(delta, "refusal") }
-        if text != "" { return .Text { text } }
+    let .Some(choice) = chat_choice(data) else { return Step {} }
+    let text = hosted_text_in(choice, "delta", "content")
+    if text == "" {
+        // The reason for stopping is the usual one after these.
+        text = hosted_text_in(choice, "delta", "refusal")
+        if text != "" { reader.refused = true }
     }
-    if openai_chat_finish(event) is .Some(finish) { .Done { finish } } else { .Ignore }
-}
-
-/// Why the reply ended, if this chunk says so.
-priv fn openai_chat_finish(event: http.SseEvent) -> Option<protocol.Finish> {
-    let data = std.json.Value.parse(event.data) ?? return .None
-    let .Some(choice) = chat_choice(data) else { return .None }
-    match hosted_text(choice, "finish_reason") {
-        "" => .None
-        "length" => .Some(.MaxTokens)
-        "content_filter" => .Some(.Refused)
-        _ => .Some(.Complete)
+    let step = text_step(text)
+    let finish: protocol.Finish = match hosted_text(choice, "finish_reason") {
+        "" => return step
+        "length" => .MaxTokens
+        "content_filter" => .Refused
+        _ => if reader.refused { .Refused } else { .Complete }
     }
+    // The usual servers send usage in a later chunk and only when asked, and not all accept being asked.
+    let usage: Option<protocol.Usage> = if data.get_view("usage") is .Some(u) && u.is_object() { .Some(protocol.Usage { input_tokens: hosted_count(u, "prompt_tokens"), output_tokens: hosted_count(u, "completion_tokens") }) } else { .None }
+    step.ending = .Some(protocol.Ending { finish, usage })
+    step
 }
 
 priv fn chat_choice(data: std.json.Value) -> Option<view std.json.Value> {

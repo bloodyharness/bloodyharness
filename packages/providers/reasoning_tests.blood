@@ -1,0 +1,178 @@
+/// Reasoning on its way from a provider into a stored reply, and back again.
+namespace providers
+
+/// Puts the pieces of a recorded stream together, as the server does. Answers with the parts and what
+/// the provider counted.
+priv fn collect(adapter: Adapter, events: Vec<str>) -> (Vec<protocol.Part>, Option<protocol.Usage>) fails { protocol.Error } {
+    let reader = Reader {}
+    let parts: Vec<protocol.Part> = []
+    let writing = false
+    for data in events {
+        let step = live_step(adapter, mut reader, http.SseEvent { data: data.clone() })?
+        for piece in step.pieces {
+            match piece {
+                .Text { text } => {
+                    if !writing { parts.push(protocol.text_part("")); writing = true }
+                    let last = parts.len() - 1
+                    parts[last] = protocol.text_part("${protocol.joined_text([parts[last].clone()])}$text")
+                }
+                .EndText { extra } => { if writing { let last = parts.len() - 1; parts[last].extra = extra.clone() }; writing = false }
+                .Whole { part } => { writing = false; parts.push(part.clone()) }
+            }
+        }
+        if step.ending is .Some(ending) { return (parts, ending.usage) }
+    }
+    (parts, .None)
+}
+
+priv fn question(text: str) -> protocol.ChatMessage { protocol.ChatMessage { role: .User, parts: [protocol.text_part(text)] } }
+priv fn made(parts: Vec<protocol.Part>, setup: str) -> protocol.ChatMessage { protocol.ChatMessage { role: .Assistant, parts: parts.clone(), setup: setup.clone() } }
+priv fn sealed(text: str, extra: str) -> protocol.Part { protocol.Part { body: .Reasoning { text: text.clone() }, extra: .Some(extra.clone()) } }
+
+/// What a request for a reply with setup `now` sends as its history.
+priv fn sent(api: protocol.ApiType, messages: Vec<protocol.ChatMessage>) -> str fails { protocol.Error } {
+    let r = protocol.ChatRequest { account: protocol.Account { label: "x", api }, key: .None, model: "m", messages: messages.clone(), setup: "now" }
+    let adapter = live_adapter(r.account) ?? .Chat
+    let body = std.json.Value.parse(live_chat_call(adapter, r, .None)?.body) ?? std.json.Value.Null
+    (body.get_view(if adapter is .Anthropic { "messages" } else { "input" }) ?? body).encode()
+}
+
+priv const THINKING: Vec<str> = [
+    r#"{"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}"#,
+    r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me "}}"#,
+    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"see \"é\""}}"#,
+    r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"Eq/+="}}"#,
+    r#"{"type":"content_block_stop","index":0}"#,
+    r#"{"type":"content_block_start","index":1,"content_block":{"type":"redacted_thinking","data":"EmwK"}}"#,
+    r#"{"type":"content_block_stop","index":1}"#,
+    r#"{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}"#,
+    r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"Four"}}"#,
+    r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"."}}"#,
+    r#"{"type":"content_block_stop","index":2}"#,
+]
+
+test "anthropic thinking comes back exactly as it was sent" {
+    let events = THINKING.clone()
+    events.push(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":15}}"#)
+    let (parts, usage) = collect(.Anthropic, events)?
+    assert parts.len() == 3 && parts[0].body == protocol.PartBody.Reasoning { text: "Let me see \"é\"" } && parts[2] == protocol.text_part("Four.")
+    assert usage == .Some(protocol.Usage { input_tokens: 25, output_tokens: 15 })
+    assert sent(.Anthropic, [question("2+2?"), made(parts, "now"), question("Sure?")])? == r#"[{"role":"user","content":"2+2?"},{"role":"assistant","content":[{"type":"thinking","signature":"Eq/+=","thinking":"Let me see \"é\""},{"type":"redacted_thinking","data":"EmwK"},{"type":"text","text":"Four."}]},{"role":"user","content":"Sure?"}]"#
+}
+
+test "anthropic thinking that is unsigned, cut off or follows something we don't store stays here" {
+    let unsigned = collect(.Anthropic, [THINKING[1], THINKING[2], THINKING[5], THINKING[9]])?.0
+    assert unsigned == [protocol.Part { body: .Reasoning { text: "Let me " } }, protocol.text_part("Four")]
+    let cut = collect(.Anthropic, [THINKING[1], THINKING[2], THINKING[4], r#"{"type":"content_block_stop","index":0,"incomplete":true}"#])?.0
+    assert cut == [protocol.Part { body: .Reasoning { text: "Let me " } }]
+    // A stream that stops before the block is complete leaves nothing.
+    assert collect(.Anthropic, [THINKING[1], THINKING[2], THINKING[4]])?.0.is_empty()
+    let search = r#"{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"s"}}"#
+    assert collect(.Anthropic, [search, THINKING[6], THINKING[7]])?.0.is_empty()
+}
+
+priv const OPENAI_REASONING: str = r#"{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"One."},{"type":"summary_text","text":"Two."}],"encrypted_content":"gAAA/+="}"#
+
+test "openai reasoning goes back with the message that followed it" {
+    let (parts, usage) = collect(.Responses, [
+        r#"{"type":"response.output_item.added","item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"part"}}"#,
+        "{\"type\":\"response.output_item.done\",\"item\":$OPENAI_REASONING}",
+        r#"{"type":"response.output_item.added","item":{"id":"msg_1","type":"message","content":[]}}"#,
+        r#"{"type":"response.output_text.delta","delta":"Fo"}"#, r#"{"type":"response.output_text.delta","delta":"ur"}"#,
+        r#"{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","status":"completed","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Four","annotations":[]}]}}"#,
+        r#"{"type":"response.completed","response":{"output":[],"usage":{"input_tokens":5,"output_tokens":70}}}"#,
+    ])?
+    assert parts.len() == 2 && parts[0] == sealed("One.\n\nTwo.", OPENAI_REASONING) && protocol.joined_text(parts) == "Four"
+    // The text isn't stored twice.
+    assert parts[1].extra is .Some(kept) && !kept.contains("Four") && kept.contains("final_answer")
+    assert usage == .Some(protocol.Usage { input_tokens: 5, output_tokens: 70 })
+    assert sent(.OpenAI, [question("2+2?"), made(parts, "now"), question("Sure?")])? == "[{\"role\":\"user\",\"content\":\"2+2?\"},$OPENAI_REASONING,{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Four\",\"annotations\":[]}]},{\"role\":\"user\",\"content\":\"Sure?\"}]"
+    // Stopped halfway through the message: the API would refuse the reasoning alone.
+    parts[1].extra = .None
+    assert sent(.OpenAI, [question("2+2?"), made(parts, "now"), question("Sure?")])? == r#"[{"role":"user","content":"2+2?"},{"role":"assistant","content":"Four"},{"role":"user","content":"Sure?"}]"#
+}
+
+priv const A_MESSAGE: str = r#"{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]}}"#
+priv const A_TEXT: str = r#"{"type":"response.output_text.delta","delta":"a"}"#
+
+test "openai items that need no reasoning are kept as plain text" {
+    assert collect(.Responses, [A_TEXT, A_MESSAGE, A_TEXT, A_MESSAGE])?.0 == [protocol.text_part("a"), protocol.text_part("a")]
+    // Without sealed content, as from servers that don't have it, and with something else in between.
+    let open = r#"{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[{"type":"summary_text","text":"Hm"}]}}"#
+    let hm = protocol.Part { body: .Reasoning { text: "Hm" } }
+    assert collect(.Responses, [open, A_TEXT, A_MESSAGE])?.0 == [hm.clone(), protocol.text_part("a")]
+    let search = r#"{"type":"response.output_item.added","item":{"id":"ws_1","type":"web_search_call"}}"#
+    let one = "{\"type\":\"response.output_item.done\",\"item\":$OPENAI_REASONING}"
+    assert collect(.Responses, [one.clone(), search, A_TEXT, A_MESSAGE])?.0 == [protocol.Part { body: .Reasoning { text: "One.\n\nTwo." } }, protocol.text_part("a")]
+    // Two parts in one message: the whole item is kept.
+    let refusal = r#"{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"refusal","refusal":"a"}]}"#
+    let parts = collect(.Responses, [one, A_TEXT, "{\"type\":\"response.output_item.done\",\"item\":$refusal}"])?.0
+    assert sent(.OpenAI, [question("q"), made(parts, "now"), question("r")])?.contains(refusal)
+}
+
+test "google thoughts come back exactly as they were sent" {
+    let (parts, usage) = collect(.Google, [
+        r#"{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"","summary":[{"type":"text","text":"A"}]}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_summary","content":{"type":"text","text":"B"}}}"#,
+        r#"{"event_type":"step.delta","index":0,"delta":{"type":"thought_signature","signature":"s/+="}}"#,
+        r#"{"event_type":"step.stop","index":0}"#,
+        r#"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#,
+        r#"{"event_type":"step.delta","index":1,"delta":{"type":"text","text":"Four"}}"#,
+        r#"{"event_type":"step.stop","index":1}"#,
+        r#"{"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":5,"total_output_tokens":6,"total_thought_tokens":7}}}"#,
+    ])?
+    assert parts.len() == 2 && parts[0].body == protocol.PartBody.Reasoning { text: "A\n\nB" } && parts[1] == protocol.text_part("Four")
+    assert usage == .Some(protocol.Usage { input_tokens: 5, output_tokens: 13 })
+    assert sent(.Google, [question("q"), made(parts, "now"), question("r")])? == r#"[{"type":"user_input","content":[{"type":"text","text":"q"}]},{"type":"thought","signature":"s/+=","summary":[{"type":"text","text":"A"},{"type":"text","text":"B"}]},{"type":"model_output","content":[{"type":"text","text":"Four"}]},{"type":"user_input","content":[{"type":"text","text":"r"}]}]"#
+    // A thought with nothing after it, or after a step we don't store, can't go back.
+    let thought = [r#"{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"s","summary":[{"type":"text","text":"A"}]}}"#, r#"{"event_type":"step.stop","index":0}"#]
+    let done = r#"{"event_type":"interaction.completed","interaction":{"status":"incomplete"}}"#
+    let plain = [protocol.Part { body: .Reasoning { text: "A" } }]
+    assert collect(.Google, [thought[0].clone(), thought[1].clone(), done.clone()])?.0 == plain
+    assert collect(.Google, [r#"{"event_type":"step.start","index":0,"step":{"type":"google_search_call"}}"#, thought[0].clone(), thought[1].clone(), r#"{"event_type":"step.start","index":1,"step":{"type":"model_output"}}"#, done.clone()])?.0 == plain
+}
+
+priv fn thought_reply(n: str, setup: str) -> protocol.ChatMessage {
+    made([sealed("", "{\"type\":\"redacted_thinking\",\"data\":\"d$n\"}"), protocol.text_part(n)], setup)
+}
+
+/// Which of replies 1 to 9 went back with their reasoning.
+priv fn went_back(setups: Vec<str>) -> str fails { protocol.Error } {
+    let messages: Vec<protocol.ChatMessage> = []
+    for i in 0..setups.len() { messages.push(question("q")); messages.push(thought_reply("${i + 1}", setups[i])) }
+    messages.push(question("last"))
+    let body = sent(.Anthropic, messages)?
+    let out = ""
+    for i in 1..10 {
+        if body.contains("\"data\":\"d$i\"") { out.push("$i") }
+        assert body.contains("\"$i\"") == (i <= setups.len())
+    }
+    out
+}
+
+test "reasoning goes back only from the latest unbroken run with the same setup" {
+    assert went_back(["now", "now", "now"])? == "123"
+    assert went_back(["now", "old", "now", "now"])? == "34"
+    assert went_back(["now", "now", "old"])? == ""
+    // Replies from before setups were stored.
+    assert went_back(["", "now"])? == "2" && went_back(["now", ""])? == ""
+    // A request without a setup sends none, even beside replies without one.
+    let r = protocol.ChatRequest { account: protocol.Account { label: "x", api: .Anthropic }, key: .None, model: "m", messages: [question("q"), thought_reply("1", ""), question("r")] }
+    assert !anthropic_chat(r, .None)?.body.contains("d1")
+    // Chat Completions has no place for it, and damaged storage must not break a chat.
+    for bad in ["", "{", "[1]", "null", std.text.repeat("[", 100000)] {
+        let parts: Vec<protocol.Part> = [sealed("x", bad), protocol.text_part("t")]
+        assert sent(.Anthropic, [question("q"), made(parts, "now"), question("r")])?.contains("\"content\":[{\"type\":\"text\",\"text\":\"t\"}]")
+        assert sent(.OpenAI, [question("q"), made(parts, "now"), question("r")])?.contains("{\"role\":\"assistant\",\"content\":\"t\"}")
+        assert !sent(.Google, [question("q"), made(parts, "now"), question("r")])?.contains("null")
+    }
+}
+
+test "reasoning without end can't fill the memory" {
+    let more = "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"${std.text.repeat("x", 1000000)}\"}}"
+    let reader = Reader {}
+    let _ = anthropic_step(mut reader, http.SseEvent { data: THINKING[1].clone() })?
+    for _ in 0..8 { let _ = anthropic_step(mut reader, http.SseEvent { data: more.clone() })? }
+    assert (try anthropic_step(mut reader, http.SseEvent { data: more.clone() })) is .Err(protocol.Error { kind: .Provider, .. })
+}
