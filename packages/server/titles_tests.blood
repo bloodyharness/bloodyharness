@@ -1,0 +1,207 @@
+/// Titles written by a model.
+namespace server
+
+/// Answers "Sure", and writes titles as the model's name says. Keeps the requests for titles.
+layer Titler(log: std.sync.Shared<std.sync.Mutex<Vec<protocol.ChatRequest>>>): protocol.Provider needs { std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let usage: Option<protocol.Usage> = .Some(protocol.Usage { input_tokens: 100, output_tokens: 10 })
+        if !(request.settings.system_prompt ?? "").starts_with("You write the title") {
+            if request.model == "broken" { fail error(.Provider, "No") }
+            on_piece(.Text { text: "Sure" })
+            return protocol.Ending { finish: .Complete, usage }
+        }
+        std.sync.Shared.with_mutex(log, { mut all => all.push(request.clone()) })
+        if request.model == "slow" && cancel.wait_timeout(600000000) { return protocol.Ending { finish: .Cancelled } }
+        if request.model == "fails" { fail error(.Unreachable, "The line went dead") }
+        on_piece(.Text { text: if request.model == "empty" { "\n \"\" \n" } else { "**Title: \"A walk in Pokhara.\"**\nThis fits because" } })
+        protocol.Ending { finish: if request.model == "cut" { .MaxTokens } else { .Complete }, usage }
+    }
+    fn list_models(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> { [] }
+    fn probe(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> protocol.ChatApi { .Responses }
+    fn price_list(_url: str, _accounts: Vec<protocol.Account>, _old: protocol.PriceList, _cancel: std.tasks.CancelToken) -> Option<protocol.PriceList> { .None }
+}
+
+/// A client with two accounts: "Work" for the threads, and "Titles", which writes them with `model` if there is one.
+@inline
+priv fn with_titler(model: str, body: |Bench, mut Tester, str, std.sync.Shared<std.sync.Mutex<Vec<protocol.ChatRequest>>>| -> () fails E) needs { std.sys.Stdio, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error, E } {
+    let log = std.sync.Shared.new_mutex<Vec<protocol.ChatRequest>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, Titler(log) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let work = t.save_account(b, protocol.Account { label: "Work", api: .OpenAI })
+            let other = t.save_account(b, protocol.Account { label: "Titles", api: .Ollama })
+            if !model.is_empty() { t.titles(b, other, model) }
+            body(b, mut t, work, log)?
+        }
+    }
+}
+
+priv fn Tester.titles(mut t: Tester, b: Bench, account: str, model: str, harnesses: bool = false) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = t.ask(b, .SaveSettings { settings: protocol.Settings { titles: .Some(protocol.TitleSettings { model: .Some(protocol.DefaultModel { account_id: account.clone(), model: model.clone() }), harnesses }) } })
+}
+
+/// Sends and waits for the end of the reply, and of the request for a title if `asked` of them were made.
+priv fn Tester.write(mut t: Tester, b: Bench, id: str, text: str, asked: u64) -> protocol.Thread needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = t.say(b, id, text)
+    let _ = t.wait_quiet(b, id)
+    for _ in 0..200 {
+        let n = 0u64
+        for r in t.usage(b) { if r.newer == protocol.FOR_TITLE { n += r.requests } }
+        if n >= asked { break }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => () }
+    }
+    // Whatever follows the record is done by now.
+    std.tasks.sleep(std.time.millis(30)) catch { _ => () }
+    t.open(b, id).0
+}
+priv fn asked(log: std.sync.Shared<std.sync.Mutex<Vec<protocol.ChatRequest>>>) -> Vec<protocol.ChatRequest> { std.sync.Shared.with_mutex(log, { mut all => all.clone() }) }
+
+test "the first reply brings one request for a title, which counts apart" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_titler("good") { b, mut t, work, log =>
+            let id = t.thread(b, work, "m")
+            let before = t.open(b, id).0.updated_at
+            let thread = t.write(b, id, "Where can I walk\nin \"Nepal\"?", 1)
+            assert thread.title == "A walk in Pokhara" && thread.title_by == .Model && thread.updated_at >= before
+            let all = asked(log)
+            assert all.len() == 1 && all[0].account.label == "Titles" && all[0].tools.is_empty() && all[0].messages.len() == 1
+            assert protocol.joined_text(all[0].messages[0].parts).starts_with("{\"from\":\"user\",\"text\":\"Where can I walk\\nin \\\"Nepal\\\"?\"}\n{\"from\":\"assistant\",\"text\":\"Sure\"}\n")
+            // Every client hears of it, in the list and in the thread.
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .ThreadChanged { thread: s } && s.title == "A walk in Pokhara" })
+            let rows = t.usage(b)
+            assert [(r.account_label.clone(), r.requests) for r in rows if r.newer == protocol.FOR_TITLE] == [("Titles", 1u64)] && [(r.account_label.clone(), r.requests) for r in rows if r.newer.is_empty()] == [("Work", 1u64)]
+            // Never again, also not after a new version of that reply.
+            let _ = t.write(b, id, "And then?", 1)
+            let _ = t.ask(b, .Regenerate { thread_id: id.clone(), message_id: thread.messages[1].id.clone() })
+            let _ = t.wait_quiet(b, id)
+            std.tasks.sleep(std.time.millis(50)) catch { _ => () }
+            assert asked(log).len() == 1
+        }?
+    }
+}
+
+test "without a chosen model nobody is asked, and old threads are left alone when one is chosen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_titler("") { b, mut t, work, log =>
+            let id = t.thread(b, work, "m")
+            assert t.write(b, id, "One question", 0).title == "One question"
+            t.titles(b, work, "good")
+            assert t.write(b, id, "Another", 0).title == "One question" && asked(log).is_empty()
+            // An app that doesn't know of the setting doesn't clear it.
+            let _ = t.ask(b, .SaveSettings { settings: protocol.Settings { sidebar_collapsed: true } })
+            assert b.core.settings().titling().model.is_some()
+        }?
+    }
+}
+
+test "a title of the user's stays, whenever it was written" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_titler("slow") { b, mut t, work, log =>
+            let early = t.thread(b, work, "m")
+            let _ = t.ask(b, .RenameThread { thread_id: early.clone(), title: "Mine" })
+            assert t.write(b, early, "Hello", 0).title == "Mine" && asked(log).is_empty()
+            // While the model writes one.
+            let late = t.thread(b, work, "m")
+            let _ = t.say(b, late, "Hello")
+            let _ = t.wait_quiet(b, late)
+            while asked(log).is_empty() { std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+            let _ = t.ask(b, .RenameThread { thread_id: late.clone(), title: "Also mine" })
+            // The next message doesn't wait for the title.
+            assert is_started(t.say(b, late, "More"))
+            assert t.write(b, late, "Even more", 1).title == "Also mine"
+        }?
+    }
+}
+
+test "when nothing usable comes, the first message stays and it isn't tried again" {
+    for model in ["fails".clone(), "empty".clone(), "cut".clone()] {
+        provide { std.sys.Host, std.tasks.PoolTasks } {
+            with_titler(model) { b, mut t, work, log =>
+                let id = t.thread(b, work, "m")
+                let thread = t.write(b, id, "One question", 1)
+                assert thread.title == "One question" && thread.messages[1].status == .Complete
+                // Another version of the first reply is the first one that ended well in what is shown.
+                let _ = t.ask(b, .Regenerate { thread_id: id.clone(), message_id: thread.messages[1].id.clone() })
+                let _ = t.wait_quiet(b, id)
+                let _ = t.write(b, id, "Another", 1)
+                assert asked(log).len() == 1
+                let rows = [r.clone() for r in t.usage(b) if r.newer == protocol.FOR_TITLE]
+                assert rows.len() == 1 && rows[0].failed == (if model == "fails" { 1 } else { 0 })
+            }?
+        }
+    }
+}
+
+test "a failed first reply brings no title, and the one that works does" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_titler("good") { b, mut t, work, log =>
+            let id = t.thread(b, work, "broken")
+            assert t.write(b, id, "Hello", 0).title == "Hello" && asked(log).is_empty()
+            let _ = t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: work.clone(), model: "m" })
+            assert t.write(b, id, "Again", 1).title == "A walk in Pokhara"
+        }?
+    }
+}
+
+test "what is in a thread of a harness goes to another model only when the user wants that" {
+    let t = protocol.Thread { id: "t1", title: "Hi", title_by: .Message, harness: .Some(protocol.ThreadHarness {}), messages: [protocol.Message { id: "m1", role: .User }, protocol.Message { id: "m2", role: .Assistant, status: .Complete }] }
+    let s = protocol.Settings {}
+    let model = protocol.DefaultModel { account_id: "a", model: "m" }
+    assert !wants_title(s, t)
+    s.titles = .Some(protocol.TitleSettings { harnesses: true })
+    assert !wants_title(s, t)
+    s.titles = .Some(protocol.TitleSettings { model: .Some(model.clone()) })
+    assert !wants_title(s, t) && wants_title(s, protocol.Thread { harness: .None, ..t.clone() })
+    s.titles = .Some(protocol.TitleSettings { model: .Some(model.clone()), harnesses: true })
+    assert wants_title(s, t) && !wants_title(s, protocol.Thread { title_by: .Harness, ..t.clone() })
+}
+
+test "a title from the harness counts more than a model's, and less than the user's" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let log = std.sync.Shared.new_mutex<Vec<protocol.ChatRequest>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        provide { testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, Titler(log) } {
+            let b = Bench.new()?
+            defer b.close()
+            scope {
+                let pump = fork { b.pump() }
+                defer std.tasks.Task.cancel(move pump)
+                let t = b.join(1)
+                let work = t.save_account(b, protocol.Account { label: "Work", api: .OpenAI })
+                t.titles(b, work, "good")
+                let id = t.thread(b, work, "m")
+                let _ = t.write(b, id, "Hello", 1)
+                b.core.take_harness_title(id, "\"From the harness\"\n")
+                assert t.open(b, id).0.title == "From the harness" && t.open(b, id).0.title_by == .Harness
+                b.core.take_harness_title(id, " \n")
+                b.core.take_harness_title(id, "A better one")
+                b.core.take_harness_title("t-gone", "Nobody's")
+                assert t.open(b, id).0.title == "A better one"
+                let _ = t.ask(b, .RenameThread { thread_id: id.clone(), title: "Mine" })
+                b.core.take_harness_title(id, "Not this")
+                assert t.open(b, id).0.title == "Mine"
+                // The model is still writing when the harness gives one.
+                t.titles(b, work, "slow")
+                let late = t.thread(b, work, "m")
+                let _ = t.say(b, late, "Hello")
+                let _ = t.wait_quiet(b, late)
+                while asked(log).len() < 2 { std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+                b.core.take_harness_title(late, "Quicker")
+                assert t.write(b, late, "More", 2).title == "Quicker"
+            }
+        }
+    }
+}
+
+test "a title is found in what models write around it" {
+    for (written, title) in [("Trip to Nepal", "Trip to Nepal"), ("\n# \"Trip to Nepal.\"\n\nBecause", "Trip to Nepal"), ("Title: `Trip`", "Trip"), ("<think>\nHm, Trip\n</think>\n\nThe dogs' home", "The dogs' home"), ("What is .NET?", "What is .NET?"), ("“काठमाडौंमा घुमघाम”", "काठमाडौंमा घुमघाम"), ("To be continued...", "To be continued..."), ("a\u{7}\tb", "ab")] {
+        assert title_in(written) == .Some(title.clone())
+    }
+    for written in ["", " \n\"\"\n**", std.text.repeat("words ", 40)] { assert title_in(written) is .None }
+    assert title_in(std.text.repeat("नमस्ते ", 15)) is .Some(cut) && cut.ends_with("…")
+}

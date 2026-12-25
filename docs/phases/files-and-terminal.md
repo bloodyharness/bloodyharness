@@ -215,6 +215,80 @@ Built on 2026-12-26 in `packages/app/terminals`.
 - **Option as Alt** on a Mac isn't offered. Option types the characters of your keyboard, as in Terminal.
 - **Not tried:** a real window with a real keyboard and input method, the mouse in programs, Linux, Intel Macs, and a slow or lossy network.
 
+## Editing: the design
+
+Proposed on 2026-12-26, before any of it is built. Two rules decide everything else: **a save never replaces something you haven't seen**, and **what you typed is on the disk of this computer a few seconds later**, whatever happens to the server or the connection.
+
+### Who can change a file at the same time
+
+| Who | How it writes | What we can do |
+|---|---|---|
+| Our model | Through our tools: one lock for each file, and only if the content is what it last read | Everything: the same lock and the same comparison |
+| You, in this app or another window | `Save`, new | The same lock and the same comparison |
+| A harness, a command, `git`, another editor | Straight to the disk, without asking us | Only notice it: before the save, during it, and afterwards |
+
+What then happens:
+
+- **The model wants to change a file that you saved meanwhile.** It gets "changed since you last read it", as today, and reads it again. This is also true for a change that was still waiting for your answer. No new code, but a test.
+- **The model wants to change a file with unsaved text of yours.** It isn't told, since it can't know of unsaved text. It changes the file on disk, and your text stays. The app says so at once, see below.
+- **Undoing a model's change** after you saved over it is refused, as today.
+- **A harness** may have read the file before you saved, and may write its old idea over yours. We can't stop that. The app shows that the file changed, and your last saved text can be brought back with Undo in the open file.
+
+### When the file on disk changes
+
+- **Nothing unsaved:** the new text appears by itself, at the same place, as today.
+- **Something unsaved:** your text stays, and a line above it says "This file changed on disk." with **Compare**, **Take the one on disk** and **Keep mine**. Taking the other one is one step of Undo, so your text isn't lost. Keeping yours allows the next save over exactly that version, not over a later one. Nothing is merged by itself.
+- **Gone or renamed:** "This file is no longer there." Saving then makes it again, but never over something new with that name.
+
+### How a save works
+
+1. The app sends the text in pieces of 256 kB with the version that it is based on. The server writes them to a hidden temporary file in the same folder, not into memory, so 4 MB of text don't cost 4 MB there. It is removed when the client goes, or by the next save after a crash.
+2. With the last piece the server checks the path again, as for reading, and takes the lock that the model's tools use.
+3. It compares. A version is made of the file's number, size and times, so `touch` or `git checkout` can change it without changing the text. If only the version differs, the content decides.
+4. It gives the temporary file the old one's permissions, syncs it, and **exchanges** the two names in one step (`RENAME_SWAP` on macOS, `RENAME_EXCHANGE` on Linux). Then it looks at what came out. If that isn't what was expected, somebody wrote in the last moment: it exchanges them back and answers "changed". If even that brings out something new, it stays beside the file under a name that the app tells you.
+5. Where the disk can't exchange names, such as on memory cards, it compares and renames directly. A write between these two steps would be lost. The same is true for a program that keeps the old file open and goes on writing into it. No editor can prevent that.
+
+Line endings and a missing last line break stay as they were. Files that aren't UTF-8 open for reading only, since saving would damage them. A link inside the project is followed, one that leads out is refused. Changing a file that Git ignores or that holds secrets asks nothing, because you do it yourself.
+
+### Why nothing typed gets lost
+
+- **Unsaved text is kept by the app, not by the server.** Message drafts are kept by the server, but this has to work while the server is gone. One file for each edited file, in the app's own folder, readable only by you: server, project, path, version it is based on, and text.
+- It is written one second after the last key, at least every 5 seconds while you type, and before a file, thread, project or window closes. So a crash or a power cut costs at most about 5 seconds. Quitting doesn't ask, since the text is there again next time.
+- It is deleted only after the server has answered that exactly this text was saved.
+- **The connection breaks during a save:** the app can't know whether it worked. When the server is back, it reads the file. Has it our text, then it was saved. Is it still the version we started from, then the app saves again. Otherwise it is the case "changed on disk".
+- **The server is away:** you go on typing. Save says "Saved on this computer. It goes to the server when it is back.", and then does so by the rules above, never without the comparison.
+- **The project is removed or the folder is gone:** the text stays and is listed in the panel under "Unsaved", where it can be copied or thrown away.
+- If the app can't write its own copy, for example on a full disk, it says so above the text.
+
+### The editor itself
+
+Blood's `ui.doc.Document` keeps a text with Undo and moves selections along with edits. The app's own view of a file already draws only the lines in sight, with colours. Together they make an editor, without the text field of the message box. Measured in a release build on a busy computer:
+
+| Text | One key | Finding all lines again |
+|---|---|---|
+| 5,000 lines, 0.2 MB | 0.01 ms | 0.1 ms |
+| 100,000 lines, 4 MB | 0.2 ms, slowest 0.8 ms | 1.8 ms |
+| 100,000 lines, 10 MB | about 1 ms, slowest 29 ms | 2.7 ms |
+| 1,000,000 lines, 60 MB | 6 ms, slowest 80 ms | 20 ms |
+
+So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "Open in editor" beside them. Not measured yet: colours after each key, long lines, input methods, and memory.
+
+### Not decided
+
+- **Secret files.** Their unsaved text would be on this computer as well, also when the file is on a remote server. Proposal: keep it only in memory, say so above the text, and ask before closing. This is the one exception to "nothing gets lost".
+- **Several windows on one file.** Proposal: no shared typing. The second one to save gets "changed on disk".
+
+### Order
+
+1. `Save` in the server with the exchange, and its tests, with a program that writes at every step of it.
+2. Typing, Undo and unsaved text in the app.
+3. Changed on disk, and comparing.
+4. New, rename, move, copy and delete. They never replace anything: a name that is taken is refused. Delete goes to the Trash on this computer, and asks first where there is none.
+
+## Later
+
+- **Pictures** are decoded in the window's own task, which stops the window meanwhile: 0.14 s for 15 megapixels, with about 200 MB of memory at the peak. Decoding should move to a task of its own, and scale down to what is shown.
+
 ## Order
 
 1. Seeing files, then changing them. It needs little that is new.

@@ -60,7 +60,7 @@ If your SSH config already has the jumps (`ProxyJump`), leave them empty. Loggin
 ```
 ssh -T -a -x -e none
     -o BatchMode=yes -o ConnectTimeout=15
-    -o ServerAliveInterval=15 -o ServerAliveCountMax=3
+    -o ServerAliveInterval=15 -o ServerAliveCountMax=2
     -J machine-1,machine-2 -- machine-3 '<start script>'
 ```
 
