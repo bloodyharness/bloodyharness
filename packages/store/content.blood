@@ -42,6 +42,7 @@ priv fn read_settings(n: std.json.DocNode, mut bad: Vec<str>) -> protocol.Settin
         when_idle: value_or(n, "when_idle", usual.when_idle, mut bad),
         idle_minutes: value_or(n, "idle_minutes", usual.idle_minutes, mut bad),
         data_dir: value_or<Option<str>>(n, "data_dir", .None, mut bad),
+        tools: read_tools(n, mut bad),
     }
     if s.idle_minutes == 0 || s.idle_minutes > MAX_IDLE_MINUTES { bad.push("idle_minutes"); s.idle_minutes = usual.idle_minutes }
     if s.data_dir is .Some(dir) && !is_usable_dir(dir) { bad.push("data_dir"); s.data_dir = .None }
@@ -63,9 +64,7 @@ priv fn read_account(n: std.json.DocNode, id: str, mut bad: Vec<str>) -> protoco
     protocol.Account {
         id: id.clone(), label: value_or(n, "label", id.clone(), mut bad), api, hosting, sign_in, base_url, enabled,
         chat_api: value_or(n, "chat_api", protocol.ChatApi.Auto, mut bad),
-        custom_models: list_or_empty(n, "custom_models", mut bad, { item, _i, mut inner =>
-            if item.as_str() is .Some(s) { .Some(s) } else { inner.push("name"); .None }
-        }),
+        custom_models: read_texts(n, "custom_models", mut bad),
         overrides: list_or_empty(n, "overrides", mut bad, { item, _i, mut inner => read_override(item, mut inner) }),
     }
 }
@@ -75,6 +74,10 @@ priv fn read_override(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol
     if model.is_empty() { if bad.is_empty() { bad.push("model") }; return .None }
     let .Some(s) = n.get("settings") else { return .Some(protocol.ModelOverride { model, settings: protocol.ModelSettings {} }) }
     if !s.is_object() { bad.push("settings") }
+    // The user may have turned them off.
+    let before = bad.len()
+    let tools = value_or<Option<bool>>(s, "tools", .None, mut bad)
+    if bad.len() > before { tools = .Some(false) }
     .Some(protocol.ModelOverride { model, settings: protocol.ModelSettings {
         display_name: value_or<Option<str>>(s, "display_name", .None, mut bad),
         hidden: value_or(s, "hidden", false, mut bad),
@@ -83,6 +86,7 @@ priv fn read_override(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol
         max_output_tokens: value_or<Option<u64>>(s, "max_output_tokens", .None, mut bad),
         temperature: value_or<Option<f64>>(s, "temperature", .None, mut bad),
         system_prompt: value_or<Option<str>>(s, "system_prompt", .None, mut bad),
+        tools,
         extra_json: value_or<Option<str>>(s, "extra_json", .None, mut bad),
     } })
 }
@@ -110,11 +114,36 @@ priv fn read_model(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol.Mo
     })
 }
 
+/// `.None` without a usable folder: any guess could give tools the wrong one.
+priv fn read_project(n: std.json.DocNode, id: str, mut bad: Vec<str>) -> Option<protocol.Project> {
+    check_version(n, mut bad)
+    let before = bad.len()
+    let path = value_or<str>(n, "path", "", mut bad)
+    if !is_folder_path(path) {
+        if bad.len() == before { bad.push("path") }
+        return .None
+    }
+    let name = value_or<str>(n, "name", "", mut bad)
+    if name.is_empty() { name = path.clone() }
+    .Some(protocol.Project { id: id.clone(), name, path, permissions: read_permissions(n, mut bad), created_at: value_or<i64>(n, "created_at", 0, mut bad) })
+}
+
+priv fn is_folder_path(path: str) -> bool { std.path.is_abs(path) && !path.contains("\u{0}") }
+
 priv fn read_thread(n: std.json.DocNode, id: str, mut bad: Vec<str>) -> protocol.Thread {
     check_version(n, mut bad)
+    // Without its project a thread has no tools, so losing this is safe.
+    let project_id = value_or<Option<str>>(n, "project_id", .None, mut bad)
+    if project_id is .Some(p) && !is_id(p) { bad.push("project_id"); project_id = .None }
     protocol.Thread {
         id: id.clone(),
         title: value_or<str>(n, "title", "", mut bad),
+        project_id,
+        permissions: read_permissions(n, mut bad),
+        // Without an entry the file has to be read again before a change.
+        seen: list_or_empty(n, "seen", mut bad, { item, _i, mut inner =>
+            try { .Some(std.json.decode_bytes<protocol.SeenFile>(item.raw_bytes())?) } catch { _ => { inner.push("path or hash"); .None } }
+        }),
         account_id: value_or<str>(n, "account_id", "", mut bad),
         model: value_or<str>(n, "model", "", mut bad),
         messages: list_or_empty(n, "messages", mut bad, { item, i, mut inner => read_message(item, i, mut inner) }),
@@ -140,12 +169,45 @@ priv fn read_message(n: std.json.DocNode, i: u64, mut bad: Vec<str>) -> Option<p
     })
 }
 
-/// One damaged part costs only itself.
+/// One damaged part costs only itself, except that a call and its result stay together.
 priv fn read_parts(n: std.json.DocNode, mut bad: Vec<str>) -> Vec<protocol.Part> {
-    if n.get("parts").is_some() { return list_or_empty(n, "parts", mut bad, { item, _i, mut inner => read_part(item, mut inner) }) }
+    if n.get("parts").is_some() {
+        let found = list_or_empty<Option<protocol.Part>>(n, "parts", mut bad, { item, _i, mut inner => .Some(read_part(item, mut inner)) })
+        return with_pairs(move found, mut bad)
+    }
     // Written by version 1.
     let text = value_or<str>(n, "text", "", mut bad)
     if text.is_empty() { [] } else { [protocol.text_part(text)] }
+}
+
+priv const LOST_RESULT: str = "The result of this call was lost, because the file it was stored in is damaged."
+
+/// Providers refuse a conversation in which a call has no result, or a result no call. So a result
+/// that was lost is replaced by one that says so, and one whose call was lost goes too: without the
+/// call, nobody knows what it answers. `.None` in `parts` is a part that can't be read.
+priv fn with_pairs(move parts: Vec<Option<protocol.Part>>, mut bad: Vec<str>) -> Vec<protocol.Part> {
+    let results: Set<str> = Set.new()
+    for p in parts { if p is .Some(x) && x.body is .ToolResult { id, .. } { let _ = results.insert(id.clone()) } }
+    let calls: Set<str> = Set.new()
+    // Finished calls so far without a readable result.
+    let open: std.VecDeque<str> = std.VecDeque.new()
+    let out: Vec<protocol.Part> = []
+    let i: u64 = 0
+    for p in move parts {
+        let place = i
+        i = i + 1
+        let .Some(part) = p else {
+            if open.pop_front() is .Some(id) { out.push(protocol.Part { body: .ToolResult { id, output: LOST_RESULT.clone(), outcome: .Failed, cut: false } }) }
+            continue
+        }
+        if part.body is .ToolCall { id, state, .. } {
+            let _ = calls.insert(id.clone())
+            if state == .Finished && !results.contains(id) { open.push_back(id.clone()) }
+        }
+        if part.body is .ToolResult { id, .. } && !calls.contains(id) { bad.push("parts[$place] (a result without its call)"); continue }
+        out.push(part)
+    }
+    out
 }
 
 /// Without a usable `extra` the text is still worth keeping.
@@ -154,7 +216,17 @@ priv fn read_part(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol.Par
     let extra = value_or<Option<str>>(n, "extra", .None, mut bad)
     if body is .Some(b) { return .Some(protocol.Part { body: b, extra }) }
     if bad.is_empty() { bad.push("body") }
+    if n.get("body") is .Some(b) && b.get("ToolResult") is .Some(r) { return read_damaged_result(r, extra) }
     .None
+}
+
+/// What is left of a result, as long as we know which call it belongs to. `bad` has it already.
+priv fn read_damaged_result(r: std.json.DocNode, extra: Option<str>) -> Option<protocol.Part> {
+    let known: Vec<str> = []
+    let id = value_or<str>(r, "id", "", mut known)
+    if id.is_empty() { return .None }
+    let output = value_or<str>(r, "output", LOST_RESULT.clone(), mut known)
+    .Some(protocol.Part { body: .ToolResult { id, output, outcome: value_or(r, "outcome", protocol.ToolOutcome.Failed, mut known), cut: false }, extra: extra.clone() })
 }
 
 priv fn read_error(n: std.json.DocNode, mut bad: Vec<str>) -> Option<protocol.Error> {
@@ -234,7 +306,8 @@ priv fn put_value(mut out: std.bytes.Bytes, name: str, value: std.json.DocNode, 
         "body" => put_object(mut out, value, before, .Variant)
         "overrides" => put_list(mut out, value, before, "model", .Unknown)
         "hosting" | "sign_in" => put_object(mut out, value, before, .Variant)
-        "settings" => put_object(mut out, value, before, .Unknown)
+        "settings" | "tools" | "limits" | "permissions" => put_object(mut out, value, before, .Unknown)
+        "seen" => put_list(mut out, value, before, "path", .Unknown)
         _ => out.push_bytes(value.raw_bytes())
     }
 }
@@ -246,7 +319,19 @@ priv fn put_name(mut out: std.bytes.Bytes, name: str, mut first: bool) {
     out.push_byte(58)
 }
 
-/// Matches parts by their place, which never changes.
+/// The same kind of part and, for a tool call or result, the same call.
+priv fn is_same_part(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    let .Some(x) = a.get("body") else { return false }
+    let .Some(y) = b.get("body") else { return false }
+    if !x.is_object() || !y.is_object() { return false }
+    let kind = x.fields()
+    let .Some(f) = kind.next(x) else { return false }
+    let .Some(other) = y.get(f.key_str()) else { return false }
+    let .Some(id) = f.value.get("id") else { return true }
+    if other.get("id") is .Some(old) { id.raw_bytes() == old.raw_bytes() } else { false }
+}
+
+/// Matches parts by their place, which changes only when a damaged one before them was left out.
 priv fn put_parts(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode) {
     if !old.is_array() { out.push_bytes(new.raw_bytes()); return }
     out.push_byte(91)
@@ -256,7 +341,7 @@ priv fn put_parts(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json
     while items.next(new) is .Some(item) {
         if !first { out.push_byte(44) }
         first = false
-        if before.next(old) is .Some(earlier) { put_object(mut out, item, earlier, .Unknown) } else { out.push_bytes(item.raw_bytes()) }
+        if before.next(old) is .Some(earlier) && is_same_part(item, earlier) { put_object(mut out, item, earlier, .Unknown) } else { out.push_bytes(item.raw_bytes()) }
     }
     out.push_byte(93)
 }
