@@ -186,6 +186,14 @@ A thread is called by the start of its first message. If the user chose a model 
 - Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
 - **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
+## Names that only the other side knows
+
+Every list may grow. In an event or an answer, a name that the app doesn't know becomes the nearest one that it does, and a kind of part becomes `PartBody.Other`, so one new name costs no message. The table is `packages/protocol/newer.blood`.
+
+**A command is the exception.** A server refuses one with a name that it doesn't know, because it can't do what it doesn't understand. So an app sends a new name only to a server that lists the feature.
+
+**What isn't solved:** an older app that changes the settings of a newer server sends all of them, with the nearest name in place of the new one. For permissions that is the strictest.
+
 ## Files in messages
 
 A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).

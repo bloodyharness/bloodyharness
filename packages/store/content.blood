@@ -9,8 +9,16 @@ priv const FILE_VERSION: u64 = 2
 /// The value of `name`, or `fallback` when it is absent or, noted in `bad`, unusable.
 priv fn value_or<T: std.Json>(n: std.json.DocNode, name: str, move fallback: T, mut bad: Vec<str>) -> T {
     let .Some(v) = n.get(name) else { return fallback }
-    try { std.json.decode_bytes<T>(v.raw_bytes())? } catch { _ => { bad.push(name.clone()); fallback } }
+    try { std.json.decode_bytes<T>(v.raw_bytes())? } catch { _ =>
+        if protocol.decode_newer<T>(v.raw_bytes()) is .Some(near) { bad.push("$name$NEWER"); near } else { bad.push(name.clone()); fallback }
+    }
 }
+
+/// At the end of a name in `bad` whose value only a newer version knows. It is not damaged: we go on with what is
+/// nearest, and [[save]] leaves it in the file.
+priv const NEWER: str = " (from a newer version)"
+
+priv fn is_damage(name: str) -> bool { !name.ends_with(NEWER) }
 
 /// Reads each element of the list `name`. `read` answers `.None` for one it can't use at all.
 priv fn list_or_empty<T>(n: std.json.DocNode, name: str, mut bad: Vec<str>, read: |std.json.DocNode, u64, mut Vec<str>| -> Option<T>) -> Vec<T> {
@@ -200,7 +208,7 @@ priv fn read_thread(n: std.json.DocNode, id: str, mut bad: Vec<str>) -> protocol
     let before = bad.len()
     let messages = list_or_empty(n, "messages", mut bad, { item, i, mut inner => read_message(item, i, mut inner) })
     // A mark counts parts. Where some were lost, it could leave out others that nobody summarised.
-    if bad[before..bad.len()].any({ name => name.contains(".parts[") }) { for m in mut messages { m.marks = [] } }
+    if bad[before..bad.len()].any({ name => name.contains(".parts[") && is_damage(name) }) { for m in mut messages { m.marks = [] } }
     protocol.Thread {
         id: id.clone(),
         title: value_or<str>(n, "title", "", mut bad),
@@ -400,7 +408,7 @@ priv fn read_keys(n: std.json.DocNode, mut bad: Vec<str>) -> Map<str, str> {
 /// `value` as JSON, with our file version in front.
 priv fn versioned<T: std.Json>(value: T) -> str {
     let body = std.json.encode(value)
-    "{\"version\":$FILE_VERSION,${body[1..body.len()]}"
+    protocol.with_newer_parts("{\"version\":$FILE_VERSION,${body[1..body.len()]}")
 }
 
 /// How fields that only the old JSON has are treated.
@@ -415,27 +423,104 @@ priv enum Keep {
     Variant,
 }
 
-/// Adds to `json` the fields that `old` has and we don't know.
-priv fn with_unknown_fields(json: str, old: std.json.DocNode) -> str {
+/// What was in the file, and how we would have written that without any change.
+@derive(Copy)
+priv struct Before {
+    old: std.json.DocNode
+    unchanged: std.json.DocNode
+    /// Nobody could say what `unchanged` is.
+    is_new: bool = false
+    /// All that we didn't change stays exactly as it was. Otherwise only what looks like a newer name does.
+    whole: bool
+}
+
+/// Messages by their ID, as they were, and as we would have written them.
+priv struct Moved { olds: Map<str, str>, agains: Map<str, str> }
+
+priv fn Before.at(b: Before, name: str) -> Option<Before> {
+    let old = b.old.get(name) ?? return .None
+    let again = b.unchanged.get(name)
+    .Some(Before { old, unchanged: again ?? old, is_new: b.is_new || again.is_none(), whole: b.whole })
+}
+
+/// Whether the file keeps what it has where we would write `new`.
+priv fn Before.stays(b: Before, new: std.json.DocNode) -> bool {
+    !b.is_new && b.unchanged.raw_bytes() == new.raw_bytes() && (b.whole || protocol.is_newer_name(b.old.raw_bytes()))
+}
+
+/// Adds to `json` what `old` has and we don't know: fields, and names that only a newer version knows, unless
+/// what they stand for was changed.
+priv fn with_unknown(json: str, old: std.json.DocNode, there: There) -> str {
     let doc = try { std.json.Doc.parse(json)? } catch { _ => return json.clone() }
+    let again = std.json.Doc.parse(there.unchanged ?? "null") ?? return json.clone()
+    let whole = !there.is_damaged && old.get("version") is .Some(v) && (std.json.decode_bytes<u64>(v.raw_bytes()) ?? 0) == FILE_VERSION
+    let before = Before { old, unchanged: again.root(), is_new: !again.root().is_object(), whole }
+    let moved = moved_in(doc.root(), before)
     let out = std.bytes.Bytes.with_capacity(json.len() + 64)
-    put_object(mut out, doc.root(), old, .Unknown)
+    put_object(mut out, doc.root(), before, moved, .Unknown)
     std.bytes.to_str(out) ?? json.clone()
 }
 
-priv fn put_object(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode, keep: Keep) {
-    if !new.is_object() || !old.is_object() { out.push_bytes(new.raw_bytes()); return }
+/// Adds the elements of a list by their `key`.
+priv fn add_by_key(list: std.json.DocNode, key: str, mut found: Map<str, std.json.DocNode>) {
+    if !list.is_array() { return }
+    let items = list.elems()
+    while items.next(list) is .Some(item) { let name = key_of(item, key); if !name.is_empty() { found.insert(name, item) } }
+}
+
+/// Goes through the messages of a thread, with the ID of the branch they are in, or an empty one.
+priv fn each_message(thread: std.json.DocNode, seen: |str, str, std.json.DocNode| -> ()) {
+    if thread.get("messages") is .Some(list) { each_in(list, "", seen) }
+    if thread.get("branches") is .Some(all) {
+        let items = all.elems()
+        while items.next(all) is .Some(b) { if b.get("messages") is .Some(list) { each_in(list, key_of(b, "id"), seen) } }
+    }
+}
+
+priv fn each_in(list: std.json.DocNode, branch: str, seen: |str, str, std.json.DocNode| -> ()) {
+    let items = list.elems()
+    while items.next(list) is .Some(item) { seen(key_of(item, "id"), branch, item) }
+}
+
+/// The messages that are in another list than before, since the user chose another version.
+priv fn moved_in(new: std.json.DocNode, before: Before) -> Moved {
+    let places: Map<str, str> = Map.new()
+    each_message(before.old, { id, branch, _m => places.insert(id.clone(), branch.clone()) })
+    let ids: Set<str> = Set.new()
+    each_message(new, { id, branch, _m => if places.lookup(id) is .Some(old) && old != branch { let _ = ids.insert(id.clone()) } })
+    let moved = Moved { olds: Map.new(), agains: Map.new() }
+    if ids.is_empty() { return moved }
+    each_message(before.old, { id, _b, m => if ids.contains(id) { moved.olds.insert(id.clone(), std.bytes.to_str(m.raw_bytes()) ?? "") } })
+    if !before.is_new { each_message(before.unchanged, { id, _b, m => if ids.contains(id) { moved.agains.insert(id.clone(), std.bytes.to_str(m.raw_bytes()) ?? "") } }) }
+    moved
+}
+
+/// A message that was in another list before.
+priv fn put_moved(mut out: std.bytes.Bytes, new: std.json.DocNode, moved: Moved, whole: bool) {
+    let id = key_of(new, "id")
+    let old = std.json.Doc.parse(moved.olds.lookup(id) ?? "") ?? { out.push_bytes(new.raw_bytes()); return }
+    let text = moved.agains.lookup(id)
+    let again = std.json.Doc.parse(text ?? "null") ?? { out.push_bytes(new.raw_bytes()); return }
+    put_object(mut out, new, Before { old: old.root(), unchanged: again.root(), is_new: text.is_none(), whole }, moved, .Message)
+}
+
+priv fn key_of(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(k) { k.as_str() ?? "" } else { "" } }
+
+priv fn put_object(mut out: std.bytes.Bytes, new: std.json.DocNode, before: Before, moved: Moved, keep: Keep) {
+    if !new.is_object() || !before.old.is_object() { out.push_bytes(new.raw_bytes()); return }
     out.push_byte(123)
     let first = true
     let fields = new.fields()
     while fields.next(new) is .Some(f) {
         let name = f.key_str()
         put_name(mut out, name, mut first)
-        if old.get(name) is .Some(before) { put_value(mut out, name, f.value, before, keep) } else { out.push_bytes(f.value.raw_bytes()) }
+        if before.at(name) is .Some(b) {
+            if name != "version" && b.stays(f.value) { out.push_bytes(b.old.raw_bytes()) } else { put_value(mut out, name, f.value, b, moved, keep) }
+        } else { out.push_bytes(f.value.raw_bytes()) }
     }
     if !(keep is .Variant) {
-        let rest = old.fields()
-        while rest.next(old) is .Some(f) {
+        let rest = before.old.fields()
+        while rest.next(before.old) is .Some(f) {
             let name = f.key_str()
             if new.get(name).is_some() || (keep is .Message && name == "text") { continue }
             put_name(mut out, name, mut first)
@@ -445,19 +530,20 @@ priv fn put_object(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.jso
     out.push_byte(125)
 }
 
-priv fn put_value(mut out: std.bytes.Bytes, name: str, value: std.json.DocNode, before: std.json.DocNode, keep: Keep) {
-    if keep is .Variant { put_object(mut out, value, before, .Unknown); return }
+priv fn put_value(mut out: std.bytes.Bytes, name: str, value: std.json.DocNode, before: Before, moved: Moved, keep: Keep) {
+    if keep is .Variant { put_object(mut out, value, before, moved, .Unknown); return }
     match name {
-        "messages" => put_list(mut out, value, before, "id", .Message)
-        "models" | "branches" | "marks" => put_list(mut out, value, before, "id", .Unknown)
-        "parts" => put_parts(mut out, value, before)
-        "body" => put_object(mut out, value, before, .Variant)
-        "overrides" => put_list(mut out, value, before, "model", .Unknown)
-        "hosting" | "sign_in" => put_object(mut out, value, before, .Variant)
-        "variables" => put_list(mut out, value, before, "name", .Unknown)
-        "value" => put_object(mut out, value, before, .Variant)
-        "settings" | "harness" | "tools" | "limits" | "permissions" | "appearance" | "queue" | "prices" | "compact" | "titles" => put_object(mut out, value, before, .Unknown)
-        "seen" => put_list(mut out, value, before, "path", .Unknown)
+        "messages" => put_list(mut out, value, before, moved, "id", .Message)
+        "models" | "branches" | "marks" => put_list(mut out, value, before, moved, "id", .Unknown)
+        "parts" => put_parts(mut out, value, before, moved)
+        "body" => put_object(mut out, value, before, moved, .Variant)
+        "overrides" => put_list(mut out, value, before, moved, "model", .Unknown)
+        "hosting" | "sign_in" => put_object(mut out, value, before, moved, .Variant)
+        "variables" => put_list(mut out, value, before, moved, "name", .Unknown)
+        "value" => put_object(mut out, value, before, moved, .Variant)
+        "settings" | "harness" | "tools" | "limits" | "permissions" | "appearance" | "queue" | "prices" | "compact" | "titles" | "attachments" | "error" | "detail" => put_object(mut out, value, before, moved, .Unknown)
+        "seen" => put_list(mut out, value, before, moved, "path", .Unknown)
+        "plan" => put_places(mut out, value, before, moved, "text")
         _ => out.push_bytes(value.raw_bytes())
     }
 }
@@ -482,35 +568,50 @@ priv fn is_same_part(a: std.json.DocNode, b: std.json.DocNode) -> bool {
 }
 
 /// Matches parts by their place, which changes only when a damaged one before them was left out.
-priv fn put_parts(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode) {
-    if !old.is_array() { out.push_bytes(new.raw_bytes()); return }
+priv fn put_parts(mut out: std.bytes.Bytes, new: std.json.DocNode, before: Before, moved: Moved) { put_places(mut out, new, before, moved, "") }
+
+/// Matches elements by their place. They have to be the same kind of part, or to have the same text in `key`.
+priv fn put_places(mut out: std.bytes.Bytes, new: std.json.DocNode, before: Before, moved: Moved, key: str) {
+    let old = before.old
+    if !new.is_array() || !old.is_array() { out.push_bytes(new.raw_bytes()); return }
     out.push_byte(91)
     let first = true
     let items = new.elems()
-    let before = old.elems()
+    let olds = old.elems()
+    let agains = before.unchanged.elems()
     while items.next(new) is .Some(item) {
         if !first { out.push_byte(44) }
         first = false
-        if before.next(old) is .Some(earlier) && is_same_part(item, earlier) { put_object(mut out, item, earlier, .Unknown) } else { out.push_bytes(item.raw_bytes()) }
+        let earlier = olds.next(old)
+        let again = agains.next(before.unchanged)
+        if earlier is .Some(e) && (if key.is_empty() { is_same_part(item, e) } else { same_text(item, e, key) }) {
+            put_object(mut out, item, Before { old: e, unchanged: again ?? e, is_new: before.is_new || again.is_none(), whole: before.whole }, moved, .Unknown)
+        } else { out.push_bytes(item.raw_bytes()) }
     }
     out.push_byte(93)
 }
 
+priv fn same_text(a: std.json.DocNode, b: std.json.DocNode, key: str) -> bool { a.get(key) is .Some(x) && b.get(key) is .Some(y) && x.as_str() == y.as_str() }
+
 /// Matches elements by their `key`, so reordering and removing work.
-priv fn put_list(mut out: std.bytes.Bytes, new: std.json.DocNode, old: std.json.DocNode, key: str, keep: Keep) {
-    let known: Map<str, std.json.DocNode> = Map.new()
-    let before = old.elems()
-    while before.next(old) is .Some(item) {
-        if item.get(key) is .Some(k) && k.as_str() is .Some(name) { known.insert(name, item) }
-    }
+priv fn put_list(mut out: std.bytes.Bytes, new: std.json.DocNode, before: Before, moved: Moved, key: str, keep: Keep) {
+    if !new.is_array() { out.push_bytes(new.raw_bytes()); return }
+    let olds: Map<str, std.json.DocNode> = Map.new()
+    let agains: Map<str, std.json.DocNode> = Map.new()
+    add_by_key(before.old, key, mut olds)
+    if !before.is_new { add_by_key(before.unchanged, key, mut agains) }
     out.push_byte(91)
     let first = true
     let items = new.elems()
     while items.next(new) is .Some(item) {
         if !first { out.push_byte(44) }
         first = false
-        let name = if item.get(key) is .Some(k) { k.as_str() ?? "" } else { "" }
-        if known.lookup(name) is .Some(earlier) { put_object(mut out, item, earlier, keep) } else { out.push_bytes(item.raw_bytes()) }
+        let name = key_of(item, key)
+        let again = agains.lookup(name)
+        if keep is .Message && moved.olds.contains(name) { put_moved(mut out, item, moved, before.whole) } else if olds.lookup(name) is .Some(e) { put_object(mut out, item, Before { old: e, unchanged: again ?? e, is_new: again.is_none(), whole: before.whole }, moved, keep) } else {
+            // A new branch can have messages that were somewhere else.
+            put_object(mut out, item, Before { old: item, unchanged: item, is_new: true, whole: before.whole }, moved, keep)
+        }
     }
     out.push_byte(93)
 }
