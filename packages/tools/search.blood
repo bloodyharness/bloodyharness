@@ -1,0 +1,185 @@
+/// Listing folders and searching in files.
+namespace tools
+
+/// The longest line searched whole. In a longer one only the start is. This and the next limit exist
+/// because a search in one line can't be interrupted.
+priv const MAX_LINE: u64 = 65536
+/// The same for patterns that need the slower engine.
+priv const MAX_LINE_SLOW: u64 = 2000
+priv const MAX_PATTERN: u64 = 1000
+/// The most text shown of a line that matches.
+priv const MAX_SHOWN: u64 = 400
+/// How many levels `list` goes down at most.
+priv const MAX_DEPTH: u64 = 16
+
+/// Walks `path`, skipping `.git` and what ignore files exclude. If `path` itself is excluded, someone
+/// asked for it by name, so then nothing is skipped.
+priv fn walk_of(root: str, path: str, depth: u64) -> walk.Walk needs { std.sys.Fs } {
+    let options = walk.Options.new([path.clone()])
+    options.hidden = true
+    options.gitignore = .Always
+    options.max_depth = depth
+    options.no_ignore = is_ignored(root, path)
+    walk.Walk.new(options)
+}
+
+/// Whether an ignore file in the project excludes `path`, or a folder around it.
+priv fn is_ignored(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if !is_inside(root, path) { return false }
+    let at = path.clone()
+    while at != root {
+        let above = std.path.parent(at) ?? root
+        let options = walk.Options.new([above.clone()])
+        options.hidden = true
+        options.enter_git = true
+        options.gitignore = .Always
+        options.max_depth = 1
+        let w = walk.Walk.new(options)
+        let found = false
+        while w.next() is .Some(e) { if e.path == at { found = true; break } }
+        if !found { return true }
+        at = above
+    }
+    false
+}
+
+priv fn check_folder(target: Target) needs { std.sys.Fs } fails { protocol.Error } {
+    let st = try { std.sys.Fs.stat(target.path)? } catch { e => fail if e.kind is .NotFound { missing_folder(target) } else { problem("Can't read", target.shown, e.kind) } }
+    if st.kind != .Dir { fail wrong("${visible(target.shown)} isn't a folder. Use read to see a file.") }
+}
+
+priv fn missing_folder(target: Target) -> protocol.Error { protocol.Error { kind: .NotFound, message: "There is no ${visible(target.shown)}. Use list with \".\" to see what there is." } }
+
+/// The entries of a folder, as many whole levels deep as fit.
+priv fn run_list(plan: protocol.ToolPlan, target: Target) -> protocol.ToolRun needs { std.sys.Fs } fails { protocol.Error } {
+    check_folder(target)?
+    let limits = plan.place.limits
+    let root = real_root(plan.place)?
+    let best: Vec<str> = []
+    let cut = false
+    let deeper = false
+    for depth in 1..=MAX_DEPTH {
+        let level: Vec<str> = []
+        let size = 0u64
+        let w = walk_of(root, target.path, depth)
+        let over = false
+        let has_more = false
+        while w.next() is .Some(e) {
+            let line = "${visible(e.rel)}${match e.kind { .Dir => "/", .Symlink => " (link)", .File => "", .Other => " (not a file)" }}"
+            size = size + line.len() + 1
+            if level.len() >= limits.list_entries || size + 300 > limits.output { over = true; break }
+            has_more = has_more || (e.kind is .Dir && e.depth == depth)
+            level.push(line)
+        }
+        if over && depth > 1 { deeper = true; break }
+        best = level
+        cut = over
+        deeper = has_more
+        if over || !has_more { break }
+    }
+    let out = std.text.join(best, "\n")
+    if best.is_empty() { out = "[This folder is empty, or holds only what .gitignore excludes]" }
+    if cut { out.push("\n[Only the first ${best.len()} entries. Use search or a command to find others]") } else if deeper { out.push("\n[Deeper folders hold more. List one of them to see it]") }
+    protocol.ToolRun { output: out }
+}
+
+priv fn compile_pattern(pattern: str) -> regex.Matcher fails { protocol.Error } {
+    if pattern.is_empty() { fail wrong("\"pattern\" is empty.") }
+    if pattern.len() > MAX_PATTERN { fail wrong("\"pattern\" is too long: at most $MAX_PATTERN bytes are allowed.") }
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch {
+        e => fail wrong("\"pattern\" can't be used: ${visible(e.why)}. Use a simpler regular expression, and put \\ before characters such as ( [ { . to find them as they are.")
+    }
+}
+
+priv struct Findings {
+    out: std.bytes.Bytes
+    matches: u64
+    full: bool
+    long_lines: u64
+}
+
+priv fn run_search(plan: protocol.ToolPlan, target: Target, cancel: std.tasks.CancelToken) -> protocol.ToolRun
+    needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    let limits = plan.place.limits
+    let root = real_root(plan.place)?
+    let a = read_arguments("search", plan.arguments, SEARCH_NAMES.to_vec(), limits.arguments)?
+    let matcher = compile_pattern(needed_text(a, "pattern")?)?
+    let filter = [walk.Glob.parse(glob) for glob in [text_argument(a, "files")? ?? ""] if !glob.is_empty()]
+    let until = std.sys.Clock.now() + std.num.min(limits.search_seconds, 86400) * 1000000000
+    let scratch = matcher.scratch()
+    let found = Findings { out: std.bytes.Bytes.new(), matches: 0, full: false, long_lines: 0 }
+    let secrets: Vec<str> = []
+    let too_large = 0u64
+    let late = false
+    let w = walk_of(root, target.path, 0)
+    while w.next() is .Some(e) {
+        if stopping(cancel) { return protocol.ToolRun { output: "[Stopped]", outcome: .Stopped } }
+        if std.sys.Clock.now() >= until { late = true; break }
+        if e.kind != .File { continue }
+        let rel = if e.rel.is_empty() { e.name.clone() } else { e.rel.clone() }
+        if !walk.allowed(filter, rel, .File) { continue }
+        let shown = if target.shown == "." { rel.clone() } else if e.rel.is_empty() { target.shown.clone() } else { std.path.join(target.shown, rel) }
+        if !target.secret && has_secret_name(std.text.split(shown, "/"), plan.place.secret_patterns) { secrets.push(visible(shown)); continue }
+        let read = try snapshot(e.path, shown, limits.file)
+        let bytes = match move read {
+            .Ok(.Some(s)) => { let Snapshot { bytes, .. } = move s; bytes }
+            .Ok(.None) => continue
+            .Err(_) => { too_large = too_large + 1; continue }
+        }
+        if is_binary(bytes) { continue }
+        late = search_file(matcher, mut scratch, bytes, visible(shown), limits, until, cancel, mut found)
+        if late || found.full { break }
+    }
+    if stopping(cancel) { return protocol.ToolRun { output: "[Stopped]", outcome: .Stopped } }
+    if found.matches == 0 { found.out.push_str("[No matches]\n") }
+    if found.full { found.out.push_str("[There are more matches. Use a more exact pattern, or a smaller path]\n") }
+    if late { found.out.push_str("[Stopped after ${limits.search_seconds} seconds. Search a smaller path]\n") }
+    if found.long_lines > 0 { found.out.push_str("[Of ${plural(found.long_lines, "very long line")} only the start was searched]\n") }
+    if too_large > 0 { found.out.push_str("[Not searched, because too large or not readable: ${plural(too_large, "file")}]\n") }
+    if !secrets.is_empty() {
+        let names = std.text.join(secrets[0..std.num.min(secrets.len(), 5)].to_vec(), ", ")
+        found.out.push_str("[Not searched, because they may hold secrets: ${shortened(names, 300)}${if secrets.len() > 5 { " and ${secrets.len() - 5} more" } else { "" }}]\n")
+    }
+    protocol.ToolRun { output: std.text.from_utf8_lossy(found.out) }
+}
+
+priv fn stopping(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } { cancel.is_cancelled() || std.tasks.scope_cancelled() }
+
+/// Adds the lines of one file that match. Returns true when time is up or it was cancelled.
+priv fn search_file(
+    matcher: regex.Matcher, mut scratch: regex.Scratch, bytes: [u8], shown: str, limits: protocol.ToolLimits, until: u64,
+    cancel: std.tasks.CancelToken, mut found: Findings,
+) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    let longest = if matcher.uses_pike() { MAX_LINE_SLOW } else { MAX_LINE }
+    let at: u64 = 0
+    let number = 0u64
+    let since = 0u64
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        number = number + 1
+        since = since + (end - start) + 1
+        if since > longest {
+            since = 0
+            if std.sys.Clock.now() >= until || stopping(cancel) { return true }
+        }
+        if end - start > longest { found.long_lines = found.long_lines + 1 }
+        let line = bytes[start..std.num.min(end, start + longest)]
+        let hit = matcher.find_bytes_at_scratch(line, 0, mut scratch)
+        if hit is .Some(span) {
+            let row = "$shown:$number: ${part_around(line, span.lo)}\n"
+            if found.matches >= limits.search_matches || found.out.len() + row.len() + 900 > limits.output { found.full = true; return false }
+            found.out.push_str(row)
+            found.matches = found.matches + 1
+        }
+    }
+    false
+}
+
+/// The line, or the part around byte `at` if it is long.
+priv fn part_around(line: [u8], at: u64) -> str {
+    if line.len() <= MAX_SHOWN { return std.text.from_utf8_lossy(line) }
+    let from = at - std.num.min(at, MAX_SHOWN / 4)
+    let to = std.num.min(line.len(), from + MAX_SHOWN)
+    "${if from > 0 { "..." } else { "" }}${std.text.from_utf8_lossy(line[from..to])}${if to < line.len() { "..." } else { "" }}"
+}

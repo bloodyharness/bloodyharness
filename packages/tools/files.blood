@@ -1,0 +1,313 @@
+/// Reading, editing and writing one text file.
+namespace tools
+
+priv const LOCKS: u64 = 64
+
+/// Makes checking and writing a file one step, for every thread in this process.
+priv struct FileLocks { locks: Vec<std.sync.Semaphore> }
+
+fn FileLocks.new() -> FileLocks { FileLocks { locks: [std.sync.Semaphore.new(1) for _ in 0..LOCKS] } }
+
+priv fn with_lock<R>(l: FileLocks, path: str, work: || -> R from { work } fails E) -> R fails E {
+    // Lower case, because `a.txt` and `A.txt` can be the same file.
+    let sum: u64 = 0
+    for b in std.bytes.of_str(std.text.lower(path)) { sum = (sum * 31 + b.to_u64()) % 1000003 }
+    let n = sum % LOCKS
+    l.locks[n].acquire(1)
+    defer l.locks[n].release(1)
+    work()?
+}
+
+/// A file's content at one moment.
+priv struct Snapshot { bytes: std.bytes.Bytes, mode: u32, hash: str }
+
+priv fn problem(what: str, shown: str, kind: std.sys.IoKind) -> protocol.Error {
+    protocol.Error { kind: if kind is .NotFound { .NotFound } else { .Storage }, message: "$what ${visible(shown)}: ${kind.message()}" }
+}
+
+/// Reads an ordinary file of at most `limit` bytes. Never follows a link, and never waits for a pipe
+/// or device. `.None` when there is nothing at `path`.
+priv fn snapshot(path: str, shown: str, limit: u64) -> Option<Snapshot> needs { std.sys.Fs } fails { protocol.Error } {
+    let name = visible(shown)
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let fd = match move opened {
+        .Ok(fd) => fd
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail problem("Can't read", shown, e.kind)
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail problem("Can't read", shown, e.kind) }
+    match st.kind {
+        .File => ()
+        .Dir => fail wrong("$name is a folder. Use list to see what is in it.")
+        _ => fail wrong("$name isn't an ordinary file, so it can't be used.")
+    }
+    if st.len > limit { fail wrong("$name is too large: ${st.len} bytes, and at most $limit are allowed. Use search, or a command that reads a part of it.") }
+    let bytes = try { std.sys.Fs.read_regular_bounded_fd(fd, limit)? } catch { e => fail problem("Can't read", shown, e.kind) }
+    let hash = hash_of(bytes)
+    .Some(Snapshot { bytes, mode: st.mode.to_u32() & 0o777, hash })
+}
+
+priv fn is_binary(bytes: [u8]) -> bool { std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() }
+
+/// The text to change. Only valid UTF-8 comes back unharmed after a change.
+priv fn editable(s: Snapshot, shown: str) -> str fails { protocol.Error } {
+    if is_binary(s.bytes) { fail wrong("${visible(shown)} isn't a text file, so this tool can't change it.") }
+    try { s.bytes.to_str()? } catch { _ => fail wrong("${visible(shown)} isn't UTF-8 text, so this tool can't change it without damaging it.") }
+}
+
+// -------------------------------------------------------------------- reading
+
+priv fn run_read(plan: protocol.ToolPlan, shown: str) -> protocol.ToolRun needs { std.sys.Fs } fails { protocol.Error } {
+    let limits = plan.place.limits
+    let arguments = read_arguments("read", plan.arguments, READ_NAMES.to_vec(), limits.arguments)?
+    let from = number_argument(arguments, "from_line")? ?? 1
+    let most = std.num.min(number_argument(arguments, "lines")? ?? limits.read_lines, limits.read_lines)
+    let .Some(s) = snapshot(plan.path, shown, limits.file)? else { fail missing_file(shown) }
+    if is_binary(s.bytes) { fail wrong("${visible(shown)} isn't a text file (${s.bytes.len()} bytes).") }
+    let notes: Vec<str> = []
+    let bytes = s.bytes.view_of()
+    if !std.bytes.is_valid_utf8(bytes) { notes.push("This isn't UTF-8 text. Unreadable bytes are shown as \u{FFFD}, and edit can't change it.") }
+    let at: u64 = if bytes.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let total = 0u64
+    let shown_lines = 0u64
+    let odd: Vec<str> = []
+    let out = std.bytes.Bytes.new()
+    let full = false
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        total = total + 1
+        if total < from || shown_lines >= most || full { continue }
+        let line = std.text.from_utf8_lossy(bytes[start..end])
+        // Room for the notes.
+        let room = limits.output - std.num.min(limits.output, out.len() + 700)
+        if line.len() + 24 > room {
+            full = true
+            if shown_lines > 0 { continue }
+            line = "${line[0..line.floor_char_boundary(room)]} [the rest of this line was left out: it has ${end - start} bytes]"
+        }
+        if odd.len() < 10 && has_deceptive(line) { odd.push("$total") }
+        out.push_str("$total\t$line\n")
+        shown_lines = shown_lines + 1
+    }
+    if total == 0 { notes.push("The file is empty.") } else if from > total { fail wrong("${visible(shown)} has only ${plural(total, "line")}, so there is no line $from.") }
+    let last = from + shown_lines - 1
+    if total > 0 && last < total { notes.push("Lines $from to $last of $total. Use from_line ${last + 1} to go on.") }
+    if !odd.is_empty() { notes.push("Invisible or direction-changing characters are on line ${std.text.join(odd, ", ")}.") }
+    for note in notes { out.push_str("[$note]\n") }
+    protocol.ToolRun { output: std.text.from_utf8_lossy(out), seen: [protocol.SeenFile { path: plan.path.clone(), hash: s.hash }] }
+}
+
+priv fn missing_file(shown: str) -> protocol.Error { protocol.Error { kind: .NotFound, message: "There is no file ${visible(shown)}. Use list to see what there is." } }
+
+// ------------------------------------------------------------------- changing
+
+/// What an edit or write would do to a file.
+priv struct Change { before: Option<Snapshot>, old: str, new: str }
+
+/// Works out the new text from the arguments and the file as it is now.
+priv fn plan_change(tool: str, arguments: str, path: str, shown: str, limits: protocol.ToolLimits) -> Change needs { std.sys.Fs } fails { protocol.Error } {
+    let name = visible(shown)
+    let before = snapshot(path, shown, limits.file)?
+    let old = if before is .Some(s) { editable(s, shown)? } else { "" }
+    let new = if tool == "edit" {
+        if before is .None { fail protocol.Error { kind: .NotFound, message: "There is no file $name. Use write to create it." } }
+        let a = read_arguments(tool, arguments, EDIT_NAMES.to_vec(), limits.arguments)?
+        replaced(old, needed_text(a, "old")?, needed_text(a, "new")?, name)?
+    } else {
+        let a = read_arguments(tool, arguments, WRITE_NAMES.to_vec(), limits.arguments)?
+        let text = needed_text(a, "text")?
+        // Keep what the model couldn't see: Windows line endings and the mark at the start.
+        if uses_crlf(old) { text = with_crlf(text) }
+        if old.starts_with("\u{FEFF}") && !text.starts_with("\u{FEFF}") { text = "\u{FEFF}$text" }
+        text
+    }
+    if new.contains("\0") { fail wrong("The new text has a zero character in it. Only text files can be written.") }
+    if new.len() > limits.file { fail wrong("$name would become too large: ${new.len()} bytes, and at most ${limits.file} are allowed.") }
+    if before.is_some() && old == new { fail wrong("$name already has exactly this text, so there is nothing to change.") }
+    Change { before, old, new }
+}
+
+/// Whether every line ends in CR LF.
+priv fn uses_crlf(text: str) -> bool {
+    let ends = std.bytes.count_byte(text, '\n')
+    ends > 0 && std.text.count(text, "\r\n") == ends
+}
+
+/// `text` with its only `old` replaced by `new`.
+priv fn replaced(text: str, old: str, new: str, name: str) -> str fails { protocol.Error } {
+    if old.is_empty() { fail wrong("\"old\" is empty. Give the exact text to replace, or use write for a whole file.") }
+    if old == new { fail wrong("\"old\" and \"new\" are the same, so there is nothing to change.") }
+    let from = old.clone()
+    let to = if uses_crlf(text) { with_crlf(new) } else { new.clone() }
+    let places = places_of(text, from)
+    if places.is_empty() && text.contains("\r\n") {
+        // The model saw plain line endings.
+        from = with_crlf(old)
+        to = with_crlf(new)
+        places = places_of(text, from)
+    }
+    if places.is_empty() {
+        fail wrong("\"old\" isn't in $name. It must match exactly, including spaces and line breaks, and without the line numbers that read shows. Read the file again to see its text.")
+    }
+    if places.len() > 1 {
+        let lines = [std.text.show(std.bytes.count_byte(text[0..at], '\n') + 1) for at in places[0..std.num.min(places.len(), 5)]]
+        let count = if places.len() > 5 { "more than 5" } else { std.text.show(places.len()) }
+        fail wrong("\"old\" is in $name $count times, on lines ${std.text.join(lines, ", ")}. Add text around it until it is there only once.")
+    }
+    "${text[0..places[0]]}$to${text[places[0] + from.len()..text.len()]}"
+}
+
+/// Where `needle` starts in `text`, also where it overlaps itself. Stops after six.
+priv fn places_of(text: str, needle: str) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let bytes = std.bytes.of_str(text)
+    let at: u64 = 0
+    while found.len() < 6 && at < bytes.len() {
+        let next = std.bytes.find(bytes, at, bytes.len(), needle)
+        if next >= bytes.len() { break }
+        found.push(next)
+        at = next + 1
+    }
+    found
+}
+
+priv fn prepare_change(place: protocol.ToolPlace, tool: str, arguments: str, target: Target) -> protocol.ToolPlan needs { std.sys.Fs } fails { protocol.Error } {
+    let name = visible(target.shown)
+    let change = plan_change(tool, arguments, target.path, target.shown, place.limits)?
+    let before_hash = ""
+    if change.before is .Some(s) {
+        let seen: Option<str> = .None
+        for file in place.seen { if file.path == target.path { seen = .Some(file.hash.clone()) } }
+        let .Some(hash) = seen else { fail wrong("Read $name first: a file can only be changed after reading it.") }
+        if hash != s.hash { fail wrong("$name changed since you last read it. Read it again, then make the change.") }
+        check_writable(target.path, target.shown)?
+        before_hash = s.hash.clone()
+    }
+    protocol.ToolPlan {
+        tool: tool.clone(), arguments: arguments.clone(), place: place.clone(),
+        action: .Edit { path: target.shown.clone(), hidden: target.hidden, secret: target.secret },
+        path: target.path.clone(), outside: target.outside, question: name, before_hash,
+        diff: diff_of(change, name, place.limits.diff),
+    }
+}
+
+/// Replacing a file needs no permission for the file itself, so ask for it here.
+priv fn check_writable(path: str, shown: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let fd = try { std.sys.Fs.open(path, .WriteOnlyNoFollow)? } catch { e => fail problem("Can't change", shown, e.kind) }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// More changed lines than this aren't compared one by one. With text made for it, that would take
+/// many seconds, and nothing can interrupt it.
+priv const MAX_COMPARED: u64 = 100000
+
+priv fn diff_of(change: Change, name: str, limit: u64) -> str {
+    // Line endings are kept, so they needn't be shown.
+    let old = visible(change.old.replace("\r\n", "\n"))
+    let new = visible(change.new.replace("\r\n", "\n"))
+    let from = if change.before.is_some() { name.clone() } else { "/dev/null" }
+    let text = plain_diff(old, new, from, name) ?? std.text.from_utf8_lossy(diff.format_unified(old, new, from, name, 3))
+    if text.len() <= limit { return text }
+    "[This diff is too long to show: only $limit of ${text.len()} bytes follow]\n${text[0..text.floor_char_boundary(limit)]}\n"
+}
+
+/// A diff that takes everything between the first and the last change as one replacement. `.None` if
+/// that is little enough to compare properly.
+priv fn plain_diff(old: str, new: str, from: str, to: str) -> Option<str> {
+    let a = std.bytes.of_str(old)
+    let b = std.bytes.of_str(new)
+    let head = std.bytes.common_prefix_len(a, b)
+    while head > 0 && a[head - 1] != '\n' { head = head - 1 }
+    let tail: u64 = 0
+    let most = std.num.min(a.len(), b.len()) - head
+    while tail < most && a[a.len() - tail - 1] == b[b.len() - tail - 1] { tail = tail + 1 }
+    // Back to the start of a line in both.
+    while tail > 0 && !(starts_line(a, a.len() - tail) && starts_line(b, b.len() - tail)) { tail = tail - 1 }
+    let gone = a[head..a.len() - tail]
+    let come = b[head..b.len() - tail]
+    let counts = (diff.line_count(gone), diff.line_count(come))
+    if counts.0 + counts.1 <= MAX_COMPARED { return .None }
+    let first = std.bytes.count_byte(a[0..head], '\n') + 1
+    let out = std.bytes.Bytes.new()
+    out.push_str("--- $from\n+++ $to\n@@ -$first,${counts.0} +$first,${counts.1} @@\n")
+    push_marked(mut out, gone, '-')
+    push_marked(mut out, come, '+')
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn starts_line(bytes: [u8], at: u64) -> bool { at == 0 || bytes[at - 1] == '\n' }
+
+priv fn push_marked(mut out: std.bytes.Bytes, bytes: [u8], mark: u8) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        out.push_byte(mark)
+        out.push_bytes(bytes[start..end])
+        out.push_byte('\n')
+    }
+}
+
+priv fn run_change(locks: FileLocks, plan: protocol.ToolPlan, shown: str) -> protocol.ToolRun needs { std.sys.Fs } fails { protocol.Error } {
+    let name = visible(shown)
+    with_lock(locks, plan.path, { =>
+        if !is_unmoved(plan.path) { fail wrong("The folder of $name changed in the meantime. Try again.") }
+        let now = snapshot(plan.path, shown, plan.place.limits.file)?
+        let hash = if now is .Some(s) { s.hash.clone() } else { "" }
+        if hash != plan.before_hash { fail wrong("$name changed in the meantime, so nothing was written. Read it again, then make the change.") }
+        let change = plan_change(plan.tool, plan.arguments, plan.path, shown, plan.place.limits)?
+        let mode: Option<u32> = if now is .Some(s) { .Some(s.mode) } else { .None }
+        put_file(plan.path, shown, change.new, mode)?
+        let after = hash_of(change.new)
+        protocol.ToolRun {
+            output: if now.is_none() { "Created $name." } else if plan.tool == "edit" { "Edited $name." } else { "Replaced $name." },
+            change: .Some(protocol.FileChange { path: plan.path.clone(), before: if now.is_some() { .Some(change.old) } else { .None }, after_hash: after.clone() }),
+            seen: [protocol.SeenFile { path: plan.path.clone(), hash: after.clone() }],
+        }
+    })?
+}
+
+/// Replaces `path` in one step, or creates it with the folders it needs. The caller holds its lock.
+priv fn put_file(path: str, shown: str, text: str, mode: Option<u32>) needs { std.sys.Fs } fails { protocol.Error } {
+    try {
+        if mode.is_none() { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")? }
+        let file = std.sys.AtomicFile.create(path, 0o644)?
+        let written = try file.write_all(text)
+        let (temporary, fd) = std.sys.AtomicFile.into_parts(move file)
+        let ready = try {
+            written?
+            if mode is .Some(m) { std.sys.set_file_mode(fd, m)? }
+            // So that a power cut leaves the old or the new file, never an empty one.
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        let done = try { ready?; std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(path))? }
+        if done is .Err(e) {
+            let _ = try std.sys.Fs.remove_os(temporary)
+            fail e
+        }
+    } catch { std.sys.IoError { kind, .. } => fail problem("Can't write", shown, kind) }
+}
+
+priv fn undo_change(locks: FileLocks, place: protocol.ToolPlace, change: protocol.FileChange) needs { std.sys.Fs } fails { protocol.Error } {
+    let target = find_target(place, change.path)?
+    let name = visible(target.shown)
+    if target.path != change.path { fail wrong("$name can't be restored: its folder is a link now.") }
+    with_lock(locks, target.path, { => put_back(target, change, place.limits.file)? })?
+}
+
+/// The caller holds the file's lock.
+priv fn put_back(target: Target, change: protocol.FileChange, limit: u64) needs { std.sys.Fs } fails { protocol.Error } {
+    let name = visible(target.shown)
+    let .Some(now) = snapshot(target.path, target.shown, limit)? else {
+        fail protocol.Error { kind: .NotFound, message: "$name can't be restored: it was deleted or moved." }
+    }
+    if now.hash != change.after_hash { fail wrong("$name can't be restored: it changed after this edit.") }
+    if change.before is .Some(text) { put_file(target.path, target.shown, text, .Some(now.mode))? } else {
+        try { std.sys.Fs.remove(target.path)? } catch { e => fail problem("Can't remove", target.shown, e.kind) }
+    }
+}
