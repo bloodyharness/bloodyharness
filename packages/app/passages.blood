@@ -1,0 +1,310 @@
+/// The text of a message as something to point at: where a place in it is, the word or paragraph
+/// there, and what a stretch of it is as plain text or as Markdown.
+///
+/// Nothing here depends on how the text was laid out, so places hold while the window changes its
+/// width or a reply is still being written.
+namespace app
+
+/// A place in what a message shows.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    /// The segment's first part in the message.
+    pub part: u64
+    /// Where the section starts in the segment's source. What a user typed is one section.
+    pub section: u64 = 0
+    /// How far into the section, as [[Block.size]] counts.
+    pub at: u64 = 0
+}
+
+pub fn Place.is_before(a: Place, b: Place) -> bool {
+    if a.part != b.part { return a.part < b.part }
+    if a.section != b.section { return a.section < b.section }
+    a.at < b.at
+}
+
+/// A stretch of a message, from its first place to its last.
+@derive(Copy, Eq, Show)
+pub struct Range { pub from: Place, pub to: Place }
+
+pub fn Range.is_empty(r: Range) -> bool { r.from == r.to }
+pub fn Range.with(a: Range, b: Range) -> Range { Range { from: if b.from.is_before(a.from) { b.from } else { a.from }, to: if a.to.is_before(b.to) { b.to } else { a.to } } }
+pub fn Range.has(r: Range, p: Place) -> bool { !p.is_before(r.from) && p.is_before(r.to) }
+
+priv const TO_THE_END: u64 = 0xffffffffffffffffu64
+
+/// What the range covers of one section.
+pub fn Range.within(r: Range, part: u64, section: u64) -> (u64, u64) {
+    let start = Place { part, section }
+    let end = Place { part, section, at: TO_THE_END }
+    if end.is_before(r.from) || !start.is_before(r.to) { return (0, 0) }
+    (if start.is_before(r.from) { r.from.at } else { 0 }, if r.to.is_before(end) { r.to.at } else { TO_THE_END })
+}
+
+/// The text of one segment.
+pub struct Passage {
+    pub part: u64
+    pub source: str
+    /// Typed by the user, so it isn't Markdown.
+    plain: bool
+    sections: Vec<Section>
+}
+
+/// The passages that a message shows, in order. Goes through its parts as `lay_out_parts` does.
+pub fn passages(m: protocol.Message, cards: Cards) -> Vec<Passage> {
+    let n = m.parts.len()
+    let writing = m.status == protocol.MessageStatus.Streaming
+    let out: Vec<Passage> = []
+    let i: u64 = 0
+    while i < n {
+        let (end, source) = match m.parts[i].body {
+            .Text { .. } => {
+                let end = i + 1
+                while end < n && m.parts[end].body is .Text { .. } { end += 1 }
+                (end, joined_run(m.parts, i, end))
+            }
+            .Reasoning { .. } => {
+                let end = thinking_end(m.parts, i)
+                (end, if cards.view != protocol.View.Focus && cards.shows_thinking("${m.id} $i") { joined_thinking(m.parts, i, end) } else { "" })
+            }
+            _ => (i + 1, "")
+        }
+        if !source.is_empty() { out.push(Passage.read(i, move source, m.role == .User, writing && end == n)) }
+        i = end
+    }
+    out
+}
+
+priv fn Passage.read(part: u64, move source: str, plain: bool, growing: bool) -> Passage {
+    let sections: Vec<Section> = if plain { [Section { start: 0, parts: [Part { inside: [], block: .Text { level: 0, body: RichText.plain(source) } }] }] } else { read_markdown(source, growing) }
+    Passage { part, source, plain, sections }
+}
+
+/// Everything in them.
+pub fn all_of(all: Vec<Passage>) -> Range {
+    let r = Range { from: Place { part: 0 }, to: Place { part: 0 } }
+    if all.is_empty() { return r }
+    let last = all[all.len() - 1]
+    if last.sections.is_empty() { return r }
+    let s = last.sections[last.sections.len() - 1]
+    Range { from: Place { part: all[0].part }, to: Place { part: last.part, section: s.start, at: size_of(s.parts) - 1 } }
+}
+
+priv fn size_of(parts: Vec<Part>) -> u64 {
+    let n: u64 = 0
+    for p in parts { n += p.block.size() }
+    std.num.max(n, 1)
+}
+
+/// The text around a place that belongs together, and where it starts.
+priv fn unit_at(p: Passage, place: Place) -> Option<(str, u64)> {
+    let s = p.sections.find({ s => s.start == place.section }) ?? return .None
+    let at: u64 = 0
+    for x in s.parts {
+        let size = x.block.size()
+        if place.at >= at + size { at += size; continue }
+        match x.block {
+            .Text { body, .. } => return .Some((body.text.clone(), at))
+            .Code { text, .. } => return .Some((text.clone(), at))
+            .Table { rows, .. } => for r in rows { for c in r { if place.at <= at + c.text.len() { return .Some((c.text.clone(), at)) }; at += c.text.len() + 1 } }
+            .Rule | .Empty => ()
+        }
+        return .None
+    }
+    .None
+}
+
+/// The word there, or the run of spaces or signs.
+pub fn word_at(all: Vec<Passage>, place: Place) -> Range {
+    let p = all.find({ p => p.part == place.part }) ?? return Range { from: place, to: place }
+    let .Some((text, start)) = unit_at(p, place) else { return Range { from: place, to: place } }
+    let (lo, hi) = ui.edit_run(text, 0, text.len(), text.floor_char_boundary(std.num.min(place.at.saturating_sub(start), text.len())))
+    Range { from: Place { at: start + lo, ..place }, to: Place { at: start + hi, ..place } }
+}
+
+/// The paragraph, table cell or line of code there.
+pub fn paragraph_at(all: Vec<Passage>, place: Place) -> Range {
+    let p = all.find({ p => p.part == place.part }) ?? return Range { from: place, to: place }
+    let .Some((text, start)) = unit_at(p, place) else { return Range { from: place, to: place } }
+    let at = text.floor_char_boundary(std.num.min(place.at.saturating_sub(start), text.len()))
+    let lo = (try { text[0..at].rfind("\n")? + 1 } catch { std.NotFound { .. } => 0 })
+    let hi = text.find_from("\n", at) ?? text.len()
+    Range { from: Place { at: start + lo, ..place }, to: Place { at: start + hi, ..place } }
+}
+
+// ------------------------------------------------------------------ writing
+
+/// What `range` covers. As Markdown, whole sections come out exactly as they were written, and the rest is
+/// written anew, so that half of a bold word is bold too.
+pub fn words_in(all: Vec<Passage>, range: Range, markdown: bool) -> str {
+    let out = ""
+    for p in all {
+        // Where the source has been copied up to, if the section before this one was copied whole.
+        let copied: Option<u64> = .None
+        for i in 0..p.sections.len() {
+            let s = p.sections[i]
+            let (lo, hi) = range.within(p.part, s.start)
+            if hi <= lo { continue }
+            let end = if i + 1 < p.sections.len() { p.sections[i + 1].start } else { p.source.len() }
+            let whole = lo == 0 && hi >= size_of(s.parts) - 1
+            if markdown && whole && !p.plain {
+                let text = part(p.source, s.start, end).trim_end()
+                if copied is .Some(from) { out.push(part(p.source, from, s.start)) } else if !out.is_empty() { out.push("\n\n") }
+                out.push(text)
+                copied = .Some(s.start + text.len())
+                continue
+            }
+            copied = .None
+            let text = write_parts(s.parts, lo, hi, markdown && !p.plain)
+            if text.is_empty() { continue }
+            if !out.is_empty() { out.push("\n\n") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+/// How much of a text of `len` bytes at `at` lies in `lo..hi`. `.None` when nothing does.
+priv fn clip(at: u64, len: u64, lo: u64, hi: u64) -> Option<(u64, u64)> {
+    let from = std.num.max(lo, at)
+    let to = std.num.min(hi, at + len)
+    if from < to { .Some((from - at, to - at)) } else { .None }
+}
+
+priv fn write_parts(parts: Vec<Part>, lo: u64, hi: u64, markdown: bool) -> str {
+    // Within a single part, only its text counts and not the list it is in.
+    let touched: u64 = 0
+    let at: u64 = 0
+    for p in parts { let size = p.block.size(); if at < hi && at + size > lo && !(p.block is .Rule) && (clip(at, size - 1, lo, hi).is_some() || p.block is .Empty) { touched += 1 }; at += size }
+    let many = touched > 1
+    let out = ""
+    let begun: u64 = 0
+    let before: Vec<Around> = []
+    at = 0
+    for p in parts {
+        let here = at
+        at += p.block.size()
+        let text = match p.block {
+            .Text { level, body } => {
+                let .Some((from, to)) = clip(here, body.text.len(), lo, hi) else { continue }
+                let words = if markdown { write_inline(body, from, to) } else { part(body.text, from, to).to_owned() }
+                if markdown && many && level > 0 && from == 0 { "${"#".repeat(level)} $words" } else { words }
+            }
+            .Code { language, text } => {
+                let .Some((from, to)) = clip(here, text.len(), lo, hi) else { continue }
+                if markdown { fenced(language, part(text, from, to)) } else { part(text, from, to).to_owned() }
+            }
+            .Table { aligns, rows } => {
+                let t = write_table(aligns, rows, here, lo, hi, markdown)
+                if t.is_empty() { continue }
+                t
+            }
+            .Rule => { if !markdown || here < lo || here >= hi { continue }; "---" }
+            .Empty => { if here < lo || here >= hi { continue }; "" }
+        }
+        // The marks of the lists and quotes around it, for its first line and for the others.
+        let first = ""
+        let rest = ""
+        let shared = ""
+        let starts_item = false
+        if many {
+            for a in p.inside {
+                let known = before.any({ b => b.id == a.id })
+                match a.bullet {
+                    .None => { if markdown { first.push("> "); rest.push("> "); if known { shared.push("> ") } } }
+                    .Some(b) => {
+                        let mark = match b { .Dot => "- ", .Number { text } => "$text ", .Task { done } => if done { "- [x] " } else { "- [ ] " } }
+                        let room = " ".repeat(if b is .Number { .. } { mark.len() } else { 2 })
+                        if a.id > begun { first.push(mark); starts_item = true } else { first.push(room) }
+                        rest.push(room)
+                        if known { shared.push(room) }
+                    }
+                }
+                begun = std.num.max(begun, a.id)
+            }
+        }
+        if !out.is_empty() {
+            let tight = starts_item && before.any({ b => b.bullet is .Some(_) })
+            if tight { out.push("\n") } else { out.push("\n${shared.trim_end()}\n") }
+        }
+        out.push(first)
+        out.push(if rest.is_empty() { text } else { text.replace("\n", "\n$rest") })
+        before = p.inside.clone()
+    }
+    out
+}
+
+priv fn fenced(language: str, text: str) -> str {
+    let mark = "```"
+    while text.contains(mark) { mark.push("`") }
+    "$mark$language\n$text\n$mark"
+}
+
+priv fn write_table(aligns: Vec<Align>, rows: Vec<Vec<RichText>>, from: u64, lo: u64, hi: u64, markdown: bool) -> str {
+    let at = from
+    let cells: u64 = 0
+    let single = ""
+    let lines: Vec<str> = []
+    for r in rows {
+        let any = false
+        let line: Vec<str> = []
+        for c in r {
+            let text = if clip(at, c.text.len(), lo, hi) is .Some((a, b)) { any = true; cells += 1; if markdown { write_inline(c, a, b) } else { part(c.text, a, b).to_owned() } } else { "" }
+            if !text.is_empty() { single = text.clone() }
+            line.push(if markdown { text.replace("|", "\\|").replace("\n", " ") } else { text })
+            at += c.text.len() + 1
+        }
+        if !any { continue }
+        lines.push(if markdown { "| ${std.text.join(line, " | ")} |" } else { std.text.join(line, "\t") })
+        if markdown && lines.len() == 1 { lines.push("| ${std.text.join([match a { .Left => "---", .Center => ":-:", .Right => "--:" } for a in aligns], " | ")} |") }
+    }
+    if cells == 1 { single } else { std.text.join(lines, "\n") }
+}
+
+@derive(Copy, Eq)
+priv enum Sign { Bold, Italic, Strike, Link { id: u64 } }
+
+/// Writes marked-up text again as Markdown.
+priv fn write_inline(t: RichText, from: u64, to: u64) -> str {
+    let out = ""
+    let open: Vec<Sign> = []
+    for s in t.spans {
+        let text = part(t.text, std.num.max(s.start, from), std.num.min(s.end, to)).to_owned()
+        if text.is_empty() || s.end <= from || s.start >= to { continue }
+        let want: Vec<Sign> = []
+        // A bare address is a link by itself.
+        if s.style.link > 0 && s.style.link <= t.links.len() && t.links[s.style.link - 1].address != part(t.text, s.start, s.end) { want.push(.Link { id: s.style.link }) }
+        if s.style.bold { want.push(.Bold) }
+        if s.style.italic { want.push(.Italic) }
+        if s.style.strike { want.push(.Strike) }
+        // What isn't wanted any more has to close, and so has everything opened after it.
+        let keep: u64 = 0
+        while keep < open.len() && want.contains(open[keep]) { keep += 1 }
+        out = close_marks(move out, mut open, keep, t)
+        // A mark next to a space wouldn't be read as one.
+        let body = text.trim_start()
+        out.push(part(text, 0, text.len() - body.len()))
+        if body.is_empty() { continue }
+        for m in want { if !open.contains(m) { out.push(match m { .Bold => "**", .Italic => "*", .Strike => "~~", .Link { .. } => "[" }); open.push(m) } }
+        if s.style.code {
+            let mark = "`"
+            while body.contains(mark) { mark.push("`") }
+            let gap = if body.starts_with("`") || body.ends_with("`") { " " } else { "" }
+            out.push("$mark$gap$body$gap$mark")
+        } else { out.push(body.replace("\\", "\\\\").replace("*", "\\*").replace("`", "\\`")) }
+    }
+    close_marks(move out, mut open, 0, t)
+}
+
+priv fn close_marks(move text: str, mut open: Vec<Sign>, keep: u64, t: RichText) -> str {
+    if open.len() <= keep { return text }
+    let out = text.trim_end()
+    let spaces = part(text, out.len(), text.len()).to_owned()
+    while open.len() > keep {
+        match open[open.len() - 1] {
+            .Bold => out.push("**"), .Italic => out.push("*"), .Strike => out.push("~~")
+            .Link { id } => { if id <= t.links.len() { out.push("](${t.links[id - 1].address})") } else { out.push("]") } }
+        }
+        open.truncate(open.len() - 1)
+    }
+    "$out$spaces"
+}

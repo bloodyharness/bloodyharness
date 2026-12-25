@@ -1,0 +1,343 @@
+/// Selecting text in the conversation with the mouse, and the menu of a right-click on it.
+///
+/// A selection lies in one message and is kept as places in its text, so it stays right while the
+/// message is laid out again or grows.
+namespace app
+
+/// What a drag or Shift+click grows by.
+@derive(Copy, Eq, Show)
+pub enum Grain { Letter, Word, Paragraph }
+
+pub struct Selection {
+    /// The message's ID.
+    pub message: str
+    /// What was first pressed on, and where the pointer went from there. Each is a whole [[Grain]].
+    anchor: Range
+    head: Range
+    grain: Grain
+    pub dragging: bool = true
+    /// Where the pointer is while it drags outside the view, which scrolls.
+    pub outside: Option<(f32, f32)> = .None
+}
+
+pub fn Selection.range(x: Selection) -> Range { x.anchor.with(x.head) }
+
+@derive(Eq, Show)
+pub enum Selecting {
+    Press { message: str, at: Place, grain: Grain, extend: bool }
+    /// `pin` is the conversation's place right now.
+    Drag { to: Place, outside: Option<(f32, f32)>, pin: Scroll }
+    /// The view scrolled under a pointer that drags outside of it.
+    Pull { to: Place, scroll: Scroll }
+    Release
+    Clear
+    /// A right-click at `x`, `y` in the window. `link` and `code` are what it was on, or empty.
+    OpenMenu { message: str, at: Place, x: f32, y: f32, link: str, code: str }
+    Copy { markdown: bool }
+    Quote
+    All
+}
+
+/// The selected text's message, by its place in the thread, and the range. `.None` when nothing is.
+pub fn State.selected(s: State) -> Option<(u64, Range)> {
+    let .Some(x) = s.selection else { return .None }
+    let .Some(t) = s.thread else { return .None }
+    let r = x.range()
+    if r.is_empty() { return .None }
+    let i = t.messages.find_index({ m => m.id == x.message }) ?? return .None
+    .Some((i, r))
+}
+
+pub fn State.selected_text(s: State, markdown: bool) -> str {
+    let .Some((i, r)) = s.selected() else { return "" }
+    if s.thread is .Some(t) { words_in(passages(t.messages[i], s.cards), r, markdown) } else { "" }
+}
+
+/// Puts the selected text on the clipboard. False when there is none.
+fn State.copy_selected(mut s: State) -> bool {
+    let text = s.selected_text(false)
+    if text.is_empty() { return false }
+    s.wants.push(.WriteClipboard { text })
+    true
+}
+
+priv fn State.grow(s: State, message: str, at: Place, grain: Grain) -> Range {
+    let point = Range { from: at, to: at }
+    if grain == .Letter { return point }
+    let .Some(t) = s.thread else { return point }
+    let m = t.messages.find({ m => m.id == message }) ?? return point
+    let all = passages(m, s.cards)
+    if grain == .Word { word_at(all, at) } else { paragraph_at(all, at) }
+}
+
+pub fn State.select(mut s: State, move what: Selecting, mut cmds: ui.Cmds<Msg>) {
+    match move what {
+        .Press { message, at, grain, extend } => {
+            // Only one selection at a time, so that it's clear what Copy means.
+            s.composer.anchor = s.composer.caret
+            let head = s.grow(message, at, grain)
+            if extend && std.mem.take(mut s.selection) is .Some(x) && x.message == message { s.selection = .Some(Selection { head, dragging: true, ..move x }) }
+            else { s.selection = .Some(Selection { message, anchor: head, head, grain }) }
+        }
+        .Drag { to, outside, pin } => {
+            s.drag_to(to, outside)
+            // New text would push away what is being selected.
+            if s.scroll is .Follow && s.selected().is_some() && s.open is .Some(id) && s.is_working(id) { s.scroll = pin }
+        }
+        .Pull { to, scroll } => {
+            s.scroll = scroll
+            if s.selection is .Some(x) { let outside = x.outside; s.drag_to(to, outside) }
+        }
+        .Release => {
+            if std.mem.take(mut s.selection) is .Some(x) { x.dragging = false; x.outside = .None; if !x.range().is_empty() { s.selection = .Some(move x) } }
+            // Typing goes on where it was.
+            cmds.focus(composer_id())
+        }
+        .Clear => { s.selection = .None }
+        .OpenMenu { message, at, x, y, link, code } => {
+            let kept = s.selection is .Some(old) && old.message == message && old.range().has(at)
+            if !kept { let word = s.grow(message, at, .Word); s.selection = .Some(Selection { message, anchor: word, head: word, grain: .Word, dragging: false }) }
+            s.menu_x = x; s.menu_y = y
+            s.menu = .Text { link, code }
+            let items = s.text_menu()
+            if !items.is_empty() { cmds.focus(menu_item_id(items[0].key)) }
+        }
+        .Copy { markdown } => {
+            let text = s.selected_text(markdown)
+            if !text.is_empty() { s.copy_text(move text, mut cmds) }
+            s.close_text_menu(mut cmds)
+        }
+        .Quote => { let text = s.selected_text(true); s.close_text_menu(mut cmds); s.quote(text) }
+        .All => {
+            if s.selection is .Some(x) && s.thread is .Some(t) && t.messages.find_index({ m => m.id == x.message }) is .Some(i) {
+                let all = all_of(passages(t.messages[i], s.cards))
+                s.selection = .Some(Selection { message: x.message.clone(), anchor: all, head: all, grain: .Letter, dragging: false })
+            }
+            s.close_text_menu(mut cmds)
+        }
+    }
+}
+
+priv fn State.drag_to(mut s: State, to: Place, outside: Option<(f32, f32)>) {
+    let .Some(x) = std.mem.take(mut s.selection) else { return }
+    if x.dragging { x.head = s.grow(x.message, to, x.grain); x.outside = outside }
+    s.selection = .Some(move x)
+}
+
+pub fn State.close_text_menu(mut s: State, mut cmds: ui.Cmds<Msg>) { if s.menu is .Text { .. } { s.menu = .None; cmds.focus(composer_id()) } }
+
+/// Puts text into the message box as a Markdown quote, and the caret below it.
+pub fn State.quote(mut s: State, text: str) {
+    if text.is_empty() { return }
+    let e = s.composer
+    let before = e.text[0..e.start()]
+    let gap = if before.trim().is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with("\n") { "\n" } else { "\n\n" }
+    let quoted = "$gap> ${text.replace("\n", "\n> ")}\n\n"
+    s.composer.insert(quoted)
+}
+
+// ------------------------------------------------------------ under the pointer
+
+/// What is at a point of a message's text.
+struct Hit {
+    place: Place
+    /// Empty when there is none.
+    link: str = ""
+    code: str = ""
+}
+
+/// The place in the message nearest to `x`, `y`, from the top left of its text.
+fn Laid.hit(l: Laid, x: f32, y: f32, mut fonts: Fonts) -> Option<Hit> {
+    let best: Option<(u64, u64, u64)> = .None
+    let nearest: (f32, f32) = (1000000000.0, 0.0)
+    for i in 0..l.segments.len() {
+        let b = l.segments[i]
+        let (left, down) = b.text_corner(fonts.sizes)
+        for k in 0..b.pieces.len() {
+            let p = b.pieces[k]
+            let top = down + p.y
+            if best.is_some() && distance(y, top, p.sheet.height) > nearest.0 { continue }
+            for n in 0..p.sheet.lines.len() {
+                let t = p.sheet.lines[n]
+                if t.ours { continue }
+                let far = distance(y, top + t.y, t.height)
+                if far > nearest.0 { continue }
+                // Cells of a table are next to each other.
+                let aside = if x < left + t.x { left + t.x - x } else { x - left - t.x }
+                if far < nearest.0 || (x >= left + t.x && nearest.1 >= 0.0 && aside < nearest.1) || (nearest.1 < 0.0 && x >= left + t.x) { best = .Some((i, k, n)); nearest = (far, if x < left + t.x { -aside } else { aside }) }
+            }
+        }
+    }
+    let .Some((i, k, n)) = best else { return .None }
+    let b = l.segments[i]
+    let (left, down) = b.text_corner(fonts.sizes)
+    let p = b.pieces[k]
+    let t = p.sheet.lines[n]
+    let top = down + p.y + t.y
+    let h = Hit { place: Place { part: b.part, section: p.start, at: t.at } }
+    // Above the first line and below the last one, everything of that side is meant.
+    let along = if y < top - t.height { -1.0 } else if y > top + t.height * 2.0 { 1000000.0 } else { x - left - t.x }
+    let from: f32 = 0.0
+    for r in t.runs {
+        let pad = if r.code { CHIP_PAD } else { 0.0 }
+        let source = r.source()
+        let at: u64 = 0
+        let w = from + pad
+        while at < source.len() {
+            let d = std.text.decode_char(source, at)
+            let cw = fonts.width(r.font, d.c)
+            if along < w + cw / 2.0 { break }
+            w += cw
+            at += d.len
+        }
+        h.place.at = r.at + at
+        let end = from + pad * 2.0 + text_width(source, r.font, mut fonts)
+        if along >= from && along < end && y >= top && y < top + t.height && r.link is .Some(link) { h.link = link.address.clone() }
+        if along < end { break }
+        from = end
+    }
+    let boxes = [m for m in p.sheet.marks if m.kind == MarkKind.CodeBox]
+    for c in 0..std.num.min(boxes.len(), p.sheet.codes.len()) {
+        let m = boxes[c]
+        let above = down + p.y + m.y
+        if y >= above && y < above + m.h && x >= left + m.x && x < left + m.x + m.w { h.code = p.sheet.codes[c].text.clone() }
+    }
+    .Some(h)
+}
+
+/// How far `y` is from something `h` high at `top`.
+priv fn distance(y: f32, top: f32, h: f32) -> f32 { if y < top { top - y } else if y >= top + h { y - top - h } else { 0.0 } }
+
+/// Where a message's text begins in the view, for a column that starts at `left`.
+priv fn text_start(l: Laid, m: protocol.Message, b: Placed, page: Transcript, left: f32) -> (f32, f32) {
+    if m.role == .User { (left + page.width - BUBBLE_X - l.bubble_text(page), b.y + BUBBLE_Y) } else { (left, b.y) }
+}
+
+/// Where dragging to `x`, `y` in the view leads, in the message that the selection is in.
+priv fn drag_place(messages: Vec<protocol.Message>, message: str, placed: Vec<Placed>, page: Transcript, cards: Cards, left: f32, x: f32, y: f32, mut cache: Cache) -> Option<Place> {
+    let i = messages.find_index({ m => m.id == message }) ?? return .None
+    if placed.is_empty() { return .None }
+    if i < placed[0].index { return .Some(all_of(passages(messages[i], cards)).to) }
+    let b = placed.find({ b => b.index == i }) ?? return .Some(all_of(passages(messages[i], cards)).from)
+    let l = cache.laid.take_or(i, Laid { guessed: true })
+    let (tx, ty) = text_start(l, messages[i], b, page, left)
+    let found = l.hit(x - tx, y - ty, mut cache.fonts)
+    cache.laid.insert(i, move l)
+    if found is .Some(h) { .Some(h.place) } else { .None }
+}
+
+/// What the pointer does in the conversation.
+pub fn answer_pointer(s: State, messages: Vec<protocol.Message>, placed: Vec<Placed>, page: Transcript, e: ui.InputEvent, mut cache: Cache) -> ui.Reply<Msg> {
+    let left = std.num.max((e.rect.w - page.width) / 2.0, 0.0)
+    match e.kind {
+        .Down { button, clicks } => {
+            let away: ui.Reply<Msg> = if s.selection is .Some(_) { .Send(.Select { what: .Clear }) } else { .Pass }
+            let b = placed.find({ b => e.y >= b.y && e.y < b.y + b.height }) ?? return away
+            let m = messages[b.index]
+            // An edit box answers for itself.
+            if m.id.is_empty() || cache.edit_box(m.id).is_some() { return away }
+            let l = cache.laid.take_or(b.index, Laid { guessed: true })
+            let (tx, ty) = text_start(l, m, b, page, left)
+            let on_text = e.y >= ty - 4.0 && e.y < ty + l.text_height + 4.0 && (m.role != .User || e.x >= tx - BUBBLE_X)
+            let hit: Option<Hit> = if on_text { l.hit(e.x - tx, e.y - ty, mut cache.fonts) } else { .None }
+            cache.laid.insert(b.index, move l)
+            let .Some(h) = hit else { return away }
+            if button is .Right || (button is .Left && e.mods.ctrl && s.is_mac) { return .Send(.Select { what: .OpenMenu { message: m.id.clone(), at: h.place, x: e.rect.x + e.x, y: e.rect.y + e.y, link: h.link, code: h.code } }) }
+            if !(button is .Left) { return .Pass }
+            .Send(.Select { what: .Press { message: m.id.clone(), at: h.place, grain: if e.mods.shift || clicks < 2 { .Letter } else if clicks == 2 { .Word } else { .Paragraph }, extend: e.mods.shift } })
+        }
+        .Move => {
+            if s.selection is .Some(x) && x.dragging {
+                let outside: Option<(f32, f32)> = if e.y < 0.0 || e.y > page.height { .Some((e.x, e.y)) } else { .None }
+                return if drag_place(messages, x.message, placed, page, s.cards, left, e.x, e.y, mut cache) is .Some(to) { .Send(.Select { what: .Drag { to, outside, pin: .At { message: placed[0].index, offset: 0.0 - placed[0].y } } }) } else { .Take }
+            }
+            // Only which message it is over matters.
+            if s.pointer is .Some(y) && message_at(placed, y) == message_at(placed, e.y) { .Pass } else { .Send(.PointAt { y: .Some(e.y) }) }
+        }
+        .Up { .. } | .Cancel => if s.selection is .Some(x) && x.dragging { .Send(.Select { what: .Release }) } else { .Pass }
+        .Wheel { dy, .. } => .Send(.Roll { to: page.scroll_by(messages, s.cards, s.scroll, dy, mut cache), y: e.y })
+        .Leave => if s.pointer is .Some(_) { .Send(.PointAt { y: .None }) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// While the pointer drags outside the view, scrolls on after every draw, faster the further it is.
+pub fn pull(s: State, messages: Vec<protocol.Message>, page: Transcript, left: f32, mut cache: Cache) {
+    let since = std.mem.replace(mut cache.pulled_at, 0)
+    let .Some(x) = s.selection else { return }
+    let .Some((px, py)) = x.outside else { return }
+    cache.pulled_at = s.now_ms
+    if since == 0 || s.now_ms <= since { if since > 0 { cache.pulled_at = since }; return }
+    let far = if py < 0.0 { py } else { py - page.height }
+    let speed = std.num.clamp(far.abs() * 12.0, 90.0, 2400.0)
+    let dy = speed * std.num.min(s.now_ms - since, 100).to_f32() / 1000.0
+    let scroll = page.scroll_by(messages, s.cards, s.scroll, if far < 0.0 { -dy } else { dy }, mut cache)
+    let placed = page.place(messages, s.cards, scroll, mut cache)
+    if scroll == s.scroll { return }
+    if drag_place(messages, x.message, placed, page, s.cards, left, px, std.num.clamp(py, 1.0, page.height - 1.0), mut cache) is .Some(to) { cache.pulled = .Some(.Select { what: .Pull { to, scroll } }) }
+}
+
+// -------------------------------------------------------------------- drawing
+
+/// Marks what is selected of `pieces`, behind their text.
+pub fn draw_selected(pieces: Vec<Piece>, part: u64, range: Range, down: f32, shown: Shown, look: Look, mut v: ui.View<Msg>) {
+    let fill = look.info.with_alpha(0.35)
+    for p in pieces {
+        if !shown.has(down + p.y, p.sheet.height) { continue }
+        let (lo, hi) = range.within(part, p.start)
+        if hi <= lo { continue }
+        for l in p.sheet.lines {
+            let y = down + p.y + l.y
+            if l.ours || !shown.has(y, l.height) { continue }
+            let x = l.x
+            let from: Option<f32> = .None
+            let to = x
+            let end = l.at
+            for r in l.runs {
+                let pad = if r.code { CHIP_PAD } else { 0.0 }
+                let w = v.measure_text(r.text, look.sizes.font(r.font)) + pad * 2.0
+                if lo < r.end() && hi > r.at {
+                    if r.code { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y + 1.5, w, std.num.max(l.height - 3.0, 1.0)), fill: look.faint, radius: 4.0 }) }
+                    if from.is_none() { from = .Some(if lo <= r.at { x } else { x + pad + v.measure_text(printable(part_of(r, lo)), look.sizes.font(r.font)) }) }
+                    to = if hi >= r.end() { x + w } else { x + pad + v.measure_text(printable(part_of(r, hi)), look.sizes.font(r.font)) }
+                }
+                x += w
+                end = r.end()
+            }
+            // An empty line, or the end of one, shows as a little extra.
+            if lo <= end && hi > end { if from.is_none() { from = .Some(x) }; to = std.num.max(to, x) + 5.0 }
+            if from is .Some(a) && to > a { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(a, y, to - a, l.height), fill }) }
+        }
+    }
+}
+
+/// The run's text up to a place in its section.
+priv fn part_of(r: Run, to: u64) -> str { part(r.source(), 0, to.saturating_sub(r.at)).to_owned() }
+
+// ---------------------------------------------------------------------- menu
+
+pub fn State.text_menu(s: State) -> Vec<MenuItem> {
+    let .Text { link, code } = s.menu else { return [] }
+    let items: Vec<MenuItem> = []
+    if !link.is_empty() {
+        if s.opens_links { items.push(MenuItem { key: "open link", label: "Open link", msg: .ClickLink { address: link.clone() } }) }
+        items.push(MenuItem { key: "copy address", label: "Copy address", msg: .CopyText { text: link.clone() } })
+    }
+    if !code.is_empty() { items.push(MenuItem { key: "copy code", label: "Copy code", msg: .CopyText { text: code.clone() } }) }
+    if s.selected().is_some() {
+        items.push(MenuItem { key: "copy", label: "Copy", keys: s.keys("C"), msg: .Select { what: .Copy { markdown: false } } })
+        items.push(MenuItem { key: "copy markdown", label: "Copy as Markdown", msg: .Select { what: .Copy { markdown: true } } })
+        items.push(MenuItem { key: "quote", label: "Quote in reply", msg: .Select { what: .Quote } })
+    }
+    items.push(MenuItem { key: "all", label: "Select all", msg: .Select { what: .All } })
+    items
+}
+
+pub fn draw_text_menu(s: State, look: Look, mut v: ui.View<Msg>) {
+    let items = s.text_menu()
+    if items.is_empty() { return }
+    let height = items.len().to_f32() * ITEM_H + 12.0
+    let (x, y) = (s.menu_x, s.menu_y)
+    let top = if y + height + 8.0 > v.height() { y - height } else { y }
+    draw_menu_panel("", items, std.num.clamp(x, 8.0, std.num.max(v.width() - MENU_W - 8.0, 8.0)), std.num.max(top, 8.0), look, mut v)
+}

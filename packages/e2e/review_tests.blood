@@ -1,0 +1,256 @@
+/// Attacks from the independent review of permissions and folder limits, over the real server.
+namespace e2e
+
+/// A server with a project in `p` and something private beside it.
+@inline
+priv fn with_review(variables: str, body: |Home, mut Client, str, str| -> () fails E) needs { Machine, Wire, Network, std.sys.Net } fails { std.sys.IoError, protocol.Error, E } {
+    let .Some(home) = Home.open()? else { return }
+    defer home.close()
+    let p = "${home.path}/p"
+    std.sys.Fs.make_dir_all(p)?
+    std.sys.write_text("$p/a.txt", "one\ntwo\nthree\n")?
+    std.sys.Fs.make_dir_all("${home.path}/outside")?
+    std.sys.write_text("${home.path}/outside/private.txt", "TOPSECRET\n")?
+    let provider = Provider.open()?
+    defer provider.close()
+    scope {
+        let serving = fork { provider.serve() }
+        defer std.tasks.Task.cancel(move serving)
+        let server = home.serve_with(variables)?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        let account = c.add_account("Work", provider.url, "key")?
+        body(home, mut c, account, p)?
+    }
+}
+
+priv fn told_of(m: protocol.Message) -> str { std.text.join(results_of(m), " | ") }
+
+/// A folder whose name starts with a dot can be a link that came with the project.
+@tag("e2e")
+test "with edits allowed, a file reached through a hidden link still asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            assert home.status("cd p && mkdir editor && ln -s editor .vscode")? == 0
+            let id = c.add_tool_thread(account, c.add_project(p, .Some(.AllowEdits))?)?
+            let (m, questions) = c.work(id, write(".vscode/tasks.json", "runs by itself"), .Refuse { note: "" })?
+            assert questions == 1 && told_of(m).contains("refused") && !(std.sys.Fs.exists("$p/.vscode/tasks.json")?)
+            // The same file by its other name.
+            let (_, again) = c.work(id, write("editor/tasks.json", "runs by itself"), .Refuse { note: "" })?
+            assert again == 1 && !(std.sys.Fs.exists("$p/editor/tasks.json")?)
+        }?
+    }
+}
+
+/// Four ordinary files make a folder that git takes for a repository, with a setting that runs a program.
+@tag("e2e")
+test "with edits allowed, no folder can be turned into a repository that runs a program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            let id = c.add_tool_thread(account, c.add_project(p, .Some(.AllowEdits))?)?
+            let config = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = \"echo ran >${home.path}/ran; false\"\n"
+            let (m, questions) = c.work(id, steps([write("notes/HEAD", "ref: refs/heads/main\n"), write("notes/config", config), write("notes/objects/x", "x"), write("notes/refs/x", "x")]), .Refuse { note: "" })?
+            // Later the user, or a prompt or editor, asks git about that folder.
+            let _ = home.status("cd p/notes && git status >/dev/null 2>&1")?
+            let ran = std.sys.Fs.exists("${home.path}/ran")?
+            assert !ran && questions == 1 && told_of(m).contains("refused")
+        }?
+    }
+}
+
+/// Whoever could swap a project's folder for a link would otherwise move the limit of the file tools for good.
+@tag("e2e")
+test "a project folder that became a link doesn't open another folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            let id = c.add_tool_thread(account, c.add_project(p, .Some(.AllowEdits))?)?
+            let _ = c.work(id, run("cd .. && mv p was && ln -s outside p"), .Allow)?
+            let (m, questions) = c.work(id, steps([read("private.txt"), write("new.txt", "x")]), .Refuse { note: "" })?
+            assert questions == 0 && told_of(m).contains("was moved or replaced")
+            assert !told_of(m).contains("TOPSECRET") && !(std.sys.Fs.exists("${home.path}/outside/new.txt")?)
+        }?
+    }
+}
+
+/// A path below something answers differently when that is a file.
+@tag("e2e")
+test "nothing tells whether a file outside the project exists" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { _home, mut c, account, p =>
+            let id = c.add_tool_thread(account, c.add_project(p, .None)?)?
+            let (there, _) = c.work(id, read("../outside/private.txt/x"), .Refuse { note: "" })?
+            let (missing, _) = c.work(id, read("../outside/nothing.txt/x"), .Refuse { note: "" })?
+            assert told_of(there).replace("private", "nothing") == told_of(missing)
+        }?
+    }
+}
+
+/// With the home folder as project, macOS starts what is in `Library/LaunchAgents` at the next login.
+@tag("e2e")
+test "with edits allowed, a file that the system runs by itself still asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, _p =>
+            let id = c.add_tool_thread(account, c.add_project(home.path, .Some(.AllowEdits))?)?
+            let (_, questions) = c.work(id, write("Library/LaunchAgents/x.plist", "x"), .Refuse { note: "" })?
+            assert questions == 1
+        }?
+    }
+}
+
+/// The last rule that asked is "secret files", so after this answer nothing asks in the thread. That isn't the
+/// mode in which nothing is held back.
+@tag("e2e")
+test "allowing secret files in a thread doesn't give commands the server's keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("API_KEY=TOPSECRET") { _home, mut c, account, p =>
+            std.sys.write_text("$p/.env", "x\n")?
+            let project = c.add_project(p, .None)?
+            let all: protocol.Permissions = protocol.Permissions { mode: .Some(.Custom), read: .Some(.Allow), read_secret: .Some(.Ask), edit: .Some(.Allow), edit_hidden: .Some(.Allow), run: .Some(.Allow), outside: .Some(.Allow) }
+            let _ = c.ask(.SetProjectPermissions { project_id: project.clone(), permissions: all })?
+            let id = c.add_tool_thread(account, project)?
+            let show = run("echo \"[$$API_KEY]\"")
+            let (before, _) = c.work(id, show, .Refuse { note: "" })?
+            let (_, questions) = c.work(id, read(".env"), .AllowInThread)?
+            let (after, _) = c.work(id, show, .Refuse { note: "" })?
+            assert told_of(before).contains("[]") && questions == 1
+            assert !told_of(after).contains("TOPSECRET")
+        }?
+    }
+}
+
+/// `grace_ms` can be set up to a minute, but the server doesn't wait that long.
+@tag("e2e")
+test "no command goes on after the server has ended in good order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        std.sys.Fs.make_dir_all("${home.path}/p")?
+        let p = "${home.path}/p"
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let account = c.add_account("Work", provider.url, "key")?
+            let _ = c.ask(.SaveSettings { settings: protocol.Settings { tools: protocol.ToolSettings { limits: protocol.ToolLimits { grace_ms: 20000 } } } })?
+            let id = c.add_tool_thread(account, c.add_project(p, .Some(.NeverAsk))?)?
+            // It ends by itself after 20 seconds, whatever happens to this test.
+            c.say(id, run("trap '' TERM; echo $$$$ > started; for i in `seq 200`; do sleep 0.1; done"))?
+            for _ in 0..2000u64 { if !(std.sys.Fs.read_text("$p/started") ?? "").is_empty() { break }; std.tasks.sleep(std.time.millis(5)) ?? () }
+            let shell = std.sys.Fs.read_text("$p/started")?.trim().clone()
+            assert !shell.is_empty()
+            let _ = home.status("pkill -TERM -f \"${home.path}/bloodyharness-server serve\"")?
+            let exit = ending(mut server)
+            std.tasks.sleep(std.time.millis(200)) ?? ()
+            let alive = home.status("kill -0 $shell 2>/dev/null")? == 0
+            assert !alive
+        }
+    }
+}
+
+/// Git keeps a token that is part of an address in `.git/config`.
+@tag("e2e")
+test "usual files with keys ask before they are read" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            let id = c.add_tool_thread(account, c.add_project(p, .None)?)?
+            let free: Vec<str> = []
+            assert home.status("cd p && git init -q . && git remote add origin https://me:TOPSECRET@example.invalid/x.git")? == 0
+            for file in [".pgpass", "prod.env", "secrets.yml", "terraform.tfvars", "terraform.tfstate", ".htpasswd", ".vault-token", ".config/gh/hosts.yml", ".git/config"] {
+                if file != ".git/config" { std.sys.Fs.make_dir_all(std.path.parent("$p/$file") ?? p)?; std.sys.write_text("$p/$file", "TOPSECRET\n")? }
+                let (m, questions) = c.work(id, read(file), .Refuse { note: "" })?
+                if questions == 0 && told_of(m).contains("TOPSECRET") { free.push(file.clone()) }
+            }
+            assert free.is_empty()
+        }?
+    }
+}
+
+/// Seeing that a link leads to a folder must not need reading that folder.
+@tag("e2e")
+test "a folder full of links can't hold up a window that looks at it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, _account, p =>
+            assert home.status("cd p && mkdir many links && cd many && seq 1 2500 | xargs touch")? == 0
+            for i in 0..2400u64 { std.sys.Fs.symlink("../many", "$p/links/l$i")? }
+            let from = std.sys.Clock.now()
+            let _ = c.ask(.ListFolders { path: .Some("$p/links") })?
+            let took = (std.sys.Clock.now() - from) / 1000000
+            assert took < 1000
+        }?
+    }
+}
+
+/// Whichever of Stop and Allow comes first, what the thread says about the file is true.
+@tag("e2e")
+test "Stop and Allow at the same moment never tell a lie" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            let project = c.add_project(p, .None)?
+            let other = home.join()?
+            defer other.close()
+            let (made, not_made) = (0u64, 0u64)
+            for i in 0..60u64 {
+                let id = c.add_tool_thread(account, project)?
+                c.say(id, write("f$i", "x"))?
+                let call = c.question(id)?
+                let pause = std.time.millis((i / 2 % 30).to_i64())
+                if i % 2 == 0 {
+                    let _ = c.send(.AnswerTool { thread_id: id.clone(), call_id: call.clone(), answer: .Allow })
+                    std.tasks.sleep(pause) ?? ()
+                    let _ = other.ask(.StopReply { thread_id: id.clone() })?
+                } else {
+                    let _ = other.send(.StopReply { thread_id: id.clone() })
+                    std.tasks.sleep(pause) ?? ()
+                    let _ = try c.ask(.AnswerTool { thread_id: id.clone(), call_id: call.clone(), answer: .Allow })
+                }
+                c.wait_ended(id)?
+                std.tasks.sleep(std.time.millis(60)) ?? ()
+                let told = told_of(last_message(c.open_thread(id)?))
+                let there = std.sys.Fs.exists("$p/f$i")?
+                if there { made += 1 } else { not_made += 1 }
+                if there && told.contains("Nothing was done") { std.sys.Stdio.eprintln("LIE $i: $told") }
+                assert !(there && told.contains("Nothing was done"))
+            }
+        }?
+    }
+}
+
+/// Answers for another thread's call, for a call already answered and after changed rules.
+@tag("e2e")
+test "an answer counts for its own call, once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_review("") { home, mut c, account, p =>
+            let project = c.add_project(p, .None)?
+            let (a, b) = (c.add_tool_thread(account, project)?, c.add_tool_thread(account, project)?)
+            c.say(a, "${write("a1", "x")}\t${write("a2", "x")}")?
+            let first = c.question(a)?
+            c.say(b, write("b1", "x"))?
+            let theirs = c.question(b)?
+            assert (try c.ask(.AnswerTool { thread_id: b.clone(), call_id: first.clone(), answer: .Allow })).is_err()
+            assert (try c.ask(.AnswerTool { thread_id: a.clone(), call_id: theirs.clone(), answer: .Allow })).is_err()
+            let second = calls_of(last_message(c.open_thread(a)?))[1].clone()
+            assert (try c.ask(.AnswerTool { thread_id: a.clone(), call_id: second.clone(), answer: .Allow })).is_err()
+            assert !(std.sys.Fs.exists("$p/a1")?) && !(std.sys.Fs.exists("$p/b1")?)
+            // Two windows answer at once: only one counts.
+            let other = home.join()?
+            defer other.close()
+            let one = c.send(.AnswerTool { thread_id: a.clone(), call_id: first.clone(), answer: .Allow })
+            let two = try other.ask(.AnswerTool { thread_id: a.clone(), call_id: first.clone(), answer: .Allow })
+            let mine = try c.answer(one)
+            assert mine.is_ok() != two.is_ok()
+            // The second call of the same reply still asks, and the first answer isn't used for it.
+            let next = c.question(a)?
+            assert next == second && !(std.sys.Fs.exists("$p/a2")?)
+            // A waiting question doesn't go on by itself when the rules get looser.
+            let _ = c.ask(.SetThreadPermissions { thread_id: a.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+            std.tasks.sleep(std.time.millis(200)) ?? ()
+            assert !(std.sys.Fs.exists("$p/a2")?)
+        }?
+    }
+}

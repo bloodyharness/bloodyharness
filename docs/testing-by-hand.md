@@ -52,7 +52,7 @@ These are the things automated tests can't judge, or that nobody has tried in a 
 
 ## New: projects and tools
 
-Use a copy of a project. The permissions haven't had their independent review yet.
+Use a copy of a project. The permissions had an independent review and its findings are fixed, but this is still new.
 
 - [ ] Open a folder, and start a thread in it.
 - [ ] `mock-tool`, `mock-tool-several` and `mock-tool-steps`: the cards say what was done. The [mock server's page](reference/mock-openai.md#models) says what each model does.
@@ -62,9 +62,46 @@ Use a copy of a project. The permissions haven't had their independent review ye
 - [ ] Stop during a command.
 - [ ] `mock-tool-forever` pauses and can go on. `mock-tool-hostile` gets nothing without your answer.
 
+## New: your three points
+
+- [ ] BloodyHarness stands in the sidebar's header.
+- [ ] **Please check first:** the button that hides the sidebar gets a background and a tooltip when you point at it. No test can prove this in a real window.
+- [ ] "Never asks" looks like the other modes, everywhere.
+- [ ] `⋯` shows on hover for every thread and project, and doesn't open the thread. `▾` stands at the end of the thread's title.
+
+## New: text and messages
+
+- [ ] Select text with the mouse, across paragraphs, code and tables. Double-click takes a word, triple-click a paragraph. Dragging past the edge scrolls.
+- [ ] Right-click: copy, copy as Markdown, quote in reply, select all. Also on a link and on code.
+- [ ] Edit one of your messages and send it. `‹ 1/2 ›` brings back the old version with everything that came after it.
+- [ ] Regenerate a reply in the middle of a thread, then switch between the versions.
+- [ ] Fork a thread from a message. Like and dislike. The numbers below a reply.
+
+## New: the queue
+
+Use `mock-slow` to have time.
+
+- [ ] Enter while a reply is written stops it, keeps its text and sends. ⌘Enter adds to the queue. Settings > General can change what Enter does.
+- [ ] Pointing at Send shows the keys.
+- [ ] Edit, move, copy, delete and send a waiting message. Move by dragging `⠿`, too.
+- [ ] After Stop or an error the queue waits and says why.
+- [ ] Close the window with messages waiting. They are answered anyway.
+
+## New: appearance
+
+- [ ] Settings > Appearance: theme, fonts and sizes, with the preview. "Back to the defaults" works.
+- [ ] With "Same as the computer", switch the Mac between dark and light while the app is open. Nobody has tried this yet.
+
+## New: safer tools
+
+- [ ] The card says what "allow in this thread" covers before you click.
+- [ ] For a long command, Allow works only after you have scrolled to its end.
+- [ ] Opening your home folder as a project shows a warning.
+- [ ] Rename a project's folder in Finder. Its tools refuse and say to open it again.
+
 ## Not in this version
 
-Editing and regenerating messages, versions, the queue, selecting text, right-click menus in the chat, prices, reports, appearance, and remote servers. Some of it can be seen with pretend data: `build/latest/bloodyharness --demo`.
+Prices and effort in Settings, the reports page, search, pinning and archiving, notifications, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
 ## Reporting a problem
 
