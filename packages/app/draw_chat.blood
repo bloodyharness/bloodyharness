@@ -16,10 +16,12 @@ pub fn draw_chat(s: State, shared: Look, mut cache: Cache, mut v: ui.View<Msg>) 
     let notice_h = if notice.is_empty() { 0.0 } else { notice.len().to_f32() * SMALL_H + 24.0 }
     let page = Transcript {
         can_retry: s.can_retry()
+        can_continue: s.can_continue()
         width: column
         height: std.num.max(v.height() - HEADER_H - 1.0 - notice_h - input.box_height(), 60.0)
     }
-    let placed = if s.thread is .Some(t) { page.place_exactly(t.messages, s.scroll, mut cache, mut v) } else { [] }
+    cache.frame += 1
+    let placed = if s.thread is .Some(t) { page.place_exactly(t.messages, s.cards, s.scroll, mut cache, mut v) } else { [] }
     v.col("chat", ui.Box { h: .Fill }) { mut v =>
         draw_header(s, look, main_w, mut v)
         v.stack("view", ui.Box { h: .Fixed { pt: page.height } }) { mut v =>
@@ -86,17 +88,33 @@ pub fn State.can_retry(s: State) -> bool {
     last.status == protocol.MessageStatus.Failed || last.status == protocol.MessageStatus.Stopped || ending_note(last).is_some()
 }
 
+/// The last reply paused after many steps, and nothing is under way.
+pub fn State.can_continue(s: State) -> bool {
+    let .Some(t) = s.thread else { return false }
+    !t.messages.is_empty() && !s.is_working(t.id) && t.messages[t.messages.len() - 1].finish == Option.Some(protocol.Finish.StepLimit)
+}
+
+/// A tool changed files for this message. Trying again doesn't take that back.
+priv fn has_edits(m: protocol.Message) -> bool {
+    let edits: Vec<str> = []
+    for p in m.parts {
+        if p.body is .ToolCall { id, tool, .. } && (tool == "edit" || tool == "write") { edits.push(id.clone()) }
+        if p.body is .ToolResult { id, outcome: .Done, .. } && edits.contains(id) { return true }
+    }
+    false
+}
+
 /// Works out what is on screen, measuring characters that come up for the first time.
-priv fn Transcript.place_exactly(p: Transcript, messages: Vec<protocol.Message>, scroll: Scroll, mut cache: Cache, mut v: ui.View<Msg>) -> Vec<Placed> {
-    let placed = p.place(messages, scroll, mut cache)
+priv fn Transcript.place_exactly(p: Transcript, messages: Vec<protocol.Message>, cards: Cards, scroll: Scroll, mut cache: Cache, mut v: ui.View<Msg>) -> Vec<Placed> {
+    let placed = p.place(messages, cards, scroll, mut cache)
     if placed.is_empty() { return placed }
     let (first, end) = (placed[0].index, placed[placed.len() - 1].index + 1)
     // The next one on both sides too, for a wheel turn's distance.
-    for i in first.saturating_sub(1)..std.num.min(end + 1, messages.len()) { let _ = p.measure(messages, i, mut cache) }
-    if cache.learn(mut v) { placed = p.place(messages, scroll, mut cache) }
+    for i in first.saturating_sub(1)..std.num.min(end + 1, messages.len()) { let _ = p.measure(messages, cards, i, mut cache) }
+    if cache.learn(mut v) { placed = p.place(messages, cards, scroll, mut cache) }
     cache.keep_near(first, end)
     // It may have moved to messages that were just let go of, or never laid out.
-    for b in placed { let _ = p.measure(messages, b.index, mut cache) }
+    for b in placed { let _ = p.measure(messages, cards, b.index, mut cache) }
     placed
 }
 
@@ -104,21 +122,31 @@ priv fn draw_messages(s: State, messages: Vec<protocol.Message>, page: Transcrip
     let hovered: Option<Hovered> = .None
     let first = if placed.is_empty() { 0 } else { placed[0].index }
     let top = if placed.is_empty() { 0.0 } else { placed[0].y }
+    let pin = Scroll.At { message: first, offset: 0.0 - top }
     v.col("scroller", ui.Box { h: .Fill }) { mut v =>
         let at = ui.ListAt { first, end: first + placed.len(), anchor: first, top, sticky: .None, count: messages.len() }
         v.list("messages", ui.Box { h: .Fill }, at) { mut v =>
             for b in placed {
                 v.row_ix(b.index, ui.Box { h: .Fixed { pt: b.height }, justify: .Center }) { mut v =>
-                    if cache.laid.get_view(b.index) is .Some(laid) && draw_message(s, messages, page, b, laid, look, mut v) is .Some(link) { hovered = .Some(move link) }
+                    // Taken out for a moment, because drawing a card measures text with the same cache.
+                    let laid = cache.laid.take_or(b.index, Laid { guessed: true })
+                    if draw_message(s, messages, page, b, laid, pin, look, mut cache, mut v) is .Some(link) { hovered = .Some(move link) }
+                    cache.laid.insert(b.index, move laid)
                 }
             }
         }
     }
-    v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.ScrollTo { to: page.scroll_by(messages, s.scroll, dy, mut cache) }), _ => .Pass })
-    if !(s.scroll is .Follow) {
+    v.on_input(|move e| match e.kind { .Wheel { dy, .. } => .Send(.ScrollTo { to: page.scroll_by(messages, s.cards, s.scroll, dy, mut cache) }), _ => .Pass })
+    let end_shown = !placed.is_empty() && placed[placed.len() - 1].index + 1 == messages.len() && placed[placed.len() - 1].y + placed[placed.len() - 1].height - MESSAGE_GAP - MESSAGE_PAD <= page.height
+    let question = hidden_question(messages, placed, page, cache)
+    if question.is_some() || !(s.scroll is .Follow || end_shown) {
         v.col("latest", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(10.0) }) { mut v =>
             v.row("place", ui.Box { justify: .Center }) { mut v =>
-                ui.kit.button(mut v, "jump", "Jump to latest", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .ScrollTo { to: .Follow })
+                if question is .Some(to) {
+                    let notable = look.notable()
+                    let style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(look.c.bg), bg: .Some(notable), hover_bg: .Some(ui.Color.over_srgb(notable, look.c.text, 0.2)), radius: 14.0, pad: ui.Insets.xy(14.0, 4.0) })
+                    v.button_box("question", "The model asks you something. Show it", .Hug, .Fixed { pt: 28.0 }, style, .ScrollTo { to })
+                } else { ui.kit.button(mut v, "jump", "Jump to latest", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .ScrollTo { to: .Follow }) }
             }
         }
     }
@@ -126,7 +154,7 @@ priv fn draw_messages(s: State, messages: Vec<protocol.Message>, page: Transcrip
 }
 
 /// Returns the link under the pointer.
-priv fn draw_message(s: State, messages: Vec<protocol.Message>, page: Transcript, b: Placed, laid: Laid, look: Look, mut v: ui.View<Msg>) -> Option<Hovered> {
+priv fn draw_message(s: State, messages: Vec<protocol.Message>, page: Transcript, b: Placed, laid: Laid, pin: Scroll, look: Look, mut cache: Cache, mut v: ui.View<Msg>) -> Option<Hovered> {
     let hovered: Option<Hovered> = .None
     let m = messages[b.index]
     let user = m.role == protocol.Role.User
@@ -134,7 +162,7 @@ priv fn draw_message(s: State, messages: Vec<protocol.Message>, page: Transcript
     v.col("message", ui.Box { w: .Fixed { pt: page.width }, h: .Fixed { pt: b.height - MESSAGE_GAP }, style }) { mut v =>
         v.row("name", ui.Box { h: .Fixed { pt: NAME_H }, gap: 8.0, align: .Center }) { mut v =>
             let name = if user { "You" } else { model_name_of(s, m) }
-            let note = match m.status { .Streaming => "  Working…", .Stopped => "  Stopped", .Failed => "  Failed", .Complete => "" }
+            let note = match m.status { .Streaming => if s.open is .Some(id) && s.asks_user(id) { "  Asks you" } else { "  Working…" }, .Stopped => "  Stopped", .Failed => "  Failed", .Complete => "" }
             line(mut v, "who", look.small.fit("$name$note", page.width - 90.0), ui.Font.sized(12.5, ui.FACE_SEMIBOLD), if m.status == protocol.MessageStatus.Failed { look.danger } else { look.c.muted }, SMALL_H)
             let text = protocol.joined_text(m.parts)
             if !text.is_empty() && m.status != protocol.MessageStatus.Streaming { quiet_button(mut v, "copy", if !s.copied.is_empty() && s.copied == text { "Copied" } else { "Copy" }, look, .CopyMessage { index: b.index }) }
@@ -142,7 +170,15 @@ priv fn draw_message(s: State, messages: Vec<protocol.Message>, page: Transcript
         let width = page.width - MESSAGE_PAD * 2.0
         let top = 0.0 - b.y - MESSAGE_PAD - NAME_H
         let shown = Shown { from: top, to: top + page.height }
-        v.stack("text", ui.Box { h: .Fixed { pt: laid.text_height } }) { mut v => hovered = draw_pieces(laid.pieces, width, shown, s.copied, look, mut v) }
+        v.stack("text", ui.Box { h: .Fixed { pt: laid.text_height } }) { mut v =>
+            for t in laid.segments { if t.kind == SegmentKind.Text { draw_backs(t.pieces, t.y, shown, look, mut v) } }
+            let spot = Spot { messages, index: b.index, page, pin, shown, width }
+            for t in laid.segments {
+                if t.y + t.height <= shown.from || t.y >= shown.to { continue }
+                let link = if t.kind == SegmentKind.Text { draw_lines(t.pieces, t.y, t.base, width, shown, s.copied, look, mut v) } else { draw_segment(s, spot, laid, t, look, mut cache, mut v) }
+                if link is .Some(_) { hovered = move link }
+            }
+        }
         if laid.note_height > 0.0 {
             v.spacer("note gap", .Fill, .Fixed { pt: NOTE_GAP })
             let down = laid.text_height + NOTE_GAP
@@ -150,8 +186,10 @@ priv fn draw_message(s: State, messages: Vec<protocol.Message>, page: Transcript
             v.stack("note", ui.Box { h: .Fixed { pt: laid.note_height } }) { mut v => let _ = draw_pieces(laid.note_pieces, width, there, "", look, mut v) }
         }
         if page.can_retry && b.index + 1 == messages.len() {
-            v.row("again", ui.Box { h: .Fixed { pt: RETRY_H }, align: .Center }) { mut v =>
+            v.row("again", ui.Box { h: .Fixed { pt: RETRY_H }, gap: 8.0, align: .Center }) { mut v =>
+                if page.can_continue { primary_button(mut v, "continue", "Continue", true, look, .Continue) }
                 ui.kit.button(mut v, "retry", "Retry", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, s.theme, .Retry)
+                if has_edits(m) { line(mut v, "stays", look.small.fit(if page.can_continue { "Retry starts over. Changed files stay changed." } else { "Changed files stay changed." }, width - 170.0), look.small.font, look.c.muted, SMALL_H) }
             }
         }
     }
