@@ -198,6 +198,8 @@ Every list may grow. In an event or an answer, a name that the app doesn't know 
 
 A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).
 
+`pictures` means that some of them may be PNG or JPEG. The app makes them small enough and says so in `StartAttachment`, and the server checks the start and end of the file, its size and its kind without decoding it. `ModelInfo.sees` and `ModelSettings.sees` say whether a model takes them, and `Error.is_blind` that the provider refused them for that reason.
+
 ## Your own instructions
 
 They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.
