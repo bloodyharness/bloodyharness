@@ -1,6 +1,6 @@
 # Architecture overview
 
-Status: every package is built, and the app runs on the real server. The settings screens are still being built.
+Status: every package is built, and the app runs on the real server.
 
 Two programs that exchange lines of JSON over a local socket, or SSH later:
 

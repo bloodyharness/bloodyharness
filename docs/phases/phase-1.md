@@ -54,7 +54,7 @@ Also:
 
 ## Milestones
 
-The work is spread over several agents in waves, so milestones 1 to 5 overlap. See [ways of working](../ways-of-working.md#phase-1-in-waves).
+The work is spread over several agents in waves, so milestones 1 to 5 overlap. See [ways of working](../ways-of-working.md#waves-for-phase-1).
 
 Each one ends with `blood check` and `blood test` passing.
 
@@ -79,7 +79,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [x] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
 - [x] Azure and Google Cloud hosting, with sign-in by command.
-- [ ] Model sync, custom models and model settings.
+- [x] Model sync, custom models and model settings. Syncing in the background isn't built.
 - [x] Tests from recorded streams, including errors and streams cut off midway.
 
 **3. Headless server**
@@ -97,12 +97,12 @@ Each one ends with `blood check` and `blood test` passing.
 
 **5. Settings UI**
 
-- [ ] Provider forms, model sync and settings, connection test, data folder, first-run screen.
+- [x] Provider forms, model sync and settings, connection test, data folder, first-run screen.
 
 **6. Finish on macOS, then Linux**
 
 - [ ] Run "Done when" on macOS with real providers.
-- [ ] On a Linux machine, run the server tests, then the app.
+- [ ] On the user's Linux machine, tested by hand: the server tests, then the app.
 - [x] Project README with setup steps.
 
 ## Risks

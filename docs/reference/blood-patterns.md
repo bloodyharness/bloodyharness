@@ -89,3 +89,7 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - Focusing an ID that doesn't exist does nothing and gives no error. The top container's ID is `ui.key("its-name")`.
 - `Scene.input_with` and `dispatch_with` refuse an update that needs a service. `packages/app/screen_tests.blood` shows what to do instead.
 - `Runner.open_headless` with `with_window` and `sh.screenshot(path)` makes PNGs without touching the screen. Render every new screen and look at it, in dark and light.
+- `cmds.focus` on something that first appears in the same update works only for real buttons and fields, not for a clickable `v.col`.
+- Tab never scrolls and skips controls that are off screen. `packages/app/settings` scrolls to them itself.
+- Text fields can't hide what is typed. For keys, draw a field of dots instead. See `packages/app/settings/key_field.blood`.
+- `v.on_key` belongs to the last closed node, so call it right after the control.
