@@ -1,0 +1,157 @@
+namespace tools
+
+/// What a program that ignores being asked, and others, leave in the session of a shell that ends at once.
+priv const LEFT: [str; 3] = [
+    "nohup sleep 100 >/dev/null 2>&1 & (trap '' HUP TERM; exec sleep 100) & (sleep 100; true) & (sleep 100 & sleep 100) & echo x >ready; sleep 100"
+    "while :; do sleep 0.001 & done & while :; do /usr/bin/true; done & echo x >ready; sleep 100"
+    "(trap 'echo bye >polite; exit' TERM; while :; do sleep 0.01; done) & echo x >ready; sleep 100",
+]
+
+test "what is left is ended although the first process is gone and its number is free" {
+    provide { Real } {
+        with_folder { d =>
+            for script in LEFT {
+                for _ in 0u64..5 {
+                    std.sys.Fs.remove("$d/ready") ?? ()
+                    let child = std.sys.spawn_io(std.sys.Command { args: ["-c", script.clone()], cwd: d.clone(), timeout_ns: 0, ..std.sys.command("/bin/sh") },
+                        std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+                    let id = child.pid().to_i32()
+                    let record = record_of(id)
+                    for _ in 0u64..5000 { if std.sys.Fs.exists("$d/ready") ?? false { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                    let _ = SystemCalls.kill(id, std.sys.SIGKILL)
+                    let _ = try std.sys.IoChild.wait(move child)
+                    assert !in_session(id).is_empty() && !in_session(id).contains(id)
+                    // As the next start of a server sees it: it can't know them.
+                    assert protocol_leftover(record) is .Left { .. }
+                    let said = false
+                    watch_over({ mut into => if said { false } else { said = true; into.push_str("+$id ${record.started}\n"); true } })
+                    assert in_session(id).is_empty()
+                }
+                if script.contains("polite") { assert std.sys.Fs.exists("$d/polite")? }
+            }
+        }?
+    }
+}
+
+priv fn protocol_leftover(record: protocol.CommandRecord) -> protocol.Leftover needs { SystemCalls, std.sys.Fs, std.sys.Clock } { provide { System } { end_leftover(record, 1000000) } }
+
+/// `n` seconds after the start of time, in the system's notation.
+priv fn at_second(n: u64) -> str { if std.os.target() is .MacOs { "$n.0.0.0" } else { "boot.${n * 100}" } }
+priv fn closed_at(n: u64) -> Option<u64> { moment_of(at_second(n)) }
+
+test "someone else's session with the same number is left alone" {
+    provide { std.sys.Host } {
+        // The first process is another one now.
+        check_orphans([Pretend { id: 10, group: 10, sessions: [10], started: at_second(90) }, Pretend { id: 11, group: 10, sessions: [10], started: at_second(5) }], closed_at(100), false)
+        // It has ended as well, and what it left started after we were gone.
+        check_orphans([Pretend { id: 11, group: 11, sessions: [10], started: at_second(101) }], closed_at(100), false)
+        // Without the time, and with a start that says nothing.
+        check_orphans([Pretend { id: 11, group: 11, sessions: [10], started: at_second(50) }], .None, false)
+        check_orphans([Pretend { id: 11, group: 11, sessions: [10], started: "?" }], closed_at(100), false)
+        // Ours. With one that is known, the session is, so a later one is too.
+        check_orphans([Pretend { id: 11, group: 11, sessions: [10], started: at_second(50) }, Pretend { id: 12, group: 11, sessions: [10], started: at_second(101) }], closed_at(100), true)
+        check_orphans([Pretend { id: 10, group: 10, sessions: [10], started: at_second(1) }], closed_at(100), true)
+    }
+}
+
+priv fn check_orphans(move all: Vec<Pretend>, closed: Option<u64>, ended: bool) needs { std.sys.Clock } {
+    let world = std.sync.Shared.new_mutex(World { all: move all })
+    provide { Pretended(world) } { end_orphans(10, at_second(1), closed) }
+    assert world.with_mutex { mut w => w.signals.is_empty() } == !ended && is_nobody_held(world)
+    if ended { assert world.with_mutex { mut w => w.all.is_empty() } }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "the time of a start is read as the system writes it" {
+    provide { Real } {
+        let own = record_of(std.sys.Process.pid().to_i32())
+        let (then, now) = provide { System } { (moment_of(own.started), moment_now()) }
+        assert then is .Some(a) && now is .Some(b) && a <= b && b - a < 3600000000
+        assert moment_of("").is_none() && moment_of("a.b.c.d").is_none()
+        if std.os.target() is .MacOs { assert moment_of("-1.0.7.0") == .Some(4294967295000007) && moment_of("1.2.3").is_none() && moment_of("1.0.0.1").is_none() }
+    }
+}
+
+test "only whole and sensible lines count" {
+    let told = std.bytes.Bytes.new()
+    let all: Map<i32, str> = Map.new()
+    told.push_str("+20 a\n+21 b\n-20\n\n+\n-\n+0 x\n+1 x\n+99999999999 x\n+22\n+23 a b\nhello\n+2")
+    take_lines(mut told, mut all)
+    assert all.keys() == [21] && std.text.from_utf8_lossy(told.view_of()) == "+2"
+    told.push_str("4 c\n")
+    told.push_bytes(b"\xff\xfe\xff\n")
+    take_lines(mut told, mut all)
+    assert all.keys() == [21, 24] && told.is_empty()
+    told.push_str("x".repeat(5000))
+    take_lines(mut told, mut all)
+    assert told.is_empty()
+}
+
+test "the watcher runs only while there is something to watch, and starts again when it was ended" {
+    provide { Real } {
+        with_folder { d =>
+            // Notes what it is told, in place of the real one.
+            with_watcher("/bin/sh", ["-c", "echo $$$$ >>$d/ids; exec cat >>$d/told"], d)?
+            with_watcher("$d/missing", [], "")?
+        }?
+    }
+}
+
+priv fn use_watcher(d: str) needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, Watching, std.test.Asserts } fails { std.sys.IoError } {
+    if d.is_empty() { assert (try Watching.watch(std.sys.Process.pid().to_i32())).is_err(); return }
+    let sleeper = std.sys.spawn_io(std.sys.Command { args: ["100"], timeout_ns: 0, ..std.sys.command("/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+    defer std.sys.IoChild.abort(move sleeper)
+    let id = sleeper.pid().to_i32()
+    let own = std.sys.Process.pid().to_i32()
+    let line = "+$id ${record_of(id).started}\n"
+    assert !(std.sys.Fs.exists("$d/ids")?)
+    Watching.watch(id)?
+    wait_for_text("$d/told", line)
+    let first = numbers("$d/ids")[0]
+    assert running(first)
+    Watching.forget(id)
+    wait_until_gone(first)
+    Watching.forget(id)
+
+    Watching.watch(id)?
+    wait_for_text("$d/told", "$line$line")
+    let _ = SystemCalls.kill(numbers("$d/ids")[1], std.sys.SIGKILL)
+    wait_until_gone(numbers("$d/ids")[1])
+    // It is told everything again.
+    Watching.watch(own)?
+    let more = "$line$line$line+$own ${record_of(own).started}\n"
+    wait_for_text("$d/told", more)
+    Watching.forget(id)
+    wait_for_text("$d/told", "$more-$id\n")
+    Watching.forget(own)
+    wait_until_gone(numbers("$d/ids")[2])
+}
+
+/// Does all that beside a loop that has the watcher, as a server does.
+priv fn with_watcher(program: str, args: Vec<str>, folder: str) needs { Real, std.sys.Poll, std.test.Asserts } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let list = std.sync.Shared.new_mutex(WatchList.new(poller.waker(std.sys.Token { raw: 1 })?))
+    defer release_list(move list)
+    let w = Watcher.new(program, args)
+    defer w.release()
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let work = fork { let r = provide { LiveWatching(list) } { try use_watcher(folder) }; over.store(true, .Release); r }
+        let events: Vec<std.sys.PollEvent> = []
+        while !over.load(.Acquire) { let _ = try std.sys.Poll.wait(mut poller, mut events, .Some(20000000)); w.turn(list) }
+        let done = std.tasks.Task.join_ok(move work)
+        assert done.is_ok()
+    }
+}
+
+priv fn wait_until_gone(id: i32) needs { std.sys.Fs, std.sys.Clock, SystemCalls, std.test.Asserts } {
+    for _ in 0u64..5000 { if !running(id) { return }; std.sys.Clock.sleep(std.time.millis(1)) }
+    assert !running(id)
+}
+
+priv fn wait_for_text(path: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.test.Asserts } {
+    for _ in 0u64..5000 { if (std.sys.Fs.read_text(path) ?? "") == text { return }; std.sys.Clock.sleep(std.time.millis(1)) }
+    assert (std.sys.Fs.read_text(path) ?? "") == text
+}

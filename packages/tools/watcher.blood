@@ -1,0 +1,224 @@
+/// Ending what this program started when it is gone, however that happened.
+///
+/// A program that is killed can't clean up, and its next start may not recognise what is left: in a terminal
+/// the system ends the first process at once, and a number alone could be anyone's. So while there is
+/// something to watch over, a second process of the same program waits at the end of a pipe. When the pipe
+/// closes, it ends the sessions that it was told about, and then itself. It is told only numbers and start
+/// times.
+namespace tools
+
+/// The most sessions that it remembers. Far more than we ever start.
+priv const MAX_WATCHED: u64 = 1000
+/// How long what is left may take to clean up, and how long we go on trying after that.
+priv const LEFT_GRACE_NS: u64 = 200000000
+priv const LEFT_LIMIT_NS: u64 = 5000000000
+
+pub shareable service Watching {
+    /// From now on the session of `id` is ended when we are gone. `id` must be a child of ours that leads a
+    /// session and hasn't been collected. Fails when there can be no watcher.
+    fn watch(id: i32) fails { std.sys.IoError }
+    /// The session has ended. Call it before collecting the child.
+    fn forget(id: i32)
+}
+
+/// For tests that start nothing.
+pub layer NoWatching: Watching {
+    fn watch(_id: i32) {}
+    fn forget(_id: i32) {}
+}
+
+/// What tasks ask of the loop that has the [[Watcher]]. Share it between them.
+pub linear struct WatchList {
+    /// Wakes that loop.
+    priv waker: std.sys.Waker
+    priv lines: Vec<Ask> = Vec.new_linear<Ask>()
+    /// Tickets of those that failed.
+    priv failed: Set<u64> = Set.new()
+    priv next: u64 = 0
+}
+
+priv linear struct Ask {
+    ticket: u64
+    id: i32
+    /// `.None` to forget it.
+    started: Option<str>
+    done: std.sync.Shared<std.sync.Semaphore>
+}
+
+pub fn WatchList.new(move waker: std.sys.Waker) -> WatchList { WatchList { waker: move waker } }
+
+pub fn release_list(move list: std.sync.Shared<std.sync.Mutex<WatchList>>) {
+    std.sync.Shared.release_mutex_with(move list) { move l =>
+        let WatchList { lines, waker, .. } = move l
+        for a in move lines { let Ask { done, .. } = move a; done.release() }
+        waker.release()
+    }
+}
+
+priv fn WatchList.ask(mut l: WatchList, id: i32, started: Option<str>, done: std.sync.Shared<std.sync.Semaphore>) -> u64 {
+    l.next += 1
+    l.lines.push_linear(Ask { ticket: l.next, id, started: started.clone(), done: done.share() })
+    l.waker.wake()
+    l.next
+}
+
+/// Waits for the loop that calls [[Watcher.turn]], so that one must be running.
+pub layer LiveWatching(list: std.sync.Shared<std.sync.Mutex<WatchList>>): Watching needs { SystemCalls, std.sys.Fs } {
+    fn watch(id: i32) fails { std.sys.IoError } {
+        let started = record_of(id).started
+        // Without it, the watcher could never be sure.
+        if started.is_empty() { fail std.sys.io(.Denied, "process $id") }
+        let done = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer done.release()
+        let ticket = list.with_mutex({ mut l => l.ask(id, .Some(started), done) })
+        done.with({ d => d.acquire(1) })
+        if list.with_mutex({ mut l => l.failed.remove(ticket) }) { fail std.sys.io(.BrokenPipe, "watcher") }
+    }
+    fn forget(id: i32) {
+        let done = std.sync.Shared.new(std.sync.Semaphore.new(0))
+        defer done.release()
+        let _ = list.with_mutex({ mut l => l.ask(id, .None, done) })
+    }
+}
+
+/// Our side of the other process. One loop has it.
+pub linear struct Watcher {
+    priv program: str
+    priv args: Vec<str>
+    /// The other process, while `all` isn't empty. Never more than one.
+    priv child: Vec<std.sys.IoChild>
+    /// When each first process started, by its number.
+    priv all: Map<i32, str>
+}
+
+/// Will run `program` with `args`, which must call [[watch_over_input]], once there is something to watch.
+pub fn Watcher.new(program: str, args: Vec<str>) -> Watcher { Watcher { program: program.clone(), args: args.clone(), child: Vec.new_linear<std.sys.IoChild>(), all: Map.new() } }
+
+/// Lets the other process end what is left, if anything is.
+pub fn Watcher.release(move w: Watcher) needs { std.sys.Process } {
+    let Watcher { child, all, .. } = move w
+    for c in move child {
+        if all.is_empty() { std.sys.IoChild.abort(move c); continue }
+        c.close_stdin()
+        let let_go = std.sys.IoChild.detach(move c)
+        if move let_go is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+    }
+}
+
+/// Does what was asked since the last time. Quick when that is nothing.
+pub fn Watcher.turn(mut w: Watcher, list: std.sync.Shared<std.sync.Mutex<WatchList>>) needs { std.sys.Process } {
+    let lines = list.with_mutex({ mut l => std.mem.replace(mut l.lines, Vec.new_linear<Ask>()) })
+    for a in move lines {
+        let Ask { ticket, id, started, done } = move a
+        if started is .Some(s) { if !w.add(id, s) { list.with_mutex({ mut l => let _ = l.failed.insert(ticket) }) } } else { w.remove(id) }
+        done.with({ d => d.release(1) })
+        done.release()
+    }
+}
+
+priv fn Watcher.add(mut w: Watcher, id: i32, started: str) -> bool needs { std.sys.Process } {
+    let _ = w.all.insert(id, started.clone())
+    if w.tell("+$id $started\n") { return true }
+    // There is none yet, or someone ended it.
+    w.stop()
+    let ok = (try w.start()).is_ok()
+    if !ok { w.stop(); let _ = w.all.remove(id) }
+    ok
+}
+
+priv fn Watcher.remove(mut w: Watcher, id: i32) needs { std.sys.Process } {
+    if w.all.remove(id).is_none() { return }
+    if w.all.is_empty() { w.stop() } else { let _ = w.tell("-$id\n") }
+}
+
+priv fn Watcher.tell(mut w: Watcher, line: str) -> bool { !w.child.is_empty() && (try w.child[0].write_all(std.bytes.of_str(line))).is_ok() }
+
+priv fn Watcher.start(mut w: Watcher) needs { std.sys.Process } fails { std.sys.IoError } {
+    // It needs nothing from us, so it gets nothing that could be secret, and holds no folder.
+    let command = std.sys.Command { args: w.args.clone(), cwd: "/", env: .Some([]), timeout_ns: 0, ..std.sys.command(w.program) }
+    // A session of its own, so that what is meant for us, such as Ctrl+C, doesn't end it too.
+    w.child.push_linear(std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?)
+    for id in w.all.keys() { if !w.tell("+$id ${w.all.get_cloned(id) ?? ""}\n") { fail std.sys.io(.BrokenPipe, w.program) } }
+}
+
+/// Only when nothing is watched any more, or to start another one. So it may simply be killed.
+priv fn Watcher.stop(mut w: Watcher) needs { std.sys.Process } { if w.child.try_remove(0) is .Some(c) { std.sys.IoChild.abort(move c) } }
+
+// ------------------------------------------------------------- the other process
+
+/// All that the watching process does. Returns when standard input has closed and nothing is left that it
+/// was told about.
+pub fn watch_over_input() needs { SystemCalls, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    watch_over({ mut into => (std.sys.Stdio.read_in(mut into) ?? 0) > 0 })
+}
+
+/// `read` adds more of what we are told, and answers false at its end.
+priv fn watch_over(read: |mut std.bytes.Bytes| -> bool) needs { SystemCalls, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let told = std.bytes.Bytes.new()
+    let all: Map<i32, str> = Map.new()
+    while read(mut told) { take_lines(mut told, mut all) }
+    let closed = provide { System } { moment_now() }
+    let sessions = all.keys()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..sessions.len() {
+            tasks.push_linear(fork { provide { System } { end_orphans(sessions[i], all.get_cloned(sessions[i]) ?? "", closed) } })
+        }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// `+number start` or `-number` in each line. Anything else is ignored.
+priv fn take_lines(mut told: std.bytes.Bytes, mut all: Map<i32, str>) {
+    loop {
+        let bytes = told.view_of()
+        let end = 0u64
+        while end < bytes.len() && bytes[end] != 10 { end += 1 }
+        if end == bytes.len() { if end > 4096 { told.clear() }; return }
+        let adds = end > 0 && bytes[0] == '+'
+        let words = std.text.split(std.text.from_utf8_lossy(bytes[std.num.min(1, end)..end]), " ")
+        told.consume(end + 1)
+        let number = std.num.parse_u64(words[0]) ?? 0
+        if number <= 1 || number > std.sys.PID_MAX { continue }
+        if !adds { let _ = all.remove(number.to_i32()) }
+        if adds && words.len() == 2 && !words[1].is_empty() && all.len() < MAX_WATCHED { let _ = all.insert(number.to_i32(), words[1].clone()) }
+    }
+}
+
+/// Ends what is left of session `leader`, whose first process started at `started`. `closed` is when our
+/// program was gone.
+///
+/// The number belonged to that session as long as our program lived, because it hadn't collected the first
+/// process. Someone else can only have got it later. So those in it that started before `closed` are ours,
+/// also when the first process has ended, unless a newer process has its number now.
+priv fn end_orphans(leader: i32, started: str, closed: Option<u64>) needs { Processes, std.sys.Clock } {
+    if Processes.about(leader) is .Some(a) && a.started != started { return }
+    let known: Map<i32, str> = Map.new()
+    let _ = known.insert(leader, started.clone())
+    let gone: Set<i32> = Set.new()
+    let there = try { look(leader, mut gone)?.alive } catch { _ => return }
+    for (id, a) in abouts_of(there, leader) {
+        if closed is .Some(c) && moment_of(a.started) is .Some(m) && m <= c { let _ = known.insert(id, a.started.clone()) }
+    }
+    let _ = try end_session(leader, .Some(known), LEFT_GRACE_NS, LEFT_LIMIT_NS, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
+}
+
+/// Now, in the unit of [[moment_of]]: microseconds since 1970 on macOS, hundredths of a second since the
+/// start of the computer on Linux.
+priv fn moment_now() -> Option<u64> needs { std.sys.Fs, std.sys.Clock } {
+    if std.os.target() is .MacOs { return .Some((std.sys.Clock.wall().ns / 1000).to_u64()) }
+    let seconds = std.text.split(std.sys.Fs.read_text("/proc/uptime") ?? "", " ")[0]
+    number_in(seconds.replace(".", ""))
+}
+
+/// When a process started, from [[About]]'s `started`.
+priv fn moment_of(started: str) -> Option<u64> {
+    let parts = std.text.split(started, ".")
+    if !(std.os.target() is .MacOs) { return number_in(parts[parts.len() - 1]) }
+    if parts.len() != 4 { return .None }
+    let numbers: Vec<u64> = []
+    // Each is half of a number, and shown with a sign.
+    for p in parts { let n = std.num.parse_i64(p) ?? -4294967296; if n <= -4294967296 { return .None }; numbers.push((if n < 0 { n + 4294967296 } else { n }).to_u64()) }
+    if numbers[1] > 1000 || numbers[3] != 0 { return .None }
+    .Some((numbers[1] * 4294967296 + numbers[0]) * 1000000 + numbers[2])
+}
