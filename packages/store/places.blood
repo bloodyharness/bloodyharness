@@ -1,0 +1,106 @@
+/// Where our files live, and the lock that keeps a second server out.
+namespace store
+
+/// Resolved, absolute folders. Get them from [[locate]].
+@derive(Eq, Show)
+pub struct Places {
+    /// `.bloodyharness`: settings, keys and the socket.
+    pub base: str
+    /// Accounts, model lists and threads.
+    pub data: str
+}
+
+priv fn config_file(p: Places) -> str { std.path.join(p.base, "config.json") }
+priv fn secrets_file(p: Places) -> str { std.path.join(p.base, "secrets.json") }
+priv fn accounts_dir(p: Places) -> str { std.path.join(p.data, "providers") }
+priv fn models_dir(p: Places) -> str { std.path.join(p.data, "models") }
+priv fn threads_dir(p: Places) -> str { std.path.join(p.data, "threads") }
+priv fn index_file(p: Places) -> str { std.path.join(threads_dir(p), "index.json") }
+
+/// Finds the base and data folders without creating or changing anything. `project` is used only
+/// when `BLOODYHARNESS_DEV=1`, and may be `.`.
+pub fn locate(project: str) -> Places needs { std.sys.Env, std.sys.Fs } fails { protocol.Error } {
+    let dev = (std.sys.Env.var("BLOODYHARNESS_DEV") ?? "") == "1"
+    let home = std.sys.home_dir() ?? ""
+    let root = if dev { absolute(project)? } else { home.clone() }
+    if !std.path.is_abs(root) { fail storage_error("Can't find your home folder. Set HOME to its full path") }
+    let base = std.path.join(root, ".bloodyharness")
+    let wanted = std.sys.Env.var("BLOODYHARNESS_DATA_DIR") ?? ""
+    if !wanted.is_empty() {
+        let data = absolute(expand_home(wanted, home))?
+        return Places { base, data }
+    }
+    if !dev {
+        let config = load(std.path.join(base, "config.json"), false, { n, mut bad => read_settings(n, mut bad) })
+        if config.value is .Some(s) && s.data_dir is .Some(dir) {
+            return Places { base, data: std.path.normalize(expand_home(dir, home)) }
+        }
+    }
+    let data = std.path.join(base, "data")
+    Places { base, data }
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { protocol.Error } {
+    try { std.sys.Fs.resolve(path)? } catch { e => fail io_error("Can't use the folder", path, e.kind) }
+}
+
+priv fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { std.path.join(home, path[2..path.len()].clone()) } else { path.clone() }
+}
+
+/// A `data_dir` setting must not depend on where the server was started.
+priv fn is_usable_dir(path: str) -> bool { std.path.is_abs(path) || path == "~" || path.starts_with("~/") }
+
+/// Held for as long as the server runs. The system lets go of it if the server dies.
+pub linear struct DataLock { priv fd: std.os.Fd }
+
+/// Takes the data folder for this process, creating it if needed. Never waits: fails with kind
+/// `Busy` when another server holds it, and `Storage` for anything else.
+pub fn lock_data(places: Places) -> DataLock needs { std.sys.Fs } fails { protocol.Error } {
+    make_folders(places)?
+    let path = std.path.join(places.data, "lock")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)?
+    } catch { e => fail io_error("Can't open", path, e.kind) }
+    let refused: Option<std.sys.IoKind> = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; .None } catch { e => .Some(e.kind) }
+    if refused is .Some(kind) {
+        std.sys.Fs.close_quiet(move fd)
+        if kind is .WouldBlock {
+            fail protocol.Error { kind: .Busy, message: "Another server is already using ${places.data}" }
+        }
+        fail io_error("Can't lock", path, kind)
+    }
+    DataLock { fd }
+}
+
+pub fn DataLock.release(move lock: DataLock) needs { std.sys.Fs } {
+    let DataLock { fd } = move lock
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn make_folders(p: Places) needs { std.sys.Fs } fails { protocol.Error } {
+    make_folder(p.base)?
+    // The data folder may be one the user already had, so only this one is tightened.
+    try { set_mode(p.base, 0o700)? } catch { e => fail io_error("Can't make private", p.base, e.kind) }
+    for dir in [std.path.join(p.base, "run"), p.data.clone(), accounts_dir(p), models_dir(p), threads_dir(p)] { make_folder(dir)? }
+}
+
+/// Makes `path` readable only by its owner if it doesn't exist yet.
+priv fn make_folder(path: str) needs { std.sys.Fs } fails { protocol.Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? path)?
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+    } catch {
+        e => {
+            let is_folder = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { _ => false }
+            if !(e.kind is .Exists) || !is_folder { fail io_error("Can't create the folder", path, e.kind) }
+        }
+    }
+}
+
+priv fn set_mode(path: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
