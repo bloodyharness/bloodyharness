@@ -28,7 +28,7 @@ What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. 
 
 - One file with an error blocks `blood check` and `blood test` for the whole workspace, even when you name another package. Tested. Running several checks at the same time is fine.
 - A workspace member can't be a symbolic link.
-- Building Linux programs on a Mac fails without Linux system files to link against. We tried `aarch64-unknown-linux-gnu` and `-musl`.
+- Building Linux programs on a Mac needs Linux system files to link against. With musl's files the server [builds for x86-64](experiments.md#building-the-linux-server-on-a-mac), but hasn't been run there. ARM doesn't link yet.
 - A runtime trap ends the whole process, including every request a server is handling.
 - `http.Tls` can't be shared between tasks. Provide it inside each one.
 - TLS is version 1.3 only, pre-alpha and unaudited.

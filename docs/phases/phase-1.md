@@ -54,7 +54,7 @@ Also:
 
 ## Milestones
 
-The work is spread over several agents in waves, so milestones 1 to 5 overlap. See [ways of working](../ways-of-working.md#phase-1-in-waves).
+The work is spread over several agents in waves, so milestones 1 to 5 overlap. See [ways of working](../ways-of-working.md#waves-for-phase-1).
 
 Each one ends with `blood check` and `blood test` passing.
 
