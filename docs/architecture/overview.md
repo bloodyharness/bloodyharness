@@ -1,6 +1,6 @@
 # Architecture overview
 
-Status: every package is built, and the app runs on the real server. The settings screens are still being built.
+Status: every package is built, and the app runs on the real server.
 
 Two programs that exchange lines of JSON over a local socket, or SSH later:
 
@@ -20,6 +20,7 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 |---|---|---|---|
 | `protocol` | Commands, events and shared types. No I/O | nothing of ours | |
 | `testkit` | Stand-ins for the store and providers, for tests | `protocol` | |
+| `e2e` | Tests of the real server program, run by `scripts/check.sh` | `protocol`, `client` | |
 | `store` | Files, config, secrets, threads | `protocol` | |
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
 | `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |

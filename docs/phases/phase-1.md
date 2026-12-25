@@ -79,7 +79,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [x] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
 - [x] Azure and Google Cloud hosting, with sign-in by command.
-- [ ] Model sync, custom models and model settings.
+- [x] Model sync, custom models and model settings. Syncing in the background isn't built.
 - [x] Tests from recorded streams, including errors and streams cut off midway.
 
 **3. Headless server**
@@ -87,7 +87,7 @@ Each one ends with `blood check` and `blood test` passing.
 - [x] `bloodyharness-server` with all commands and the event stream.
 - [x] Many replies at once, with stop, retry and partial saves.
 - [x] The `connect` bridge, start on demand, idle settings, clean shutdown, and recovery after a crash.
-- [ ] Tests against the real server program: whole conversations, ten threads at once, reconnecting midway, and killing it midway.
+- [x] Tests against the real server program: whole conversations, ten threads at once, reconnecting midway, and killing it midway.
 - [x] Usable from a shell with plain JSON, and within the size and speed budgets.
 
 **4. Chat UI**
@@ -97,7 +97,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 **5. Settings UI**
 
-- [ ] Provider forms, model sync and settings, connection test, data folder, first-run screen.
+- [x] Provider forms, model sync and settings, connection test, data folder, first-run screen.
 
 **6. Finish on macOS, then Linux**
 

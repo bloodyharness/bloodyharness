@@ -1,0 +1,51 @@
+#!/bin/sh
+# Everything to run before merging: checks, builds both programs and runs all tests, including the
+# end-to-end tests of the real server (packages/e2e). Prints PASS or FAIL last.
+set -u
+cd "$(dirname "$0")/.."
+
+# Short, because socket paths have a limit of about 100 bytes. Every server the end-to-end tests
+# start runs from inside this folder, so its path tells them from any other server.
+work=$(mktemp -d /tmp/bhe.XXXXXX) || exit 1
+end_servers() { pkill -9 -f "$work/" 2>/dev/null; }
+trap 'end_servers; rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM HUP
+
+failed=""
+# Prints one part's output, then notes whether it failed. $1: name, $2: exit status.
+report() {
+    echo "== $1"
+    grep -v -e '^$' -e '^()$' -e '^  pass ' "$work/$1.log"
+    [ "$2" -eq 0 ] || failed="$failed $1"
+}
+
+# These don't affect each other. The end-to-end tests need the build.
+blood check >"$work/check.log" 2>&1 &
+check=$!
+blood test --skip-tag e2e >"$work/tests.log" 2>&1 &
+tests=$!
+scripts/build.sh >"$work/build.log" 2>&1
+built=$?
+
+wait $check; report check $?
+report build $built
+if [ $built -eq 0 ]; then
+    cp build/bloodyharness-server "$work/"
+    # Blood remembers results, but can't know that the program was built again.
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
+        blood test --tag e2e --show-output >"$work/e2e.log" 2>&1
+    report e2e $?
+    if left=$(pgrep -fl "$work/"); then
+        echo "Still running after the tests:"
+        echo "$left"
+        failed="$failed leftovers"
+    fi
+fi
+wait $tests; report tests $?
+
+echo
+if [ -n "$failed" ]; then
+    echo "FAIL:$failed"
+    exit 1
+fi
+echo "PASS"

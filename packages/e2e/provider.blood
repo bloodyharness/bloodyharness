@@ -1,0 +1,149 @@
+/// A stand-in for an LLM provider: a small HTTP server on 127.0.0.1 that speaks Chat Completions.
+/// What it says follows from the user's message, so a test knows every reply in advance. The model
+/// name says how:
+///
+/// - `say-N`       N pieces at once
+/// - `pace-N-MS`   N pieces, one every MS milliseconds
+/// - `hold-N`      half of N pieces, then the rest once the test calls [[Provider.let_go]]
+/// - `cut-N`       half of N pieces, then the connection closes
+/// - `refuse`      an error that repeats the caller's key
+/// - `silent`      nothing at all
+namespace e2e
+
+/// One chat request as it arrived.
+pub struct Call {
+    pub key: str
+    pub model: str
+    /// `role: text`, oldest first.
+    pub messages: Vec<str>
+    pub body: str
+}
+
+priv struct Seen { calls: Vec<Call> = [], let_go: bool = false }
+
+pub struct Provider {
+    pub url: str
+    priv listener: std.os.Fd
+    priv seen: std.sync.Mutex<Seen>
+}
+
+pub bundle Network = { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+@derive(std.Json) priv struct ChatMessage { role: str, content: str }
+@derive(std.Json) priv struct ChatBody { model: str, messages: Vec<ChatMessage>, stream: bool = false }
+
+/// The whole reply to `text` in `count` pieces.
+pub fn reply_to(text: str, count: u64) -> str { std.text.join([piece(text, i) for i in 0..count], "") }
+
+priv fn piece(text: str, i: u64) -> str { "$text:$i " }
+
+pub fn Provider.open() -> Provider needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    Provider { url: "http://127.0.0.1:$port/v1", listener: move listener, seen: std.sync.Mutex.new(Seen {}) }
+}
+
+pub fn Provider.close(move p: Provider) needs { std.sys.Net } {
+    let Provider { listener, seen, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move seen)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Every chat request so far.
+pub fn Provider.calls(p: Provider) -> Vec<Call> { p.seen.with({ mut s => s.calls.clone() }) }
+
+pub fn Provider.let_go(p: Provider) { p.seen.with({ mut s => s.let_go = true }) }
+
+/// Answers requests, each in its own task, until cancelled. Fork this.
+pub fn Provider.serve(p: Provider) needs { Network } {
+    let sockets = std.sync.Channel.new<std.os.Fd>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.tasks.scope_cancelled() {
+            let got = try std.sys.Net.accept(p.listener)
+            match move got {
+                .Ok(fd) => {
+                    // A fork can't take a socket from outside, so it is handed over.
+                    match move sockets.try_send(move fd) {
+                        .Ok(_) => ()
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                    }
+                    workers.push_linear(fork { if move (try sockets.recv()) is .Ok(own) { p.answer(move own) } })
+                }
+                .Err(_) => std.tasks.sleep(std.time.millis(1)) ?? ()
+            }
+        }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    std.sync.Channel.close(sockets)
+    std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+/// The head and body of one request, or what came before the caller gave up.
+priv fn read_request(fd: std.os.Fd) -> (str, str) needs { std.sys.Net } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let text = buffer.to_str() ?? ""
+        let head = text.split("\r\n\r\n").get(0) ?? ""
+        let body = text[std.num.min(head.len() + 4, text.len())..text.len()].clone()
+        if head.len() < text.len() && body.len() >= content_length(head) { break (head, body) }
+        if (std.sys.Net.recv(fd, mut buffer) ?? 0) == 0 { break (head, "") }
+    }
+}
+
+priv fn header(head: str, name: str) -> str {
+    for line in head.lines() {
+        if std.text.lower(line).starts_with("$name:") { return line[name.len() + 1..line.len()].trim() }
+    }
+    ""
+}
+
+priv fn content_length(head: str) -> u64 { std.num.parse_u64(header(head, "content-length")) ?? 0 }
+
+priv fn send(fd: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(fd, std.bytes.of_str(text)) ?? () }
+
+priv fn send_json(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    send(fd, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+priv fn Provider.answer(p: Provider, move fd: std.os.Fd) needs { Network } {
+    defer std.sys.Net.close_quiet(move fd)
+    // On macOS an accepted socket copies the listener's non-blocking mode.
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let (head, body) = read_request(fd)
+    if head.starts_with("GET /v1/models ") { send_json(fd, "200 OK", r#"{"data":[{"id":"say-5"},{"id":"say-6"}]}"#); return }
+    if !head.starts_with("POST /v1/chat/completions ") { send_json(fd, "404 Not Found", "{}"); return }
+    let chat = std.json.decode<ChatBody>(body) ?? ChatBody { model: "", messages: [] }
+    if chat.messages.is_empty() || !chat.stream { send_json(fd, "400 Bad Request", r#"{"error":{"message":"Not a chat"}}"#); return }
+    let key = header(head, "authorization").replace("Bearer ", "")
+    p.seen.with({ mut s => s.calls.push(Call { key: key.clone(), model: chat.model.clone(), messages: ["${m.role}: ${m.content}" for m in chat.messages], body: body.clone() }) })
+
+    let how = chat.model.split("-")
+    let count = std.num.parse_u64(how.get(1) ?? "") ?? 0
+    let pause = (std.num.parse_u64(how.get(2) ?? "") ?? 0) * 1000000
+    if how[0] == "refuse" { send_json(fd, "401 Unauthorized", "{\"error\":{\"message\":\"Wrong key: $key\"}}"); return }
+    if how[0] == "silent" { p.wait_to_let_go(); return }
+    send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+    let text = chat.messages[chat.messages.len() - 1].content.clone()
+    let begun = std.sys.Clock.now()
+    for i in 0..count {
+        if i == count / 2 {
+            if how[0] == "cut" { return }
+            if how[0] == "hold" { p.wait_to_let_go() }
+        }
+        if std.tasks.scope_cancelled() { return }
+        send(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"${piece(text, i)}\"}}]}\n\n")
+        // Against a fixed timetable, so that a busy machine doesn't add up delays.
+        let next = begun + (i + 1) * pause
+        let now = std.sys.Clock.now()
+        if next > now { std.tasks.sleep(std.time.nanos(next - now)) ?? () }
+    }
+    send(fd, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+}
+
+priv fn Provider.wait_to_let_go(p: Provider) needs { std.tasks.Tasks } {
+    while !p.seen.with({ mut s => s.let_go }) && !std.tasks.scope_cancelled() { std.tasks.sleep(std.time.millis(2)) ?? () }
+}
