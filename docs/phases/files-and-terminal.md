@@ -62,7 +62,7 @@ A terminal prints text from anywhere, so escape sequences count as hostile: no w
 
 ## Editing: the design
 
-Proposed on 2026-12-26, before any of it is built. Two rules decide everything else: **a save never replaces something you haven't seen**, and **what you typed is on the disk of this computer a few seconds later**, whatever happens to the server or the connection.
+Accepted on 2026-12-26, before any of it was built. Two rules decide everything else: **a save never replaces something you haven't seen**, and **what you typed is on the disk of this computer a few seconds later**, whatever happens to the server or the connection.
 
 ### Who can change a file at the same time
 
@@ -87,22 +87,40 @@ What then happens:
 
 ### How a save works
 
-1. The app sends the text in pieces of 256 kB with the version that it is based on. The server writes them to a hidden temporary file in the same folder, not into memory, so 4 MB of text don't cost 4 MB there. It is removed when the client goes, or by the next save after a crash.
+1. The app sends the text in pieces of 256 kB, each after the answer to the one before, with the version that it is based on and a hash of that text. The server collects them in a file in its own folder, not in memory. That file goes when the client does, and the folder is emptied when the server starts.
 2. With the last piece the server checks the path again, as for reading, and takes the lock that the model's tools use.
-3. It compares. A version is made of the file's number, size and times, so `touch` or `git checkout` can change it without changing the text. If only the version differs, the content decides.
-4. It gives the temporary file the old one's permissions, syncs it, and **exchanges** the two names in one step (`RENAME_SWAP` on macOS, `RENAME_EXCHANGE` on Linux). Then it looks at what came out. If that isn't what was expected, somebody wrote in the last moment: it exchanges them back and answers "changed". If even that brings out something new, it stays beside the file under a name that the app tells you.
-5. Where the disk can't exchange names, such as on memory cards, it compares and renames directly. A write between these two steps would be lost. The same is true for a program that keeps the old file open and goes on writing into it. No editor can prevent that.
+3. It compares. A version is made of the file's number, size and times, so `touch` or `git checkout` can change it without changing the text. If only the version differs, the hash decides.
+4. It writes a hidden temporary file beside the old one, gives it the old one's properties (see below), syncs it, and **exchanges** the two names in one step (`RENAME_SWAP` on macOS, `RENAME_EXCHANGE` on Linux). Then it looks at what came out. If that isn't what was expected, somebody wrote in the last moment: it exchanges them back and answers "changed". If even that brings out something new, it stays beside the file under a name that the app tells you.
+5. Only then does it answer "saved". The app throws its own copy away on that answer, so the sync here is the full one, down to the drive, not the lighter one of the model's edits.
 
-Line endings and a missing last line break stay as they were. Files that aren't UTF-8 open for reading only, since saving would damage them. A link inside the project is followed, one that leads out is refused. Changing a file that Git ignores or that holds secrets asks nothing, because you do it yourself.
+Where the disk can't exchange names, such as on memory cards, it compares and renames directly. A write between these two steps would be lost. The same is true for a program that keeps the old file open and goes on writing into it. No editor can prevent that. If the server is killed within step 4, the temporary file can stay behind.
+
+Line endings and a missing last line break stay as they were, also in a file that mixes them. Files that aren't UTF-8 open for reading only, since saving would damage them. A link inside the project is followed, one that leads out is refused. Changing a file that Git ignores or that holds secrets asks nothing, because you do it yourself.
+
+### What else belongs to a file
+
+Exchanging the names puts a new file in the place of the old one. What the old one had besides its text:
+
+| | What a save does |
+|---|---|
+| Permissions, ACLs, extended attributes | Copied to the new file |
+| Owner and group | Set on the new file, where the system allows it |
+| Several names (hard links) | A new file would leave the other names with the old text, so it writes into the existing one |
+| A folder that you can't write in | The same: no new file is possible there |
+| Any of the first two that can't be kept | The same |
+| Date of creation | Becomes that of the save. Not kept |
+
+**Writing into the existing file** happens after the same comparison. It is not one step: a crash or power cut in that moment can leave the file cut or mixed, and another program can read it half written. Your whole text is then still in the app, which only throws it away after "saved", and the next save brings it back.
 
 ### Why nothing typed gets lost
 
 - **Unsaved text is kept by the app, not by the server.** Message drafts are kept by the server, but this has to work while the server is gone. One file for each edited file, in the app's own folder, readable only by you: server, project, path, version it is based on, and text.
 - It is written one second after the last key, at least every 5 seconds while you type, and before a file, thread, project or window closes. So a crash or a power cut costs at most about 5 seconds. Quitting doesn't ask, since the text is there again next time.
-- It is deleted only after the server has answered that exactly this text was saved.
+- It is deleted only after the server has answered that exactly this text was saved, and that answer comes after the sync to its disk.
+- Unsaved text of a file on a remote server is on **this** computer. Settings shows the folder, how many files and how much, with "Show in Finder" and "Throw away".
 - **The connection breaks during a save:** the app can't know whether it worked. When the server is back, it reads the file. Has it our text, then it was saved. Is it still the version we started from, then the app saves again. Otherwise it is the case "changed on disk".
 - **The server is away:** you go on typing. Save says "Saved on this computer. It goes to the server when it is back.", and then does so by the rules above, never without the comparison.
-- **The project is removed or the folder is gone:** the text stays and is listed in the panel under "Unsaved", where it can be copied or thrown away.
+- **The project is removed or the folder is gone:** the text stays and is listed in the panel under "Unsaved", which counts everything that isn't saved,, where it can be copied or thrown away.
 - If the app can't write its own copy, for example on a full disk, it says so above the text.
 
 ### The editor itself
@@ -118,10 +136,12 @@ Blood's `ui.doc.Document` keeps a text with Undo and moves selections along with
 
 So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "Open in editor" beside them. Not measured yet: colours after each key, long lines, input methods, and memory.
 
-### Not decided
+### Also decided
 
-- **Secret files.** Their unsaved text would be on this computer as well, also when the file is on a remote server. Proposal: keep it only in memory, say so above the text, and ask before closing. This is the one exception to "nothing gets lost".
-- **Several windows on one file.** Proposal: no shared typing. The second one to save gets "changed on disk".
+- **Secret files.** Their unsaved text stays only in memory. A line above it says so, and closing the file or the app asks first. A setting allows keeping it on this computer like any other; it is off.
+- **Several windows on one file** share no typing. The second one to save gets "changed on disk".
+- **A question about a model's change** to a file with unsaved text of yours says: "You have unsaved changes in this file." Only you see that, the model doesn't.
+- **Deleting on a remote server** can't be undone: there is no Trash that you could reach. So it always asks and says that nothing brings it back, with the number of files if it is a folder.
 
 ### Order
 
@@ -130,9 +150,11 @@ So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "O
 3. Changed on disk, and comparing.
 4. New, rename, move, copy and delete. They never replace anything: a name that is taken is refused. Delete goes to the Trash on this computer, and asks first where there is none.
 
+Each step can be released by itself.
+
 ## Later
 
-- **Pictures** are decoded in the window's own task, which stops the window meanwhile: 0.14 s for 15 megapixels, with about 200 MB of memory at the peak. Decoding should move to a task of its own, and scale down to what is shown.
+- **Pictures** larger than 32 million points aren't shown, and a PNG already above about 28 million, so that decoding never takes more than about 150 MB. Showing them would need decoding in strips.
 
 ## Order
 
