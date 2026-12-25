@@ -151,6 +151,16 @@ The protocol and bridge come in phase 1, so this phase adds:
 
 **Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it.
 
+**`Reload`** means that any event may be missing, also the end of a reply. A server drops events when more than 1 MB waits for a client that reads too slowly. The client then loads the thread list and its open thread again. Answers to commands are never dropped.
+
+## Your own instructions
+
+They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.
+
+- A change counts from the next reply. A running reply keeps what it began with.
+- A reply that paused after many steps can't go on after a change. It can be tried again.
+- Only the user writes them. Nothing from a project's files gets in by itself.
+
 ## Search and exports
 
 A search reads the threads each time, without an index. With 1,000 threads of 45 KB it takes 0.2 to 0.5 seconds on a busy Mac, in pieces of under 50 ms, so replies aren't held up. It finds titles and messages in every version, without regard to capitals. Thinking and tool output aren't searched.

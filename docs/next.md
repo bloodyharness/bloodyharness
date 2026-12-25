@@ -14,7 +14,6 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 ## Open problems
 
 - **Three servers at once sometimes hang** in an end-to-end test, about one run in six. The app doesn't use that code yet. Being looked at, before the screens for remote servers.
-- **A test with an endless reply** fails now and then after 20 seconds. Being looked at as a possible stall in the server.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
