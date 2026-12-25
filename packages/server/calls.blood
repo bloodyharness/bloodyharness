@@ -117,12 +117,13 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
         if now is .Ok(l) && l != before { continue }
         if now is .Err(e) { break .Tell { output: e.message.clone(), outcome: .Failed } }
         let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
-        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone() }
+        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut }
         break match decision.rule {
             .Allow => .Run { plan, detail }
             .Never => .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused }
             .Ask => {
-                detail.reason = reason_for(decision)
+                detail.reason = if plan.notice.is_empty() { reason_for(decision) } else { "${reason_for(decision)} ${plan.notice}." }
+                detail.asks = rules_that_ask(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
                 core.ask(reply_id, thread.id, call, plan, detail)
             }
         }
@@ -152,14 +153,15 @@ priv fn Core.ask(core: Core, reply_id: str, thread_id: str, call: OpenCall, plan
     .Leave
 }
 
-/// Where a call happens and what is secret there. When nothing ever asks, the user has chosen that
-/// nothing is held back either. See decision 0013.
+/// Where a call happens and what is secret there. In the mode that never asks, the user has chosen that
+/// nothing is held back either. Rules of one's own that allow everything don't say that: each answer to a
+/// question can add one. See decision 0013.
 fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store } fails { protocol.Error } {
     let place = protocol.ToolPlace {
-        root: l.project.path.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
+        root: l.project.path.clone(), folder: l.project.folder.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
         outside: protocol.rule_for(l.thread, l.project.permissions, l.tools.permissions, .Outside).rule != .Never
     }
-    if protocol.never_asks(l.thread, l.project.permissions, l.tools.permissions) {
+    if protocol.mode_for(l.thread, l.project.permissions, l.tools.permissions).0 == .NeverAsk {
         return protocol.ToolPlace { secret_patterns: [], secret_folders: [], secret_variables: [], ..place }
     }
     place.secret_folders = core.folders.own.clone()
@@ -195,7 +197,7 @@ priv fn reason_for(d: protocol.Decision) -> str {
         .Read => "Reading files asks first"
         .ReadSecret => "This file may hold secrets"
         .Edit => "Changing files asks first"
-        .EditHidden => "This file is hidden. Other programs may run it or follow it by themselves"
+        .EditHidden => "Other programs may run or follow this file by themselves, because of its name or its place"
         .Run => "Commands ask first. A command can do anything that you can"
         .Outside => "This is outside the project folder"
     }
@@ -209,7 +211,7 @@ priv fn never_text(name: protocol.RuleName) -> str {
         .Read => "the user doesn't let you read files here"
         .ReadSecret => "the user doesn't let you use files that may hold secrets"
         .Edit => "the user doesn't let you change files here"
-        .EditHidden => "the user doesn't let you change hidden files"
+        .EditHidden => "the user doesn't let you change files that other programs may run or follow by themselves"
         .Run => "the user doesn't let you run commands here"
         .Outside => "the user doesn't let you use files outside the project folder"
     }
@@ -228,7 +230,8 @@ priv fn never_text(name: protocol.RuleName) -> str {
 ///   edits of all hidden files, and ordinary edits too if those asked as well, because a hidden file needs
 ///   both. For a secret file, reading all files that may hold secrets, and for an edit of one also what
 ///   that edit needs. For a path outside the project, file tools anywhere outside it. See
-///   [[rules_that_ask]] and [[allow_rules]].
+///   [[rules_that_ask]] and [[allow_rules]]. Only rules that the question named, in case
+///   others ask since then.
 /// - `AllowInProject` also changes the thread where the thread's own rules would go on asking.
 ///
 /// Then the calls of other threads in the project that are allowed now go on as well. They are judged
@@ -241,10 +244,10 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
         if s.active[i].stage != .Waiting { return Option.None }
         if s.active[i].asking is .Some(a) && a.call == call_id {
             let t = s.active[i].thread
-            Option.Some((protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }, a.plan.action.clone(), a.plan.outside))
+            Option.Some((protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }, a.plan.action.clone(), a.plan.outside, a.detail.asks.clone()))
         } else { Option.None }
     })
-    let .Some((thread, action, outside)) = found else { fail error(.NotFound, "This question isn't open any more. It was answered in another window, or the reply ended") }
+    let .Some((thread, action, outside, asked)) = found else { fail error(.NotFound, "This question isn't open any more. It was answered in another window, or the reply ended") }
     let verdict: Verdict = .Yes
     match answer {
         .Allow => ()
@@ -254,12 +257,12 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             let own = levels.thread.clone()
             if answer is .AllowInProject {
                 let project = levels.project.clone()
-                allow_like(mut project.permissions, levels, action, outside)?
+                allow_like(mut project.permissions, levels, action, outside, asked)?
                 protocol.Store.save_project(project)?
                 levels.project = project
                 core.state.with({ mut s => s.emit(.ProjectsChanged) })
             }
-            allow_like(mut own, levels, action, outside)?
+            allow_like(mut own, levels, action, outside, asked)?
             if own != levels.thread {
                 core.state.with({ mut s =>
                     if s.find(thread_id) is .Some(i) { s.active[i].thread.permissions = own.clone(); s.active[i].unsaved = true }
@@ -300,14 +303,14 @@ priv fn State.go_on(mut s: State, i: u64, call_id: str, now: u64) {
 }
 
 /// Changes `level`, a copy of one of `levels`, so that a call like this one doesn't ask because of it.
-priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: protocol.Action, outside: bool) fails { protocol.Error } {
+priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: protocol.Action, outside: bool, asked: Vec<protocol.RuleName>) fails { protocol.Error } {
     if action is .Command { text } {
         if protocol.decide(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside).rule == .Allow || level.commands.contains(text) { return }
         level.commands.push(text.clone())
         check_permissions(level)?
         return
     }
-    allow_rules(mut level, rules_that_ask(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside))
+    allow_rules(mut level, [name for name in rules_that_ask(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside) if asked.contains(name)])
 }
 
 /// The rules that make this call ask.
@@ -502,6 +505,18 @@ priv fn open_calls(parts: Vec<protocol.Part>) -> Vec<(str, protocol.ToolState)> 
     open
 }
 
+/// Kills the commands that still run, however long they may take to clean up otherwise. Their replies then
+/// end as usual.
+fn Core.kill_commands(core: Core) needs { Services } {
+    let calls = protocol.Store.running_calls() ?? []
+    scope(max_concurrency = 16) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..calls.len() { tasks.push_linear(fork { let _ = protocol.Tools.end_leftover(calls[i].command) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    core.waker.wake()
+}
+
 /// Ends what a killed server left running, and notes in each record what became of it.
 fn Core.clean_up(core: Core, calls: Vec<protocol.RunningCall>) needs { Services } {
     scope(max_concurrency = 16) {
@@ -578,7 +593,7 @@ fn fitting(d: protocol.ToolDetail) -> protocol.ToolDetail {
     let most = d.output.len()
     while json_size(detail) > MAX_DETAIL && most > 1000 { most = most / 2; detail.output = start_and_end(d.output, most) }
     most = std.num.max(d.diff.len(), d.question.len())
-    while json_size(detail) > MAX_DETAIL { most = most / 2; detail.diff = start_and_end(d.diff, most); detail.question = start_and_end(d.question, most) }
+    while json_size(detail) > MAX_DETAIL { most = most / 2; detail.cut = true; detail.diff = start_and_end(d.diff, most); detail.question = start_and_end(d.question, most) }
     detail
 }
 
@@ -598,8 +613,8 @@ fn Core.undo_edit(core: Core, work: Work, thread_id: str, call_id: str) needs { 
     let record = protocol.Store.tool_record(thread_id, call_id)?
     if record.detail.undone { fail error(.Invalid, "This change was undone already") }
     let .Some(change) = record.change else { fail error(.Invalid, "This call changed no file that can be put back") }
-    let root = if project_of(thread) is .Some(p) { p.path } else { "/" }
-    protocol.Tools.undo(protocol.ToolPlace { root, outside: true, limits: core.settings().tools.limits }, change)?
+    let (root, folder) = if project_of(thread) is .Some(p) { (p.path, p.folder) } else { ("/", "") }
+    protocol.Tools.undo(protocol.ToolPlace { root, folder, outside: true, limits: core.settings().tools.limits }, change)?
     record.detail.undone = true
     record.detail.can_undo = false
     let noted = try protocol.Store.save_tool_record(thread_id, call_id, record)
