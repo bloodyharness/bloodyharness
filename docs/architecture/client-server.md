@@ -201,3 +201,7 @@ An SDK bundles or finds the server program, starts it with its own data folder, 
 - Tools need permission rules and must be kept inside the project folder. That needs its own design first.
 - Two threads working in the same project can overwrite each other's files. That design has to cover it.
 - Settings found inside an opened project are untrusted. They must not redirect the data folder, change providers or grant permissions.
+
+## Settings of one computer
+
+`app/computer.json` belongs to the app, not to a server: the notification switches, the open thread and whether it opens again, the window's size and place, and the editor. The place counts from the lower left and is kept only on a Mac.
