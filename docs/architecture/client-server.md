@@ -125,7 +125,7 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 1. The server creates all IDs.
 2. API keys go in but never come back out. Clients only learn whether a key is set.
 3. Any path in a command means a path on the server's machine.
-4. The protocol has a version. Within a version, only add to it.
+4. The protocol has a version. Within a version, only add commands and optional fields. A new event, reply or enum value that the server sends raises the version, because an older client can't read the message at all.
 5. Clients must cope with slow, failed and dropped connections.
 
 ## Later: remote machines

@@ -1,0 +1,255 @@
+/// A plain client: JSON lines over the server's socket, or over a `connect` bridge.
+namespace e2e
+
+pub linear struct Client {
+    /// Exactly one of these two holds the one connection. They are lists because a pattern can't
+    /// lend what is inside an enum for writing.
+    priv sockets: Vec<std.os.Fd>
+    priv bridges: Vec<std.sys.IoChild>
+    priv input: std.bytes.Bytes
+    priv next_id: u64
+    /// Every message received, oldest first.
+    pub log: Vec<protocol.ServerMessage>
+    /// Every byte received.
+    pub traffic: std.bytes.Bytes
+}
+
+pub bundle Wire = { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+
+priv fn problem(message: str) -> protocol.Error { protocol.Error { kind: .Internal, message: message.clone() } }
+
+priv fn Client.new() -> Client {
+    Client { sockets: Vec.new_linear<std.os.Fd>(), bridges: Vec.new_linear<std.sys.IoChild>(), input: std.bytes.Bytes.new(), next_id: 1, log: [], traffic: std.bytes.Bytes.new() }
+}
+
+/// Connects to this folder's server without saying hello.
+pub fn Home.dial(h: Home) -> Client needs { Wire } fails { protocol.Error } { dial_at(h.file("run/server.sock"))? }
+
+/// Connects to this folder's server.
+pub fn Home.join(h: Home) -> Client needs { Wire } fails { protocol.Error } { join_at(h.file("run/server.sock"))? }
+
+/// Connects to a server's socket, waiting for the server to start.
+priv fn dial_at(path: str) -> Client needs { Wire } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    loop {
+        let attempt = try std.sys.Unix.connect(path)
+        if move attempt is .Ok(fd) {
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            let c = Client.new()
+            c.sockets.push_linear(move fd)
+            return c
+        }
+        if std.sys.Clock.now() - from > PATIENCE { fail problem("No server answers at $path") }
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+    }
+}
+
+pub fn join_at(path: str) -> Client needs { Wire } fails { protocol.Error } {
+    let c = dial_at(path)?
+    errdefer c.close()
+    c.hello()?
+    c
+}
+
+/// Talks through a shell command that runs `connect`. `$0` is the program.
+pub fn Home.bridge(h: Home, script: str) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command { timeout_ns: 0, ..h.shell(script) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    let c = Client.new()
+    c.bridges.push_linear(move child)
+    c
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Process } {
+    let Client { sockets, bridges, .. } = move c
+    for fd in move sockets { std.sys.Net.close_quiet(move fd) }
+    for child in move bridges { std.sys.IoChild.abort(move child) }
+}
+
+/// Tells the other side that nothing more will be sent.
+pub fn Client.finish(mut c: Client) needs { std.sys.Net, std.sys.Process } {
+    for fd in c.sockets { std.sys.Net.shutdown_write(fd) ?? () }
+    for i in 0..c.bridges.len() { c.bridges[i].close_stdin() }
+}
+
+/// How a bridge ended, waiting for it. `.None` when it is still running.
+pub fn Client.ending(mut c: Client) -> Option<std.sys.Exit> { ending(mut c.bridges[0]) }
+
+pub fn Client.write(mut c: Client, bytes: [u8]) needs { Wire } {
+    for i in 0..c.bridges.len() { c.bridges[i].write_all(bytes) ?? () }
+    for fd in c.sockets {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(bytes)
+        let sent: u64 = 0
+        let from = std.sys.Clock.now()
+        while sent < out.len() && std.sys.Clock.now() - from < PATIENCE {
+            try { sent += std.sys.Net.send_from(fd, out, sent)? } catch { e => if e.kind == .WouldBlock { std.tasks.sleep(std.time.millis(1)) ?? () } else { return } }
+        }
+    }
+}
+
+/// Waits for more bytes. False when the other side has closed or stays silent.
+priv fn Client.fill(mut c: Client) -> bool needs { Wire } {
+    let before = c.traffic.len()
+    for i in 0..c.bridges.len() { let _ = c.bridges[i].read_stdout_within(mut c.traffic, PATIENCE) ?? 0 }
+    for fd in c.sockets {
+        let from = std.sys.Clock.now()
+        while (try std.sys.Net.recv_upto(fd, mut c.traffic, 65536)) is .Err(e) && e.kind == .WouldBlock && std.sys.Clock.now() - from < PATIENCE { std.tasks.sleep(std.time.millis(1)) ?? () }
+    }
+    c.input.push_bytes(c.traffic.view_range(before, c.traffic.len()))
+    c.traffic.len() > before
+}
+
+/// The next message, or `.None` once the server has closed the connection or stays silent.
+pub fn Client.read(mut c: Client) -> Option<protocol.ServerMessage> needs { Wire } {
+    loop {
+        let end = std.bytes.find_byte(c.input.view_of(), 0, c.input.len(), 10u8)
+        if end < c.input.len() {
+            let line = c.input.to_str_range(0, end) ?? ""
+            c.input.consume(end + 1)
+            let message = protocol.decode_server_message(line) ?? break .None
+            c.log.push(message.clone())
+            break .Some(message)
+        }
+        if !c.fill() { break .None }
+    }
+}
+
+/// Sends a command without waiting. Answers its ID.
+pub fn Client.send(mut c: Client, command: protocol.Command) -> u64 needs { Wire } {
+    let id = c.next_id
+    c.next_id += 1
+    c.write(std.bytes.of_str("${protocol.encode_request(protocol.Request { id, command: command.clone() })}\n"))
+    id
+}
+
+/// Reads until the answer to command `id`.
+pub fn Client.answer(mut c: Client, id: u64) -> protocol.Reply needs { Wire } fails { protocol.Error } {
+    loop {
+        match c.read() ?? fail problem("No answer to command $id") {
+            .Reply { id: i, reply } => if i == id { break reply }
+            .Failed { id: i, error } => if i == .Some(id) { fail error }
+            .Event { .. } => ()
+        }
+    }
+}
+
+pub fn Client.ask(mut c: Client, command: protocol.Command) -> protocol.Reply needs { Wire } fails { protocol.Error } {
+    let id = c.send(command)
+    c.answer(id)?
+}
+
+pub fn Client.hello(mut c: Client) needs { Wire } fails { protocol.Error } { let _ = c.ask(.Hello { version: protocol.VERSION, client: "e2e" })? }
+
+// ------------------------------------------------------------ common commands
+
+/// Adds an account for the stand-in provider and answers its ID.
+pub fn Client.add_account(mut c: Client, label: str, url: str, key: str) -> str needs { Wire } fails { protocol.Error } {
+    let account = protocol.Account { label: label.clone(), api: .Custom, base_url: .Some(url.clone()), chat_api: .ChatCompletions }
+    let .Account { account: made } = c.ask(.SaveAccount { account })? else { fail problem("Not an account") }
+    let _ = c.ask(.SetKey { account_id: made.account.id.clone(), key: .Some(key.clone()) })?
+    made.account.id.clone()
+}
+
+pub fn Client.accounts(mut c: Client) -> Vec<protocol.AccountView> needs { Wire } fails { protocol.Error } {
+    let .Accounts { accounts } = c.ask(.ListAccounts)? else { fail problem("Not accounts") }
+    accounts
+}
+
+pub fn Client.add_thread(mut c: Client, account_id: str, model: str) -> str needs { Wire } fails { protocol.Error } {
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: account_id.clone(), model: model.clone() })? else { fail problem("Not a thread") }
+    thread.id.clone()
+}
+
+pub fn Client.open_thread(mut c: Client, id: str) -> protocol.Thread needs { Wire } fails { protocol.Error } {
+    let .Thread { thread, .. } = c.ask(.OpenThread { thread_id: id.clone() })? else { fail problem("Not a thread") }
+    thread
+}
+
+pub fn Client.threads(mut c: Client) -> Vec<protocol.ThreadSummary> needs { Wire } fails { protocol.Error } {
+    let .Threads { threads, .. } = c.ask(.ListThreads)? else { fail problem("Not threads") }
+    threads
+}
+
+pub fn Client.problems(mut c: Client) -> Vec<protocol.FileProblem> needs { Wire } fails { protocol.Error } {
+    let .Settings { problems, .. } = c.ask(.GetSettings)? else { fail problem("Not settings") }
+    problems
+}
+
+pub fn Client.say(mut c: Client, thread_id: str, text: str) needs { Wire } fails { protocol.Error } {
+    let _ = c.ask(.SendMessage { thread_id: thread_id.clone(), text: text.clone() })?
+}
+
+/// Sends a message and waits for the reply to end. Answers the reply.
+pub fn Client.chat(mut c: Client, thread_id: str, text: str) -> protocol.Message needs { Wire } fails { protocol.Error } {
+    c.say(thread_id, text)?
+    c.wait_finished(thread_id)?
+    last_message(c.open_thread(thread_id)?)
+}
+
+pub fn last_message(t: protocol.Thread) -> protocol.Message { t.messages.get(t.messages.len() - 1) ?? protocol.Message { id: "none", role: .User } }
+
+/// Reads until `done` accepts an event.
+pub fn Client.wait(mut c: Client, done: |protocol.Event| -> bool) needs { Wire } fails { protocol.Error } {
+    loop {
+        let message = c.read() ?? fail problem("The expected event never came")
+        if message is .Event { notice } && done(notice.event) { break }
+    }
+}
+
+pub fn Client.wait_finished(mut c: Client, id: str) needs { Wire } fails { protocol.Error } {
+    c.wait({ e => e is .ReplyFinished { thread_id, .. } && thread_id == id })?
+}
+
+/// Reads until some reply ends. Answers its thread.
+pub fn Client.next_finished(mut c: Client) -> str needs { Wire } fails { protocol.Error } {
+    let id = ""
+    c.wait({ e => if e is .ReplyFinished { thread_id, .. } { id = thread_id.clone(); true } else { false } })?
+    id
+}
+
+/// Reads until this thread's reply is at least `len` bytes long.
+pub fn Client.wait_text(mut c: Client, id: str, len: u64) needs { Wire } fails { protocol.Error } {
+    c.wait({ e => e is .TextAdded { thread_id, at, text, .. } && thread_id == id && at + text.len() >= len })?
+}
+
+// ------------------------------------------------------------- what was seen
+
+pub fn Client.seen(c: Client, thread_id: str) -> str { rebuild(c.log, thread_id) }
+
+/// A thread's last reply as the messages in `log` tell it, put together the way the app does: each copy it was
+/// given, then only later events. A lost, doubled or misplaced piece shows in the answer.
+pub fn rebuild(log: Vec<protocol.ServerMessage>, thread_id: str) -> str {
+    let reply = protocol.Message { id: "", role: .Assistant }
+    let known: u64 = 0
+    for m in log {
+        if m is .Reply { reply: .Thread { thread, seq }, .. } && thread.id == thread_id && !thread.messages.is_empty() {
+            let copy = last_message(thread)
+            if copy.id == reply.id && !copy.text.starts_with(reply.text) { return "[a copy lacks text sent before it]" }
+            reply = copy
+            known = seq
+        }
+        if m is .Event { notice } && notice.seq > known {
+            match notice.event {
+                .ReplyStarted { thread_id: id, message } => if id == thread_id { reply = message.clone() }
+                // Before its first copy, a client that joined midway can't use any text.
+                .TextAdded { thread_id: id, message_id, at, text } => if id == thread_id && !reply.id.is_empty() {
+                    if message_id != reply.id { return "[text for a reply that never started]" }
+                    if at != reply.text.len() { return "[the piece for $at came at ${reply.text.len()}]" }
+                    reply.text.push(text)
+                }
+                _ => ()
+            }
+        }
+    }
+    reply.text
+}
+
+pub fn Client.is_unbroken(c: Client) -> bool { is_unbroken(c.log) }
+
+/// True when no event is missing from `log`.
+pub fn is_unbroken(log: Vec<protocol.ServerMessage>) -> bool {
+    let numbers = [notice.seq for m in log if m is .Event { notice }]
+    for i in 1..numbers.len() { if numbers[i] != numbers[i - 1] + 1 { return false } }
+    true
+}

@@ -52,6 +52,9 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 
 ## Tests
 
+- A failed `assert` or a timeout ends the test's process at once, and `defer` doesn't run. To clean up for certain, use a separate process that waits for a pipe to close. See `packages/e2e/home.blood`.
+- `@tag("x")` with `--tag` and `--skip-tag`, and `@skip("reason")`, both work.
+- A program started with `env: .None` inherits the test's environment. Replace it, or the test may use the real `~/.bloodyharness`.
 - Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
@@ -89,3 +92,7 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - Focusing an ID that doesn't exist does nothing and gives no error. The top container's ID is `ui.key("its-name")`.
 - `Scene.input_with` and `dispatch_with` refuse an update that needs a service. `packages/app/screen_tests.blood` shows what to do instead.
 - `Runner.open_headless` with `with_window` and `sh.screenshot(path)` makes PNGs without touching the screen. Render every new screen and look at it, in dark and light.
+- `cmds.focus` on something that first appears in the same update works only for real buttons and fields, not for a clickable `v.col`.
+- Tab never scrolls and skips controls that are off screen. `packages/app/settings` scrolls to them itself.
+- Text fields can't hide what is typed. For keys, draw a field of dots instead. See `packages/app/settings/key_field.blood`.
+- `v.on_key` belongs to the last closed node, so call it right after the control.

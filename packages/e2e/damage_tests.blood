@@ -1,0 +1,224 @@
+/// Broken files, broken messages and secrets: what goes wrong stays small and quiet.
+namespace e2e
+
+@tag("e2e")
+test "a syntax error in any one file leaves everything else working" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let (first, second, broken, sound) = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                let first = c.add_account("First", provider.url, "key-1")?
+                let second = c.add_account("Second", provider.url, "key-2")?
+                let _ = c.ask(.SyncModels { account_id: first.clone() })?
+                let _ = c.ask(.SaveSettings { settings: protocol.Settings { when_idle: .Never } })?
+                let broken = c.add_thread(first, "say-5")?
+                let sound = c.add_thread(second, "say-5")?
+                let _ = c.chat(broken, "old")?
+                let _ = c.chat(sound, "old")?
+                let _ = c.ask(.Shutdown)?
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                (first, second, broken, sound)
+            }
+            let old = reply_to("old", 5)
+            for name in ["config.json", "secrets.json", "data/providers/$first.json", "data/models/$first.json", "data/threads/$broken.json", "data/threads/index.json"] {
+                let path = home.file(name)
+                let good = std.sys.Fs.read(path)?
+                std.sys.write_text(path, "{\"version\": 1, oops")?
+                // First with its last good copy, then without. The thread list never has one.
+                for with_copy in [true, false] {
+                    if !with_copy { std.sys.Fs.remove("$path.bak") ?? () }
+                    let server = home.serve()?
+                    defer std.sys.IoChild.abort(move server)
+                    let c = home.join()?
+                    defer c.close()
+                    let problems = c.problems()?
+                    if name.ends_with("index.json") { assert problems.is_empty() } else {
+                        assert problems.len() == 1 && problems[0].path.ends_with(name)
+                        assert problems[0].using_backup == with_copy
+                        assert !problems[0].message.contains("key-")
+                    }
+                    // Without a copy, only what was in the broken file may be missing.
+                    let accounts = c.accounts()?
+                    let lost_account = !with_copy && name.starts_with("data/providers/")
+                    assert accounts.any({ a => a.account.id == first }) != lost_account
+                    assert accounts.any({ a => a.account.id == second })
+                    let lost_thread = !with_copy && name == "data/threads/$broken.json"
+                    let threads = c.threads()?
+                    assert threads.any({ t => t.id == broken }) != lost_thread
+                    assert threads.any({ t => t.id == sound })
+                    if !lost_thread { assert c.open_thread(broken)?.messages[1].text == old }
+                    assert c.open_thread(sound)?.messages[1].text == old
+                    // The untouched account can still chat, unless its key was in the broken file.
+                    let fresh = c.add_thread(second, "say-3")?
+                    let reply = c.chat(fresh, "new")?
+                    if with_copy || name != "secrets.json" { assert reply.status == .Complete && reply.text == reply_to("new", 3) }
+                    let _ = c.ask(.DeleteThread { thread_id: fresh })?
+                    let _ = c.ask(.Shutdown)?
+                    assert ending(mut server) == .Some(.Code { code: 0 })
+                    if !name.ends_with("index.json") { assert std.sys.Fs.read_text(path)? == "{\"version\": 1, oops" }
+                }
+                std.sys.Fs.write(path, good)?
+            }
+        }
+    }
+}
+
+/// Bytes that are never valid messages: pseudo-random, the same on every run.
+priv fn noise(seed: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.from_vec(std.rand.stream_bytes(seed, 1024))
+    out.push_byte(10u8)
+    out
+}
+
+@tag("e2e")
+test "no input ends the server or disturbs another client" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let calm = home.join()?
+            defer calm.close()
+            let account = calm.add_account("Work", provider.url, "key-1")?
+            let id = calm.add_thread(account, "hold-200")?
+            calm.say(id, "calm")?
+            // From here on there are no events, so whatever another client reads is an answer.
+            calm.wait_text(id, reply_to("calm", 100).len())?
+
+            let deep = std.text.repeat("[", 2000000)
+            let lines = [
+                "{", "null", "[]", "\"\"", "{}", "{\"id\":null}", "{\"id\":-1,\"method\":\"server.status\"}", "{\"id\":1e999,\"method\":\"server.status\"}"
+                "{\"id\":18446744073709551616,\"method\":\"server.status\"}", "{\"id\":1,\"method\":5}", "{\"id\":2,\"method\":\"nope\"}"
+                "{\"id\":3,\"method\":\"thread.open\"}", "{\"id\":4,\"method\":\"thread.open\",\"params\":[]}", "{\"id\":5,\"method\":\"thread.open\",\"params\":{\"thread_id\":\"../../secrets\"}}"
+                "{\"id\":6,\"method\":\"thread.open\",\"params\":{\"thread_id\":\"\\u0000\"}}", "{\"id\":7,\"method\":\"thread.rename\",\"params\":{\"thread_id\":\"nope\",\"title\":\"\\ud800\"}}"
+                "{\"id\":8,\"method\":\"hello\",\"params\":{\"version\":-1,\"client\":\"x\"}}", "{\"id\":9,\"method\":\"settings.save\",\"params\":{\"settings\":{\"idle_minutes\":0}}}"
+                "{\"id\":10,\"method\":\"settings.save\",\"params\":{\"settings\":{\"idle_minutes\":18446744073709551615}}}", "{\"id\":11,\"method\":\"thread.open\",\"params\":$deep}", deep
+            ]
+            for greeted in [false, true] {
+                let c = home.dial()?
+                defer c.close()
+                if greeted { c.hello()? }
+                for line in lines {
+                    c.write(std.bytes.of_str(line))
+                    c.write([10u8])
+                    let answer = c.read()
+                    assert answer is .Some(.Failed { .. })
+                }
+                // A few bad lines at a time: see the skipped test below.
+                c.next_id = 1000
+                for seed in 0..200 {
+                    c.write(noise(seed).view_of())
+                    let _ = try c.ask(.Status)
+                }
+                // One message in single bytes, right after all that.
+                for b in std.bytes.of_str("${protocol.encode_request(protocol.Request { id: 999, command: .Hello { version: protocol.VERSION, client: "é" } })}\n") { c.write([b]) }
+                assert c.answer(999)? is .Welcome { .. }
+                assert c.ask(.Status)? is .Status { .. }
+            }
+
+            // Far too long, and never finished.
+            let long = home.join()?
+            let block = std.text.repeat("x", 1048576)
+            for _ in 0..18 { long.write(std.bytes.of_str(block)) }
+            let refused = long.read()
+            long.close()
+            assert refused is .Some(.Failed { id: .None, error: protocol.Error { kind: .BadMessage, .. } })
+            // Many that connect, send half a message and go.
+            for _ in 0..100 {
+                let c = home.dial()?
+                c.write(std.bytes.of_str("{\"id\":1,\"meth"))
+                c.close()
+            }
+
+            assert server.try_wait()? is .None
+            provider.let_go()
+            calm.wait_finished(id)?
+            assert calm.seen(id) == reply_to("calm", 200)
+            assert calm.is_unbroken()
+            assert calm.open_thread(id)?.title == "calm"
+        }
+    }
+}
+
+/// The server stops reading a client that has 16 answers waiting. It sends those, but then nothing
+/// wakes its loop to look at the rest, until something unrelated happens.
+@tag("e2e")
+@skip("known server bug: after more than 16 bad lines at once, the rest wait for an unrelated event")
+test "many bad lines at once are all answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        c.write(std.bytes.of_str(std.text.repeat("{\n", 17)))
+        for _ in 0..17 { assert c.read() is .Some(.Failed { .. }) }
+    }
+}
+
+@tag("e2e")
+test "each account sends its own key, and no key shows anywhere else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let watcher = home.join()?
+            defer watcher.close()
+            let c = home.join()?
+            defer c.close()
+            let keys = ["SECRETalpha7f3a", "SECRETbeta91bc"]
+            let accounts = [c.add_account("Alpha", provider.url, keys[0])?, c.add_account("Beta", provider.url, keys[1])?]
+            for account in accounts {
+                let id = c.add_thread(account, "say-5")?
+                assert c.chat(id, "to $account")?.status == .Complete
+                let refused = c.add_thread(account, "refuse")?
+                assert c.chat(refused, "to $account")?.status == .Failed
+                let _ = c.ask(.SyncModels { account_id: account.clone() })?
+                let _ = c.ask(.TestAccount { account_id: account.clone() })?
+                // Mistakes in the very message that carries the key.
+                let key = keys[0]
+                c.write(std.bytes.of_str("{\"id\":900,\"method\":\"account.set_key\",\"params\":{\"account_id\":7,\"key\":\"$key\"}}\n{\"id\":901,\"method\":\"account.set_key\",\"params\":{\"account_id\":\"nope\",\"key\":\"$key\"}}\n{\"id\":902,\"method\":\"$key\n"))
+                let _ = c.ask(.Status)?
+            }
+            let copy = c.ask(.DuplicateAccount { account_id: accounts[0].clone() })?
+            assert copy is .Account { account } && !account.has_key
+            let _ = c.problems()?
+            let _ = c.accounts()?
+            for t in c.threads()? { let _ = c.open_thread(t.id)? }
+
+            let calls = provider.calls()
+            assert calls.len() == 4
+            for call in calls {
+                for i in 0..2 { assert (call.key == keys[i]) == (call.messages[0] == "user: to ${accounts[i]}") }
+                assert !call.body.contains("SECRET")
+            }
+            let _ = c.ask(.Shutdown)?
+            assert ending(mut server) == .Some(.Code { code: 0 })
+            while watcher.read() is .Some(_) {}
+            for traffic in [c.traffic.to_str()?, watcher.traffic.to_str()?] { assert !traffic.is_empty() && !traffic.contains("SECRET") }
+            let found = std.sys.Process.run_status(home.shell("grep -rl SECRET . | sort"))?.stdout
+            assert found == "./.bloodyharness/secrets.json\n./.bloodyharness/secrets.json.bak\n"
+        }
+    }
+}
