@@ -19,6 +19,8 @@ You can add any number of provider accounts, including several of the same type.
 - Threads and messages refer to the account ID and model, so renaming a label breaks nothing.
 - The same model in two accounts shows up under both labels.
 - **Duplicate** copies an account's settings but not its key.
+- **Changing where an account connects removes its key**: another API, hosting, scheme, host or port. `protocol.is_moved` decides, for the app's warning and the server alike. Tokens from a command and keys from an environment variable are not affected, and nor is an account file edited by hand.
+- **An account that is off** can't be tested or synced.
 - If an account is deleted, its threads stay readable. Sending again asks you to pick another account.
 
 ## Type and hosting
@@ -109,7 +111,7 @@ Every account can sync its model list, where the provider offers one.
 | Claude on Azure or Google Cloud | Not offered | Type the names |
 | Gemini on Google Cloud | No documented way found | Type model names |
 
-**When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why.
+**When:** after adding a provider, on the **Sync** button, and in the background when the list is over a day old. A failed sync keeps the old list and shows why. If the account was changed while a test or sync ran, its result is dropped. At most 5,000 models are kept for each account.
 
 **Three layers, kept apart, so a sync never loses your changes:**
 

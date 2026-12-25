@@ -16,7 +16,7 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - **Stop takes effect at once.** The reply is saved and its thread is free, even if the provider takes seconds to let go. Late text is ignored.
 - One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
 
-**Known limits:** one lock covers starting and ending replies, opening threads and changing accounts, so a very slow disk delays those for everyone, though not streaming. A thread over 16 MB can't be opened, because that is the largest message.
+**Known limits:** one lock covers starting and ending replies, opening threads and changing accounts, so a very slow disk delays those for everyone, though not streaming. A thread over 16 MB can't be opened, because that is the largest message. Only a file changed by hand can get that large.
 
 In the app, the thread list shows which threads are working, finished but unread, or failed.
 
@@ -44,7 +44,8 @@ Each fork uses a system thread while waiting. Blood's source puts the limit at r
 A Blood trap, such as an out-of-range index or integer overflow, ends the whole process, so **one bug can stop every active reply**. To limit that:
 
 - Treat all provider and client data as untrusted. Use lookups and arithmetic that return errors, not ones that trap.
-- Save partial replies about once a second while streaming.
+- Save partial replies about once a second while streaming, and less often when saving is slow: the wait is at least ten times as long as the last save took.
+- Stop a reply at 8 MiB and keep its text. Take no new message in a thread over 7 MiB.
 - After a restart, mark unfinished replies as stopped, with their saved text. The user can retry.
 
 If this proves a problem in practice, moving risky work such as tools into separate processes is the next step.
