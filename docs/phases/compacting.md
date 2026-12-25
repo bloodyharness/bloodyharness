@@ -1,6 +1,6 @@
 # Compacting long conversations
 
-Status: being built, 2026-12-25. Asked for by the user after testing: with a model set to 64,000 tokens, work should go on by itself when that is full.
+Status: built, 2026-12-25, and tested with the mock server only. Asked for by the user after testing: with a model set to 64,000 tokens, work should go on by itself when that is full.
 
 ## What happens
 
@@ -12,17 +12,19 @@ It is on by default and asks nothing.
 
 ## How it is kept
 
-- A thread gets a **mark** at a place in the conversation, with the summary, the tokens before and after, the model that wrote it, and what it covers. Marks are only added, never changed.
+- A message gets a **mark** at a place in it, with the summary, the tokens before and after, the model that wrote it, and what it covers. Marks are only added, never changed.
 - A request is built from the newest mark on the path shown: our own text and tools, your instructions, the summary, then everything after the mark exactly as it was sent.
-- So [decision 0011](../decisions/0011-history-only-grows.md) still holds. After a mark a new history begins, and that one only grows. Sealed reasoning from before a mark is never sent again.
+- So [decision 0011](../decisions/0011-history-only-grows.md) still holds. After a mark a new history begins, and that one only grows. Sealed reasoning from before a mark is not sent again, except to Google: it wants its thought signatures back unchanged, so the parts that stay word for word keep theirs.
 
 ## When
 
 The server compares what the next request needs with what the model can take:
 
 - **Needed:** the tokens of the last request, as the provider counted them, plus an estimate for what is new. The estimate uses this thread's own ratio of bytes to tokens.
-- **Available:** the limit, minus room for the reply. The limit is your own setting for the model, then the provider's, then the price list's.
-- It compacts from **80%** on. This can be set for everything and for a model.
+- **Available:** the limit. It is your own setting for the model, then the provider's, then the price list's, then the one for unknown models. If a model has refused less, or Ollama says that it takes in less, that counts.
+- It compacts from **80%** on. This can be set from 20 to 90%, for everything and for a model. What is left is the room for the reply.
+
+**No request is sent that needs more than 90% of the limit by our estimate**, so the setting takes no more than 90 either. Sizes are estimates until the provider has counted, and each count corrects the next estimate for this thread. A limit you set can therefore not be promised to the last token: very dense new text can need more than we think. The longest reply is lowered too, when it would go over a limit that you set.
 
 ## Every path
 
@@ -33,11 +35,11 @@ The server compares what the next request needs with what the model can take:
 | The provider says "too long" although we thought it fits | Compact and try once more. For this thread the server remembers that the real limit is lower |
 | The limit isn't known | Only the case above. Settings can give a limit for unknown models |
 | You switch to a model with a smaller limit | Compact before the first request to it |
-| One tool result is larger than what is left | It is shortened before it is sent the first time, with a note on how to read the rest |
+| One tool result is larger than what is left | It is shortened before it is sent the first time, to a quarter of the limit, or 40% for all results of one step. A note says how to read the rest |
 | Your message alone is too large | It is refused with the sizes, and stays in the message box |
 | Instructions and tools alone nearly fill the limit | Compacting can't help. A clear message says so |
 | The part to summarise is itself too large for one request | It is summarised in pieces, each with the summary so far |
-| The summary fails: network, limit, empty, refused | Try again as for any request. Then the reply ends with the reason and a **Retry**. Nothing is lost |
+| The summary fails: network, limit, empty, refused | Try again as for any request. Then the reply ends with the reason, **Continue** if it had begun, and **Retry**. Nothing is lost. A summary that was cut off is taken on the second try |
 | The summary doesn't help enough | Compact once more and keep less. Then stop and say so. It can never go round in circles |
 | You press Stop while it compacts | It stops at once. No mark is made |
 | You send, queue or edit while it compacts | As during a reply |
@@ -49,8 +51,16 @@ The server compares what the next request needs with what the model can take:
 | Undo of an edit from before the mark | Works. The model is told, as today |
 | Files the model had read before the mark | It must read a file again before changing it, because it no longer knows the text |
 | Several threads at once | Independent of each other |
-| A [harness](harnesses.md) such as Claude Code | It compacts by itself. We show that it did |
-| Ollama | It cuts off quietly when its own limit is lower than ours. So the server sends the limit along where Ollama takes it, or Settings explains it |
+| A [harness](harnesses.md) such as Claude Code | It compacts by itself, so we never do. Compact now isn't offered there, and is refused |
+| Ollama | See below |
+
+### Ollama
+
+Ollama leaves out the start of a request that is too long, and doesn't say so. It takes no limit through the API we use. After each reply the server therefore asks it which limit the loaded model has (`/api/ps`), and remembers it for the thread.
+
+- If something was left out, the reply ends with an error: raise the context length in Ollama's settings, or try again. Trying again compacts first.
+- So the first request that is too long is noticed, not prevented. Setting the model's context size here prevents it.
+- **No real Ollama was tried**, only a stand-in server.
 
 ## The summary
 
@@ -67,7 +77,7 @@ It is written for going on with the work: what you want, in your words where the
 | Setting | Default |
 |---|---|
 | Compact by itself | On |
-| From how full | 80% |
+| From how full | 80%. A model can have its own |
 | How much of the newest part stays | 20% of the limit |
 | Who writes the summary | The thread's model |
 | Your own words for the summary, such as "always keep the test results" | Empty |
@@ -75,13 +85,13 @@ It is written for going on with the work: what you want, in your words where the
 
 Switched off, the thread says that it is full and offers **Compact now**.
 
-**Compact now** is also in the thread's menu and in ⌘K, with an optional hint about what matters.
+**Compact now** is also in the thread's menu and in ⌘K, with an optional hint about what matters. Settings > General > Long threads has the settings.
 
-## Done when
+## Tests
 
-- A task with tools that needs several times the limit ends well by itself, with the mock server set to a small limit. The same works for every provider's way of tool calls, checked against recorded or mock servers.
-- Every path in the table has a test.
-- No request ever goes over the limit when it is known.
-- After `kill -9` at any moment, the thread opens and goes on.
-- The context display goes down after compacting, and says when it is under way.
-- By hand, with a real model: does it still know what matters after compacting? No test can tell that.
+- End to end: a task that needs over three times the limit ends by itself, with Responses and Chat Completions, whether or not the server knows the limit. The mock server refuses what is over its limit.
+- A conversation that begins with a summary is valid for the APIs of OpenAI, Anthropic and Google, checked with stand-in servers.
+- The paths in the table: `compact_tests.blood` in `packages/server`.
+- After `kill -9` while it works or compacts, the thread opens and goes on.
+- What the app shows: `compacting_tests.blood` in `packages/app`.
+- **Still to do by hand, with a real model: does it still know what matters after compacting?** No test can tell that.
