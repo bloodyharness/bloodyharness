@@ -9,17 +9,52 @@
 ///   queued under it, so a snapshot taken under it matches its event number exactly.
 namespace server
 
+/// Replies that wait for an answer don't count.
 pub const MAX_ACTIVE_REPLIES: u64 = 64u64
+/// All replies that have begun and not ended, also those that wait. Each is kept in memory.
+priv const MAX_OPEN_REPLIES: u64 = 512u64
 /// Commands that wait on a provider and so run alongside a client's other commands.
 priv const MAX_SLOW_COMMANDS: u64 = 16u64
 /// How long text is gathered before it is sent to clients.
 priv const TEXT_GROUP_NS: u64 = 30000000u64
+
+/// Everything that the server uses from outside.
+pub bundle Services = { protocol.Store, protocol.Provider, protocol.Tools, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 
 /// A command waiting for a task to run it.
 struct Work {
     client: u64
     id: u64
     command: protocol.Command
+}
+
+/// What a new task has to do.
+enum Job {
+    Run { work: Work },
+    /// Go on with a reply whose question was answered.
+    GoOn { reply_id: str },
+    /// End what a killed server left running.
+    CleanUp { calls: Vec<protocol.RunningCall> },
+}
+
+/// Folders that the server has to know about.
+@derive(Eq, Show)
+pub struct Folders {
+    /// Ours. What is in them is secret to tools.
+    pub own: Vec<str> = []
+    /// The user's home folder. Empty when it isn't known.
+    pub home: str = ""
+}
+
+/// What a reply is doing.
+@derive(Copy, Eq)
+enum Stage {
+    /// A task works on it.
+    Working,
+    /// For the user, about [[Active.asking]]. It has no task.
+    Waiting,
+    /// It can go on, as soon as fewer than [[MAX_ACTIVE_REPLIES]] work.
+    Ready,
 }
 
 /// A reply being written. Its task may outlive it: a cancelled provider can take seconds to give
@@ -40,16 +75,31 @@ struct Active {
     saving: std.sync.Shared<std.sync.Semaphore>
     /// Its last save has begun. Nothing may change it any more.
     ended: bool = false
+    /// What every step sends, apart from the messages.
+    base: protocol.ChatRequest
+    /// Requests made since the user last sent, retried or continued.
+    steps: u64 = 0
+    stage: Stage = .Working
+    asking: Option<Asking> = .None
+    /// The call that a tool works on.
+    running: Option<str> = .None
+    /// The thread changed since a save began.
+    unsaved: bool = false
 }
 
 struct State {
     seq: u64 = 0
     active: Vec<Active> = Vec.new_linear<Active>()
     outboxes: Vec<Outbox> = []
-    work: Vec<Work> = []
+    jobs: Vec<Job> = []
+    /// How many of `jobs` have no task yet.
+    starts: u64 = 0
     slow: u64 = 0
-    /// Tasks still talking to a provider for a reply, including replies that were stopped.
+    /// Tasks working on a reply, including replies that were stopped and whose provider or tool hasn't
+    /// let go yet.
     streams: u64 = 0
+    /// Tools at work. The server waits for them before it ends, so that no command is left behind.
+    tools_at_work: u64 = 0
     settings: protocol.Settings
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
@@ -68,13 +118,19 @@ pub struct Core {
     /// Cancelled when the server stops, for tests and syncs that wait on a provider.
     slow_cancel: std.tasks.CancelSource
     started_at: u64
+    folders: Folders
 }
 
-pub fn Core.new(move waker: std.sys.Waker) -> Core needs { protocol.Store, std.sys.Clock } {
+pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { protocol.Store, std.sys.Clock } {
     // Unreadable settings must not stop the server. `GetSettings` reports the problem.
     let settings = protocol.Store.settings() ?? protocol.Settings {}
+    let state = State { settings }
+    // Listed before any client can start a command of its own. Usually there is nothing.
+    let left = protocol.Store.running_calls() ?? []
+    if !left.is_empty() { state.add_job(.CleanUp { calls: left }) }
     Core {
-        state: std.sync.Mutex.new(State { settings })
+        folders: folders.clone()
+        state: std.sync.Mutex.new(move state)
         editing: std.sync.Semaphore.new(1)
         waker: move waker
         slow_cancel: std.tasks.CancelSource.new()
@@ -179,44 +235,67 @@ pub fn Core.is_settled(core: Core, client: u64) -> bool {
 
 fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } }
 
-/// Accepts a command. True means a new task must call [[Core.run_next]] once.
-pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) -> bool {
+/// Accepts a command. [[Core.take_starts]] then counts it.
+pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) {
     core.state.with({ mut s =>
-        let .Some(i) = s.outbox(client) else { return false }
+        let .Some(i) = s.outbox(client) else { return }
         let slow = is_slow(command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
             s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
-            return false
+            return
         }
         if slow { s.slow += 1 } else { s.outboxes[i].current = .Some(id) }
         s.outboxes[i].unanswered += 1
-        s.work.push(Work { client, id, command: move command })
-        true
+        s.add_job(.Run { work: Work { client, id, command: move command } })
     })
 }
 
-/// Runs the oldest accepted command to its end, including any reply it starts. Wake the loop after.
-pub fn Core.run_next(core: Core) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let .Some(work) = core.state.with({ mut s => s.work.try_remove(0) }) else { return }
-    core.run(work)
-    if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
+fn State.add_job(mut s: State, move job: Job) {
+    s.jobs.push(move job)
+    s.starts += 1
 }
 
-priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// How many new tasks must each call [[Core.run_next]] once.
+pub fn Core.take_starts(core: Core) -> u64 { core.state.with({ mut s => std.mem.replace(mut s.starts, 0) }) }
+
+/// Does the oldest job to its end: a command, with any reply it starts, or going on with a reply until
+/// that ends or waits for the user. Wake the loop after.
+pub fn Core.run_next(core: Core) needs { Services } {
+    let .Some(job) = core.state.with({ mut s => s.jobs.try_remove(0) }) else { return }
+    match job {
+        .Run { work } => {
+            core.run(work)
+            if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
+        }
+        .GoOn { reply_id } => core.work_on(reply_id)
+        .CleanUp { calls } => core.clean_up(calls)
+    }
+}
+
+priv fn Core.run(core: Core, work: Work) needs { Services } {
     try {
         match work.command {
             .Hello { .. } => core.answer(work, .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION" })
             .ListThreads => core.list_threads(work)?
-            .CreateThread { account_id, model, .. } => core.create_thread(work, account_id, model)?
+            .CreateThread { account_id, model, project_id } => core.create_thread(work, account_id, model, project_id)?
             .OpenThread { thread_id } => core.open_thread(work, thread_id)?
             .RenameThread { thread_id, title } => core.rename_thread(work, thread_id, title)?
             .DeleteThread { thread_id } => core.delete_thread(work, thread_id)?
             .SetThreadModel { thread_id, account_id, model } => core.set_thread_model(work, thread_id, account_id, model)?
-            .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Some(text.clone()))?
-            .RetryReply { thread_id } => core.reply_to(work, thread_id, .None)?
+            .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Send { text: text.clone() })?
+            .RetryReply { thread_id } => core.reply_to(work, thread_id, .Retry)?
             .StopReply { thread_id } => core.stop_reply(work, thread_id)
-            .ContinueReply { .. } | .SetThreadPermissions { .. } | .AnswerTool { .. } | .GetToolDetail { .. } | .UndoEdit { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } =>
-                fail error(.UnknownMethod, "Projects and tools aren't built yet")
+            .ContinueReply { thread_id } => core.reply_to(work, thread_id, .Continue)?
+            .SetThreadPermissions { thread_id, permissions } => core.set_thread_permissions(work, thread_id, permissions)?
+            .AnswerTool { thread_id, call_id, answer } => core.answer_tool(work, thread_id, call_id, answer)?
+            .GetToolDetail { thread_id, call_id } => core.get_tool_detail(work, thread_id, call_id)?
+            .UndoEdit { thread_id, call_id } => core.undo_edit(work, thread_id, call_id)?
+            .ListProjects => core.answer(work, .Projects { projects: protocol.Store.projects()? })
+            .OpenProject { path } => core.open_project(work, path)?
+            .RenameProject { project_id, name } => core.rename_project(work, project_id, name)?
+            .SetProjectPermissions { project_id, permissions } => core.set_project_permissions(work, project_id, permissions)?
+            .ForgetProject { project_id } => core.forget_project(work, project_id)?
+            .ListFolders { path } => core.list_folders(work, path)?
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
             .SaveAccount { account } => core.save_account(work, account)?
             .DuplicateAccount { account_id } => core.duplicate_account(work, account_id)?
@@ -251,7 +330,7 @@ fn Core.answer_and_emit(core: Core, work: Work, reply: protocol.Reply, event: pr
 
 priv fn Core.status(core: Core) -> protocol.Reply needs { std.sys.Clock } {
     let uptime_ms = std.sys.Clock.now().saturating_sub(core.started_at) / 1000000
-    core.state.with({ mut s => .Status { active_replies: s.active.len(), clients: s.outboxes.len(), uptime_ms } })
+    core.state.with({ mut s => .Status { active_replies: s.busy(), clients: s.outboxes.len(), uptime_ms } })
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -303,8 +382,9 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
     core.stop_if_quiet()
 }
 
-/// The caller holds `editing`.
-fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.active.is_empty() }) { core.stop(.Asked) } }
+/// A reply that waits for the user doesn't hold it up, because that could take forever. The caller holds
+/// `editing`.
+fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
@@ -326,6 +406,9 @@ pub fn Core.flush(core: Core, now: u64) {
 fn State.outbox(s: State, client: u64) -> Option<u64> { s.outboxes.find_index({ b => b.client == client }) }
 
 fn State.find(s: State, thread_id: str) -> Option<u64> { s.active.find_index({ a => a.thread.id == thread_id }) }
+
+/// The replies that work, or will as soon as there is room.
+fn State.busy(s: State) -> u64 { s.active.count({ a => a.stage != .Waiting }) }
 
 /// The active reply with this message ID, unless it has ended.
 fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }

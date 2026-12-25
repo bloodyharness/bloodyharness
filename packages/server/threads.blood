@@ -8,16 +8,21 @@ priv const MAX_MODEL_BYTES: u64 = 500u64
 /// fits in one message, so it can always be opened.
 priv const MAX_THREAD_BYTES: u64 = 7340032u64
 
-fn summary(t: protocol.Thread, working: bool) -> protocol.ThreadSummary {
-    let state: protocol.ThreadState = if working { .Working } else if t.messages.len() > 0 && t.messages[t.messages.len() - 1].status == .Failed { .Failed } else { .Idle }
-    protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
+/// A thread without an active reply, for lists.
+fn summary(t: protocol.Thread) -> protocol.ThreadSummary {
+    let state: protocol.ThreadState = if t.messages.len() > 0 && t.messages[t.messages.len() - 1].status == .Failed { .Failed } else { .Idle }
+    protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), project_id: t.project_id.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
 }
 
-/// Reads a thread that has no active reply. One the last server never finished counts as stopped.
+/// The same for a thread with one.
+fn Active.summary(a: Active) -> protocol.ThreadSummary { protocol.ThreadSummary { state: if a.stage == .Waiting { .Waiting } else { .Working }, ..summary(a.thread) } }
+
+/// Reads a thread that has no active reply. One the last server never finished counts as stopped. Its open
+/// calls get the same results each time, so what a provider is told of them never changes.
 fn load_thread(id: str) -> protocol.Thread needs { protocol.Store } fails { protocol.Error } {
     if !is_id(id) { fail error(.NotFound, "No such thread") }
     let t = protocol.Store.thread(id)?
-    for m in mut t.messages { if m.status == .Streaming { m.status = .Stopped } }
+    for m in mut t.messages { if m.status == .Streaming { m.status = .Stopped }; close_left_open(mut m) }
     t
 }
 
@@ -48,7 +53,7 @@ fn Core.list_threads(core: Core, work: Work) needs { protocol.Store } fails { pr
     let threads = protocol.Store.thread_summaries()?
     core.state.with({ mut s =>
         for t in mut threads {
-            if s.find(t.id) is .Some(i) { t = summary(s.active[i].thread, true) } else if t.state == .Working { t.state = .Idle }
+            if s.find(t.id) is .Some(i) { t = s.active[i].summary() } else if t.state == .Working { t.state = .Idle }
         }
         let seq = s.seq
         s.answer(work, .Threads { threads: threads.clone(), seq })
@@ -73,16 +78,17 @@ fn Core.open_thread(core: Core, work: Work, id: str) needs { protocol.Store } fa
     core.state.with({ mut s => let seq = s.seq; s.answer(work, .Thread { thread: thread.clone(), seq }) })
 }
 
-fn Core.create_thread(core: Core, work: Work, account_id: str, model: str) needs { protocol.Store, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+fn Core.create_thread(core: Core, work: Work, account_id: str, model: str, project_id: Option<str>) needs { protocol.Store, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     core.editing.acquire(1)
     defer core.editing.release(1)
     if !account_id.is_empty() { let _ = find_account(account_id)? }
+    if project_id is .Some(p) { let _ = find_project(p)? }
     check_model(model)?
     let now = wall_ms()
-    let thread = protocol.Thread { id: new_id("t")?, account_id: account_id.clone(), model: model.clone(), created_at: now, updated_at: now }
+    let thread = protocol.Thread { id: new_id("t")?, project_id: project_id.clone(), account_id: account_id.clone(), model: model.clone(), created_at: now, updated_at: now }
     protocol.Store.save_thread(thread)?
     core.state.with({ mut s =>
-        s.emit(.ThreadChanged { thread: summary(thread, false) })
+        s.emit(.ThreadChanged { thread: summary(thread) })
         let seq = s.seq
         s.answer(work, .Thread { thread: thread.clone(), seq })
     })
@@ -91,33 +97,43 @@ fn Core.create_thread(core: Core, work: Work, account_id: str, model: str) needs
 fn Core.rename_thread(core: Core, work: Work, id: str, title: str) needs { protocol.Store } fails { protocol.Error } {
     let title = tidy(title, MAX_TITLE_CHARS)
     if title.is_empty() { fail error(.Invalid, "The title is empty") }
-    core.edit_thread(work, id, { mut t => t.title = title.clone() })?
+    core.edit_thread(work, id, .None, { mut t => t.title = title.clone() })?
 }
 
 fn Core.set_thread_model(core: Core, work: Work, id: str, account_id: str, model: str) needs { protocol.Store } fails { protocol.Error } {
     let _ = find_account(account_id)?
     if model.is_empty() { fail error(.Invalid, "Choose a model") }
     check_model(model)?
-    core.edit_thread(work, id, { mut t => t.account_id = account_id.clone(); t.model = model.clone() })?
+    core.edit_thread(work, id, .None, { mut t => t.account_id = account_id.clone(); t.model = model.clone() })?
 }
 
-/// Changes a thread's details. While a reply is active its task is the only writer of the file, so
-/// the change is made in memory and saved with the reply, within about a second.
-priv fn Core.edit_thread(core: Core, work: Work, id: str, change: |mut protocol.Thread| -> ()) needs { protocol.Store } fails { protocol.Error } {
+/// The running reply follows them from its next call.
+fn Core.set_thread_permissions(core: Core, work: Work, id: str, permissions: protocol.Permissions) needs { protocol.Store } fails { protocol.Error } {
+    check_permissions(permissions)?
+    core.edit_thread(work, id, .Some(.ThreadSettingsChanged { thread_id: id.clone() }), { mut t => t.permissions = permissions.clone() })?
+}
+
+/// Changes a thread's details, and sends `also` with the usual event. While a reply is active its task is the only writer of the file, so
+/// the change is made in memory and saved with the reply, within about a second, or here if it waits for the
+/// user.
+priv fn Core.edit_thread(core: Core, work: Work, id: str, also: Option<protocol.Event>, change: |mut protocol.Thread| -> ()) needs { protocol.Store } fails { protocol.Error } {
     core.editing.acquire(1)
     defer core.editing.release(1)
     let active = core.state.with({ mut s =>
         let .Some(i) = s.find(id) else { return false }
         change(mut s.active[i].thread)
+        s.active[i].unsaved = true
         s.answer(work, .Done)
-        s.emit(.ThreadChanged { thread: summary(s.active[i].thread, true) })
+        s.emit(.ThreadChanged { thread: s.active[i].summary() })
+        if also is .Some(event) { s.emit(event) }
         true
     })
-    if active { return }
+    if active { core.save_waiting(id); return }
     let thread = load_thread(id)?
     change(mut thread)
     protocol.Store.save_thread(thread)?
-    core.answer_and_emit(work, .Done, .ThreadChanged { thread: summary(thread, false) })
+    core.answer_and_emit(work, .Done, .ThreadChanged { thread: summary(thread) })
+    if also is .Some(event) { core.state.with({ mut s => s.emit(event) }) }
 }
 
 /// Deletes a thread, first ending any reply being written to it.

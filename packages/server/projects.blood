@@ -1,0 +1,91 @@
+/// Commands on projects: folders on this machine in which threads can use tools.
+namespace server
+
+priv const MAX_NAME_CHARS: u64 = 100u64
+/// The most folders listed at once.
+priv const MAX_FOLDERS: u64 = 10000u64
+
+fn find_project(id: str) -> protocol.Project needs { protocol.Store } fails { protocol.Error } {
+    protocol.Store.projects()?.find({ p => p.id == id }) ?? fail error(.NotFound, "No such project")
+}
+
+/// The project of a thread. `.None` for a plain chat, and also when the project is gone or can't be read:
+/// then the thread has no tools.
+fn project_of(t: protocol.Thread) -> Option<protocol.Project> needs { protocol.Store } {
+    let .Some(id) = t.project_id else { return .None }
+    try { .Some(find_project(id)?) } catch { _ => .None }
+}
+
+/// The real path of a folder that can be listed. A path is relative to nothing, but may start with `~`.
+priv fn Core.real_folder(core: Core, path: str) -> (str, Vec<std.sys.DirEntry>) needs { std.sys.Fs } fails { protocol.Error } {
+    let full = path.trim()
+    if (full == "~" || full.starts_with("~/")) && !core.folders.home.is_empty() { full = "${core.folders.home}${full[1..full.len()]}" }
+    if !std.path.is_abs(full) || full.contains("\0") { fail error(.Invalid, "Give the full path of a folder") }
+    try {
+        let real = std.sys.Fs.resolve(full)?
+        (real, std.sys.Fs.list(real)?)
+    } catch { e => fail error(if e.kind == .NotFound { .NotFound } else { .Invalid }, "Can't open the folder $full: ${e.kind.message()}") }
+}
+
+/// Whether both paths lead to one folder, also where capitals don't matter.
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    try { std.sys.Fs.stat(a)?.file_id() == std.sys.Fs.stat(b)?.file_id() } catch { _ => false }
+}
+
+fn Core.open_project(core: Core, work: Work, path: str) needs { protocol.Store, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+    let (real, _) = core.real_folder(path)?
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    if protocol.Store.projects()?.find({ p => is_same_folder(p.path, real) }) is .Some(p) { core.answer(work, .Project { project: p }); return }
+    let name = real.clone()
+    for part in real.split("/") { if !part.is_empty() { name = part.clone() } }
+    let project = protocol.Project { id: new_id("p")?, name: tidy(name, MAX_NAME_CHARS), path: real, created_at: wall_ms() }
+    protocol.Store.save_project(project)?
+    core.answer_and_emit(work, .Project { project }, .ProjectsChanged)
+}
+
+fn Core.rename_project(core: Core, work: Work, id: str, name: str) needs { protocol.Store } fails { protocol.Error } {
+    let name = tidy(name, MAX_NAME_CHARS)
+    if name.is_empty() { fail error(.Invalid, "The name is empty") }
+    core.edit_project(work, id, { mut p => p.name = name.clone() })?
+}
+
+/// Replies in the project's threads follow them from their next call.
+fn Core.set_project_permissions(core: Core, work: Work, id: str, permissions: protocol.Permissions) needs { protocol.Store } fails { protocol.Error } {
+    check_permissions(permissions)?
+    core.edit_project(work, id, { mut p => p.permissions = permissions.clone() })?
+}
+
+priv fn Core.edit_project(core: Core, work: Work, id: str, change: |mut protocol.Project| -> ()) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let project = find_project(id)?
+    change(mut project)
+    protocol.Store.save_project(project)?
+    core.answer_and_emit(work, .Project { project }, .ProjectsChanged)
+}
+
+/// A reply that is active in it can't use its tools from the next call on.
+fn Core.forget_project(core: Core, work: Work, id: str) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let project = find_project(id)?
+    protocol.Store.delete_project(project.id)?
+    core.answer_and_emit(work, .Done, .ProjectsChanged)
+}
+
+/// Links to folders are listed too. Hidden folders are, so that a client can choose.
+fn Core.list_folders(core: Core, work: Work, path: Option<str>) needs { std.sys.Fs } fails { protocol.Error } {
+    if path.is_none() && core.folders.home.is_empty() { fail error(.NotFound, "The home folder isn't known") }
+    let (real, entries) = core.real_folder(path ?? "~")?
+    let names: Vec<str> = []
+    for e in entries {
+        if names.len() >= MAX_FOLDERS { break }
+        let is_folder = e.kind is .Dir || (e.kind is .Symlink && (try std.sys.Fs.list(std.path.join(real, e.name))).is_ok())
+        if is_folder { names.push(e.name.clone()) }
+    }
+    names.sort_by({ a, b => std.Ord.cmp((std.text.lower(a), a.clone()), (std.text.lower(b), b.clone())) })
+    let parent: Option<str> = if real == "/" { .None } else { .Some(std.path.parent(real) ?? "/") }
+    core.answer(work, .Folders { path: real, parent, names })
+}

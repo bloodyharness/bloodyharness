@@ -1,0 +1,633 @@
+/// Tool calls: what they may do, asking the user, running them, and what is kept of them.
+///
+/// A call goes through these, one call at a time per reply:
+///
+/// 1. [[Core.judge]] prepares it and decides with [[protocol.decide]].
+/// 2. If it has to ask, the reply's task ends here and the plan waits in [[Active.asking]]. An answer
+///    gives the reply a new task. What then runs is that very plan.
+/// 3. [[Core.run_plan]] saves the thread, runs the plan and adds the result.
+namespace server
+
+/// The longest note to the model with a refusal, in bytes.
+priv const MAX_NOTE: u64 = 4000u64
+/// The most commands that one thread or project can allow, and how many bytes they can have together.
+priv const MAX_COMMANDS: u64 = 1000u64
+priv const MAX_COMMAND_BYTES: u64 = 262144u64
+/// The most of a call's details that is sent to a client, as JSON. It must fit in one message.
+priv const MAX_DETAIL: u64 = 8388608u64
+
+/// A call without a result.
+struct OpenCall { id: str, tool: str, arguments: str }
+
+/// A question for the user, and what runs if the answer is yes.
+struct Asking {
+    call: str
+    plan: protocol.ToolPlan
+    detail: protocol.ToolDetail
+    answer: Option<Verdict> = .None
+}
+
+/// The user's answer to one call.
+enum Verdict { Yes, No { note: str } }
+
+/// Everything that decides what a call may do. Compared to notice a change in the meantime.
+@derive(Eq)
+priv struct Levels { thread: protocol.Permissions, project: protocol.Project, tools: protocol.ToolSettings }
+
+/// What to do with a call.
+priv enum Judgement {
+    Run { plan: protocol.ToolPlan, detail: protocol.ToolDetail },
+    /// Nothing runs. The model is told `output`.
+    Tell { output: str, outcome: protocol.ToolOutcome },
+    /// The user is asked, or the reply has ended.
+    Leave,
+}
+
+fn first_open_call(parts: Vec<protocol.Part>) -> Option<OpenCall> {
+    // A step's results come after all its calls, so only the end can have open ones.
+    let done: Set<str> = Set.new()
+    let first: Option<OpenCall> = .None
+    for i in 0..parts.len() {
+        match parts[parts.len() - 1 - i].body {
+            .ToolResult { id, .. } => { if first.is_some() { return first }; let _ = done.insert(id.clone()) }
+            .ToolCall { id, tool, arguments, .. } => if !done.contains(id) { first = .Some(OpenCall { id: id.clone(), tool: tool.clone(), arguments: arguments.clone() }) }
+            _ => ()
+        }
+    }
+    first
+}
+
+// ------------------------------------------------------------------ deciding
+
+/// Handles the first open call. True when the reply can go on at once.
+fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks.CancelSource) -> bool needs { Services } {
+    let judgement: Judgement = match core.take_answer(reply_id, call.id) {
+        .Some(asked) => if asked.answer is .Some(.No { note }) {
+            .Tell { output: if note.is_empty() { "The user refused this call. Nothing was done." } else { "The user refused this call. Nothing was done. They said: $note" }, outcome: .Refused }
+        } else { .Run { plan: asked.plan.clone(), detail: asked.detail.clone() } }
+        .None => core.judge(reply_id, call)
+    }
+    match judgement {
+        .Leave => false
+        .Tell { output, outcome } => core.add_result(reply_id, call.id, output, outcome, [])
+        .Run { plan, detail } => core.run_plan(reply_id, call, plan, detail, cancel)
+    }
+}
+
+/// The answered question about this call. It is used up, so an answer counts for one call only.
+priv fn Core.take_answer(core: Core, reply_id: str, call_id: str) -> Option<Asking> {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let asked = std.mem.replace(mut s.active[i].asking, .None)
+        if asked is .Some(a) && a.call == call_id && a.answer.is_some() { asked } else { Option.None }
+    })
+}
+
+/// The reply's thread without its messages, for looking things up.
+priv fn Core.thread_of(core: Core, reply_id: str) -> Option<protocol.Thread> {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let t = s.active[i].thread
+        Option.Some(protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone(), seen: t.seen.clone() })
+    })
+}
+
+priv fn Core.levels(core: Core, thread: protocol.Thread) -> Levels needs { protocol.Store } fails { protocol.Error } {
+    let .Some(project) = project_of(thread) else { fail error(.NotFound, "This thread's project was removed, so its tools can't be used any more") }
+    Levels { thread: thread.permissions.clone(), project, tools: core.settings().tools }
+}
+
+/// Prepares a call and decides. If it has to ask, the question is shown when this returns.
+priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs { Services } {
+    loop {
+        let .Some(thread) = core.thread_of(reply_id) else { break .Leave }
+        let prepared = try {
+            let levels = core.levels(thread)?
+            (protocol.Tools.prepare(core.place(levels, thread.seen, call.id)?, call.tool, call.arguments)?, levels)
+        }
+        let (plan, before) = match prepared { .Ok((p, l)) => (p, l), .Err(e) => break .Tell { output: e.message.clone(), outcome: .Failed } }
+        if plan.action is .ReadOutput { call: of } { plan.stored = core.output_of(reply_id, thread.id, of) }
+
+        core.editing.acquire(1)
+        defer core.editing.release(1)
+        let .Some(thread) = core.thread_of(reply_id) else { break .Leave }
+        let now = try core.levels(thread)
+        // What counts as secret was worked out with the old ones. This happens only when someone just
+        // changed them.
+        if now is .Ok(l) && l != before { continue }
+        if now is .Err(e) { break .Tell { output: e.message.clone(), outcome: .Failed } }
+        let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
+        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone() }
+        break match decision.rule {
+            .Allow => .Run { plan, detail }
+            .Never => .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused }
+            .Ask => {
+                detail.reason = reason_for(decision)
+                core.ask(reply_id, thread.id, call, plan, detail)
+            }
+        }
+    }
+}
+
+/// Shows the question and lets the reply wait. The caller holds `editing`, so that no answer or change of
+/// permissions comes between deciding and waiting.
+priv fn Core.ask(core: Core, reply_id: str, thread_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail) -> Judgement needs { protocol.Store } {
+    // Before anyone can see that it waits, so that they find what to answer.
+    try { protocol.Store.save_tool_record(thread_id, call.id, protocol.ToolRecord { detail: detail.clone() })? } catch {
+        e => return .Tell { output: "Nothing was done, because the question for the user couldn't be stored: ${e.message}", outcome: .Failed }
+    }
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        s.active[i].asking = .Some(Asking { call: call.id.clone(), plan: plan.clone(), detail: detail.clone() })
+        s.active[i].stage = .Waiting
+        s.set_call(i, call.id, .Waiting)
+        let thread = s.active[i].summary()
+        s.emit(.ThreadChanged { thread })
+    })
+    core.waker.wake()
+    let _ = try core.save_reply(reply_id)
+    core.stop_if_quiet()
+    .Leave
+}
+
+/// Where a call happens and what is secret there. When nothing ever asks, the user has chosen that
+/// nothing is held back either. See decision 0013.
+priv fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store } fails { protocol.Error } {
+    let place = protocol.ToolPlace {
+        root: l.project.path.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
+        outside: protocol.rule_for(l.thread, l.project.permissions, l.tools.permissions, .Outside).rule != .Never
+    }
+    if protocol.never_asks(l.thread, l.project.permissions, l.tools.permissions) {
+        return protocol.ToolPlace { secret_patterns: [], secret_folders: [], secret_variables: [], ..place }
+    }
+    place.secret_folders = core.folders.own.clone()
+    if l.tools.secret_files is .Some(own) { place.secret_patterns = own.clone() }
+    if l.tools.secret_variables is .Some(own) { place.secret_variables = own.clone() }
+    for a in protocol.Store.accounts()? { if a.sign_in is .Env { name } { place.secret_variables.push(name.clone()) } }
+    place
+}
+
+/// The stored output of a command of this thread. Any other ID, also a real one of another thread, gives
+/// nothing.
+priv fn Core.output_of(core: Core, reply_id: str, thread_id: str, call_id: str) -> Option<str> needs { protocol.Store } {
+    let told = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => result_of_command(s.active[i].thread, call_id), .None => Option.None } })
+    let .Some(told) = told else { return .None }
+    // The record has the output only when the result didn't hold all of it.
+    let kept = try protocol.Store.tool_record(thread_id, call_id)
+    if kept is .Ok(r) && !r.detail.output.is_empty() { .Some(r.detail.output.clone()) } else { .Some(told) }
+}
+
+priv fn result_of_command(t: protocol.Thread, call_id: str) -> Option<str> {
+    let is_command = t.messages.any({ m => m.parts.any({ p => p.body is .ToolCall { id, tool, .. } && id == call_id && tool == "run" }) })
+    if is_command { find_result(t, call_id) } else { .None }
+}
+
+priv fn find_result(t: protocol.Thread, call_id: str) -> Option<str> {
+    for m in t.messages { for p in m.parts { if p.body is .ToolResult { id, output, .. } && id == call_id { return .Some(output.clone()) } } }
+    .None
+}
+
+/// Why a call asks, for people.
+priv fn reason_for(d: protocol.Decision) -> str {
+    let what = match d.name {
+        .Read => "Reading files asks first"
+        .ReadSecret => "This file may hold secrets"
+        .Edit => "Changing files asks first"
+        .EditHidden => "This file is hidden. Other programs may run it or follow it by themselves"
+        .Run => "Commands ask first. A command can do anything that you can"
+        .Outside => "This is outside the project folder"
+    }
+    let whose = match d.from { .Thread => ". That is a setting of this thread", .Project => ". That is a setting of this project", .Settings | .BuiltIn => "" }
+    "$what$whose."
+}
+
+/// Follows "Not allowed: ", for the model.
+priv fn never_text(name: protocol.RuleName) -> str {
+    match name {
+        .Read => "the user doesn't let you read files here"
+        .ReadSecret => "the user doesn't let you use files that may hold secrets"
+        .Edit => "the user doesn't let you change files here"
+        .EditHidden => "the user doesn't let you change hidden files"
+        .Run => "the user doesn't let you run commands here"
+        .Outside => "the user doesn't let you use files outside the project folder"
+    }
+}
+
+// ----------------------------------------------------------------- answering
+
+/// Answers the question that a reply waits for. Holding `editing` makes the first answer count.
+///
+/// `AllowInThread` and `AllowInProject` first change the permissions of the thread or project, and mean
+/// the narrowest thing that can be written down there:
+///
+/// - A command: this exact command, always.
+/// - Anything else: each rule that made this call ask becomes "allow" at that level, and no other rule
+///   changes, whatever mode the level is in. So for an ordinary edit, ordinary edits. For a hidden file,
+///   edits of all hidden files, and ordinary edits too if those asked as well, because a hidden file needs
+///   both. For a secret file, reading all files that may hold secrets, and for an edit of one also what
+///   that edit needs. For a path outside the project, file tools anywhere outside it. See
+///   [[rules_that_ask]] and [[allow_rules]].
+/// - `AllowInProject` also changes the thread where the thread's own rules would go on asking.
+///
+/// Then the calls of other threads in the project that are allowed now go on as well. They are judged
+/// again from the start.
+fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let found = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return Option.None }
+        if s.active[i].stage != .Waiting { return Option.None }
+        if s.active[i].asking is .Some(a) && a.call == call_id {
+            let t = s.active[i].thread
+            Option.Some((protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }, a.plan.action.clone(), a.plan.outside))
+        } else { Option.None }
+    })
+    let .Some((thread, action, outside)) = found else { fail error(.NotFound, "This question isn't open any more. It was answered in another window, or the reply ended") }
+    let verdict: Verdict = .Yes
+    match answer {
+        .Allow => ()
+        .Refuse { note } => { let short = note.trim(); verdict = .No { note: short[0..short.floor_char_boundary(std.num.min(short.len(), MAX_NOTE))].clone() } }
+        .AllowInThread | .AllowInProject => {
+            let levels = core.levels(thread)?
+            let own = levels.thread.clone()
+            if answer is .AllowInProject {
+                let project = levels.project.clone()
+                allow_like(mut project.permissions, levels, action, outside)?
+                protocol.Store.save_project(project)?
+                levels.project = project
+                core.state.with({ mut s => s.emit(.ProjectsChanged) })
+            }
+            allow_like(mut own, levels, action, outside)?
+            if own != levels.thread {
+                core.state.with({ mut s =>
+                    if s.find(thread_id) is .Some(i) { s.active[i].thread.permissions = own.clone(); s.active[i].unsaved = true }
+                    s.emit(.ThreadSettingsChanged { thread_id: thread_id.clone() })
+                })
+            }
+        }
+    }
+    let settings = core.settings().tools.permissions
+    let projects: Vec<protocol.Project> = if answer is .AllowInProject { protocol.Store.projects() ?? [] } else { [] }
+    core.state.with({ mut s =>
+        if s.find(thread_id) is .Some(i) {
+            if std.mem.replace(mut s.active[i].asking, .None) is .Some(a) { s.active[i].asking = .Some(Asking { answer: .Some(verdict.clone()), ..a }) }
+            s.answer(work, .Done)
+            s.go_on(i, call_id)
+        }
+        for i in 0..s.active.len() {
+            if s.active[i].stage != .Waiting || s.active[i].thread.project_id != thread.project_id { continue }
+            let .Some(a) = s.active[i].asking.clone() else { continue }
+            let .Some(p) = projects.find({ p => thread.project_id == .Some(p.id.clone()) }) else { continue }
+            if protocol.decide(s.active[i].thread.permissions, p.permissions, settings, a.plan.action, a.plan.outside).rule != .Allow { continue }
+            s.active[i].asking = .None
+            s.go_on(i, a.call)
+        }
+        s.start_ready()
+    })
+    core.waker.wake()
+}
+
+/// Lets a waiting reply go on as soon as there is room.
+priv fn State.go_on(mut s: State, i: u64, call_id: str) {
+    s.active[i].stage = .Ready
+    s.set_call(i, call_id, .Running)
+    let thread = s.active[i].summary()
+    s.emit(.ThreadChanged { thread })
+}
+
+/// Changes `level`, a copy of one of `levels`, so that a call like this one doesn't ask because of it.
+priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: protocol.Action, outside: bool) fails { protocol.Error } {
+    if action is .Command { text } {
+        if protocol.decide(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside).rule == .Allow || level.commands.contains(text) { return }
+        level.commands.push(text.clone())
+        check_permissions(level)?
+        return
+    }
+    allow_rules(mut level, rules_that_ask(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside))
+}
+
+/// The rules that make this call ask.
+fn rules_that_ask(thread: protocol.Permissions, project: protocol.Permissions, settings: protocol.Permissions, action: protocol.Action, outside: bool) -> Vec<protocol.RuleName> {
+    let needed: Vec<protocol.RuleName> = []
+    match action {
+        .Read => needed.push(.Read)
+        .ReadSecret { .. } => { needed.push(.Read); needed.push(.ReadSecret) }
+        .ReadOutput { .. } => ()
+        .Command { .. } => needed.push(.Run)
+        .Edit { hidden, secret, .. } => {
+            needed.push(.Edit)
+            if hidden { needed.push(.EditHidden) }
+            if secret { needed.push(.ReadSecret) }
+        }
+    }
+    if outside && !(action is .Command { .. }) { needed.push(.Outside) }
+    [name for name in needed if protocol.rule_for(thread, project, settings, name).rule == .Ask]
+}
+
+/// Allows these rules at one level, and changes what it says about no other. A level without a mode goes
+/// on leaving the others to the next one. Rules it had kept from an earlier `Custom` are lost where they
+/// would start to count.
+fn allow_rules(mut level: protocol.Permissions, names: Vec<protocol.RuleName>) {
+    if names.is_empty() { return }
+    let mode: Option<protocol.Mode> = level.mode
+    if mode == .Some(.Ask) && names == [protocol.RuleName.Edit] { level.mode = .Some(.AllowEdits); return }
+    if mode != .Some(.Custom) {
+        for name in protocol.RULE_NAMES { level.set(name, if mode is .Some(m) { protocol.mode_rule(m, name) } else { .None }) }
+        level.mode = .Some(.Custom)
+    }
+    for name in names { level.set(name, .Some(.Allow)) }
+}
+
+/// Permissions are sent and stored with every thread and project, so they can't be endless.
+fn check_permissions(p: protocol.Permissions) fails { protocol.Error } {
+    let bytes = 0u64
+    for c in p.commands { bytes += c.len() }
+    if p.commands.len() > MAX_COMMANDS || bytes > MAX_COMMAND_BYTES { fail error(.Invalid, "There are too many allowed commands, or they are too long. Remove some, or allow this one only once") }
+}
+
+// ------------------------------------------------------------------- running
+
+/// Runs a plan that may run, and adds its result. True when the reply can go on.
+priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail, cancel: std.tasks.CancelSource) -> bool needs { Services } {
+    let .Some(thread) = core.thread_of(reply_id) else { return false }
+    // It may have been removed while the question was open.
+    if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, []) }
+    let changes = plan.action is .Edit { .. } | .Command { .. }
+    let record = protocol.ToolRecord { detail: detail.clone() }
+    try {
+        core.save_reply(reply_id)?
+        if changes { protocol.Store.save_tool_record(thread.id, call.id, record)? }
+    } catch { e => {
+        // After a crash nobody could tell what had happened, so it doesn't run.
+        core.finish_reply(reply_id, .Failed, .None, .Some(error(.Storage, "The reply can't go on, because it can't be saved: ${e.message}")))
+        return false
+    } }
+    let is_on = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return false }
+        s.active[i].running = .Some(call.id.clone())
+        s.tools_at_work += 1
+        true
+    })
+    if !is_on { return false }
+    let result = try protocol.Tools.run(plan, cancel.token(), { command =>
+        record.running = .Some(command.clone())
+        (try protocol.Store.save_tool_record(thread.id, call.id, record)).is_ok()
+    })
+    record.running = .None
+    let (output, outcome, seen): (str, protocol.ToolOutcome, Vec<protocol.SeenFile>) = match move result {
+        .Err(e) => (e.message.clone(), .Failed, [])
+        .Ok(run) => {
+            let protocol.ToolRun { output, full, outcome, change, seen } = move run
+            record.detail.can_undo = change.is_some()
+            record.change = move change
+            if move full is .Some(all) { record.detail.output = move all } else if outcome == .Stopped { record.detail.output = output.clone() }
+            (move output, outcome, move seen)
+        }
+    }
+    // Before the result, so that whoever sees that finds the details. Without them the conversation is
+    // still complete, so a failure only costs undo and the full output.
+    let _ = try protocol.Store.save_tool_record(thread.id, call.id, record)
+    core.state.with({ mut s => s.tools_at_work -= 1 })
+    if !core.add_result(reply_id, call.id, output, outcome, seen) {
+        // It was stopped. The details came after that, and a client may have looked already.
+        core.state.with({ mut s => s.emit(.ThreadSettingsChanged { thread_id: thread.id.clone() }) })
+        core.waker.wake()
+        return false
+    }
+    if changes { let _ = try core.save_reply(reply_id) }
+    true
+}
+
+/// Whether some command may still be ending. See [[State.tools_at_work]].
+fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.tools_at_work > 0 }) }
+
+/// Adds the result of a call. False when the reply has ended, which also happens here if there is no room
+/// for the result.
+priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, std.sys.Clock } {
+    let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+    let size = part_size(part)
+    let (is_on, fits) = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return (false, true) }
+        s.active[i].running = .None
+        for file in seen {
+            s.active[i].thread.seen.retain({ f => f.path != file.path })
+            s.active[i].thread.seen.push(file.clone())
+        }
+        // The call had a little room set aside for this.
+        if s.active[i].size + size > MAX_REPLY_BYTES + RESULT_ROOM {
+            s.push_result(i, call_id, "This call ended, but its result no longer fits in the reply.", outcome)
+            return (true, false)
+        }
+        s.active[i].size += size.saturating_sub(RESULT_ROOM)
+        s.push_result(i, call_id, output, outcome)
+        (true, true)
+    })
+    core.waker.wake()
+    if !fits { core.finish_reply(reply_id, .Failed, .None, .Some(error(.Invalid, "The reply was ended because it got too long, with the results of its tools. Send a message to go on, or start a new thread"))) }
+    is_on && fits
+}
+
+/// Adds a result and marks its call as finished.
+priv fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome) {
+    s.set_call(i, call_id, .Finished)
+    let last = s.active[i].reply()
+    let place = s.active[i].thread.messages[last].parts.len()
+    let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+    s.active[i].writing = false
+    s.active[i].thread.messages[last].parts.push(value.clone())
+    let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: s.active[i].thread.messages[last].id.clone(), part: place, value }
+    s.emit(event)
+}
+
+/// Changes the state of a call of the active reply `i`.
+priv fn State.set_call(mut s: State, i: u64, call_id: str, state: protocol.ToolState) {
+    s.active[i].unsaved = true
+    // Text before it that wasn't sent yet has to arrive first.
+    s.send_text(i)
+    let last = s.active[i].reply()
+    let .Some(place) = s.active[i].thread.messages[last].parts.find_index({ p => p.body is .ToolCall { id, .. } && id == call_id }) else { return }
+    if !s.active[i].thread.messages[last].parts[place].set_state(state) { return }
+    let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: s.active[i].thread.messages[last].id.clone(), part: place, value: s.active[i].thread.messages[last].parts[place].clone() }
+    s.emit(event)
+}
+
+/// False when nothing changes.
+priv fn protocol.Part.set_state(mut p: protocol.Part, to: protocol.ToolState) -> bool {
+    let .ToolCall { id, tool, arguments, state } = p.body.clone() else { return false }
+    if state == to { return false }
+    p.body = .ToolCall { id, tool, arguments, state: to }
+    true
+}
+
+// -------------------------------------------------- calls that never finished
+
+/// Gives each open call of an ending reply a result, because providers insist on one per call. `why` says
+/// what ended the reply.
+fn State.close_calls(mut s: State, i: u64, why: str) {
+    let last = s.active[i].reply()
+    let running = s.active[i].running.clone()
+    for (id, state) in open_calls(s.active[i].thread.messages[last].parts) {
+        s.push_result(i, id, if running == .Some(id.clone()) { "Stopped while it ran, because $why. It may have been done partly." } else { unfinished_text(state, why) }, .Stopped)
+    }
+    s.active[i].asking = .None
+}
+
+/// The same for a message of a server that was killed. Only the first open call can have been running.
+fn close_left_open(mut m: protocol.Message) {
+    let first = true
+    for (id, state) in open_calls(m.parts) {
+        let output = if first && state != .Waiting { "The server was ended while this call was open. It may have been done, or done partly." } else { unfinished_text(state, "the server was ended") }
+        for p in mut m.parts { if p.body is .ToolCall { id: i, .. } && i == id { let _ = p.set_state(.Finished) } }
+        m.parts.push(protocol.Part { body: .ToolResult { id: id.clone(), output, outcome: .Stopped, cut: false } })
+        first = false
+    }
+}
+
+priv fn unfinished_text(state: protocol.ToolState, why: str) -> str {
+    if state == .Waiting { "Nothing was done, because $why before the user answered whether this may run." } else { "Nothing was done, because $why before this call's turn." }
+}
+
+priv fn open_calls(parts: Vec<protocol.Part>) -> Vec<(str, protocol.ToolState)> {
+    let done: Set<str> = Set.new()
+    for p in parts { if p.body is .ToolResult { id, .. } { let _ = done.insert(id.clone()) } }
+    let open: Vec<(str, protocol.ToolState)> = []
+    for p in parts { if p.body is .ToolCall { id, state, .. } && !done.contains(id) { open.push((id.clone(), state)) } }
+    open
+}
+
+/// Ends what a killed server left running, and notes in each record what became of it.
+fn Core.clean_up(core: Core, calls: Vec<protocol.RunningCall>) needs { Services } {
+    scope(max_concurrency = 16) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..calls.len() { tasks.push_linear(fork { core.clean_up_one(calls[i]) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    core.waker.wake()
+}
+
+priv fn Core.clean_up_one(core: Core, c: protocol.RunningCall) needs { Services } {
+    let found = protocol.Tools.end_leftover(c.command)
+    let left = match found {
+        .Gone => "Nothing of it was running any more."
+        .Ended => "What was still running of it has been ended."
+        .Left { processes } => "These processes may still belong to it: ${std.text.join([std.text.show(id) for id in processes], ", ")}."
+        .Unknown => "The system didn't say whether some of it is still running."
+    }
+    try {
+        let record = protocol.Store.tool_record(c.thread_id, c.call_id)?
+        record.running = .None
+        record.detail.output = "[The server was ended while this command ran. $left]\n"
+        protocol.Store.save_tool_record(c.thread_id, c.call_id, record)?
+        if found is .Left { .. } { core.tell_left(c, "The server was ended while this command ran. $left")? }
+        core.state.with({ mut s => s.emit(.ThreadSettingsChanged { thread_id: c.thread_id.clone() }) })
+    } catch { _ => () } // The next start tries again.
+}
+
+/// Puts `text` in the result of a call that a killed server left open, unless the thread has gone on with the
+/// usual one. That one may have been sent already, and then it stays.
+priv fn Core.tell_left(core: Core, c: protocol.RunningCall, text: str) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    if core.state.with({ mut s => s.find(c.thread_id).is_some() }) { return }
+    let thread = protocol.Store.thread(c.thread_id)?
+    let is_open = false
+    for m in mut thread.messages {
+        if open_calls(m.parts).any({ open => open.0 == c.call_id }) {
+            is_open = true
+            for p in mut m.parts { if p.body is .ToolCall { id, .. } && id == c.call_id { let _ = p.set_state(.Finished) } }
+            m.parts.push(protocol.Part { body: .ToolResult { id: c.call_id.clone(), output: text.clone(), outcome: .Stopped, cut: false } })
+        }
+        close_left_open(mut m)
+    }
+    if is_open { protocol.Store.save_thread(thread)? }
+}
+
+// ---------------------------------------------------------- details and undo
+
+/// A thread as it is now, with or without an active reply.
+priv fn Core.current_thread(core: Core, id: str) -> protocol.Thread needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let active = core.state.with({ mut s => match s.find(id) { .Some(i) => Option.Some(s.active[i].thread.clone()), .None => Option.None } })
+    if active is .Some(t) { t } else { load_thread(id)? }
+}
+
+priv fn has_call(t: protocol.Thread, call_id: str) -> bool { t.messages.any({ m => m.parts.any({ p => p.body is .ToolCall { id, .. } && id == call_id }) }) }
+
+fn Core.get_tool_detail(core: Core, work: Work, thread_id: str, call_id: str) needs { protocol.Store } fails { protocol.Error } {
+    let thread = core.current_thread(thread_id)?
+    if !has_call(thread, call_id) { fail error(.NotFound, "No such tool call") }
+    let detail = protocol.ToolDetail {}
+    // A call that was refused by a rule, or couldn't be prepared, has no record.
+    try { detail = protocol.Store.tool_record(thread_id, call_id)?.detail } catch { e => if e.kind != .NotFound { fail e } }
+    if detail.output.is_empty() { detail.output = find_result(thread, call_id) ?? "" }
+    core.answer(work, .ToolDetail { detail: fitting(detail) })
+}
+
+/// Shortens a detail until it fits in one message.
+fn fitting(d: protocol.ToolDetail) -> protocol.ToolDetail {
+    let detail = d.clone()
+    let most = MAX_DETAIL
+    while json_size(detail) > MAX_DETAIL {
+        most = most / 2
+        detail.output = start_and_end(d.output, most)
+        detail.diff = start_and_end(d.diff, most)
+        detail.question = start_and_end(d.question, most)
+    }
+    detail
+}
+
+priv fn start_and_end(text: str, most: u64) -> str {
+    if text.len() <= most { return text.clone() }
+    let from = text.len() - most / 2
+    while !text.is_char_boundary(from) { from += 1 }
+    let head = text.floor_char_boundary(most / 2)
+    "${text[0..head]}\n[${from - head} bytes are not shown]\n${text[from..text.len()]}"
+}
+
+/// Puts a file back as it was before one edit. The user asks for it, so no permission is needed, also not
+/// for a file outside the project or after the project was removed.
+fn Core.undo_edit(core: Core, work: Work, thread_id: str, call_id: str) needs { protocol.Store, protocol.Tools } fails { protocol.Error } {
+    let thread = core.current_thread(thread_id)?
+    if !has_call(thread, call_id) { fail error(.NotFound, "No such tool call") }
+    let record = protocol.Store.tool_record(thread_id, call_id)?
+    if record.detail.undone { fail error(.Invalid, "This change was undone already") }
+    let .Some(change) = record.change else { fail error(.Invalid, "This call changed no file that can be put back") }
+    let root = if project_of(thread) is .Some(p) { p.path } else { "/" }
+    protocol.Tools.undo(protocol.ToolPlace { root, outside: true, limits: core.settings().tools.limits }, change)?
+    record.detail.undone = true
+    record.detail.can_undo = false
+    let noted = try protocol.Store.save_tool_record(thread_id, call_id, record)
+
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let active = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return false }
+        s.active[i].thread.undone.push(call_id.clone())
+        s.active[i].unsaved = true
+        true
+    })
+    if active { core.save_waiting(thread_id) } else {
+        let thread = load_thread(thread_id)?
+        thread.undone.push(call_id.clone())
+        protocol.Store.save_thread(thread)?
+    }
+    core.state.with({ mut s => s.emit(.ThreadSettingsChanged { thread_id: thread_id.clone() }) })
+    core.waker.wake()
+    if noted is .Err(e) { fail error(.Storage, "The file was put back, but that couldn't be noted: ${e.message}") }
+    core.answer(work, .Done)
+}
+
+/// What the next message tells the model about edits undone since the last one. It goes with that message,
+/// because what was sent before never changes.
+fn undo_note(t: protocol.Thread) -> Option<str> needs { protocol.Store } {
+    // A reply that was replaced takes its calls with it, and the model knows nothing of those.
+    let files: Vec<str> = []
+    for id in t.undone {
+        if !has_call(t, id) { continue }
+        let record = try protocol.Store.tool_record(t.id, id)
+        if record is .Ok(r) && !files.contains(r.detail.question) { files.push(r.detail.question.clone()) }
+    }
+    if files.is_empty() { return .None }
+    .Some("[Since your last reply, the user undid changes you made to: ${std.text.join(files, ", ")}. Read a file again before you change it.]")
+}
