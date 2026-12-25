@@ -4,29 +4,6 @@ namespace providers
 
 priv struct Calls { heads: Vec<str> = [], stop: bool = false }
 
-/// Real sign-in is tested on its own. Here a command gives `stale`, and `fresh` when asked again.
-priv layer FakeSignIns: SignIns {
-    fn resolve(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential {
-        if account.sign_in is .Command { .. } { return .Token { value: if refresh { "fresh" } else { "stale" } } }
-        if key is .Some(k) { .Key { value: k.clone() } } else { .None }
-    }
-}
-
-/// [[Live]] with [[FakeSignIns]].
-priv layer LiveForTests: protocol.Provider needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
-} {
-    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, FakeSignIns } { live_stream(request, cancel, on_text)? }
-    }
-    fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, FakeSignIns } { live_list_models(account, key)? }
-    }
-    fn probe(account: protocol.Account, key: Option<str>) -> protocol.ChatApi fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, FakeSignIns } { live_probe(account, key)? }
-    }
-}
-
 priv bundle ServerNeeds = { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 
 /// Runs `body` with a server that is stopped afterwards. Inlined so that `body` can use `assert`.
@@ -99,6 +76,16 @@ priv fn answer(move fd: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Calls>>) 
     let path = head.split(" ").get(1) ?? ""
     let auth_ok = !head.contains("Bearer stale")
     if !auth_ok { send_reply(fd, "401 Unauthorized", r#"{"error":{"message":"Expired token stale"}}"#); return }
+    if path == "/v1/messages" {
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        if head.contains("claude-long-error") {
+            // The key sits across the point where the adapter cuts long messages.
+            send_text(fd, "${sse}data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"${std.text.repeat("a", 497)}sk-secret\"}}\n\n")
+            return
+        }
+        send_text(fd, "${sse}data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+        return
+    }
     if path == "/v1/models" { send_reply(fd, "200 OK", r#"{"data":[{"id":"a"},{"id":"b"}]}"#); return }
     if path == "/api/tags" { send_reply(fd, "200 OK", r#"{"models":[{"name":"llama3:8b"}]}"#); return }
     if path.starts_with("/chatonly/") && !path.ends_with("/chat/completions") { send_reply(fd, "404 Not Found", "{}"); return }
@@ -158,13 +145,13 @@ priv fn chat(account: protocol.Account, model: str, cancel: std.tasks.CancelToke
 }
 
 priv fn listed_ids(a: protocol.Account) -> str needs { protocol.Provider } {
-    std.text.join([m.id.clone() for m in protocol.Provider.list_models(a, .None) ?? []], ",")
+    std.text.join([m.id.clone() for m in protocol.Provider.list_models(a, .Some("k")) ?? []], ",")
 }
 
 priv fn calls(log: std.sync.Shared<std.sync.Mutex<Calls>>) -> u64 { std.sync.Shared.with_mutex(log, { mut c => c.heads.len() }) }
 
 test "live replies and failures" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         let source = std.tasks.CancelSource.new()
         defer source.close()
         with_server({ base, log =>
@@ -178,13 +165,13 @@ test "live replies and failures" {
             assert chat(account, "not-a-stream", source.token()) == "|Provider: Unexpected endpoint"
             // One request each: nothing is retried, and a redirect is never followed.
             assert calls(log) == 7
-            assert std.sync.Shared.with_mutex(log, { mut c => c.heads[0].contains("Authorization: Bearer sk-secret\r\n") })
+            assert std.sync.Shared.with_mutex(log, { mut c => c.heads[0].contains("authorization: Bearer sk-secret\r\n") })
         })?
     }
 }
 
 test "live refuses what it can't reach" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         let source = std.tasks.CancelSource.new()
         defer source.close()
         assert chat(local_account("http://127.0.0.1:1/v1"), "ok", source.token()) == "|Unreachable: Can't connect to 127.0.0.1"
@@ -193,7 +180,7 @@ test "live refuses what it can't reach" {
 }
 
 test "live runs 40 replies at once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         let source = std.tasks.CancelSource.new()
         defer source.close()
         with_server({ base, _ =>
@@ -211,7 +198,7 @@ test "live runs 40 replies at once" {
 }
 
 test "live cancels a silent server" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         with_server({ base, _ =>
             let account = local_account(base)
             for (model, want) in [("silent", "one |Cancelled"), ("no-answer", "|Cancelled")] {
@@ -230,26 +217,52 @@ test "live cancels a silent server" {
     }
 }
 
+priv fn command_account(base: str, script: str) -> protocol.Account {
+    protocol.Account { sign_in: .Command { program: "/bin/sh", args: ["-c", script.clone()] }, ..local_account(base) }
+}
+
 test "live refreshes a token once, and never after text" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         let source = std.tasks.CancelSource.new()
         defer source.close()
+        let dir = std.r#test.TempDir.with_prefix("live")?
+        defer dir.close() ?? ()
+        let ran = dir.join("ran")?
         with_server({ base, log =>
-            let account = protocol.Account { sign_in: .Command { program: "x", args: [] }, ..local_account(base) }
+            // Prints `stale` the first time, which the server refuses, and `fresh` after that.
+            let account = command_account(base, "if mkdir '$ran' 2>/dev/null; then echo stale; else echo fresh; fi")
             assert chat(account, "ok", source.token()) == "one é|Complete"
             assert calls(log) == 2
             assert chat(account, "bad-key", source.token()).starts_with("|BadKey")
             assert calls(log) == 4
             assert chat(account, "late-key-error", source.token()) == "a|BadKey: Expired"
-            assert calls(log) == 6
-            assert (try protocol.Provider.list_models(account, .None)).is_ok()
-            assert calls(log) == 8
+            assert calls(log) == 5
+            let always_stale = command_account(base, "echo stale")
+            assert (try protocol.Provider.list_models(always_stale, .None)) is .Err(protocol.Error { kind: .BadKey, .. })
+            assert calls(log) == 7
         })?
     }
 }
 
+test "live cancels a slow sign-in command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let account = command_account("http://127.0.0.1:1/v1", "exec sleep 20")
+        scope {
+            let task = fork { chat(account, "ok", source.token()) }
+            std.tasks.sleep(std.time.millis(200)) ?? ()
+            let asked = std.sys.Clock.now()
+            source.cancel()
+            let end = std.tasks.Task.join_ok(move task)
+            assert end == "|Cancelled"
+            assert std.sys.Clock.now() - asked < 1000000000
+        }
+    }
+}
+
 test "live lists models and tests accounts" {
-    provide { std.sys.Host, std.tasks.PoolTasks, LiveForTests } {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
         let source = std.tasks.CancelSource.new()
         defer source.close()
         with_server({ base, _ =>
@@ -259,11 +272,11 @@ test "live lists models and tests accounts" {
             let nothing = protocol.Account { chat_api: .Auto, ..local_account("$root/none") }
             let ollama = protocol.Account { api: .Ollama, ..local_account(root) }
             assert listed_ids(auto) == "a,b" && listed_ids(ollama) == "llama3:8b"
-            assert (try protocol.Provider.probe(auto, .None)) is .Ok(.Responses)
-            assert (try protocol.Provider.probe(chat_only, .None)) is .Ok(.ChatCompletions)
-            assert (try protocol.Provider.probe(ollama, .None)) is .Ok(.Responses)
-            assert (try protocol.Provider.probe(protocol.Account { api: .OpenAI, ..local_account(base) }, .None)) is .Ok(.Responses)
-            assert (try protocol.Provider.probe(nothing, .None)).is_err()
+            assert (try protocol.Provider.probe(auto, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(chat_only, .Some("k"))) is .Ok(.ChatCompletions)
+            assert (try protocol.Provider.probe(ollama, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(protocol.Account { api: .OpenAI, ..local_account(base) }, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(nothing, .Some("k"))).is_err()
             // An untested server still works, in either style.
             assert chat(chat_only, "ok", source.token()) == "Hé!|MaxTokens"
             assert chat(auto, "ok", source.token()) == "one é|Complete"
@@ -271,15 +284,19 @@ test "live lists models and tests accounts" {
     }
 }
 
-test "live layer can be provided" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let environment = read_environment()
-        assert environment.contains("PATH")
-        provide { Live(environment) } {
-            let source = std.tasks.CancelSource.new()
-            defer source.close()
-            source.cancel()
-            assert chat(local_account("http://127.0.0.1:1/v1"), "ok", source.token()) == "|Cancelled"
-        }
+test "live works with the other adapters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, log =>
+            let claude = protocol.Account { api: .Anthropic, ..local_account(base) }
+            assert chat(claude, "claude-x", source.token()) == "Hi|MaxTokens"
+            assert !std.sync.Shared.with_mutex(log, { mut c => std.text.lower(c.heads[0]).split("content-type:").len() > 2 })
+            assert !chat(claude, "claude-long-error", source.token()).contains("sk")
+            let hosted = protocol.Account { hosting: .Azure { resource: "r" }, ..claude.clone() }
+            assert (try protocol.Provider.probe(hosted, .Some("k"))) is .Err(protocol.Error { kind: .Invalid, .. })
+            assert calls(log) == 2
+            assert (try protocol.Provider.probe(protocol.Account { custom_models: ["claude-x"], ..hosted }, .Some("k"))).is_ok()
+        })?
     }
 }

@@ -11,59 +11,25 @@ priv const MAX_ERROR_BODY: u64 = 65536
 priv const STREAM_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 600000, total_ms: 0, idle_ms: 600000 }
 priv const SHORT_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 }
 
-/// Where credentials come from, so that tests can do without real sign-in.
-priv shareable service SignIns {
-    fn resolve(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential fails { protocol.Error }
-}
-
-priv layer AccountSignIns(environment: Map<str, str>): SignIns needs { std.sys.Process, std.sys.Clock } {
-    fn resolve(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential fails { protocol.Error } {
-        provide { SavedEnv(environment) } { resolve_sign_in(account, key, refresh)? }
-    }
-}
-
-/// `std.sys.Env` can't be used from many tasks at once, so sign-in gets this copy instead.
-priv layer SavedEnv(environment: Map<str, str>): std.sys.Env {
-    fn var(name: str) -> Option<str> { environment.lookup(name) }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { if environment.lookup(name) is .Some(v) { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v))) } else { .None } }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
-        let all: Vec<std.sys.EnvEntryBytes> = []
-        environment.for_each({ k, v => all.push(std.sys.EnvEntryBytes { key: std.bytes.Bytes.from_vec(std.bytes.of_str(k)), value: std.bytes.Bytes.from_vec(std.bytes.of_str(v)) }) })
-        all
-    }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str { "" }
-}
-
-/// The server's environment variables, for [[Live]]. Call it once, at the start.
-pub fn read_environment() -> Map<str, str> needs { std.sys.Env } {
-    let all: Map<str, str> = Map.new()
-    for entry in std.sys.Env.vars_bytes() {
-        let name = entry.key.to_str() ?? continue
-        all.insert(name, entry.value.to_str() ?? continue)
-    }
-    all
-}
-
 /// Safe to call from many tasks at once: each call has its own connection and TLS state.
-/// `environment` comes from [[read_environment]].
-pub layer Live(environment: Map<str, str>): protocol.Provider needs {
-    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks,
+pub layer Live: protocol.Provider needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, SignInMemory,
 } {
     fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_stream(request, cancel, on_text)? }
+        provide { http.tls.Live, http.DnsLookup } { live_stream(request, cancel, on_text)? }
     }
     fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_list_models(account, key)? }
+        provide { http.tls.Live, http.DnsLookup } { live_list_models(account, key)? }
     }
     fn probe(account: protocol.Account, key: Option<str>) -> protocol.ChatApi fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup, AccountSignIns(environment) } { live_probe(account, key)? }
+        provide { http.tls.Live, http.DnsLookup } { live_probe(account, key)? }
     }
 }
 
 /// What [[http.HttpStream]] needs for one request.
 priv bundle Wire = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+priv bundle SigningIn = { std.sys.Process, std.sys.Clock, SignInMemory }
 
 // ---------------------------------------------------------------- adapters
 
@@ -123,11 +89,12 @@ priv fn live_read_models(adapter: Adapter, body: str) -> ModelPage fails { proto
 // --------------------------------------------------------------- streaming
 
 priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish
-    needs { Wire, SignIns } fails { protocol.Error } {
+    needs { Wire, SigningIn } fails { protocol.Error } {
     let sent = false
     loop (refresh: bool = false) {
-        if cancel.is_cancelled() { break .Cancelled }
-        let credential = SignIns.resolve(r.account, r.key, refresh)?
+        let signed_in = live_sign_in(r.account, r.key, refresh, cancel)
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() { break .Cancelled }
+        let credential = signed_in?
         try {
             break live_stream_once(r, credential, cancel, { text => sent = true; on_text(text) })?
         } catch {
@@ -138,6 +105,20 @@ priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_t
                 continue(true)
             }
         }
+    }
+}
+
+/// Signs in, stopping a running sign-in command when `cancel` is cancelled. Commands stop with the
+/// scope they run in, so a second task passes the cancellation on to a scope made for this.
+priv fn live_sign_in(a: protocol.Account, key: Option<str>, refresh: bool, cancel: std.tasks.CancelToken) -> Result<Credential, protocol.Error> needs { SigningIn, std.tasks.Tasks } {
+    if !(a.sign_in is .Command { .. }) { return try resolve_sign_in(a, key, refresh) }
+    scope {
+        let here = std.tasks.scope_token()
+        let watch = fork { while !here.is_cancelled() { if cancel.wait_timeout(20000000) { here.cancel() } } }
+        let result = try resolve_sign_in(a, key, refresh)
+        here.cancel()
+        std.tasks.Task.join_ok(move watch)
+        result
     }
 }
 
@@ -155,7 +136,12 @@ priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel
         let .Some(event) = next else {
             fail protocol.Error { kind: .Unreachable, message: "The connection closed before the reply was finished" }
         }
-        match live_step(adapter, event)? {
+        // The adapters shorten messages, which could cut a repeated key in half. So on a failure the
+        // event is read again without the key.
+        let step = try { live_step(adapter, event)? } catch {
+            _ => live_step(adapter, http.SseEvent { event: event.event.clone(), data: live_hide(event.data, credential) })?
+        }
+        match step {
             .Ignore => ()
             .Text { text } => {
                 on_text(text)
@@ -168,7 +154,7 @@ priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel
 
 // ----------------------------------------------------------- model lists
 
-priv fn live_list_models(a: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> needs { Wire, SignIns } fails { protocol.Error } {
+priv fn live_list_models(a: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> needs { Wire, SigningIn } fails { protocol.Error } {
     live_signed_in(a, key, { credential, never => try live_all_pages(a, credential, never) })?
 }
 
@@ -196,22 +182,36 @@ priv fn live_model_page(adapter: Adapter, a: protocol.Account, c: Credential, pa
 
 // ------------------------------------------------------- testing an account
 
-priv fn live_probe(a: protocol.Account, key: Option<str>) -> protocol.ChatApi needs { Wire, SignIns } fails { protocol.Error } {
+priv fn live_probe(a: protocol.Account, key: Option<str>) -> protocol.ChatApi needs { Wire, SigningIn } fails { protocol.Error } {
     live_signed_in(a, key, { credential, never => try live_check(a, credential, never) })?
 }
 
-/// Makes one cheap signed-in request: a model list where there is one, or else an empty chat request.
+/// Makes one cheap signed-in request: a model list where there is one, or else a chat request.
 priv fn live_check(a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> protocol.ChatApi needs { Wire } fails { protocol.Error } {
     let .Some(adapter) = live_adapter(a) else {
         return if live_find_api(a, c, cancel)? is .Chat { .ChatCompletions } else { .Responses }
     }
     if a.hosting is .Direct && a.api is .OpenAI | .Anthropic | .Google {
         let _ = live_model_page(adapter, a, c, .None, cancel)?
+    } else if a.api is .Anthropic | .Google {
+        live_try_chat(adapter, a, c, cancel)?
     } else if !live_has_endpoint(adapter, a, c, cancel)? {
         let hint = if a.api is .Ollama { "Ollama needs version 0.13.3 or newer" } else { "Check the base URL" }
         fail protocol.Error { kind: .Provider, message: "The chat API isn't at this address. $hint" }
     }
     match adapter { .Responses => .Responses, .Chat => .ChatCompletions, _ => a.chat_api }
+}
+
+/// Starts a very short reply. Hosted Claude and Gemini offer nothing cheaper to test with.
+priv fn live_try_chat(adapter: Adapter, a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) needs { Wire } fails { protocol.Error } {
+    let .Some(model) = a.custom_models.get_cloned(0) else { fail hosted_error(.Invalid, "Add a model name first. This hosting can only be tested with a model") }
+    let request = live_test_request(a, model)
+    request.settings.max_output_tokens = .Some(16)
+    http.HttpStream.close(move live_open(a, live_chat_call(adapter, request, c)?, SHORT_TIMEOUT, cancel)?)
+}
+
+priv fn live_test_request(a: protocol.Account, model: str) -> protocol.ChatRequest {
+    protocol.ChatRequest { account: a.clone(), key: .None, model: model.clone(), messages: [protocol.ChatMessage { role: .User, text: "Hi" }] }
 }
 
 /// Finds which API a custom server speaks.
@@ -227,8 +227,7 @@ priv fn live_find_api(a: protocol.Account, c: Credential, cancel: std.tasks.Canc
 /// the request, so this costs nothing and needs no model name.
 priv fn live_has_endpoint(adapter: Adapter, a: protocol.Account, c: Credential, cancel: std.tasks.CancelToken) -> bool
     needs { Wire } fails { protocol.Error } {
-    let model = a.custom_models.get_cloned(0) ?? "test"
-    let call = live_chat_call(adapter, protocol.ChatRequest { account: a.clone(), key: .None, model, messages: [protocol.ChatMessage { role: .User, text: "Hi" }] }, c)?
+    let call = live_chat_call(adapter, live_test_request(a, "test"), c)?
     call.body = "{}"
     let reply = live_send(a, call, SHORT_TIMEOUT, cancel)?
     defer http.HttpStream.close(move reply)
@@ -245,11 +244,11 @@ priv fn live_has_endpoint(adapter: Adapter, a: protocol.Account, c: Credential, 
 /// Runs `work` signed in, and once more with a fresh token if the first was refused. `work` also
 /// gets a cancel token that nobody uses, because the streaming calls want one.
 priv fn live_signed_in<T>(a: protocol.Account, key: Option<str>, work: |Credential, std.tasks.CancelToken| -> Result<T, protocol.Error>) -> T
-    needs { SignIns } fails { protocol.Error } {
+    needs { SigningIn } fails { protocol.Error } {
     let never = std.tasks.CancelSource.new()
     defer never.close()
     loop (refresh: bool = false) {
-        let credential = SignIns.resolve(a, key, refresh)?
+        let credential = resolve_sign_in(a, key, refresh)?
         match work(credential, never.token()) {
             .Ok(value) => break value
             .Err(e) => {
@@ -324,13 +323,17 @@ priv fn live_network_error(e: http.ClientError) -> protocol.Error {
 
 /// Removes the key from a message, in case the server repeated it, and then shortens the message.
 priv fn live_clean(e: protocol.Error, credential: Credential) -> protocol.Error {
-    let message = match credential {
-        .None => e.message.clone()
-        .Key { value } | .Token { value } => if value == "" { e.message.clone() } else { e.message.replace(value, "[key]") }
-    }
+    let message = live_hide(e.message, credential)
     if message.len() > MAX_MESSAGE {
         let end = message.floor_char_boundary(MAX_MESSAGE)
         message = "${message[0..end]}..."
     }
     protocol.Error { kind: e.kind, message }
+}
+
+priv fn live_hide(text: str, credential: Credential) -> str {
+    match credential {
+        .None => text.clone()
+        .Key { value } | .Token { value } => if value == "" { text.clone() } else { text.replace(value, "[key]") }
+    }
 }

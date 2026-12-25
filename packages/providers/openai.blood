@@ -4,110 +4,72 @@ namespace providers
 
 /// The account's base address, without a slash at the end.
 priv fn openai_base(a: protocol.Account) -> str fails { protocol.Error } {
-    let own = openai_own_url(a.base_url ?? "")?
+    let own = hosted_base_url(a)?
     match a.hosting {
         .Azure { resource } => {
-            if own != "" { return own }
-            let bytes: [u8] = resource
-            let named = resource != ""
-            for b in bytes { if !std.text.is_ascii_alnum(b) && b != '-' { named = false } }
-            if !named { fail openai_invalid("The Azure resource name can only have letters, digits and dashes") }
+            if own is .Some(url) { return url }
+            hosted_check_name("Azure resource", resource, 63, "-")?
             "https://$resource.openai.azure.com/openai/v1"
         }
-        .GoogleCloud { .. } => fail openai_invalid("Google Cloud hosting is only for Google and Anthropic accounts")
+        .GoogleCloud { .. } => fail hosted_error(.Invalid, "Google Cloud hosting is only for Google and Anthropic accounts")
         .Direct => match a.api {
-            .OpenAI => if own != "" { own } else { "https://api.openai.com/v1" }
-            // People type the address with or without /v1.
-            .Ollama => "${openai_ollama_root(own)}/v1"
-            _ => if own != "" { own } else { fail openai_invalid("This account needs a base URL") }
+            .OpenAI => own ?? "https://api.openai.com/v1"
+            .Ollama => "${openai_ollama_root(a)?}/v1"
+            _ => own ?? fail hosted_error(.Invalid, "This account needs a base URL")
         }
     }
 }
 
-priv fn openai_ollama_root(own: str) -> str {
-    if own == "" { return "http://localhost:11434" }
+/// Ollama's address without `/v1`, which people may or may not type.
+priv fn openai_ollama_root(a: protocol.Account) -> str fails { protocol.Error } {
+    let own = hosted_base_url(a)? ?? "http://localhost:11434"
     std.text.strip_suffix(own, "/v1") ?? own
 }
 
-/// Checks a URL the user typed and drops slashes at its end. Empty stays empty.
-priv fn openai_own_url(typed: str) -> str fails { protocol.Error } {
-    let url = typed.trim()
-    while url.ends_with("/") { url = std.text.strip_suffix(url, "/") ?? "" }
-    if url == "" { return "" }
-    if url.contains("?") || url.contains("#") { fail openai_invalid("The base URL can't contain ? or #") }
-    let _ = http.parse_url(url) ?? fail openai_invalid("The base URL isn't valid. It should look like https://example.com/v1")
-    url
-}
-
-priv fn openai_invalid(message: str) -> protocol.Error { protocol.Error { kind: .Invalid, message: message.clone() } }
-
+/// Azure has its own header for keys. Everywhere else a key is sent like a token.
 priv fn openai_headers(a: protocol.Account, c: Credential) -> Vec<Header> fails { protocol.Error } {
-    let secret = match c {
-        .None => return []
-        .Key { value } | .Token { value } => value.clone()
-    }
-    let bytes: [u8] = secret
-    let usable = bytes.len() > 0
-    for b in bytes { if b <= ' ' || b >= 127 { usable = false } }
-    if !usable { fail protocol.Error { kind: .BadKey, message: "The key is empty or contains characters a key can't have" } }
-    if c is .Key { .. } && a.hosting is .Azure { .. } { return [Header { name: "api-key", value: secret }] }
-    [Header { name: "Authorization", value: "Bearer $secret" }]
+    if c is .Key { value } && !(a.hosting is .Azure { .. }) { return hosted_auth(.Token { value: value.clone() }, .None)? }
+    hosted_auth(c, .Some("api-key"))?
 }
 
-@derive(std.Json)
-priv struct OpenAiMessage { role: str, content: str }
-
-priv fn openai_messages(messages: Vec<protocol.ChatMessage>) -> Vec<OpenAiMessage> {
-    [OpenAiMessage { role: if m.role is .User { "user" } else { "assistant" }, content: m.text.clone() } for m in messages]
+priv fn openai_message(role: str, text: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("role", .Str { value: role.clone() })
+    o.push("content", .Str { value: text.clone() })
+    o.finish()
 }
 
-/// One field of a request body, with its value already written as JSON.
-priv struct OpenAiField { name: str, json: str }
+priv fn openai_messages(r: protocol.ChatRequest) -> Vec<std.json.Value> fails { protocol.Error } {
+    [openai_message(if m.role is .User { "user" } else { "assistant" }, m.text) for m in hosted_history(r)?]
+}
 
-/// Writes a request body, with the user's extra fields replacing ours. The extra fields can't
-/// change what the harness itself relies on: the model, the conversation, streaming and storage.
-priv fn openai_body(move fields: Vec<OpenAiField>, extra_json: Option<str>) -> str fails { protocol.Error } {
-    let extra = (extra_json ?? "").trim()
-    if extra != "" {
-        let parsed = std.json.Value.parse(extra) ?? std.json.Value.Null
-        let std.json.Value.Object { keys, values } = parsed else { fail openai_invalid("The extra request fields must be a JSON object") }
-        for i in 0..std.num.min(keys.len(), values.len()) {
-            let name = keys.get(i).clone()
-            if name == "model" || name == "input" || name == "messages" || name == "stream" || name == "store" { continue }
-            fields.retain({ f => f.name != name })
-            fields.push(OpenAiField { name, json: values.get(i).encode() })
-        }
-    }
-    "{${std.text.join(["${std.json.encode(f.name)}:${f.json}" for f in fields], ",")}}"
+/// Finishes a request to `path`, with the user's extra fields added.
+priv fn openai_call(r: protocol.ChatRequest, c: Credential, path: str, body: std.json.Value) -> Call fails { protocol.Error } {
+    let full = hosted_with_extra(body, r.settings, ["model", "input", "messages", "stream", "store"])?
+    Call { post: true, url: "${openai_base(r.account)?}/$path", headers: openai_headers(r.account, c)?, body: full.encode() }
 }
 
 /// Reads a model list: OpenAI's `data`, or Ollama's `models` from `/api/tags`.
 priv fn openai_model_page(body: str) -> ModelPage fails { protocol.Error } {
-    let reply = std.json.Value.parse(body) ?? fail protocol.Error { kind: .Provider, message: "The model list isn't valid JSON" }
+    let reply = std.json.Value.parse(body) ?? fail hosted_error(.Provider, "The model list isn't valid JSON")
     let list = reply.get_view("data") ?? reply.get_view("models") ?? reply
-    if !list.is_array() { fail protocol.Error { kind: .Provider, message: failure_message(reply) ?? "The reply has no model list" } }
+    if !list.is_array() { fail hosted_error(.Provider, failure_message(reply) ?? "The reply has no model list") }
     let models: Vec<protocol.ModelInfo> = []
     for i in 0..list.len() {
         let .Some(entry) = list.at_view(i) else { break }
-        let name = openai_str(entry, "name")
-        let id = openai_str(entry, "id")
+        let name = hosted_text(entry, "name")
+        let id = hosted_text(entry, "id")
         if id == "" { id = name.clone() }
         if id == "" { continue }
-        // Not part of OpenAI's API, but several custom servers report it.
-        let context = if entry.get_view("context_length") is .Some(n) { n.as_u64() } else { Option<u64>.None }
-        models.push(protocol.ModelInfo { id, name, context_tokens: context })
+        // `context_length` isn't part of OpenAI's API, but several custom servers report it.
+        models.push(protocol.ModelInfo { id, name, context_tokens: hosted_limit(entry, "context_length") })
     }
     ModelPage { models }
-}
-
-/// The text at `key`, or empty when it is missing or something else.
-priv fn openai_str(v: std.json.Value, key: str) -> str {
-    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
 }
 
 /// The JSON in one streamed event, or `.None` for an event without any.
 priv fn openai_event(event: http.SseEvent) -> Option<std.json.Value> fails { protocol.Error } {
     let data = event.data.trim()
     if data == "" || data == "[DONE]" { return .None }
-    .Some(std.json.Value.parse(data) ?? fail protocol.Error { kind: .Provider, message: "The provider sent a damaged reply" })
+    .Some(std.json.Value.parse(data) ?? fail hosted_error(.Provider, "The provider sent a damaged reply"))
 }
