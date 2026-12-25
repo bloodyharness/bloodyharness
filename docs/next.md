@@ -19,6 +19,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 - **A test is slow:** "whatever the text size, a long command can be allowed only once its last line was on screen" once took longer than its 30 seconds on a busy computer.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
+- **A data folder with a long path** (seen with a socket path of 110 characters) leaves the server running without its socket, and it says nothing. The app only reports that no server answers. macOS allows about 103 characters. The server should end with a clear message, or keep its socket somewhere shorter.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
 
 ## Never tried

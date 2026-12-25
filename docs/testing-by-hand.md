@@ -204,6 +204,19 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
+## New: other coding harnesses
+
+`build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
+
+- [ ] In **Settings > Harnesses**, add an **ACP compatible** one with the full path of `build/latest/mock-harness`. **Test** shows five steps with a check mark.
+- [ ] Start a thread in a project and choose it in the list of models. Type `/`: it offers `review` and `init`.
+- [ ] Send `think`, `plan` and `tools`. Thinking, the plan and the cards look right.
+- [ ] Send `ask`. The question can only be allowed once you could read it. Send `twice`: two cards, and each has its own answer.
+- [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
+- [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
+- [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We haven't tried it yet.
+
 ## New: terminals
 
 You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.

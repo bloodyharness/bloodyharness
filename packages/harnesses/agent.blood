@@ -1,0 +1,612 @@
+/// One program that speaks the Agent Client Protocol, and its conversation. A program has at most one, because
+/// then stopping one thread never touches another.
+///
+/// Nothing here waits for the agent without also looking at `cancel`, and nothing it does can hold up anyone
+/// but its own thread.
+namespace harnesses
+
+const MS: u64 = 1000000
+const SECOND: u64 = 1000000000
+/// How long an agent may take to start, and to answer anything but a prompt. Long, because some are downloaded
+/// first (`npx`). A prompt has no limit, because only the user knows how long a task may take.
+priv const ANSWER_NS: u64 = 120 * SECOND
+/// How long it may take to say that a turn was stopped. After that its program is ended.
+priv const STOP_NS: u64 = 3 * SECOND
+/// How long its program may take to end when it is asked to.
+const END_NS: u64 = 1 * SECOND
+/// How often to look for a Stop or an answer of the user while it says nothing: at first, and later.
+priv const LOOK_NS: u64 = 20 * MS
+priv const REST_NS: u64 = 100 * MS
+/// Changes of calls, plans and the like are gathered this long, so that endless ones can't flood the clients.
+priv const GROUP_NS: u64 = 100 * MS
+/// The longest message, and how many lines in a program's life may be something else.
+priv const MAX_MESSAGE: u64 = 33554432
+priv const MAX_NONSENSE: u64 = 200
+/// The most that waits to be written.
+priv const MAX_UNSENT: u64 = 67108864
+/// The most calls of one turn, and the most open questions.
+priv const MAX_CALLS: u64 = 10000
+priv const MAX_QUESTIONS: u64 = 50
+/// The most that is held of outputs and diffs of the calls that are open.
+priv const MAX_HELD: u64 = 33554432
+
+bundle AgentNeeds = { tools.SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+
+linear struct Agent {
+    start: protocol.HarnessStart
+    program: tools.Program
+    input: std.bytes.Bytes
+    /// Where in `input` the next line begins, and up to where we know that there is no end of it.
+    at: u64 = 0
+    looked: u64 = 0
+    unsent: std.bytes.Bytes
+    next_id: u64 = 1
+    nonsense: u64 = 0
+    info: AgentInfo = AgentInfo { version: 0 }
+    /// Empty before there is one.
+    session: str = ""
+    options: Vec<Choosable> = []
+    /// The older way to offer modes, which an option takes the place of.
+    modes: Option<(str, Vec<protocol.HarnessChoice>)> = .None
+    commands: Vec<protocol.HarnessCommand> = []
+    context: Option<protocol.ContextUse> = .None
+    /// What the session has cost so far. `.None` when we don't know.
+    cost: Option<f64> = .None
+    /// What its entry marks as secret, with the forms that it can show up in. See [[masked]].
+    secrets: Vec<str> = []
+    loose: Loose = Loose {}
+}
+
+/// What it does without a turn.
+struct Loose {
+    /// It said something since [[Agent.tend]] was called.
+    spoke: bool = false
+    /// When it last did.
+    spoke_at: u64 = 0
+    /// The calls that it has open.
+    open: Set<str> = Set.new()
+    /// Those that have ended, also in its turns. What it says of them later is no work.
+    ended: Set<str> = Set.new()
+}
+
+/// Open calls without any news count as work for this long. Some never say how they ended.
+priv const LOOSE_NS: u64 = 300 * SECOND
+
+/// Remembers what a call has come to. True when it is news of one that hasn't ended.
+fn Loose.take_call(mut l: Loose, call: CallChange) -> bool {
+    match call.state {
+        .Some(.Done) | .Some(.Failed) => {
+            let _ = l.open.remove(call.id)
+            if l.ended.len() >= MAX_CALLS { l.ended = Set.new() }
+            let _ = l.ended.insert(call.id.clone())
+            false
+        }
+        // Some use a number again.
+        .Some(.Open) => { let _ = l.ended.remove(call.id); true }
+        .None => !l.ended.contains(call.id)
+    }
+}
+
+/// Whether it is at work, and forgets what it said until now.
+fn Loose.is_working(mut l: Loose, now: u64) -> bool {
+    if std.mem.replace(mut l.spoke, false) { l.spoke_at = now; return true }
+    if now > l.spoke_at + LOOSE_NS { l.open = Set.new() }
+    !l.open.is_empty()
+}
+
+/// Why something came to nothing.
+enum Trouble {
+    /// `cancel` was cancelled.
+    Stopped,
+    /// The agent refused a request. It can go on.
+    Refused { code: i64, message: str },
+    /// The program is of no use any more.
+    Broken { message: str },
+}
+
+priv enum Got { Line { line: Line }, Quiet }
+
+/// The ways to stop a turn.
+priv fn is_stopped(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } { cancel.is_cancelled() || std.tasks.scope_cancelled() }
+
+// ----------------------------------------------------------------- talking
+
+priv fn Agent.send(mut a: Agent, text: str) fails { Trouble } {
+    if a.unsent.len() > MAX_UNSENT { fail .Broken { message: "It doesn't read what it is sent" } }
+    a.unsent.push_str(text)
+    a.push_out()?
+}
+
+priv fn Agent.push_out(mut a: Agent) fails { Trouble } {
+    while !a.unsent.is_empty() {
+        // If it has ended, reading says so, and how.
+        let .Some(count) = a.program.write(a.unsent.view_of()) else { a.unsent.clear(); return }
+        if count == 0 { return }
+        a.unsent.consume(count)
+    }
+}
+
+/// The next message, waiting for it at most `wait_ns`.
+priv fn Agent.next(mut a: Agent, wait_ns: u64) -> Got needs { AgentNeeds } fails { Trouble } {
+    a.push_out()?
+    let waited = false
+    loop {
+        let end = std.bytes.find_byte(a.input.view_of(), a.looked, a.input.len(), 10u8)
+        if end < a.input.len() {
+            let line = if is_blank(a.input.view_range(a.at, end)) { Line.Other } else { read_line(a.input.view_range(a.at, end)) }
+            a.at = end + 1
+            a.looked = a.at
+            if line is .Nonsense {
+                a.nonsense += 1
+                if a.nonsense > MAX_NONSENSE { fail .Broken { message: "It doesn't speak the Agent Client Protocol. Maybe it needs other arguments" } }
+                continue
+            }
+            return .Line { line }
+        }
+        a.looked = a.input.len()
+        // Only when there is no whole line left, so that each byte is moved about once.
+        if a.at > 0 { a.input.consume(a.at); a.looked -= a.at; a.at = 0 }
+        if a.input.len() > MAX_MESSAGE { fail .Broken { message: "It sent a message that is too long" } }
+        if waited { return .Quiet }
+        match a.program.read(mut a.input, wait_ns) {
+            .Something => waited = true
+            .Nothing => return .Quiet
+            .End => fail .Broken { message: a.last_words() }
+        }
+    }
+}
+
+priv fn is_blank(bytes: [u8]) -> bool { for b in bytes { if b != 32 && b != 9 && b != 13 { return false } }; true }
+
+/// How the program ended.
+priv fn Agent.last_words(mut a: Agent) -> str needs { AgentNeeds } {
+    // Its output can end a moment before it does.
+    let until = std.sys.Clock.now() + SECOND
+    while a.program.outcome().is_none() && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.nanos(5 * MS)) }
+    let how = match a.program.outcome() { .Some(.Exited { code }) => "It ended with status $code", .Some(.Killed { signal }) => "It was ended by signal $signal", _ => "It closed its output" }
+    // Before it is cut, or a part of one could stay.
+    let printed = masked(a.program.errors(), a.secrets).trim()
+    if printed.is_empty() { return how }
+    let from = printed.len().saturating_sub(1500)
+    while !printed.is_char_boundary(from) { from += 1 }
+    "$how, after it printed:\n${tools.visible(printed[from..printed.len()])}"
+}
+
+/// Asks the agent something other than a prompt, and waits for the answer.
+priv fn Agent.ask(mut a: Agent, method: str, params: str, cancel: std.tasks.CancelToken) -> str needs { AgentNeeds } fails { Trouble } {
+    if is_stopped(cancel) { fail .Stopped }
+    let id = a.next_id
+    a.next_id += 1
+    a.send(request_text(id, method, params))?
+    let until = std.sys.Clock.now() + ANSWER_NS
+    let stopped_at: Option<u64> = .None
+    loop {
+        if is_stopped(cancel) {
+            // One with a conversation may be unable to take it up again, so it gets a moment to finish this.
+            if a.session.is_empty() { fail .Stopped }
+            let at = stopped_at ?? std.sys.Clock.now()
+            stopped_at = .Some(at)
+            if std.sys.Clock.now() > at + STOP_NS { fail .Broken { message: "It went on after it was stopped" } }
+        }
+        if std.sys.Clock.now() > until { fail .Broken { message: "It didn't answer within ${ANSWER_NS / SECOND} seconds" } }
+        let .Line { line } = a.next(LOOK_NS)? else { continue }
+        match line {
+            .Answer { id: i, result } => if i == id { return result.clone() }
+            .Refusal { id: i, code, message } => if i == id { fail .Refused { code, message: message.clone() } }
+            _ => a.take(line)?
+        }
+    }
+}
+
+/// Keeps what a message says about the session, and refuses every request.
+priv fn Agent.take(mut a: Agent, line: Line) fails { Trouble } {
+    match line {
+        .MayI { id, .. } => a.send(permission_text(id, .None))?
+        .Unknown { id } => a.send(refusal_text(id))?
+        .News { session, news } => if a.is_ours(session) { a.overhear(news); let _ = a.note(news) }
+        _ => ()
+    }
+}
+
+/// Notices work that nobody asked for.
+priv fn Agent.overhear(mut a: Agent, news: News) {
+    match news {
+        .Text { .. } | .Thinking { .. } | .Plan { .. } => a.loose.spoke = true
+        .Call { call } => {
+            let is_open = a.loose.take_call(call)
+            if is_open && a.loose.open.len() < 1000 { let _ = a.loose.open.insert(call.id.clone()) }
+            if is_open || call.state.is_some() { a.loose.spoke = true }
+        }
+        _ => ()
+    }
+}
+
+/// Takes in what it says without a turn, but no more than a part of it at once. Its questions are refused, because
+/// nobody could tell what they belong to. True when it is working.
+fn Agent.tend(mut a: Agent) -> bool needs { AgentNeeds } fails { Trouble } {
+    let now = std.sys.Clock.now()
+    for _ in 0u64..500 { if a.next(0)? is .Line { line } { a.take(line)? } else { break } }
+    a.loose.is_working(now)
+}
+
+/// It may say something about a session before we know its ID.
+priv fn Agent.is_ours(a: Agent, session: str) -> bool { a.session.is_empty() || session == a.session }
+
+/// True when that changes what the agent offers.
+priv fn Agent.note(mut a: Agent, news: News) -> bool {
+    match news {
+        .Commands { commands } => a.commands = commands.clone()
+        .Options { options } => a.options = options.clone()
+        .Mode { id } => if a.modes is .Some((_, all)) { a.modes = .Some((id.clone(), all.clone())) } else { return false }
+        .Usage { context, cost } => {
+            if context.is_some() { a.context = context }
+            if cost.is_some() { a.cost = cost }
+            return false
+        }
+        _ => return false
+    }
+    true
+}
+
+// ---------------------------------------------------------------- beginning
+
+/// Greets a program that has just been started.
+fn Agent.greet(mut a: Agent, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } {
+    a.info = read_agent(a.ask("initialize", initialize_params(), cancel)?)
+    if a.info.version != ACP_VERSION { fail .Broken { message: "It speaks version ${a.info.version} of the Agent Client Protocol, and this server version $ACP_VERSION" } }
+}
+
+/// Begins a new conversation, or goes on with `session`.
+fn Agent.open(mut a: Agent, session: str, instructions: Option<str>, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } {
+    let own: Option<str> = if a.info.takes_instructions { instructions.clone() } else { .None }
+    let method = if session.is_empty() { "session/new" } else if a.info.can_resume { "session/resume" } else { "session/load" }
+    if !session.is_empty() && !a.info.can_resume && !a.info.can_load { fail .Refused { code: 0, message: "Its program has ended since, and it can't go on with a conversation after that. Start a new thread" } }
+    let result = a.ask(method, session_params(session, a.start.folder, own), cancel)?
+    let .Some(info) = read_session(result, session) else { fail .Broken { message: "It began a conversation without an ID" } }
+    a.session = info.id.clone()
+    if info.options is .Some(options) { a.options = options.clone() }
+    if info.modes.is_some() { a.modes = info.modes.clone() }
+    // Of an earlier program we don't know how much it had cost, unless it has said so just now.
+    if session.is_empty() { a.cost = .Some(0.0) }
+}
+
+/// What it says about its login.
+fn Agent.login(mut a: Agent, cancel: std.tasks.CancelToken) -> protocol.LoginState needs { AgentNeeds } fails { Trouble } {
+    if !a.info.tells_login { return .Unknown }
+    try { read_login(a.ask("auth/status", "{}", cancel)?) } catch { t => match t { .Refused { .. } => .Unknown, _ => fail t.clone() } }
+}
+
+/// How to log in, for a terminal on the server's machine. Empty when it doesn't say.
+fn Agent.login_hint(a: Agent) -> str {
+    for l in a.info.logins { if !l.args.is_empty() { return "${a.start.entry.program} ${std.text.join(l.args, " ")}" } }
+    for l in a.info.logins { if !l.description.is_empty() { return l.description.clone() } }
+    if a.info.logins.is_empty() { "" } else { a.info.logins[0].name.clone() }
+}
+
+/// The option for `category`. Some agents only name it.
+fn Agent.option(a: Agent, category: str) -> Option<Choosable> {
+    let found = a.options.find({ o => o.category == category })
+    if found.is_some() { return found }
+    let name = if category == "thought_level" { "effort" } else { category.clone() }
+    a.options.find({ o => o.category.is_empty() && o.id == name })
+}
+
+fn Agent.all_modes(a: Agent) -> (Option<str>, Vec<protocol.HarnessChoice>) {
+    if a.option("mode") is .Some(o) { return (.Some(o.current.clone()), o.values.clone()) }
+    if a.modes is .Some((now, all)) { return (.Some(now.clone()), all.clone()) }
+    (.None, [])
+}
+
+fn Agent.can(a: Agent) -> protocol.HarnessCan {
+    let (_, modes) = a.all_modes()
+    protocol.HarnessCan {
+        models: a.option("model").is_some(), efforts: a.option("thought_level").is_some(), modes: !modes.is_empty(), commands: !a.commands.is_empty()
+        resume: a.info.can_resume || a.info.can_load, instructions: a.info.takes_instructions
+    }
+}
+
+priv fn Agent.offers(a: Agent) -> protocol.HarnessEvent {
+    let (mode, modes) = a.all_modes()
+    let effort = a.option("thought_level")
+    .Offers {
+        can: a.can(), modes, mode, commands: a.commands.clone()
+        efforts: if effort is .Some(e) { [v.id.clone() for v in e.values] } else { [] }
+        effort: if effort is .Some(e) { .Some(e.current.clone()) } else { .None }
+    }
+}
+
+priv fn Agent.set_option(mut a: Agent, option: Choosable, value: str, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } {
+    if option.current == value { return }
+    let result = a.ask("session/set_config_option", option_params(a.session, option.id, value), cancel)?
+    if read_new_options(result) is .Some(options) { a.options = options }
+}
+
+/// Sets what the turn asks for, as far as it differs. The model first, because the rest can depend on it.
+priv fn Agent.set_up(mut a: Agent, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } {
+    if !turn.model.is_empty() {
+        let .Some(o) = a.option("model") else { fail .Refused { code: 0, message: "It doesn't let us choose a model. Choose its own one for this thread" } }
+        a.set_option(o, turn.model, cancel)?
+    }
+    // Another model may have other efforts, and then its own is the best guess.
+    if turn.effort is .Some(e) && a.option("thought_level") is .Some(o) && o.values.any({ v => v.id == e }) { a.set_option(o, e, cancel)? }
+    if turn.mode is .Some(m) {
+        let (now, modes) = a.all_modes()
+        if now == .Some(m.clone()) { return }
+        // Going on in another one could do things that the user didn't want.
+        if !modes.any({ x => x.id == m }) { fail .Refused { code: 0, message: "It has no mode \"${one_line(m)}\" any more. Choose another one" } }
+        if a.option("mode") is .Some(o) { a.set_option(o, m, cancel)?; return }
+        let _ = a.ask("session/set_mode", mode_params(a.session, m), cancel)?
+        a.modes = .Some((m.clone(), modes))
+    }
+}
+
+// -------------------------------------------------------------------- a turn
+
+/// A call as we know it.
+priv struct KnownCall {
+    /// `c:` and its own ID, or `q:` for a card that we made for a question.
+    id: str
+    /// It has asked, and `asking` while that isn't answered.
+    asked: bool = false
+    asking: bool = false
+    /// What was shown when it asked. It stays that until the answer.
+    shown: protocol.HarnessCall = protocol.HarnessCall {}
+    partial: bool = false
+    call: protocol.HarnessCall
+    state: protocol.HarnessCallState = .Running
+    text: str = ""
+    raw: str = ""
+    diff: str = ""
+    cut: bool = false
+    /// Its content had something that can't be shown.
+    unshown: bool = false
+    changed: bool = false
+}
+
+priv struct OpenQuestion { id: str, request: str, call: u64, choices: Vec<protocol.AnswerChoice> }
+
+/// What has to be told of a turn.
+priv struct Turning {
+    calls: Vec<KnownCall> = []
+    places: Map<str, u64> = Map.new()
+    /// Which of `calls` changed.
+    changed: Vec<u64> = []
+    questions: Vec<OpenQuestion> = []
+    asked: u64 = 0
+    /// What the outputs and diffs of the calls take up.
+    held: u64 = 0
+    plan: Option<Vec<protocol.PlanStep>> = .None
+    offers: bool = false
+    context: Option<protocol.ContextUse> = .None
+    /// When all that is due.
+    due: Option<u64> = .None
+    /// The message that the last text belongs to.
+    message: Option<str> = .None
+}
+
+priv fn Turning.wait_until(mut t: Turning, now: u64) { if t.due.is_none() { t.due = .Some(now + GROUP_NS) } }
+
+/// Sends the text, and passes on what comes until the turn ends. `answers` gives those of the user since it was
+/// last called. A stopped agent that doesn't say within a moment that it stopped fails as `Broken`, and so has
+/// to be ended.
+fn Agent.run(mut a: Agent, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
+    // What it said since the last turn. Nobody can answer its questions any more.
+    let until = std.sys.Clock.now() + STOP_NS
+    loop {
+        let .Line { line } = a.next(0)? else { break }
+        a.take(line)?
+        if is_stopped(cancel) { fail .Stopped }
+        if std.sys.Clock.now() > until { fail .Broken { message: "It went on by itself after its last turn" } }
+    }
+    a.loose.open = Set.new()
+    a.loose.spoke = false
+    a.set_up(turn, cancel)?
+    if is_stopped(cancel) { fail .Stopped }
+    on_event(a.offers())
+    if a.context is .Some(context) { on_event(.Context { context }) }
+    let before = a.cost
+    let id = a.next_id
+    a.next_id += 1
+    a.send(request_text(id, "session/prompt", prompt_params(a.session, turn.text)))?
+    let t = Turning {}
+    let quiet_since = std.sys.Clock.now()
+    let noted_at = quiet_since
+    let finish: protocol.Finish = loop {
+        if is_stopped(cancel) { a.stop(id, t.questions)?; break .Cancelled }
+        for (question, choice) in answers(0) {
+            let .Some(i) = t.questions.find_index({ q => q.id == question }) else { continue }
+            let .Some(q) = t.questions.try_remove(i) else { continue }
+            a.send(permission_text(q.request, choice))?
+            t.close_question(q, choice, on_event)
+            quiet_since = std.sys.Clock.now()
+        }
+        let now = std.sys.Clock.now()
+        if t.due is .Some(at) && now >= at { a.tell(mut t, on_event) }
+        if now > noted_at + SECOND { noted_at = now; a.note_others(note) }
+        let got = a.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
+        let .Line { line } = got else { continue }
+        quiet_since = now
+        match line {
+            .Answer { id: i, result } => if i == id { break read_stop(result) }
+            .Refusal { id: i, code, message } => if i == id { a.tell(mut t, on_event); fail .Refused { code, message: message.clone() } }
+            .MayI { id: request, call, choices, .. } => {
+                if choices.is_empty() || t.questions.len() >= MAX_QUESTIONS { a.send(permission_text(request, .None))?; continue }
+                t.asked += 1
+                // Never used again, so that no late answer can count for another question.
+                let id = "$now-${t.asked}"
+                let place = t.card_for(call, id, on_event)?
+                a.tell(mut t, on_event)
+                t.calls[place].asked = true
+                t.calls[place].asking = true
+                t.calls[place].shown = t.calls[place].call.clone()
+                let c = t.calls[place]
+                // All as it is now, also what is empty, so that nothing older is shown with it.
+                on_event(.Question { id: id.clone(), call_id: c.id.clone(), choices: choices.clone(), text: said_with(c.text, std.text.join([x.clone() for x in [beyond_card(c.call, choices), call.more.clone()] if !x.is_empty()], "\n")), diff: c.diff.clone(), cut: c.partial || c.cut || c.unshown })
+                t.questions.push(OpenQuestion { id, request, call: place, choices })
+            }
+            .Unknown { id: request } => a.send(refusal_text(request))?
+            .News { session, news } => if a.is_ours(session) { a.pass_on(mut t, news, now, on_event)? }
+            .Other | .Nonsense => ()
+        }
+    }
+    a.tell(mut t, on_event)
+    a.note_others(note)
+    let estimate: Option<f64> = if before is .Some(old) && a.cost is .Some(new) && new >= old { .Some(new - old) } else { .None }
+    // Without any word about the cost, zero says nothing.
+    if a.cost == .Some(0.0) { estimate = .None }
+    protocol.HarnessEnding { finish, estimate }
+}
+
+/// Has the programs that it started noted too.
+fn Agent.note_others(mut a: Agent, note: |protocol.HarnessProgram| -> bool) needs { AgentNeeds } {
+    if a.program.changed_record() is .Some(record) { let _ = note(.Runs { record }) }
+}
+
+priv fn Agent.pass_on(mut a: Agent, mut t: Turning, news: News, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    match news {
+        .Text { text, message } => {
+            if text.is_empty() { return }
+            let starts = t.message != .Some(message.clone())
+            t.message = .Some(message.clone())
+            on_event(.Text { text: text.clone(), starts })
+        }
+        .Thinking { text } => { if text.is_empty() { return }; t.message = .None; on_event(.Thinking { text: text.clone() }) }
+        .Call { call } => { t.message = .None; let _ = a.loose.take_call(call); t.change(call, on_event)?; if !t.changed.is_empty() { t.wait_until(now) } }
+        .Plan { steps } => { t.plan = .Some(steps.clone()); t.wait_until(now) }
+        .Usage { .. } => { let _ = a.note(news); t.context = a.context; t.wait_until(now) }
+        _ => if a.note(news) { t.offers = true; t.wait_until(now) }
+    }
+}
+
+/// Tells all that was gathered.
+priv fn Agent.tell(a: Agent, mut t: Turning, on_event: |protocol.HarnessEvent| -> ()) {
+    t.due = .None
+    for i in std.mem.take(mut t.changed) { t.tell_call(i, on_event) }
+    if std.mem.replace(mut t.plan, .None) is .Some(steps) { on_event(.Plan { steps }) }
+    if std.mem.replace(mut t.offers, false) { on_event(a.offers()) }
+    if std.mem.replace(mut t.context, .None) is .Some(context) { on_event(.Context { context }) }
+}
+
+priv fn Turning.tell_call(mut t: Turning, i: u64, on_event: |protocol.HarnessEvent| -> ()) {
+    if !t.calls[i].changed || (t.calls[i].asking && t.calls[i].state == .Running) { return }
+    t.calls[i].changed = false
+    let c = t.calls[i]
+    // The text is made for people, and the raw output for programs.
+    on_event(.Call { id: c.id.clone(), call: c.call.clone(), state: c.state, output: if c.text.is_empty() && c.diff.is_empty() { c.raw.clone() } else { c.text.clone() }, diff: c.diff.clone(), cut: c.cut })
+}
+
+/// What a question says beside its title.
+priv fn said_with(text: str, more: str) -> str { std.text.join([tools.visible(start_and_end(x, MAX_ASKED)) for x in [text.trim(), more.clone()] if !x.is_empty()], "\n\n") }
+
+/// What a card has too little room for. It names 12 files and 12 answers, cuts long ones, and leaves out the tool's
+/// own name when there is a title. Nobody may agree to something that they saw only a part of.
+fn beyond_card(call: protocol.HarnessCall, choices: Vec<protocol.AnswerChoice>) -> str {
+    let lines: Vec<str> = []
+    if !call.name.is_empty() && !call.title.contains(call.name) { lines.push("Tool: ${call.name}") }
+    if call.paths.len() > CARD_ITEMS || call.paths.any({ p => p.len() > CARD_PATH }) { lines.push("Files:"); for p in call.paths { lines.push("  $p") } }
+    if choices.len() > CARD_ITEMS || choices.any({ c => c.name.len() > CARD_ANSWER }) { lines.push("Answers:"); for c in choices { lines.push("  ${c.name}") } }
+    std.text.join(lines, "\n")
+}
+
+priv const CARD_ITEMS: u64 = 12
+priv const CARD_PATH: u64 = 300
+priv const CARD_ANSWER: u64 = 48
+
+/// The place of the call that a question is shown with. Only a running one that has never asked can be it. Any
+/// other question gets a card of its own, which says only what this question says, or the user would agree to
+/// something else than what is there.
+priv fn Turning.card_for(mut t: Turning, c: CallChange, question: str, on_event: |protocol.HarnessEvent| -> ()) -> u64 fails { Trouble } {
+    let change = CallChange { state: .None, ..c.clone() }
+    let place = t.places.lookup(c.id)
+    let is_free = if place is .Some(i) { t.calls[i].state == .Running && !t.calls[i].asked } else { true }
+    if is_free { t.change(change, on_event)?; return t.places.lookup(c.id) ?? 0 }
+    if t.calls.len() >= MAX_CALLS { fail .Broken { message: "It made too many calls in one turn" } }
+    t.calls.push(KnownCall { id: "q:$question", call: protocol.HarnessCall {} })
+    t.apply(t.calls.len() - 1, change, true, on_event)
+    t.calls.len() - 1
+}
+
+/// After the answer to `q`, or once nobody waits for it.
+priv fn Turning.close_question(mut t: Turning, q: OpenQuestion, choice: Option<str>, on_event: |protocol.HarnessEvent| -> ()) {
+    let i = q.call
+    t.calls[i].asking = false
+    if t.calls[i].id.starts_with("q:") && t.calls[i].state == .Running {
+        let is_allowed = q.choices.any({ c => (choice is .Some(id) && id == c.id) && (c.kind == .AllowOnce || c.kind == .AllowAlways) })
+        t.apply(i, CallChange { id: "", state: .Some(if is_allowed { .Done } else { .Failed }), text: .Some(if is_allowed { "You allowed this. The harness may say in another card what came of it." } else { "" }) }, false, on_event)
+        return
+    }
+    // What it said meanwhile.
+    if t.calls[i].changed && !t.changed.contains(i) { t.changed.push(i); if t.due.is_none() { t.due = .Some(0) } }
+}
+
+/// Takes in what a message says about a call. A new one and the end of one are told at once.
+priv fn Turning.change(mut t: Turning, c: CallChange, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let place = t.places.lookup(c.id)
+    let i = place ?? t.calls.len()
+    if place.is_none() {
+        if t.calls.len() >= MAX_CALLS { fail .Broken { message: "It made too many calls in one turn" } }
+        t.places.insert(c.id.clone(), i)
+        t.calls.push(KnownCall { id: "c:${c.id}", call: protocol.HarnessCall {} })
+    }
+    t.apply(i, c, place.is_none(), on_event)
+}
+
+priv fn KnownCall.weight(c: KnownCall) -> u64 { c.text.len() + c.raw.len() + c.diff.len() }
+
+priv fn Turning.apply(mut t: Turning, i: u64, c: CallChange, is_new: bool, on_event: |protocol.HarnessEvent| -> ()) {
+    // Whatever it says later, we have told how it ended.
+    if t.calls[i].state != .Running { return }
+    let before = t.calls[i].weight()
+    t.calls[i].partial = t.calls[i].partial || c.partial
+    if c.title is .Some(x) { t.calls[i].call.title = x.clone() }
+    if c.name is .Some(x) { t.calls[i].call.name = x.clone() }
+    if c.kind is .Some(x) { t.calls[i].call.kind = x }
+    if c.paths is .Some(x) { t.calls[i].call.paths = x.clone() }
+    if c.input is .Some(x) { t.calls[i].call.input = x.clone() }
+    if c.text is .Some(x) { t.calls[i].text = x.clone(); t.calls[i].unshown = c.unshown }
+    if c.output is .Some(x) { t.calls[i].raw = x.clone() }
+    if c.diff is .Some((diff, cut)) { t.calls[i].diff = diff.clone(); t.calls[i].cut = cut }
+    if c.state is .Some(.Done) { t.calls[i].state = .Done }
+    if c.state is .Some(.Failed) { t.calls[i].state = .Failed }
+    t.held = t.held - before + t.calls[i].weight()
+    // Many calls can be open at once, each with a large diff.
+    if t.held > MAX_HELD {
+        t.held -= t.calls[i].weight()
+        t.calls[i].text = ""
+        t.calls[i].raw = ""
+        t.calls[i].diff = ""
+        t.calls[i].cut = true
+        t.calls[i].partial = true
+    }
+    t.calls[i].changed = true
+    let has_ended = t.calls[i].state != .Running
+    if t.calls[i].asking && !has_ended { return }
+    if t.calls[i].asking { t.calls[i].asking = false; t.calls[i].call = t.calls[i].shown.clone() }
+    if is_new || has_ended { t.tell_call(i, on_event) } else if !t.changed.contains(i) { t.changed.push(i) }
+    // It isn't needed any more, and can be large.
+    if has_ended { t.held -= t.calls[i].weight(); t.calls[i].text = ""; t.calls[i].raw = ""; t.calls[i].diff = ""; t.calls[i].call = protocol.HarnessCall {}; t.calls[i].shown = protocol.HarnessCall {} }
+}
+
+/// Stops the turn of prompt `id`. From here on every request is refused.
+priv fn Agent.stop(mut a: Agent, id: u64, questions: Vec<OpenQuestion>) needs { AgentNeeds } fails { Trouble } {
+    for q in questions { a.send(permission_text(q.request, .None))? }
+    a.send(cancel_text(a.session))?
+    let until = std.sys.Clock.now() + STOP_NS
+    while std.sys.Clock.now() < until {
+        let .Line { line } = a.next(LOOK_NS)? else { continue }
+        match line { .Answer { id: i, .. } | .Refusal { id: i, .. } => if i == id { return }, _ => a.take(line)? }
+    }
+    fail .Broken { message: "It went on after it was stopped" }
+}
+
+/// Answers what is left of it, if the system didn't let us end all.
+fn Agent.end(move a: Agent, grace_ns: u64) -> Option<protocol.CommandRecord> needs { AgentNeeds } {
+    let Agent { program, .. } = move a
+    program.end(grace_ns)
+}
+
+/// Takes in what it says by itself, waiting at most `wait_ns`.
+fn Agent.listen(mut a: Agent, wait_ns: u64) needs { AgentNeeds } fails { Trouble } { if a.next(wait_ns)? is .Line { line } { a.take(line)? } }
+
+/// Ends the conversation.
+fn Agent.forget(mut a: Agent, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } { let _ = a.ask("session/close", close_params(a.session), cancel)? }

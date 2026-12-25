@@ -237,9 +237,10 @@ priv fn never_text(name: protocol.RuleName) -> str {
 ///
 /// Then the calls of other threads in the project that are allowed now go on as well. They are judged
 /// again from the start.
-fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
+fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock } fails { protocol.Error } {
     core.editing.acquire(1)
     defer core.editing.release(1)
+    if core.answer_harness(work, thread_id, call_id, answer)? { return }
     let found = core.state.with({ mut s =>
         let .Some(i) = s.find(thread_id) else { return Option.None }
         if s.active[i].stage != .Waiting { return Option.None }
@@ -417,7 +418,7 @@ fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.too
 
 /// Adds the result of a call. False when the reply has ended, which also happens here if there is no room
 /// for the result.
-priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, protocol.Tools, std.sys.Clock, std.sys.Random } {
+priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } {
     let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
     let size = part_size(part)
     let now = std.sys.Clock.now()
@@ -445,7 +446,7 @@ priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, ou
 }
 
 /// Adds a result and marks its call as finished.
-priv fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome) {
+fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome) {
     s.set_call(i, call_id, .Finished)
     let last = s.active[i].reply()
     let place = s.active[i].thread.messages[last].parts.len()
@@ -457,7 +458,7 @@ priv fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outco
 }
 
 /// Changes the state of a call of the active reply `i`.
-priv fn State.set_call(mut s: State, i: u64, call_id: str, state: protocol.ToolState) {
+fn State.set_call(mut s: State, i: u64, call_id: str, state: protocol.ToolState) {
     s.active[i].unsaved = true
     // Text before it that wasn't sent yet has to arrive first.
     s.send_text(i)
@@ -483,8 +484,10 @@ priv fn protocol.Part.set_state(mut p: protocol.Part, to: protocol.ToolState) ->
 fn State.close_calls(mut s: State, i: u64, why: str) {
     let last = s.active[i].reply()
     let running = s.active[i].running.clone()
+    // Any number of its calls can run at once, and it began them itself.
+    let own_loop = s.active[i].by_harness
     for (id, state) in open_calls(s.active[i].thread.messages[last].parts) {
-        s.push_result(i, id, if running == .Some(id.clone()) { "Stopped while it ran, because $why. It may have been done partly." } else { unfinished_text(state, why) }, .Stopped)
+        s.push_result(i, id, if running == .Some(id.clone()) || (own_loop && state != .Waiting) { "Stopped while it ran, because $why. It may have been done partly." } else { unfinished_text(state, why) }, .Stopped)
     }
     s.active[i].asking = .None
 }
@@ -493,7 +496,8 @@ fn State.close_calls(mut s: State, i: u64, why: str) {
 fn close_left_open(mut m: protocol.Message) {
     let first = true
     for (id, state) in open_calls(m.parts) {
-        let output = if first && state != .Waiting { "The server was ended while this call was open. It may have been done, or done partly." } else { unfinished_text(state, "the server was ended") }
+        let is_foreign = m.parts.any({ p => p.body is .ToolCall { id: i, tool, .. } && i == id && tool == protocol.HARNESS_TOOL })
+        let output = if (first || is_foreign) && state != .Waiting { "The server was ended while this call was open. It may have been done, or done partly." } else { unfinished_text(state, "the server was ended") }
         for p in mut m.parts { if p.body is .ToolCall { id: i, .. } && i == id { let _ = p.set_state(.Finished) } }
         m.parts.push(protocol.Part { body: .ToolResult { id: id.clone(), output, outcome: .Stopped, cut: false } })
         first = false
@@ -504,7 +508,7 @@ priv fn unfinished_text(state: protocol.ToolState, why: str) -> str {
     if state == .Waiting { "Nothing was done, because $why before the user answered whether this may run." } else { "Nothing was done, because $why before this call's turn." }
 }
 
-priv fn open_calls(parts: Vec<protocol.Part>) -> Vec<(str, protocol.ToolState)> {
+fn open_calls(parts: Vec<protocol.Part>) -> Vec<(str, protocol.ToolState)> {
     let done: Set<str> = Set.new()
     for p in parts { if p.body is .ToolResult { id, .. } { let _ = done.insert(id.clone()) } }
     let open: Vec<(str, protocol.ToolState)> = []
@@ -516,6 +520,8 @@ priv fn open_calls(parts: Vec<protocol.Part>) -> Vec<(str, protocol.ToolState)> 
 /// end as usual.
 fn Core.kill_commands(core: Core) needs { Services } {
     let calls = protocol.Store.running_calls() ?? []
+    // Not their notes, which go with the turns, or else at the next start.
+    for (_, program) in protocol.Store.harness_programs() ?? [] { let _ = protocol.Tools.end_leftover(program) }
     scope(max_concurrency = 16) {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for i in 0..calls.len() { tasks.push_linear(fork { let _ = protocol.Tools.end_leftover(calls[i].command) }) }

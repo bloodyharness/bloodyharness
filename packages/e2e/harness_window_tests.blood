@@ -1,0 +1,123 @@
+/// The screens for another harness, without a window, with a real server and the mock harness.
+namespace e2e
+
+struct HarnessDesk { s: app.State }
+
+/// One message, and everything that follows from it at once.
+priv fn HarnessDesk.turn(mut w: HarnessDesk, move msg: app.Msg) needs { protocol.Harness, std.sys.Clock } {
+    w.s.now_ms = (std.sys.Clock.now() / 1000000).to_i64()
+    let next: Vec<app.Msg> = [move msg]
+    while !next.is_empty() {
+        let cmds = ui.Cmds.new<app.Msg>()
+        for m in move std.mem.take(mut next) { app.update(mut w.s, move m, mut cmds) }
+        cmds.drain({ move effect => match move effect { .Send { msg } => next.push(move msg), _ => () } })
+    }
+}
+
+priv fn HarnessDesk.wait(mut w: HarnessDesk, wanted: |app.State| -> bool) needs { Using } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    while !wanted(w.s) {
+        if std.sys.Clock.now() - from > PATIENCE {
+            std.sys.Stdio.eprintln("Waited too long. Notice ${w.s.notice}, connection ${w.s.connection}, projects ${w.s.projects.all.len()}, harnesses ${w.s.settings.harness.offered.len()}, commands ${[h.about.clone() for h in w.s.settings.harness.all]}, folder ${if w.s.projects.picker is .Some(p) { "${p.path} ${p.names} ${p.error}" } else { "closed" }}, form ${if w.s.settings.harness.form is .Some(f) { f.error ?? "no error" } else { "closed" }}, messages ${if w.s.thread is .Some(t) { "${t.messages}" } else { "none" }}")
+            fail problem("Waited too long")
+        }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => () }
+        w.turn(.Tick)
+    }
+}
+
+priv fn HarnessDesk.type_text(mut w: HarnessDesk, text: str) needs { protocol.Harness, std.sys.Clock } { w.turn(.Compose { what: .Insert { text: text.clone() }, rect: ui.Rect.zero(), top: 0 }) }
+
+/// Its last message, which is a reply, if there are `count`.
+priv fn reply_of(s: app.State, count: u64) -> Option<protocol.Message> {
+    if s.thread is .Some(t) && t.messages.len() == count && count > 0 { .Some(t.messages[t.messages.len() - 1].clone()) } else { .None }
+}
+
+priv fn is_over(s: app.State, count: u64) -> bool { reply_of(s, count) is .Some(m) && m.status != .Streaming }
+
+/// Sends `text` and waits for the end of the reply, which is message `count`.
+priv fn HarnessDesk.tell(mut w: HarnessDesk, text: str, count: u64) -> protocol.Message needs { Using } fails { protocol.Error } {
+    w.type_text(text)
+    w.turn(.Send)
+    w.wait({ s => is_over(s, count) })?
+    reply_of(w.s, count) ?? fail problem("No reply")
+}
+
+@tag("e2e")
+test "the app's screens add a harness, test it, and lead a conversation with it across a killed server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let program = mock_program()
+        if program.is_empty() { return }
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let link = client.Link.new(home.local()?)
+        defer link.close()
+        let _ = home.make_folder()?
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.Connected(link) } {
+                let w = HarnessDesk { s: app.State.new() }
+                w.wait({ s => s.connection is .Connected && s.can(protocol.CAN_HARNESSES) })?
+                // Added and tested in Settings.
+                w.turn(.OpenSettings)
+                w.turn(.Settings { msg: .Harness { msg: .New { kind: .AcpCompatible } } })
+                w.s.settings.inputs.set(.Label, "Mock")
+                w.s.settings.inputs.set(.Program, program)
+                w.turn(.Settings { msg: .Save })
+                w.wait({ s => s.settings.harness.offered.len() == 1 })?
+                let id = w.s.settings.harness.offered[0].account.id.clone()
+                w.turn(.Settings { msg: .Harness { msg: .Test { id: id.clone() } } })
+                w.wait({ s => s.harness_of(id) is .Some(h) && !h.about.commands.is_empty() })?
+
+                // A new thread offers its commands before anything was sent.
+                w.turn(.NewThread)
+                w.turn(.Projects { msg: .PickFolder })
+                w.wait({ s => s.projects.picker is .Some(p) && p.names.contains("p") })?
+                w.turn(.Projects { msg: .Folder { msg: .GoInto { name: "p" } } })
+                w.wait({ s => s.projects.picker is .Some(p) && p.path.ends_with("/p") })?
+                w.turn(.Projects { msg: .Folder { msg: .Open } })
+                w.wait({ s => s.projects.all.len() == 1 && s.projects.picker.is_none() })?
+                w.turn(.PickModel { account_id: id.clone(), model: "" })
+                w.type_text("/")
+                assert [c.name.clone() for c in w.s.offered_commands()] == ["review", "init"]
+                w.turn(.Compose { what: .SelectAll, rect: ui.Rect.zero(), top: 0 })
+
+                assert w.tell("think", 2)?.parts.any({ p => p.body is .Reasoning { .. } })
+                assert !w.tell("plan", 4)?.plan.is_empty()
+                assert calls_of(w.tell("tools", 6)?).len() > 5
+
+                // Its question is answered from the card, and not before it could be read.
+                w.type_text("ask")
+                w.turn(.Send)
+                w.wait({ s => reply_of(s, 8) is .Some(m) && m.parts.any({ p => p.body is .ToolCall { state: .Waiting, .. } }) })?
+                let card = calls_of(reply_of(w.s, 8) ?? fail problem("No reply"))[0]
+                w.turn(.NeedDetails { ids: [card.clone()] })
+                w.wait({ s => s.can_allow(card) })?
+                assert w.s.cards.view_of(card) is .Some(c) && c.detail is .Some(d) && !d.question.is_empty()
+                w.turn(.Card { id: card.clone(), act: .Allow })
+                w.wait({ s => is_over(s, 8) })?
+                assert reply_of(w.s, 8) is .Some(m) && m.status == .Complete && outcomes_of(m) == [.Done]
+
+                w.type_text("endless")
+                w.turn(.Send)
+                w.wait({ s => reply_of(s, 10) is .Some(m) && said(m).len() > 20 })?
+                w.turn(.Stop)
+                w.wait({ s => is_over(s, 10) })?
+                assert reply_of(w.s, 10) is .Some(m) && m.status == .Stopped
+
+                // The server is killed during a reply. The app starts another by itself.
+                let before = what_of(w.tell("about", 12)?, "process")
+                w.type_text("endless")
+                w.turn(.Send)
+                w.wait({ s => reply_of(s, 14) is .Some(m) && said(m).len() > 20 })?
+                for server in home.servers()? { std.sys.Process.kill(server, std.sys.SIGKILL)? }
+                w.wait({ s => !(s.connection is .Connected) })?
+                w.wait({ s => s.connection is .Connected && is_over(s, 14) })?
+                assert reply_of(w.s, 14) is .Some(m) && m.status == .Stopped && wait_gone(home, before)
+                let next = w.tell("about", 16)?
+                assert next.status == .Complete && said(next).contains("resumed") && what_of(next, "session") == "mock-$before" && w.s.notice.is_none()
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
 # Files and terminal
 
-Status: in the pipeline, 2026-12-25. Asked for by the user. The server's part of the terminal is [built and tested](#the-server-part). The app can't show one yet. Editing long files still needs an experiment.
+Status: in the pipeline, 2026-12-25. Asked for by the user. The terminal is built, in the [server](#the-server-part) and in the [app](#the-app-part), and needs [tests by hand](../testing-by-hand.md). Its search, its links and "put into the message" come later. Editing long files still needs an experiment.
 
 ## Goal
 
@@ -18,10 +18,11 @@ See and change a project's files, and use a real terminal, in the app. Both work
 
 ## Terminal
 
-- [ ] **A real terminal**, not only commands with output: your own shell, colours, `vim`, `top`, password questions, Ctrl+C, and the right size when the window changes.
-- [ ] **Several at once**, as tabs below the conversation, starting in the project's folder.
-- [ ] **It goes on when the app closes**, like a reply does. Opening the app again shows it with what it printed before, up to a limit.
-- [ ] Select, copy, paste, search, and links that can be clicked.
+- [x] **A real terminal**, not only commands with output: your own shell, colours, `vim`, `top`, password questions, Ctrl+C, and the right size when the window changes.
+- [x] **Several at once**, as tabs below the conversation, starting in the project's folder.
+- [x] **It goes on when the app closes**, like a reply does. Opening the app again shows it with what it printed before, up to a limit.
+- [x] Select, copy and paste.
+- [ ] Search in what was printed, and links that can be clicked.
 - [ ] **From terminal to message:** put selected output into the message box.
 - [ ] A plain way for one command: type it, see its output live.
 
@@ -117,7 +118,7 @@ All of it belongs to one feature, `terminal`, so an older server simply doesn't 
 | Command | Meaning |
 |---|---|
 | `OpenTerminal` | A shell in a project's folder. The answer has its ID and its number in that project |
-| `ListTerminals` | All of them, with title, whether something runs, and how they ended |
+| `ListTerminals` | All of them, with title, whether something runs and its name, and how they ended |
 | `LookAtTerminal` | Asks for what is new since the last answer. It is answered as soon as there is something, so an app always has one of these waiting. It also carries the size, and how many past lines a new look should bring |
 | `TypeInTerminal` | Bytes from keys, a paste or the mouse. Never logged |
 | `CloseTerminal` | Ends the shell and all it started, and forgets the terminal |
@@ -148,7 +149,7 @@ Each is a setting, except where marked.
 - **The app closes or the connection breaks:** the program goes on. The next app gets the screen at once.
 - **A running program keeps the server alive**, as a reply does, and is never ended because nobody is there.
 - **A shell that only waits at its prompt is ended** when no app is connected for the server's usual idle time. The terminal settings can give another time, or never. It counts as waiting when it is alone in its session, it reads keys itself as shells do at the prompt, and nothing was typed or printed for 2 seconds. A shell that doesn't edit its line, such as `dash`, always counts as work.
-- **The server stops, is replaced by a new version, or crashes:** its terminals end. The next server still lists them with the reason, so that the app can say so. "Stop after the replies" waits for replies only. The app should name what still runs before it asks for that: `Status` has the number.
+- **The server stops, is replaced by a new version, or crashes:** its terminals end. The next server still lists them with the reason, so that the app can say so. "Stop after the replies" waits for replies only. The app names what still runs before it asks for that, and before it updates a server or removes a project.
 - **Past output is only in memory** and is gone with the server. On disk are only the list of terminals and how they ended.
 
 ### Steps
@@ -158,8 +159,8 @@ Each can be merged by itself.
 1. **Done. Keep a screen.** Move `screen.blood` and its tests into a new package `terminals`: limit of 0 for pictures, clean titles, 1 second for held pictures, compressing when idle, large changes in parts.
 2. **Done. Run a program.** Open, type, size and close in the server, with the watcher. Tests with stop, kill and crash.
 3. **Done. Protocol** with the feature `terminal`, several apps, reconnecting, and `past`. Test it with the stand-in SSH.
-4. **One terminal in the app** below the conversation: keys, paste with its question, copy, colours from our look. Only four of `ui.terminal`'s requests are carried out: send bytes, change the size, copy what you selected, and paste.
-5. **Tabs**, titles, ended terminals, reopening, and the settings.
+4. **Done. One terminal in the app** below the conversation: keys, paste with its question, copy, colours from our look. Only four of `ui.terminal`'s requests are carried out: send bytes, change the size, copy what you selected, and paste.
+5. **Done. Tabs**, titles, ended terminals, reopening, and the settings.
 6. **Search, links and "put into message".** Links are found in the visible text only, and open after a click with ⌘, showing the full address.
 7. **One command with live output**, on the same base.
 8. **Linux**, by the user: leftovers, `vim`, `top` and the size of the program.
@@ -183,6 +184,26 @@ Commands and harness programs have a record on disk instead, and the next server
 **What a program of the same user can do:** read and write the server's socket, and write to the terminal's device. That is so for every terminal program. A model's commands run as this user too, so the promise that a model can't use your terminal holds for its tools, but not against a command that you allow. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
 
 **Not tested:** Linux. The programs for Linux and Intel Macs were built but not started.
+
+### The app part
+
+Built on 2026-12-26 in `packages/app/terminals`.
+
+| What | Mac | Linux |
+|---|---|---|
+| To the terminal, and back to the message box | ⌘J | Ctrl+Shift+J |
+| Show or hide all | ⌘⇧J | Ctrl+Alt+J |
+| New terminal | ⌘⇧T | Ctrl+Shift+T |
+| Next, previous | ⌥⌘→, ⌥⌘← | Ctrl+Shift+Page Down, Page Up |
+
+- **Keys.** With ⌘, a key is the app's. Everything else belongs to the terminal while the keyboard is in it. On Linux the app has no key of its own like ⌘, so there Ctrl with a letter goes to the program, and the app's shortcuts work outside the terminal.
+- **⌘C** copies a selection. Ctrl+C always reaches the program.
+- **Pasting several lines** asks first, because each could run at once. A setting turns that off.
+- **Closing** asks only if a program runs, and names it. So do removing the project, stopping the server and updating it. For another computer the question names that one too. Quitting the app needs no question, because a running program keeps the server running.
+- **A shell that ends without an error** while you look at it takes its tab with it. Every other end stays to be read, with the reason.
+- **Nothing that a server sends is carried out.** The app only draws. Text goes to the clipboard, and keys to the program, only after the user's own action. The app itself starts no program for this and opens no connection.
+- **The panel** never makes the message box disappear. Its height is remembered, and so is whether it is open. An app that starts shows what is there and opens nothing new.
+- **Colours** are those of our two themes. Two greys of `ui.terminal` were too close to our backgrounds and are changed.
 
 ### What isn't solved
 

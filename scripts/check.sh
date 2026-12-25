@@ -27,14 +27,14 @@ report check $?
 # These don't affect each other. The end-to-end tests need the build.
 blood test --skip-tag e2e >"$work/tests.log" 2>&1 &
 tests=$!
-scripts/build.sh >"$work/build.log" 2>&1
+{ scripts/build.sh && blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?
 
 report build $built
 if [ $built -eq 0 ]; then
-    cp build/bloodyharness-server "$work/"
+    cp build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
-    BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
         blood test --tag e2e --show-output --timeout 120 >"$work/e2e.log" 2>&1
     report e2e $?
     if left=$(pgrep -fl "$work/"); then

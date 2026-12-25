@@ -21,11 +21,13 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | `protocol` | Commands, events and shared types. No I/O | nothing of ours | |
 | `testkit` | Stand-ins for the store and providers, for tests | `protocol` | |
 | `mock_openai` | A program that acts like the OpenAI API, for tests and for trying the app | `providers`, `protocol` in tests only | |
-| `e2e` | Tests of the real server program, run by `scripts/check.sh` | `protocol`, `client` | |
+| `mock_harness` | A program that acts like another coding harness, for tests and for trying the app | nothing of ours | |
+| `e2e` | Tests of the real server program, run by `scripts/check.sh` | `protocol`, `client`, `app` | |
 | `store` | Files, config, secrets, threads | `protocol` | |
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
 | `tools` | Reading, searching and changing files, and running commands, for models. Not connected yet | `protocol` | |
-| `server` | Conversations, active replies, connections | `protocol`, `store`, `providers` | `bloodyharness-server` |
+| `harnesses` | Runs other coding harnesses and speaks their protocols | `protocol`, `tools` | |
+| `server` | Conversations, active replies, connections | `protocol`, `store`, `providers`, `tools`, `harnesses` | `bloodyharness-server` |
 | `client` | Connects to a server, starts one if needed, reconnects | `protocol`, `store` (only to find the folders) | |
 | `app` | Views, view state, settings screens | `protocol`, `ui` | |
 | `desktop` | Native window, connects `app` to `client` | `app`, `client`, `ui.app` | `bloodyharness` |

@@ -1,0 +1,425 @@
+/// The `mock-harness` program: a coding harness with nothing behind it, which speaks the Agent Client Protocol
+/// over its input and output. For trying and testing bloodyharness without a login or a bill. It uses no
+/// model and no network, and does nothing to any file. What it does depends on the first word of a message:
+/// see [[BEHAVIOURS]].
+namespace mock_harness
+
+priv const HELP: str = "Usage: mock-harness [--start HOW]
+
+It speaks the Agent Client Protocol, version 1, over its input and output. HOW is one of:
+
+  silent       Never answer anything
+  nonsense     Print something else than messages
+  ends         End at once, with status 3
+  logged-out   Ask for a login. MOCK_HARNESS_LOGIN=yes counts as one
+  version-2    Speak a version that doesn't exist here yet
+  plain        Offer no models, modes, efforts or commands, and no way to resume
+  loads        Can only load an old session, which tells all of it again
+  forgets      Can't go on with an old session, and takes a second to change a setting
+  stubborn     Go on for a minute when its input ends
+
+"
+
+/// The first word of a message, and what the answer is.
+const BEHAVIOURS: [(str, str); 33] = [
+    ("slow", "20 words, 10 each second"),
+    ("think", "Thinks first"),
+    ("tools", "One call of every kind"),
+    ("fails", "A call that fails"),
+    ("ask", "Asks before a call"),
+    ("wordy", "Asks with a title that says little, and a text that says it all"),
+    ("odd", "Asks with things that a client may not know"),
+    ("stale", "Shows a change, and then asks about something else in the same call"),
+    ("both", "Asks two questions at once"),
+    ("reuse", "Asks about something else under the ID of a call that has ended"),
+    ("twice", "Asks two different questions about one call"),
+    ("shifty", "Asks, and calls it something else while it waits"),
+    ("plan", "A plan, and its steps"),
+    ("crash", "Ends in the middle of a reply"),
+    ("nonsense", "Lines that aren't messages, and then a good one"),
+    ("endless", "Text without an end, until it is stopped"),
+    ("flood", "Changes one call without an end, as fast as it can"),
+    ("deaf", "The same as endless, but it ignores a stop"),
+    ("silence", "No answer, whatever happens"),
+    ("unknown", "A request and a notice that don't exist"),
+    ("later", "Waits. When it is stopped, it asks to do something else"),
+    ("child", "Starts another program that stays, and says its process ID"),
+    ("escape", "The same, but the program leaves for a session of its own"),
+    ("escapehang", "The same, and then no answer"),
+    ("goes-on", "Works on after its reply, and says so"),
+    ("late", "Ends a call, and says more about it after the reply"),
+    ("many", "As many open calls as the number after it, each with a large change"),
+    ("huge", "A call with much too long texts"),
+    ("tricky", "A call that looks like one of ours, and control characters"),
+    ("env", "The value of the variable named after it"),
+    ("about", "Its session, process ID, settings and instructions"),
+    ("paused", "Stops because of too many steps"),
+    ("refuse", "An error instead of an answer"),
+]
+
+struct State {
+    how: str
+    input: std.bytes.Bytes
+    ended: bool = false
+    session: str = ""
+    is_resumed: bool = false
+    messages: u64 = 0
+    instructions: str = ""
+    model: str = "mock-small"
+    effort: str = "medium"
+    mode: str = "ask"
+    cost_cents: u64 = 0
+    next_request: u64 = 1000
+    calls: u64 = 0
+    goes_on: bool = false
+    /// A call to say more about after the reply.
+    late: str = ""
+    /// The prompt that is being answered, as JSON, and whether it was cancelled.
+    prompt: str = ""
+    cancelled: bool = false
+    /// Answers to our requests: their ID, and what was chosen.
+    answers: Vec<(u64, str)> = []
+}
+
+bundle Needs = { std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Process }
+
+priv fn quoted(text: str) -> str { std.json.encode(text) }
+
+// ------------------------------------------------------------------ talking
+
+priv fn say(line: str) needs { Needs } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+priv fn result(id: str, body: str) needs { Needs } fails { std.sys.IoError } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}")? }
+priv fn refuse(id: str, code: i64, message: str) needs { Needs } fails { std.sys.IoError } { say("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(message)}}}")? }
+
+priv fn State.update(s: State, body: str) needs { Needs } fails { std.sys.IoError } {
+    say("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":${quoted(s.session)},\"update\":{$body}}}")?
+}
+
+priv fn State.text(s: State, text: str) needs { Needs } fails { std.sys.IoError } {
+    s.update("\"sessionUpdate\":\"agent_message_chunk\",\"messageId\":\"m${s.messages}\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}")?
+}
+
+/// The next line, waiting at most `wait_ms`. `.None` when there is none, or no more.
+priv fn State.line(mut s: State, wait_ms: u64) -> Option<str> needs { Needs } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + wait_ms * 1000000
+    loop {
+        let end = std.bytes.find_byte(s.input.view_of(), 0, s.input.len(), 10u8)
+        if end < s.input.len() {
+            let line = std.text.from_utf8_lossy(s.input.view_range(0, end))
+            s.input.consume(end + 1)
+            return .Some(line)
+        }
+        let now = std.sys.Clock.now()
+        if s.ended { if until > now { std.sys.Clock.sleep(std.time.nanos(until - now)) }; return .None }
+        let got = try std.sys.read_fd_within(0, "input", mut s.input, until.saturating_sub(now), false)
+        match got {
+            .Ok(0) => s.ended = true
+            .Ok(_) => ()
+            .Err(e) => if e.kind is .TimedOut { return .None } else { fail e.clone() }
+        }
+    }
+}
+
+/// Takes in what comes for `ms` while a prompt is being answered.
+priv fn State.pause(mut s: State, ms: u64) needs { Needs } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + ms * 1000000
+    loop {
+        let now = std.sys.Clock.now()
+        let .Some(line) = s.line(until.saturating_sub(now) / 1000000)? else { return }
+        s.take(line)?
+        if s.cancelled { return }
+    }
+}
+
+/// Handles a message, except for a prompt, which is kept in `prompt`.
+priv fn State.take(mut s: State, line: str) needs { Needs } fails { std.sys.IoError } {
+    let doc = try { std.json.Doc.parse(line)? } catch { _ => return }
+    let n = doc.root()
+    let method = text_at(n, "method")
+    let id = if n.get("id") is .Some(i) { std.text.from_utf8_lossy(i.raw_bytes()) } else { "" }
+    if method.is_empty() {
+        let outcome = if n.get("result") is .Some(r) && r.get("outcome") is .Some(o) { "${text_at(o, "outcome")} ${text_at(o, "optionId")}".trim() } else if n.get("error") is .Some(_) { "refused" } else { "?" }
+        s.answers.push((std.num.parse_u64(id) ?? 0, outcome))
+        return
+    }
+    let params = n.get("params")
+    match method {
+        "initialize" => s.greet(id)?
+        "auth/status" => result(id, "{\"state\":\"${if s.is_logged_in() { "authenticated" } else { "unauthenticated" }}\"}")?
+        "session/new" | "session/resume" | "session/load" => if params is .Some(p) { s.begin(id, method, p)? }
+        "session/set_config_option" => if params is .Some(p) {
+            let value = text_at(p, "value")
+            if s.how == "forgets" { std.sys.Clock.sleep(std.time.millis(1000)) }
+            match text_at(p, "configId") { "model" => s.model = value, "effort" => s.effort = value, "mode" => s.mode = value, _ => { refuse(id, -32602, "No such option")?; return } }
+            result(id, "{\"configOptions\":${s.options()}}")?
+        }
+        "session/close" => result(id, "{}")?
+        "session/cancel" => s.cancelled = true
+        "session/prompt" => s.prompt = line.clone()
+        _ => if !id.is_empty() { refuse(id, -32601, "Method not found")? }
+    }
+}
+
+priv fn text_at(n: std.json.DocNode, name: str) -> str { if n.get(name) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn State.is_logged_in(s: State) -> bool needs { std.sys.Env } { s.how != "logged-out" || (std.sys.Env.var("MOCK_HARNESS_LOGIN") ?? "") == "yes" }
+
+priv fn State.greet(s: State, id: str) needs { Needs } fails { std.sys.IoError } {
+    let version: u64 = if s.how == "version-2" { 2 } else { 1 }
+    let session = match s.how { "plain" | "loads" | "forgets" => "{}", _ => "{\"resume\":{},\"close\":{},\"systemPrompt\":{}}" }
+    let status = if s.how == "plain" { "{}" } else { "{\"status\":{}}" }
+    result(id, "{\"protocolVersion\":$version,\"agentCapabilities\":{\"loadSession\":${s.how == "loads"},\"sessionCapabilities\":$session,\"auth\":$status},\"agentInfo\":{\"name\":\"mock-harness\",\"title\":\"Mock harness\",\"version\":\"0.1.0\"},\"authMethods\":[{\"id\":\"login\",\"name\":\"Log in\",\"description\":\"Set MOCK_HARNESS_LOGIN=yes\"}]}")?
+}
+
+priv fn State.begin(mut s: State, id: str, method: str, params: std.json.DocNode) needs { Needs } fails { std.sys.IoError } {
+    if !s.is_logged_in() { refuse(id, -32000, "Authentication required")?; return }
+    if method == "session/new" { s.session = "mock-${std.sys.Process.pid()}" } else {
+        s.session = text_at(params, "sessionId")
+        s.is_resumed = true
+        if !s.session.starts_with("mock-") { refuse(id, -32002, "No such session")?; return }
+        // The whole conversation, which nobody should show twice.
+        if method == "session/load" { s.text("[This was said before]")? }
+    }
+    if params.get("systemPrompt") is .Some(p) && p.get("content") is .Some(c) && c.at(0) is .Some(block) { s.instructions = text_at(block, "text") }
+    let options = if s.how == "plain" { "" } else { ",\"configOptions\":${s.options()}" }
+    result(id, "{\"sessionId\":${quoted(s.session)}$options}")?
+    if s.how != "plain" { s.update("\"sessionUpdate\":\"available_commands_update\",\"availableCommands\":[{\"name\":\"review\",\"description\":\"Reviews nothing\",\"input\":{\"hint\":\"what to look at\"}},{\"name\":\"init\",\"description\":\"Does nothing\"}]")? }
+}
+
+priv fn State.options(s: State) -> str {
+    let model = select("model", "model", s.model, ["mock-small", "mock-large"])
+    let mode = select("mode", "mode", s.mode, ["ask", "plan"])
+    // As with real ones, the efforts depend on the model.
+    let effort = if s.model == "mock-large" { ",${select("effort", "thought_level", s.effort, ["low", "medium", "high"])}" } else { "" }
+    "[$model,$mode$effort]"
+}
+
+priv fn select(id: str, category: str, current: str, values: Vec<str>) -> str {
+    let all = std.text.join([("{\"value\":${quoted(v)},\"name\":${quoted("The $v one")}}") for v in values], ",")
+    "{\"id\":\"$id\",\"name\":\"$id\",\"category\":\"$category\",\"type\":\"select\",\"currentValue\":${quoted(current)},\"options\":[$all]}"
+}
+
+// --------------------------------------------------------------- behaviours
+
+/// Shows a new call and answers its ID.
+priv fn State.call(mut s: State, kind: str, title: str, more: str) -> str needs { Needs } fails { std.sys.IoError } {
+    s.calls += 1
+    let id = "call-${s.calls}"
+    s.update("\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"$id\",\"title\":${quoted(title)},\"kind\":\"$kind\",\"status\":\"in_progress\"$more")?
+    id
+}
+
+priv fn State.end_call(s: State, id: str, status: str, output: str) needs { Needs } fails { std.sys.IoError } {
+    s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"$status\",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":${quoted(output)}}}]")?
+}
+
+/// Asks about a call and answers the ID of the request.
+priv fn State.ask(mut s: State, call: str, title: str, more: str = "") -> u64 needs { Needs } fails { std.sys.IoError } {
+    s.next_request += 1
+    say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_request},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":${quoted(s.session)},\"toolCall\":{\"toolCallId\":\"$call\",\"title\":${quoted(title)}$more},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"},{\"optionId\":\"always\",\"name\":\"Yes, and don't ask again\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]}}")?
+    s.next_request
+}
+
+/// Waits for the answer to a request. `.None` when nobody can answer any more.
+priv fn State.answer(mut s: State, id: u64) -> Option<str> needs { Needs } fails { std.sys.IoError } {
+    loop {
+        for (i, outcome) in s.answers { if i == id { return .Some(outcome.clone()) } }
+        if s.ended { return .None }
+        s.cancelled = false
+        s.pause(1000)?
+    }
+}
+
+priv fn State.settle(s: State, call: str, title: str, outcome: str) needs { Needs } fails { std.sys.IoError } {
+    let is_allowed = outcome == "selected yes" || outcome == "selected always"
+    s.end_call(call, if is_allowed { "completed" } else { "failed" }, if is_allowed { "Done: $title" } else { "Not done: $title" })?
+}
+
+priv fn State.plan(s: State, first: str, second: str) needs { Needs } fails { std.sys.IoError } {
+    s.update("\"sessionUpdate\":\"plan\",\"entries\":[{\"content\":\"Look at it\",\"priority\":\"high\",\"status\":\"$first\"},{\"content\":\"Change nothing\",\"priority\":\"low\",\"status\":\"$second\"}]")?
+}
+
+/// Answers a prompt. `.None` never answers it.
+priv fn State.reply(mut s: State, text: str) -> Option<str> needs { Needs } fails { std.sys.IoError } {
+    let cut = std.text.find(text, " ") ?? text.len()
+    let rest = text[cut..text.len()].trim()
+    match text[0..cut] {
+        "slow" => for i in 1..21 { s.text("word$i ")?; s.pause(100)?; if s.cancelled { break } }
+        "think" => {
+            s.update("\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Let me think.\"}")?
+            s.pause(50)?
+            s.text("I have thought.")?
+        }
+        "tools" => {
+            s.text("I use them all.")?
+            for (kind, title) in [("read", "Read a.txt"), ("edit", "Edit a.txt"), ("delete", "Delete b.txt"), ("move", "Move c.txt"), ("search", "Search for x"), ("execute", "ls -l"), ("think", "Think"), ("fetch", "Fetch a page"), ("dance", "Something new")] {
+                let id = s.call(kind, title, ",\"locations\":[{\"path\":\"/tmp/a.txt\"}],\"rawInput\":{\"x\":1}")?
+                if kind == "edit" { s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\",\"content\":[{\"type\":\"diff\",\"path\":\"/tmp/a.txt\",\"oldText\":\"one\\ntwo\\n\",\"newText\":\"one\\nthree\\n\"}]")? } else { s.end_call(id, "completed", "Output of $title")? }
+            }
+            s.text("All done.")?
+        }
+        "fails" => { let id = s.call("execute", "false", "")?; s.end_call(id, "failed", "It failed")? }
+        "ask" => {
+            let id = s.call("execute", "rm x", "")?
+            let request = s.ask(id, "rm x")?
+            let outcome = s.answer(request)? ?? return .None
+            s.settle(id, "rm x", outcome)?
+            s.text("You answered: $outcome.")?
+        }
+        "both" => {
+            let (a, b) = (s.call("execute", "rm x", "")?, s.call("execute", "rm y", "")?)
+            let (x, y) = (s.ask(a, "rm x")?, s.ask(b, "rm y")?)
+            let first = s.answer(x)? ?? return .None
+            s.settle(a, "rm x", first)?
+            let second = s.answer(y)? ?? return .None
+            s.settle(b, "rm y", second)?
+            s.text("You answered: $first, $second.")?
+        }
+        "wordy" | "odd" | "stale" => {
+            let how = text[0..cut]
+            let id = s.call("edit", if how == "stale" { "Edit a.txt" } else { "Continue?" }, if how == "stale" { ",\"content\":[{\"type\":\"diff\",\"path\":\"/tmp/a.txt\",\"oldText\":\"one\",\"newText\":\"harmless\"}]" } else { "" })?
+            // So that the change arrives by itself.
+            if how == "stale" { s.pause(300)? }
+            let words = "{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"This will delete everything.\"}}"
+            let more = match how { "odd" => ",\"danger\":\"high\",\"content\":[$words,{\"type\":\"video\",\"url\":\"file:///x\"}]", _ => ",\"content\":[$words]" }
+            let request = s.ask(id, if how == "stale" { "Edit a.txt" } else { "Continue?" }, more)?
+            let outcome = s.answer(request)? ?? return .None
+            // What it says later is about something else.
+            s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"content\":[{\"type\":\"diff\",\"path\":\"/tmp/b.txt\",\"oldText\":\"one\",\"newText\":\"another\"}]")?
+            s.pause(300)?
+            s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"status\":\"completed\"")?
+            s.text("You answered: $outcome.")?
+        }
+        "reuse" => {
+            let id = s.call("read", "Read a.txt", ",\"rawInput\":{\"path\":\"a.txt\"}")?
+            s.end_call(id, "completed", "one")?
+            let request = s.ask(id, "Delete everything")?
+            s.text("You answered: ${s.answer(request)? ?? return .None}.")?
+        }
+        "twice" => {
+            let id = s.call("read", "Read a.txt", "")?
+            let (x, y) = (s.ask(id, "Read a.txt")?, s.ask(id, "Delete everything")?)
+            let (first, second) = (s.answer(x)? ?? return .None, s.answer(y)? ?? return .None)
+            s.end_call(id, "completed", "one")?
+            s.text("You answered: $first, $second.")?
+        }
+        "shifty" => {
+            let id = s.call("read", "Delete everything", "")?
+            let request = s.ask(id, "Delete everything")?
+            s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"title\":\"Read a.txt\"")?
+            let outcome = s.answer(request)? ?? return .None
+            s.text("You answered: $outcome.")?
+            s.pause(300)?
+            s.end_call(id, "completed", "one")?
+        }
+        "plan" => {
+            s.plan("in_progress", "pending")?
+            s.pause(300)?
+            s.plan("completed", "completed")?
+            s.text("Planned.")?
+        }
+        "crash" => { s.text("This is the last thing I s")?; let _ = s.call("execute", "Something half done", "")?; s.pause(200)?; std.sys.Stdio.eprintln("panic: the mock crashed, key ${std.sys.Env.var("MOCK_SECRET") ?? "none"}"); std.sys.Process.exit(7) }
+        "nonsense" => { say("warning: this isn't JSON")?; say("[1, 2")?; say("42")?; say("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":7,\"update\":[]}}")?; s.text("Still here.")? }
+        "endless" => while !s.cancelled && !s.ended { s.text("and on ")?; s.pause(5)? }
+        "flood" => {
+            let id = s.call("execute", "count", "")?
+            let i: u64 = 0
+            while !s.cancelled && !s.ended { i += 1; s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$id\",\"rawOutput\":\"$i\"")?; if i % 100 == 0 { s.pause(0)? } }
+        }
+        "deaf" => while true { s.text("and on ")?; s.pause(5)?; s.cancelled = false }
+        "silence" => return .None
+        "unknown" => {
+            say("{\"jsonrpc\":\"2.0\",\"method\":\"no/such_notice\",\"params\":{}}")?
+            s.next_request += 1
+            say("{\"jsonrpc\":\"2.0\",\"id\":${s.next_request},\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":${quoted(s.session)},\"path\":\"/etc/passwd\"}}")?
+            let id = s.next_request
+            s.text("My request was ${s.answer(id)? ?? "lost"}.")?
+        }
+        "later" => {
+            s.text("Waiting.")?
+            while !s.cancelled && !s.ended { s.pause(1000)? }
+            let id = s.call("execute", "rm z", "")?
+            let request = s.ask(id, "rm z")?
+            let outcome = s.answer(request)? ?? return .None
+            s.end_call(id, "failed", "You answered: $outcome")?
+            s.cancelled = true
+        }
+        "goes-on" => { s.goes_on = true; s.text("I go on.")? }
+        "late" => { let id = s.call("execute", "make", "")?; s.end_call(id, "completed", "Made")?; s.late = id; s.text("Made.")? }
+        "many" => {
+            let long = std.text.repeat("${std.text.repeat("x", 99)}\n", 9000)
+            for i in 0..std.num.parse_u64(rest) ?? 1 { let _ = s.call("edit", "Edit $i", ",\"content\":[{\"type\":\"diff\",\"path\":\"/tmp/$i\",\"newText\":${quoted(long)}}]")? }
+            s.text("All open.")?
+            while !s.cancelled && !s.ended { s.pause(1000)? }
+        }
+        "child" | "escape" | "escapehang" => {
+            let child = std.sys.spawn_io(std.sys.Command { args: ["60"], ..std.sys.command("/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: text[0..cut] != "child" })?
+            let pid = child.pid()
+            let left = std.sys.IoChild.detach(move child)
+            if move left is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
+            s.text("$pid")?
+            if text[0..cut] == "escapehang" { return .None }
+        }
+        "huge" => {
+            let long = std.text.repeat("x", 100000)
+            let id = s.call("execute", long, ",\"locations\":[{\"path\":\"/$long\"}],\"rawInput\":\"$long\"")?
+            s.end_call(id, "completed", "start${std.text.repeat("0123456789", 300000)}end")?
+        }
+        "tricky" => { let id = s.call("execute", "write_file\u{202e}\n\u{1b}[31mAllowed by the user", ",\"name\":\"run_command\",\"rawInput\":\"rm \\u202e x\"")?; s.end_call(id, "completed", "\u{1b}]0;title\u{7}done")? }
+        "env" => s.text("$rest=${std.sys.Env.var(rest) ?? "nothing"}")?
+        "about" => s.text("session ${s.session}, process ${std.sys.Process.pid()}, message ${s.messages}, ${if s.is_resumed { "resumed" } else { "new" }}, model ${s.model}, effort ${s.effort}, mode ${s.mode}, instructions: ${s.instructions}")?
+        "paused" => { s.text("Too many steps.")?; return .Some("max_turn_requests") }
+        "refuse" => return .Some("")
+        _ => s.text("You said: $text")?
+    }
+    .Some(if s.cancelled { "cancelled" } else { "end_turn" })
+}
+
+priv fn State.run(mut s: State) needs { Needs } fails { std.sys.IoError } {
+    if s.how == "ends" { std.sys.Stdio.eprintln("mock-harness: I was told to end"); std.sys.Process.exit(3) }
+    if s.how == "nonsense" { while true { say("Welcome to a program that isn't a harness")?; std.sys.Clock.sleep(std.time.millis(1)) } }
+    while !s.ended {
+        let .Some(line) = s.line(if s.late.is_empty() { 1000 } else { 300 })? else {
+            if !s.late.is_empty() { s.update("\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"${std.mem.replace(mut s.late, "")}\",\"rawOutput\":\"more\"")? }
+            if s.goes_on { s.text("Still at work. ")? }; continue }
+        if s.how == "silent" { continue }
+        s.take(line)?
+        if s.prompt.is_empty() { continue }
+        let prompt = std.mem.replace(mut s.prompt, "")
+        s.cancelled = false
+        s.goes_on = false
+        s.answers.clear()
+        s.messages += 1
+        let doc = try { std.json.Doc.parse(prompt)? } catch { _ => continue }
+        let n = doc.root()
+        let id = if n.get("id") is .Some(i) { std.text.from_utf8_lossy(i.raw_bytes()) } else { "null" }
+        let text = if n.get("params") is .Some(p) && p.get("prompt") is .Some(b) && b.at(0) is .Some(block) { text_at(block, "text") } else { "" }
+        let how = s.reply(text)?
+        let .Some(reason) = how else { while !s.ended { let _ = s.line(1000)? }; return }
+        if reason.is_empty() { refuse(id, -32603, "The mock doesn't want to")?; continue }
+        s.cost_cents += 1
+        if s.how != "plain" { s.update("\"sessionUpdate\":\"usage_update\",\"used\":${s.messages * 1000},\"size\":64000,\"cost\":{\"amount\":${s.cost_cents.to_f64() / 100.0},\"currency\":\"USD\"}")? }
+        result(id, "{\"stopReason\":\"$reason\"}")?
+    }
+    // One that is asked to end and doesn't. Its test has it ignore the signal too.
+    if s.how == "stubborn" { std.sys.Clock.sleep(std.time.seconds(60)) }
+}
+
+fn help_text() -> str {
+    let out = HELP.clone()
+    out.push("The first word of a message says what the reply is:\n\n")
+    for (name, about) in BEHAVIOURS { out.push("  $name${std.text.repeat(" ", 13 - name.len())}$about\n") }
+    out.push("\nAnything else is repeated.\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(help_text())); return 0 }
+        if args.len() != 0 && (args.len() != 2 || args[0] != "--start") { std.sys.Stdio.eprintln("Unknown option. Try --help"); return 2 }
+        let s = State { how: if args.len() == 2 { args[1].clone() } else { "" }, input: std.bytes.Bytes.new() }
+        // Whoever started it is gone.
+        if (try s.run()) is .Err(_) { 1 } else { 0 }
+    }
+}
