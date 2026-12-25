@@ -197,3 +197,10 @@ Before this starts, these should be released: search and tidying, the user's own
 
 1. **Will this app be sold, or given to others?** For yourself, all of this looks fine. For others, we need written answers from Anthropic and OpenAI first.
 2. **Which harnesses do you have a subscription for,** besides Claude Code and OpenCode? They come first after those two.
+
+## Built so far
+
+- The shared parts: the protocol, storage and the pretend server (`bloodyharness --demo` has three harnesses). The types are in `packages/protocol/harnesses.blood`. The real server refuses the commands and doesn't announce the feature yet.
+- A thread with a harness needs a project, because the harness works in a folder. Changing between an account and a harness is possible only while the thread is empty.
+- A harness decides itself when it asks. "Never asks" answers yes to every question. Our rules for files and commands don't apply to it, and its edits can't be undone here.
+- What a harness says a turn cost is an estimate, and is shown apart from real costs.

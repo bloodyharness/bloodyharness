@@ -120,3 +120,14 @@ Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and 
 An entry also says whether the thread is pinned or archived. Its version is 3, so the first start after an update rebuilds the list once.
 
 **Drafts** are written about 2 seconds after the last change, and when the server stops. A crash can lose those 2 seconds. A thread's draft is in its own file.
+
+## Other harnesses
+
+A harness is set up like an account, and its ID can stand wherever an account's can. The entry says which program runs with your rights, so only you can create or change it. An entry that is damaged, or restored from its backup, is turned off.
+
+- `data/harnesses/`: the entries.
+- `data/harness-info/`: what each last said about itself.
+- `data/harness-programs/`: the programs that run now, so that they can be ended after a crash.
+- The values of hidden variables are kept with the keys in `secrets.json`.
+
+A type that is stored as a file must not have a field called `version`: every file already starts with one.

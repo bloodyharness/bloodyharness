@@ -33,8 +33,8 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 ## 4. Writing
 
-- [ ] **Drafts stay** for each thread, also after quitting.
-- [ ] **↑ in an empty message box** edits your last message.
+- [x] **Drafts stay** for each thread, also after quitting.
+- [x] **↑ in an empty message box** edits your last message.
 - [ ] **Saved prompts**, inserted by typing `/`.
 - [ ] **Name a file** of the project by typing `@`, with a list to choose from.
 - [ ] **Attach files and images** by dropping or pasting, as planned under [later](later.md#attachments-and-images).
@@ -48,7 +48,7 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 ## 6. Taking things out
 
-- [ ] **Export a thread** as Markdown or JSON.
+- [x] **Export a thread** as Markdown or JSON.
 - [ ] **Show a file in Finder**, or open it in your editor, from a tool card.
 - [ ] **All changes of a thread** in one list.
 
