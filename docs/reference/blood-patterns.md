@@ -52,6 +52,9 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 
 ## Tests
 
+- A failed `assert` or a timeout ends the test's process at once, and `defer` doesn't run. To clean up for certain, use a separate process that waits for a pipe to close. See `packages/e2e/home.blood`.
+- `@tag("x")` with `--tag` and `--skip-tag`, and `@skip("reason")`, both work.
+- A program started with `env: .None` inherits the test's environment. Replace it, or the test may use the real `~/.bloodyharness`.
 - Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
