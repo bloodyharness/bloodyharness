@@ -4,12 +4,11 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-1. **Fix what the independent review found**, being built. Nothing in mode Ask gets past the questions. The weak spots are links and git folders in the mode that allows edits, a project folder that is moved or replaced, and buttons that allow more than they say. Until this is done, use tools only on a copy of a project.
-2. **The app's side** of selecting text, editing, numbers, the queue, appearance, effort and reports, being built. The server's side is done.
-3. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is being built, the rest is proposed.
-4. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
-5. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
-6. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
+1. **The app's side** of selecting text, editing, numbers, the queue, appearance, effort and reports, being built. The server's side is done.
+2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is being built, the rest is proposed.
+3. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
+4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
+5. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
 
 ## Open problems
 
