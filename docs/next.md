@@ -4,10 +4,10 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-1. **Effort and price for each model in Settings, and the reports page**, being built. The rest of the app's side is released.
-2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, search, export, instructions and drafts are being built.
-3. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
-4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
+1. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, search, export, instructions and drafts are being built.
+2. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
+3. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
+4. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
 5. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
 
 ## Open problems
