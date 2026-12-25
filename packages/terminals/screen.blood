@@ -1,0 +1,197 @@
+/// What a program prints, kept as a screen, and only the changes of it for whoever looks.
+///
+/// The changes are written as terminal sequences again, so that the app can show them with
+/// `ui.terminal`. They contain nothing but text, styles, the cursor and a few modes that we chose, so
+/// nothing else of what the program prints ever leaves the server.
+namespace terminals
+
+/// How many lines that left the top since the last change are sent with one. If there are more, the app lacks
+/// them until it asks.
+priv const MAX_NEW_PAST: u64 = 500
+
+/// What an app has on its screen.
+struct Seen {
+    keys: Vec<Option<vt.RowKey>> = []
+    size: vt.GridSize = vt.GridSize { rows: 0, cols: 0 }
+    alt: bool = false
+    modes: str = ""
+    cursor: str = ""
+    /// Lines that have left the top of the screen since the start.
+    past: u64 = 0
+    /// Of those, how many the app never got, although some may still be there.
+    skipped: u64 = 0
+    /// It never got some that were there.
+    lacks: bool = false
+}
+
+struct Kept {
+    term: vt.Terminal
+    snap: vt.Snapshot
+    old: vt.Snapshot
+}
+
+fn Kept.new(rows: u64, cols: u64, lines: u64) -> Kept {
+    let k = Kept { term: vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(rows, cols), scrollback: if lines == 0 { .Disabled } else { .Lines(lines) } }), snap: vt.Snapshot.empty(), old: vt.Snapshot.empty() }
+    // We never show pictures, and it would keep up to 64 MB of them.
+    k.term.sink.kitty = vt.KittyGraphicsStore.with_limit(0)
+    k
+}
+
+/// Everything that has to change on the screen of an app. Empty when nothing has. If it begins anew, it gets at
+/// most `most` lines of the past.
+fn Kept.changes(mut k: Kept, mut seen: Seen, most: u64) -> str {
+    let out = std.text.with_capacity(256)
+    let size = k.term.size()
+    let alt = k.term.modes().screen is .Alternate
+    let past = k.term.primary.evicted_rows + k.term.primary.scrollback_len()
+    let anew = seen.size != size || past < seen.past
+    if anew {
+        // Another size moves every line, so the app starts afresh.
+        out.push("\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\x1b[3J")
+        seen = Seen { size, keys: Vec.filled<Option<vt.RowKey>>(size.rows, .None) }
+        seen.past = std.num.max(past - std.num.min(past, most), k.term.primary.evicted_rows)
+        seen.skipped = seen.past
+        seen.lacks = seen.past > k.term.primary.evicted_rows
+    }
+    if !alt && seen.alt { out.push("\x1b[?1049l"); seen.alt = false; blank(mut seen) }
+    if !alt { k.push_past(mut seen, past, if anew { most } else { MAX_NEW_PAST }, mut out) }
+    if alt && !seen.alt { out.push("\x1b[?1049h"); seen.alt = true; blank(mut seen) }
+    k.term.snapshot_into(mut k.snap)
+    write_rows(k.snap, size.rows, mut seen, mut out)
+    let modes = modes_of(k.term)
+    if modes != seen.modes { out.push(modes); seen.modes = move modes }
+    let cursor = cursor_of(k.snap)
+    // Writing moves the cursor.
+    if cursor != seen.cursor || !out.is_empty() { out.push(cursor); seen.cursor = move cursor }
+    out
+}
+
+priv fn blank(mut seen: Seen) { for i in 0..seen.keys.len() { seen.keys[i] = .None } }
+
+/// Lines that have left the top go into the app's own past, in the same way as in any terminal: they are
+/// on the screen first and are then pushed out at the top.
+priv fn Kept.push_past(mut k: Kept, mut seen: Seen, past: u64, most: u64, mut out: str) {
+    if past == seen.past { return }
+    if past - seen.past > most { seen.skipped += past - most - seen.past; seen.lacks = true; seen.past = past - most }
+    let rows = seen.size.rows
+    while seen.past < past {
+        let count = std.num.min(rows, past - seen.past)
+        k.term.scroll(.Bottom)
+        k.term.scroll(.Delta((past - seen.past).to_i64()))
+        k.term.snapshot_into(mut k.old)
+        write_rows(k.old, count, mut seen, mut out)
+        out.push("\x1b[0m\x1b[$rows;1H")
+        for _ in 0..count { out.push("\n") }
+        for i in 0..rows { seen.keys[i] = if i + count < rows { seen.keys[i + count] } else { .None } }
+        seen.past += count
+    }
+    k.term.scroll(.Bottom)
+}
+
+priv fn write_rows(s: vt.Snapshot, count: u64, mut seen: Seen, mut out: str) {
+    // A line that goes on in the next one is written together with it, so that the app knows it too.
+    let goes_on = false
+    for i in 0..count {
+        let row = s.rows[i]
+        if !goes_on && seen.keys[i] == .Some(row.key) { continue }
+        if !goes_on { out.push("\x1b[${i + 1};1H") }
+        write_row(row, s.size.cols, mut out)
+        seen.keys[i] = .Some(row.key)
+        goes_on = row.wrapped && i + 1 < count && fills(row, s.size.cols) && starts(s.rows[i + 1])
+    }
+}
+
+/// Only text in the last column makes a terminal go on in the next line, and only once more text comes.
+priv fn fills(row: vt.RowSnapshot, cols: u64) -> bool { row.runs.len() > 0 && row.runs[row.runs.len() - 1].end_col == cols }
+priv fn starts(row: vt.RowSnapshot) -> bool { row.runs.len() > 0 && row.runs[0].start_col == 0 }
+
+priv fn write_row(row: vt.RowSnapshot, cols: u64, mut out: str) {
+    let col = 0u64
+    let now = vt.Style.default()
+    out.push("\x1b[0m")
+    for run in row.runs {
+        fill(row, col, run.start_col, mut now, mut out)
+        if run.style != now { style(run.style, mut out); now = run.style }
+        out.push(run.text)
+        col = run.end_col
+    }
+    let last = 0u64
+    for b in row.bg_spans { last = std.num.max(last, b.end_col) }
+    if last > col { fill(row, col, last, mut now, mut out); col = last }
+    if col < cols { out.push("\x1b[0m\x1b[K") }
+}
+
+/// Cells without text, which may still have a colour.
+priv fn fill(row: vt.RowSnapshot, from: u64, to: u64, mut now: vt.Style, mut out: str) {
+    for col in from..to {
+        let bg = vt.PackedColor.default()
+        for b in row.bg_spans { if b.start_col <= col && col < b.end_col { bg = vt.PackedColor.from_color(b.color) } }
+        let wanted = vt.Style { bg }
+        if wanted != now { style(wanted, mut out); now = wanted }
+        out.push(" ")
+    }
+}
+
+priv fn style(s: vt.Style, mut out: str) {
+    out.push("\x1b[0")
+    let names = [(ui.tokens.ATTR_BOLD, 1u64), (ui.tokens.ATTR_DIM, 2), (ui.tokens.ATTR_ITALIC, 3), (ui.tokens.ATTR_BLINK, 5), (ui.tokens.ATTR_REVERSE, 7), (ui.tokens.ATTR_HIDDEN, 8), (ui.tokens.ATTR_STRIKE, 9)]
+    for (bit, code) in names { if s.attrs & bit != 0u16 { out.push(";$code") } }
+    match s.underline { .None => (), .Single => out.push(";4"), .Double => out.push(";4:2"), .Curly => out.push(";4:3"), .Dotted => out.push(";4:4"), .Dashed => out.push(";4:5") }
+    color(s.fg.to_color(), 38, mut out)
+    color(s.bg.to_color(), 48, mut out)
+    color(s.underline_color.to_color(), 58, mut out)
+    out.push("m")
+}
+
+priv fn color(c: vt.Color, code: u64, mut out: str) {
+    match c { .Default => (), .Indexed(i) => out.push(";$code;5;$i"), .Rgb { r, g, b } => out.push(";$code;2;$r;$g;$b") }
+}
+
+/// Those that change what a key or the mouse sends. The size of the text of all of them is always the same.
+priv fn modes_of(t: vt.Terminal) -> str {
+    let m = t.modes()
+    let out = ""
+    for (number, on) in [(1u64, m.app_cursor), (66, m.app_keypad), (2004, m.bracketed_paste), (1004, m.focus_events), (1007, m.alt_scroll), (2027, m.grapheme_cluster), (5, m.reverse_video)
+        (9, m.has_mouse_tracking_bit(9)), (1000, m.has_mouse_tracking_bit(1000)), (1002, m.has_mouse_tracking_bit(1002)), (1003, m.has_mouse_tracking_bit(1003)), (1006, m.has_mouse_encoding_bit(1006))] {
+        out.push("\x1b[?$number${if on { "h" } else { "l" }}")
+    }
+    out.push("\x1b[=${t.kitty_flags().bits()};1u")
+    out
+}
+
+priv fn cursor_of(s: vt.Snapshot) -> str {
+    match s.cursor {
+        .Visible { row, col, shape, blink } => {
+            let n = match shape { .Block => 2u64, .Underline => 4, .Bar => 6 } - (if blink { 1u64 } else { 0u64 })
+            "\x1b[${row + 1};${col + 1}H\x1b[$n q\x1b[?25h"
+        }
+        _ => "\x1b[?25l"
+    }
+}
+
+/// Answers that a program may get without the user: where the cursor is, and what kind of terminal this is.
+/// Only digits and a few signs, never text that the program chose.
+fn is_safe_answer(b: [u8]) -> bool {
+    if b.len() < 4 || b.len() > 64 || b[0] != 27 || b[1] != '[' { return false }
+    for i in 2..b.len() - 1 { if !((b[i] >= '0' && b[i] <= '9') || b[i] == ';' || b[i] == '?' || b[i] == '>' || b[i] == '$') { return false } }
+    let last = b[b.len() - 1]
+    last == 'R' || last == 'c' || last == 'n' || last == 'y' || last == 'u'
+}
+
+/// The title without anything that changes how text is shown: controls, invisible characters and those that turn the
+/// direction of writing.
+fn clean_title(title: str) -> str {
+    let out = ""
+    let count = 0u64
+    for c in title.chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || c == 0xad || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff0 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+        if hidden { continue }
+        if count == MAX_TITLE { break }
+        out.push_char(c)
+        count += 1
+    }
+    out.trim().clone()
+}
+
+/// In characters.
+priv const MAX_TITLE: u64 = 200

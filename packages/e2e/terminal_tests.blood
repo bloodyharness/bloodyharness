@@ -1,0 +1,388 @@
+/// Terminals in the real server: programs, what is left of them, and where their text goes.
+namespace e2e
+
+/// What an app sees of one terminal.
+struct Watched {
+    id: str
+    number: Option<u64> = .None
+    /// Everything that was sent, one after the other.
+    text: str = ""
+    last: protocol.TerminalScreen = protocol.TerminalScreen { number: 0, text: "", rows: 1, cols: 1 }
+}
+
+priv fn Client.open_terminal(mut c: Client, project_id: str) -> Watched needs { Wire } fails { protocol.Error } {
+    let .Terminal { terminal } = c.ask(.OpenTerminal { project_id: project_id.clone(), rows: 24, cols: 80 })? else { fail told("Not a terminal") }
+    Watched { id: terminal.id.clone() }
+}
+
+priv fn Client.terminals(mut c: Client) -> Vec<protocol.TerminalInfo> needs { Wire } fails { protocol.Error } {
+    let .Terminals { terminals } = c.ask(.ListTerminals)? else { fail told("Not terminals") }
+    terminals
+}
+
+/// Types into a terminal, as the app sends it.
+priv fn Client.type_in(mut c: Client, t: Watched, text: str) needs { Wire } fails { protocol.Error } {
+    let _ = c.ask(.TypeInTerminal { terminal_id: t.id.clone(), data: protocol.Secret { value: std.enc.base64_str(std.bytes.of_str(text), .Standard) } })?
+}
+
+priv fn Client.look(mut c: Client, mut t: Watched) needs { Wire } fails { protocol.Error } {
+    let .TerminalScreen { screen } = c.ask(.LookAtTerminal { terminal_id: t.id.clone(), after: t.number, rows: 24, cols: 80 })? else { fail told("Not a screen") }
+    t.number = .Some(screen.number)
+    t.text.push(screen.text)
+    t.last = screen
+}
+
+/// Looks until `text` was shown.
+priv fn Client.look_for(mut c: Client, mut t: Watched, text: str) needs { Wire } fails { protocol.Error } { while !t.text.contains(text) { c.look(mut t)? } }
+
+/// Uses a plain shell, whatever this computer's user has, and never stops by itself.
+priv fn Client.use_sh(mut c: Client, server: protocol.WhenIdle, terminal: Option<protocol.WhenIdle>) needs { Wire } fails { protocol.Error } {
+    let .Settings { settings, .. } = c.ask(.GetSettings)? else { fail told("Not settings") }
+    settings.when_idle = server
+    settings.terminal = .Some(protocol.TerminalSettings { shell: "/bin/bash", when_idle: terminal })
+    let _ = c.ask(.SaveSettings { settings })?
+}
+
+/// The numbers of the processes that a script wrote into files, as soon as they are there.
+priv fn Home.noted(h: Home, name: str) -> i32 needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + PATIENCE
+    loop {
+        let text = std.sys.Fs.read_text("${h.path}/$name") ?? ""
+        if text.ends_with("\n") { return (std.num.parse_i64(text.trim()) ?? 0).to_i32() }
+        if std.sys.Clock.now() > until { return 0 }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+priv fn Home.is_gone(h: Home, id: i32, within: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + within
+    loop {
+        if (h.status("kill -0 $id 2>/dev/null") ?? 0) != 0 { return true }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+@tag("e2e")
+test "what is typed and shown in a terminal stays there, and who comes back finds it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let project = ""
+            let t = Watched { id: "" }
+            {
+                let c = home.join()?
+                defer c.close()
+                c.use_sh(.Never, .None)?
+                project = c.add_project(home.path, .None)?
+                t = c.open_terminal(project)?
+                c.type_in(t, "printf '\\033]0;tit%s\\007' le-9; echo mar''ker-7 $$((40+2)) [$$BLOODYHARNESS_DEV]; pwd\n")?
+                c.look_for(mut t, "marker-7 42 []")?
+                c.look_for(mut t, std.path.file_name(home.path) ?? "?")?
+                assert !t.last.secret
+                // Its title is for apps, and only while it is there.
+                c.wait({ e => e is .TerminalsChanged })?
+                let from = std.sys.Clock.now()
+                while !c.terminals()?.any({ i => i.title == "title-9" && i.project_id == project && i.number == 1 }) { assert std.sys.Clock.now() < from + PATIENCE }
+                // What runs in front has a name, and a shell that waits has none.
+                c.type_in(t, "sleep 300\n")?
+                while !c.terminals()?.any({ i => i.busy && i.program == "sleep" }) { assert std.sys.Clock.now() < from + 2 * PATIENCE }
+                c.type_in(t, "\x03")?
+                while !c.terminals()?.any({ i => !i.busy && i.program.is_empty() }) { assert std.sys.Clock.now() < from + 3 * PATIENCE }
+                // Something that is not shown.
+                c.type_in(t, "stty -echo; read word; stty echo; echo got $${#word}\n")?
+                while !t.last.secret { c.look(mut t)? }
+                c.type_in(t, "hidden-marker-8\n")?
+                c.look_for(mut t, "got 15")?
+                assert !t.text.contains("hidden-marker-8")
+                // A reply in the same project knows nothing of it.
+                let account = c.add_account("Work", provider.url, "key-1")?
+                let thread = c.add_tool_thread(account, project)?
+                let _ = c.chat(thread, "hello")?
+                // Only the answers to those who look carry it.
+                for m in c.log { if !(m is .Reply { reply: .TerminalScreen { .. }, .. }) { let line = "$m"; assert !line.contains("marker-7") && !line.contains("marker-8") } }
+                let _ = c.ask(.ExportThread { thread_id: thread, format: .Json, from: "" })?
+            }
+            let c = home.join()?
+            defer c.close()
+            let back = Watched { id: t.id.clone() }
+            c.look(mut back)?
+            assert back.last.fresh && back.text.contains("marker-7 42 []") && back.text.contains("got 15")
+            assert c.ask(.Status)? is .Status { busy_terminals: 0, .. }
+            // Nothing of it is on disk, nor in what the server printed.
+            assert home.status("! grep -r -q -s -a -e marker-7 -e marker-8 -e title-9 -e \"got 15\" .bloodyharness output")? == 0
+            // Another one in the same project has another number, and an unknown one can't be seen or typed into.
+            let _ = c.open_terminal(project)?
+            assert c.terminals()?.any({ i => i.number == 2 })
+            let _ = c.ask(.CloseTerminal { terminal_id: t.id.clone() })?
+            assert (try c.look(mut back)) is .Err(_) && (try c.type_in(back, "x")) is .Err(_)
+            assert c.terminals()?.len() == 1
+        }
+    }
+}
+
+@tag("e2e")
+test "however the server ends, nothing that runs in a terminal is left" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (way, reason) in [("stop", protocol.TerminalEnd.ServerStopped), ("term", .ServerStopped), ("kill", .ServerGone), ("crash", .ServerGone)] {
+            let .Some(home) = Home.open_named(way)? else { return }
+            defer home.close()
+            let ids: Vec<i32> = []
+            {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                c.use_sh(.Never, .None)?
+                let project = c.add_project(home.path, .None)?
+                let t = c.open_terminal(project)?
+                // One that ignores being asked, one in a group of its own, one in the foreground.
+                c.type_in(t, "sh -c 'trap \"\" HUP TERM; echo $$$$ >one; while :; do sleep 1; done' &\n")?
+                c.type_in(t, "nohup sleep 1000 >/dev/null 2>&1 & echo $$! >two\n")?
+                c.type_in(t, "sh -c 'echo $$$$ >three; exec sleep 1000'\n")?
+                let idle = c.open_terminal(project)?
+                c.type_in(idle, "echo $$$$ >four\n")?
+                ids = [home.noted(name) for name in ["one", "two", "three", "four"]]
+                assert ids.all({ id => id > 1 && (home.status("kill -0 $id") ?? 9) == 0 })
+                assert c.ask(.Status)? is .Status { busy_terminals, .. } && busy_terminals >= 1
+                match way {
+                    "stop" => { let _ = c.ask(.Shutdown { when: .Now })? }
+                    "term" => signal(server, std.os.SIGTERM)
+                    "kill" => signal(server, std.sys.SIGKILL)
+                    _ => signal(server, 11)
+                }
+                assert ending(mut server).is_some()
+            }
+            for id in ids { if !home.is_gone(id, PATIENCE) { std.sys.Stdio.eprintln("$way: $id is left"); assert false } }
+            // The process that watched over them is gone as well.
+            assert home.status("sleep 0.3; ! pgrep -f \"$$0 watch\"")? == 0
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let left = c.terminals()?
+            if left.len() != 2 || left.any({ t => t.ended != .Some(reason.clone()) }) { std.sys.Stdio.eprintln("$way: $left"); assert false }
+            // It can be looked at, which says how it ended, and be closed.
+            let t = Watched { id: left[0].id.clone() }
+            c.look(mut t)?
+            assert t.last.ended == .Some(reason.clone())
+            for one in left { let _ = c.ask(.CloseTerminal { terminal_id: one.id.clone() })? }
+            assert c.terminals()?.is_empty()
+        }
+    }
+}
+
+@tag("e2e")
+test "replies, commands and terminals all end within the server's 5 s, and each is saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let threads: Vec<str> = []
+            {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                c.use_sh(.Never, .None)?
+                let account = c.add_account("Work", provider.url, "key-1")?
+                let project = c.add_project(home.path, .Some(.NeverAsk))?
+                for i in 0..6 {
+                    let id = c.add_tool_thread(account, project)?
+                    c.say(id, run("trap '' TERM; echo $$$$ >c$i; sleep 60; sleep 60"))?
+                    threads.push(id)
+                }
+                for i in 0..4 { let t = c.open_terminal(project)?; c.type_in(t, "sh -c 'trap \"\" HUP TERM; echo $$$$ >t$i; while :; do sleep 1; done'\n")? }
+                for i in 0..6 { assert home.noted("c$i") > 1 }
+                for i in 0..4 { assert home.noted("t$i") > 1 }
+                let from = std.sys.Clock.now()
+                let _ = c.ask(.Shutdown { when: .Now })?
+                assert ending(mut server).is_some()
+                let took = (std.sys.Clock.now() - from) / 1000000
+                std.sys.Stdio.eprintln("6 replies with commands and 4 terminals ended in $took ms")
+                assert took < 5500
+            }
+            for name in ["c0", "c1", "c2", "c3", "c4", "c5", "t0", "t1", "t2", "t3"] { assert home.is_gone(home.noted(name), PATIENCE) }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            for id in threads { assert last_message(c.open_thread(id)?).status == .Stopped }
+            let left = c.terminals()?
+            assert left.len() == 4 && left.all({ t => t.ended == .Some(.ServerStopped) })
+        }
+    }
+}
+
+@tag("e2e")
+test "three terminals full of output hold up no reply and no command" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.use_sh(.Never, .None)?
+            let project = c.add_project(home.path, .None)?
+            let all: Vec<Watched> = []
+            for _ in 0..3u64 { let t = c.open_terminal(project)?; c.type_in(t, "yes\n")?; for _ in 0..5u64 { c.look(mut t)? }; all.push(t) }
+            let account = c.add_account("Work", provider.url, "key-1")?
+            let id = c.add_thread(account, "pace-100-10")?
+            let from = std.sys.Clock.now()
+            c.say(id, "busy")?
+            // A second app looks at all of them all the time.
+            let other = home.join()?
+            defer other.close()
+            let slowest = 0u64
+            while std.sys.Clock.now() < from + SECOND * 2 {
+                for i in 0..all.len() { other.look(mut all[i])? }
+                let asked = std.sys.Clock.now()
+                let _ = other.ask(.Status)?
+                slowest = std.num.max(slowest, std.sys.Clock.now() - asked)
+            }
+            c.wait_finished(id)?
+            assert c.seen(id) == reply_to("busy", 100) && c.is_unbroken()
+            std.sys.Stdio.eprintln("The slowest answer took ${slowest / 1000} us")
+            assert slowest < SECOND
+            // The limit on how many there can be.
+            let .Settings { settings, .. } = c.ask(.GetSettings)? else { return }
+            settings.terminal = .Some(protocol.TerminalSettings { shell: "/bin/bash", most: 3 })
+            let _ = c.ask(.SaveSettings { settings: settings.clone() })?
+            assert (try c.open_terminal(project)) is .Err(e) && e.kind == .Busy
+            for bad in [protocol.TerminalSettings { most: 0 }, protocol.TerminalSettings { lines: 1000000000 }, protocol.TerminalSettings { shell: "zsh" }] {
+                settings.terminal = .Some(bad.clone())
+                assert (try c.ask(.SaveSettings { settings: settings.clone() })) is .Err(e) && e.kind == .Invalid
+            }
+            // A project with work in a terminal isn't given up. Ctrl+C ends the work.
+            assert (try c.ask(.ForgetProject { project_id: project.clone() })) is .Err(e) && e.kind == .Busy
+            for t in all { c.type_in(t, "\x03")? }
+            let until = std.sys.Clock.now() + PATIENCE
+            while c.terminals()?.any({ t => t.busy }) { assert std.sys.Clock.now() < until; std.sys.Clock.sleep(std.time.millis(20)) }
+            let _ = c.ask(.ForgetProject { project_id: project.clone() })?
+            assert c.terminals()?.is_empty()
+            // The app closes what runs and removes the project without waiting in between.
+            let again = c.add_project(home.path, .None)?
+            let t = c.open_terminal(again)?
+            c.type_in(t, "echo $$$$ >last; sleep 1000\n")?
+            let shell = home.noted("last")
+            while !c.terminals()?.any({ t => t.busy }) { assert std.sys.Clock.now() < until + PATIENCE; std.sys.Clock.sleep(std.time.millis(20)) }
+            let closed = c.send(.CloseTerminal { terminal_id: t.id.clone() })
+            let forgotten = c.send(.ForgetProject { project_id: again })
+            let _ = c.answer(closed)?
+            let _ = c.answer(forgotten)?
+            assert c.terminals()?.is_empty() && shell > 1 && home.is_gone(shell, PATIENCE)
+        }
+    }
+}
+
+@tag("e2e")
+test "a shell that nobody uses ends, a program in one doesn't, and neither does the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        {
+            let c = home.join()?
+            defer c.close()
+            c.use_sh(.Immediately, .None)?
+            let project = c.add_project(home.path, .None)?
+            let work = c.open_terminal(project)?
+            let idle = c.open_terminal(project)?
+            c.type_in(idle, "echo $$$$ >idle\n")?
+            c.type_in(work, "sh -c 'echo $$$$ >work; while [ ! -e go ]; do sleep 0.1; done'\n")?
+            assert home.noted("idle") > 1 && home.noted("work") > 1
+        }
+        assert home.is_gone(home.noted("idle"), PATIENCE)
+        std.sys.Clock.sleep(std.time.millis(3000))
+        assert home.status("kill -0 $$(cat work)")? == 0 && server.try_wait()?.is_none()
+        {
+            let c = home.join()?
+            defer c.close()
+            let all = c.terminals()?
+            assert all.len() == 2 && all[0].ended.is_none() && all[0].busy && all[1].ended == .Some(.Idle)
+        }
+        // The program ends, so the shell and then the server do.
+        assert home.status("touch go")? == 0
+        assert ending(mut server) == .Some(.Code { code: 0 })
+        assert home.is_gone(home.noted("work"), PATIENCE)
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        let c = home.join()?
+        defer c.close()
+        let all = c.terminals()?
+        assert all.len() == 2 && all.all({ t => t.ended == .Some(.Idle) })
+    }
+}
+
+@tag("e2e")
+test "a terminal on another machine goes on while SSH is gone, and shows the same afterwards" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(m) = Machines.open()? else { return }
+        defer m.close()
+        let fleet = m.fleet()?
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.AllServers(fleet) } {
+                let desk = Desk {}
+                let id = desk.add("m2", ["m1"])?
+                assert desk.ask(.Install { server_id: id.clone() })? is .Installing { state: .Done { .. }, .. }
+                assert desk.ask(.Connect { server_id: id.clone() })? is .Done { .. }
+                provide { protocol.At(id) } {
+                    let app = App {}
+                    app.wait({ a => a.connections() == 1 })?
+                    let .Settings { settings, .. } = app.ask(.GetSettings)? else { return }
+                    settings.terminal = .Some(protocol.TerminalSettings { shell: "/bin/bash" })
+                    let _ = app.ask(.SaveSettings { settings })?
+                    let .Project { project } = app.ask(.OpenProject { path: "${m.home.path}/m2", confirmed: true })? else { return }
+                    let .Terminal { terminal } = app.ask(.OpenTerminal { project_id: project.id.clone(), rows: 24, cols: 80 })? else { return }
+                    let t = Watched { id: terminal.id.clone() }
+                    app.type_in(t, "echo $${HOME##*/} be''fore; while [ ! -e go ]; do sleep 0.1; done; echo af''ter\n")?
+                    while !t.text.contains("m2 before") { app.look(mut t)? }
+                    // The connection goes while the app waits for something new.
+                    let waiting = protocol.Harness.send(.LookAtTerminal { terminal_id: t.id.clone(), after: t.number, rows: 24, cols: 80 })
+                    m.signal_ssh("KILL")?
+                    app.wait({ a => a.connections() == 2 })?
+                    assert !app.log.any({ e => e is .Reply { id: n, .. } && n == waiting })
+                    let back = Watched { id: t.id.clone() }
+                    app.look(mut back)?
+                    assert back.last.fresh && back.text.contains("m2 before") && !back.text.contains("after")
+                    let _ = m.run("touch \"$$0/m2/go\"", "")?
+                    while !back.text.contains("after") { app.look(mut back)? }
+                    let .Terminals { terminals } = app.ask(.ListTerminals)? else { return }
+                    assert terminals.len() == 1 && terminals[0].ended.is_none()
+                }
+            }
+        }
+    }
+}
+
+priv fn App.look(mut a: App, mut t: Watched) needs { Using } fails { protocol.Error } {
+    let .TerminalScreen { screen } = a.ask(.LookAtTerminal { terminal_id: t.id.clone(), after: t.number, rows: 24, cols: 80 })? else { fail protocol.Error { kind: .Internal, message: "Not a screen" } }
+    t.number = .Some(screen.number)
+    t.text.push(screen.text)
+    t.last = screen
+}
+
+priv fn App.type_in(mut a: App, t: Watched, text: str) needs { Using } fails { protocol.Error } {
+    let _ = a.ask(.TypeInTerminal { terminal_id: t.id.clone(), data: protocol.Secret { value: std.enc.base64_str(std.bytes.of_str(text), .Standard) } })?
+}

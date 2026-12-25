@@ -15,6 +15,7 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - Limit active replies to 64, as a safety cap. Over that, the server gives a clear error.
 - **Stop takes effect at once.** Clients hear so before anything is saved. Its thread is free after the save, even if the provider takes seconds to let go. Late text is ignored.
 - One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
+- Each [terminal](../phases/files-and-terminal.md#plan-for-the-terminal) has a task of its own, which alone reads the program and keeps the screen. Others leave their wishes in its inbox and never wait for it. Looking at a terminal and typing into it need no other task.
 
 **Known limits:** changes to one thread wait for each other's saves. A thread over 16 MB can't be opened, because that is the largest message. Only a file changed by hand can get that large.
 
@@ -27,9 +28,9 @@ Taken in this order, and never the other way round:
 1. **A thread's own lock** (`Core.hold`). Nobody ever holds two.
 2. **`accounts`**: accounts with their keys and model lists, and harness entries with what they say about themselves.
 3. **`projects`**: projects, settings, saved prompts and the drafts of threads that don't exist yet.
-4. **`Active.saving`**: one save of a reply at a time.
+4. **`Active.saving`**: one save of a reply at a time. **`noting_terminals`**: the same for the list of terminals. Nobody holds both.
 5. **`state`**: everything in memory. Never held during any disk, network or tool work. Reading the store's list of threads is allowed, because that is in memory too.
-6. The store's own locks, for each file.
+6. The store's own locks, for each file. The inbox of a terminal is also taken while `state` is held, and never the other way round.
 
 Nobody waits for a provider, a tool, a harness or the user while holding 1 to 5.
 
@@ -64,11 +65,15 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 | `delete_harness` | no reply goes on with a harness that is gone | accounts for the entry. Then the lock of each thread that has or is about to have a reply in `state`, one after another |
 | programs of harnesses: `note_program`, `look_after_programs`, `close_program` | they never took `editing` | none. `state` says which note belongs to which thread, and each note is one file. What a program says after its thread was deleted finds no reply and no file, and a list entry comes only from what the store knows at that moment |
 | `open_project`, `edit_project`, `forget_project`, `save_prompt`, `delete_prompt`, `save_settings` | unique names; reading, changing and saving belong together | projects |
+| `open_terminal` | its project isn't removed between the look at it and the terminal's place on the list | projects. So removing a project finds the terminal and refuses, or the terminal finds no project |
+| closing the terminals of a project that is removed | that none is left in a project that is gone | projects, and one step in `state` that refuses if a program runs, and otherwise closes them all |
+| the terminals themselves | what they show and who looks at them | none of these: only a terminal's own task touches it |
+| what the user sees of files (`show_files`, `find_names`, watching) | nothing: it is only read | none |
 | `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
 | `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
-| `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together |
+| `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together. Terminals are told to end in the step that sets `stopping`, and each does so in its own task, so they need about 1 s side by side with the saves |
 
-**Stop** marks the reply in `state` at once: its request or tool is cancelled, nothing more is added, and clients hear `ReplyStopping`. Only then it waits for the thread's lock, ends the reply and saves it. The command is answered after that save, as before.
+**Stop** marks the reply in `state` at once: its request or tool is cancelled, nothing more is added, and clients hear `ReplyStopping`. Only then it waits for the thread's lock, ends the reply and saves it. The command is answered after that save, as before. If it ended nothing, also because the reply was just ending by itself, it ends the thread's harness program, which may go on after its reply.
 
 **The life of a thread's lock.** It is made in `state` when the first task asks for it, and counts who holds it or waits for it. The last one to let go removes it, also in `state`. It doesn't depend on whether the thread exists. So two tasks never hold different locks for one thread, also not when a late command follows its deletion.
 

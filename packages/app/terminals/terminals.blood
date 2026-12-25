@@ -1,0 +1,558 @@
+/// The user's terminals, below the conversation. Their programs run on the server's machine, each in the
+/// folder of a project, and go on whether this app looks or not.
+///
+/// The server says what is on a terminal's screen, and `ui.terminal` keeps and draws it. Nothing the server
+/// says is ever obeyed: of what `ui.terminal` wants done, only what follows from the user's own keys and
+/// pointer happens. Nothing from a terminal goes into a thread, a notice or a file.
+namespace app
+
+/// What this app shows of one terminal.
+pub struct TermView {
+    pub id: str
+    pub pane: ui.terminal.PaneState
+    /// The last step of the server's that `pane` has.
+    number: Option<u64> = .None
+    /// A new screen of which only a part is here.
+    coming: Option<ui.terminal.PaneState> = .None
+    /// Our newest unanswered question, and the size it gave. Answers to older ones don't count.
+    look: Option<u64> = .None
+    rows: u64 = 0
+    cols: u64 = 0
+    /// The size of what is shown, as the server says.
+    shown_rows: u64 = 0
+    shown_cols: u64 = 0
+    /// How many older lines to ask for.
+    past: u64 = FEW_LINES
+    pub lacks_past: bool = false
+    /// Where the user was, in lines from the bottom, while more of the past is fetched.
+    back_to: u64 = 0
+    /// What is typed isn't shown, such as a password.
+    pub secret: bool = false
+    pub ended: Option<protocol.TerminalEnd> = .None
+    /// Why it can't be shown.
+    pub trouble: str = ""
+    /// Turns of the wheel that don't fill a line yet.
+    wheel: f32 = 0.0
+}
+
+/// Where the shown terminal is in the window, and how it looks. Only drawing knows this.
+@derive(Copy, Eq, Show)
+pub struct TermPlace {
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+    pub cell_w: f32 = 8.0
+    pub cell_h: f32 = 17.0
+    pub size: f32 = 13.0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub dark: bool = true
+    pub own_face: bool = false
+}
+
+pub enum TermQuestion { Close { id: str }, Paste { id: str, text: str } }
+
+pub struct TerminalsPanel {
+    pub all: Vec<protocol.TerminalInfo> = []
+    pub known: bool = false
+    /// The list may have changed since.
+    stale: bool = false
+    fetching: Option<u64> = .None
+    /// Which one is shown, by project.
+    shown: Map<str, str> = Map.new()
+    pub views: Vec<TermView> = []
+    /// The project that gets a new one as soon as its size is known.
+    wanted: Option<str> = .None
+    opening: bool = false
+    pub focused: bool = false
+    pub place: TermPlace = TermPlace {}
+    pub question: Option<TermQuestion> = .None
+    /// The terminal that gets what comes from the clipboard.
+    pasting: Option<str> = .None
+    /// The pointer is held down in it.
+    dragging: bool = false
+    typed_at: i64 = -10000
+    came_at: i64 = -10000
+}
+
+/// Why we asked about a terminal.
+@derive(Eq, Show)
+pub enum TermAskFor { List, Open { project_id: str }, Look { id: str }, Type, Close { id: str } }
+
+pub enum TermMsg {
+    New
+    Show { id: str }
+    Step { forward: bool }
+    /// To the terminal, or from there back to the message box.
+    Go
+    /// Shows or hides the panel.
+    Toggle
+    Close { id: str }
+    /// To the question.
+    Yes
+    No
+    Focus { on: bool }
+    Input { input: ui.terminal.PaneInput }
+    /// Points, more is down. `at` says where the pointer is.
+    Wheel { dy: f32, at: ui.terminal.PaneInput }
+    Page { up: bool }
+    Paste
+    Placed { place: TermPlace }
+}
+
+/// Older lines that are fetched before the user asks for them by scrolling up.
+priv const FEW_LINES: u64 = 500
+/// Longer than a program needs to answer a key.
+priv const ANSWER_MS: i64 = 250
+/// A shell that ends this soon after a key was left by the user, also through a slow connection.
+priv const LEAVING_MS: i64 = 2000
+
+pub fn State.terminal_settings(s: State) -> protocol.TerminalSettings { s.prefs.terminal.clone() ?? protocol.TerminalSettings {} }
+
+/// There is a project to run one in.
+pub fn State.has_terminals(s: State) -> bool { s.page == Page.Chat && s.can(protocol.CAN_TERMINAL) && s.current_project().is_some() }
+pub fn State.shows_terminals(s: State) -> bool { s.wants_panel(.Terminals) && s.has_terminals() }
+
+/// The room the panel takes at the bottom of a window `window` high.
+pub fn State.terminals_room(s: State, window: f32) -> PanelRoom { if s.shows_terminals() { s.panel_room(.Terminals, std.num.max(window - s.strip_height(), 0.0)) } else { PanelRoom {} } }
+/// How far down the conversation goes in a window `window` high.
+pub fn State.main_height(s: State, window: f32) -> f32 { let r = s.terminals_room(window); if r.over { window } else { window - r.size } }
+
+/// The open project's, oldest first.
+pub fn State.own_terminals(s: State) -> Vec<protocol.TerminalInfo> {
+    let .Some(p) = s.current_project() else { return [] }
+    let out = [t.clone() for t in s.terminals.all if t.project_id == p.id]
+    out.sort_by({ a, b => std.Ord.cmp(a.number, b.number) })
+    out
+}
+
+pub fn State.shown_terminal(s: State) -> Option<str> {
+    let own = s.own_terminals()
+    if own.is_empty() { return .None }
+    let .Some(p) = s.current_project() else { return .None }
+    if s.terminals.shown.lookup(p.id) is .Some(id) && own.any({ t => t.id == id }) { return .Some(id.clone()) }
+    .Some(own[own.len() - 1].id.clone())
+}
+
+pub fn TerminalsPanel.view_of(t: TerminalsPanel, id: str) -> Option<u64> { t.views.find_index({ x => x.id == id }) }
+fn TerminalsPanel.info(t: TerminalsPanel, id: str) -> Option<protocol.TerminalInfo> { for x in t.all { if x.id == id { return .Some(x.clone()) } }; .None }
+
+pub fn terminal_name(t: protocol.TerminalInfo) -> str {
+    let title = printable(t.title).trim().clone()
+    if !title.is_empty() { title } else if !t.program.is_empty() { printable(t.program) } else { "Terminal ${t.number}" }
+}
+
+/// What runs in it, for a question whether to end that.
+fn running_name(t: protocol.TerminalInfo) -> str { if t.program.is_empty() { terminal_name(t) } else { printable(t.program) } }
+
+/// The programs that run in terminals now, in one project or in all of them.
+pub fn State.running_programs(s: State, project_id: Option<str>) -> Vec<str> {
+    [told(running_name(t), 40) for t in s.terminals.all if t.busy && t.ended.is_none() && (project_id is .None || project_id == .Some(t.project_id.clone()))]
+}
+
+/// Names in a sentence, but not more than a few.
+pub fn few_names(names: Vec<str>) -> str {
+    let shown = [n.clone() for n in names]
+    shown.truncate(4)
+    let more = names.len() - shown.len()
+    if more > 0 { "${std.text.join(shown, ", ")} and $more more" }
+    else if shown.len() < 2 { shown.get_cloned(0) ?? "" }
+    else { "${std.text.join([n.clone() for n in shown[0..shown.len() - 1]], ", ")} and ${shown[shown.len() - 1]}" }
+}
+
+/// Says why a terminal is no longer running.
+pub fn end_words(e: protocol.TerminalEnd) -> str {
+    match e {
+        .Exited { code } => if code == 0 { "It has ended." } else { "It ended with code $code." }
+        .Killed { signal } => "It was ended by signal $signal."
+        .NotStarted { message } => "It didn't start. ${told(message, 200)}"
+        .Idle => "It ended because nobody used it for a while. Settings, General, Terminals says when that happens."
+        .ServerStopped => "It ended because the server was stopped."
+        .ServerGone => "It ended because the server ended unexpectedly."
+    }
+}
+
+/// The user just typed, so the answer should show at once.
+pub fn State.is_typing_in_terminal(s: State) -> bool { s.terminals.focused && s.now_ms - s.terminals.typed_at < ANSWER_MS }
+/// Something changes in what is shown. Waiting for that doesn't count.
+fn State.terminals_active(s: State) -> bool { s.shows_terminals() && (s.terminals.dragging || s.now_ms - s.terminals.came_at < ANSWER_MS || s.now_ms - s.terminals.typed_at < ANSWER_MS) }
+
+/// Where the cursor is, for input methods.
+fn State.typing_in_terminal(s: State) -> Option<ui.Rect> {
+    if !s.terminals.focused { return .None }
+    let .Some(id) = s.shown_terminal() else { return .None }
+    let .Some(i) = s.terminals.view_of(id) else { return .None }
+    let at = s.terminals.place
+    let (row, col) = match s.terminals.views[i].pane.snap.cursor { .Visible { row, col, .. } => (row, col), _ => (0u64, 0u64) }
+    .Some(ui.Rect.new(at.x + TERM_PAD + col.to_f32() * at.cell_w, at.y + row.to_f32() * at.cell_h, at.cell_w, at.cell_h))
+}
+
+// ---------------------------------------------------------------- the user
+
+fn State.update_terminals(mut s: State, move msg: TermMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move msg {
+        .New => s.want_terminal(mut cmds)
+        .Show { id } => { s.show_terminal(id); cmds.focus(terminal_screen_id()) }
+        .Step { forward } => {
+            let own = s.own_terminals()
+            let .Some(id) = s.shown_terminal() else { return }
+            let at = own.find_index({ t => t.id == id }) ?? 0
+            s.show_terminal(own[(at + (if forward { 1 } else { own.len() - 1 })) % own.len()].id)
+            cmds.focus(terminal_screen_id())
+        }
+        .Go => {
+            if s.terminals.focused && s.shows_terminals() { cmds.focus(composer_id()); return }
+            if !s.wants_panel(.Terminals) { s.update_panels(.Show { panel: .Terminals, on: true }, mut cmds) }
+            if s.shown_terminal() is .Some(id) { s.show_terminal(id); cmds.focus(terminal_screen_id()) } else if s.terminals.known { s.want_terminal(mut cmds) }
+        }
+        .Toggle => {
+            let on = !s.wants_panel(.Terminals)
+            s.update_panels(.Show { panel: .Terminals, on }, mut cmds)
+            if !on && s.page == Page.Chat { cmds.focus(composer_id()) }
+        }
+        .Close { id } => {
+            if s.terminals.info(id) is .Some(t) && t.busy && t.ended.is_none() { s.terminals.question = .Some(.Close { id }); cmds.focus(confirm_id("cancel")) }
+            else { s.close_terminal(id) }
+        }
+        .Yes => {
+            match move std.mem.take(mut s.terminals.question) {
+                .Some(.Close { id }) => s.close_terminal(id)
+                .Some(.Paste { id, text }) => s.paste_now(id, text)
+                .None => ()
+            }
+            cmds.focus(terminal_screen_id())
+        }
+        .No => { s.terminals.question = .None; cmds.focus(terminal_screen_id()) }
+        .Focus { on } => { s.terminals.focused = on; s.give_to_terminal(.Focus(on)) }
+        .Input { input } => {
+            if input is .PointerDown { .. } { s.terminals.dragging = true }
+            if input is .PointerUp { .. } { s.terminals.dragging = false }
+            if input is .Key(_) | .Commit { .. } { s.terminals.typed_at = s.now_ms }
+            s.give_to_terminal(move input)
+        }
+        .Wheel { dy, at } => s.turn_wheel(dy, at)
+        .Page { up } => { let rows = s.terminals.place.rows; if rows > 1 { s.scroll_terminal(if up { (rows - 1).to_i64() } else { 0 - (rows - 1).to_i64() }) } }
+        .Paste => { if s.shown_terminal() is .Some(id) { s.terminals.pasting = .Some(id); s.wants.push(.ReadClipboard) } }
+        .Placed { place } => s.place_terminals(place)
+    }
+}
+
+/// Opens one as soon as the panel is there and says how large it is.
+priv fn State.want_terminal(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let .Some(p) = s.current_project() else { return }
+    s.terminals.wanted = .Some(p.id.clone())
+    if !s.wants_panel(.Terminals) { s.update_panels(.Show { panel: .Terminals, on: true }, mut cmds) }
+}
+
+/// Makes a terminal of the open project the one that is shown.
+priv fn State.show_terminal(mut s: State, id: str) needs { protocol.Harness } {
+    let .Some(p) = s.current_project() else { return }
+    if s.shown_terminal() != .Some(id.clone()) && s.terminals.focused { s.give_to_terminal(.Focus(false)) }
+    s.terminals.shown.insert(p.id, id.clone())
+    s.view_terminal(id)
+    if s.terminals.focused { s.give_to_terminal(.Focus(true)) }
+}
+
+/// Makes sure that there is something to draw it in.
+priv fn State.view_terminal(mut s: State, id: str) {
+    if s.terminals.view_of(id) is .Some(_) { return }
+    s.terminals.views.push(TermView { id: id.clone(), pane: s.new_pane(24, 80) })
+}
+
+priv fn State.new_pane(s: State, rows: u64, cols: u64) -> ui.terminal.PaneState {
+    let at = s.terminals.place
+    let platform: ui.terminal.HostPlatform = if s.is_mac { .MacOs } else { .Other }
+    let lines = std.num.min(s.terminal_settings().lines, protocol.MOST_TERMINAL_LINES)
+    let pane = ui.terminal.PaneState.with_scrollback(std.num.clamp(rows, 1, protocol.MOST_TERMINAL_ROWS), std.num.clamp(cols, 1, protocol.MOST_TERMINAL_COLS), if at.dark { .Dark } else { .Light }, lines, platform)
+    dress(mut pane, at)
+    pane.focused = s.terminals.focused
+    pane
+}
+
+/// Gives a terminal our colours, letters and sizes.
+priv fn dress(mut pane: ui.terminal.PaneState, at: TermPlace) {
+    pane.set_custom_theme(terminal_colours(at.dark), if at.dark { .Dark } else { .Light })
+    pane.set_metrics(at.metrics(), at.size)
+    pane.mono_face = if at.own_face { FACE_OWN_CODE } else { ui.FACE_MONO }
+}
+
+pub fn TermPlace.metrics(at: TermPlace) -> ui.terminal.CellMetrics {
+    ui.terminal.CellMetrics { cell_w: at.cell_w, cell_h: at.cell_h, ascent: at.size * 0.95, descent: at.size * 0.25, pad_x: TERM_PAD, pad_y: 0.0, scale_factor: 1.0 }
+}
+
+priv fn State.place_terminals(mut s: State, to: TermPlace) {
+    let old = s.terminals.place
+    s.terminals.place = to
+    if (TermPlace { rows: to.rows, cols: to.cols, x: to.x, y: to.y, ..old }) == to { return }
+    for v in mut s.terminals.views { dress(mut v.pane, to) }
+}
+
+fn State.shown_view(s: State) -> Option<u64> { if s.shown_terminal() is .Some(id) { s.terminals.view_of(id) } else { .None } }
+priv fn State.clock_ns(s: State) -> u64 { std.num.max(s.now_ms, 1).to_u64() * 1000000 }
+
+/// Hands the user's input to the shown terminal, and does what follows from it.
+priv fn State.give_to_terminal(mut s: State, move input: ui.terminal.PaneInput) needs { protocol.Harness } {
+    let .Some(i) = s.shown_view() else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let now = s.clock_ns()
+    s.terminals.views[i].pane.handle_input(input, now, mut actions)
+    s.obey(i, actions)
+}
+
+/// Only for what the user's own input led to.
+priv fn State.obey(mut s: State, i: u64, actions: Vec<ui.terminal.PaneAction>) needs { protocol.Harness } {
+    for a in actions {
+        match a {
+            .SendBytes(b) => s.type_bytes(i, b.view_of())
+            .CopyText(text) => s.wants.push(.WriteClipboard { text: text.clone() })
+            _ => ()
+        }
+    }
+}
+
+priv fn State.type_bytes(mut s: State, i: u64, bytes: [u8]) needs { protocol.Harness } {
+    // Keys for a terminal that can't take them are lost, so that they never arrive as a surprise.
+    if bytes.len() == 0 || !(s.connection is .Connected) || s.terminals.views[i].ended.is_some() { return }
+    let id = s.terminals.views[i].id.clone()
+    let _ = s.ask(.TypeInTerminal { terminal_id: id, data: protocol.Secret { value: std.enc.base64_str(bytes, .Standard) } }, .Terminals { what: .Type })
+}
+
+priv fn State.close_terminal(mut s: State, id: str) needs { protocol.Harness } {
+    if s.connection is .Connected { let _ = s.ask(.CloseTerminal { terminal_id: id.clone() }, .Terminals { what: .Close { id: id.clone() } }) }
+}
+
+/// Before a project is forgotten. The user has agreed that its programs end.
+fn State.end_terminals(mut s: State, project_id: str) needs { protocol.Harness } {
+    for t in s.terminals.all.clone() { if t.project_id == project_id && t.busy && t.ended.is_none() { s.close_terminal(t.id) } }
+}
+
+/// For a question that would end programs in terminals.
+pub fn ending_words(names: Vec<str>) -> str { if names.is_empty() { "" } else if names.len() == 1 { "${names[0]} is still running in a terminal, and ends too." } else { "${few_names(names)} are still running in terminals, and end too." } }
+
+priv fn State.turn_wheel(mut s: State, dy: f32, at: ui.terminal.PaneInput) needs { protocol.Harness } {
+    let .Some(i) = s.shown_view() else { return }
+    let far = s.terminals.views[i].wheel + dy / s.terminals.place.cell_h
+    if !(far.abs() < 10000.0) { return }
+    let lines = far.trunc()
+    s.terminals.views[i].wheel = far - lines
+    if lines == 0.0 { return }
+    if at is .Scroll { mods, col, row, x_pt, y_pt, .. } { s.give_to_terminal(.Scroll { delta_lines: 0 - lines.to_i64(), mods, col, row, x_pt, y_pt }) }
+    s.want_past(i)
+}
+
+/// A selection that is dragged beyond the edge goes on by itself.
+fn State.tick_terminal(mut s: State) needs { protocol.Harness } {
+    if !s.terminals.dragging { return }
+    let .Some(i) = s.shown_view() else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let now = s.clock_ns()
+    s.terminals.views[i].pane.tick(now, mut actions)
+    s.obey(i, actions)
+}
+
+/// Up is more, as in `ui.terminal`.
+priv fn State.scroll_terminal(mut s: State, lines: i64) {
+    let .Some(i) = s.shown_view() else { return }
+    s.terminals.views[i].scroll(lines)
+    s.want_past(i)
+}
+
+/// Through what has left the top, whatever the program does with the wheel.
+priv fn TermView.scroll(mut v: TermView, lines: i64) {
+    v.pane.term.scroll(.Delta(lines))
+    v.pane.snap_dirty = true
+    v.pane.flush_snapshot()
+}
+
+/// At the top of what is here, the rest of the past is fetched.
+priv fn State.want_past(mut s: State, i: u64) {
+    let v = s.terminals.views[i]
+    let at = v.pane.snap.scroll
+    if !v.lacks_past || at.scrollback_len == 0 || at.viewport_offset < at.scrollback_len { return }
+    let most = s.terminal_settings().lines
+    if v.past >= most { return }
+    let offset = at.viewport_offset
+    s.terminals.views[i].past = most
+    s.terminals.views[i].back_to = offset
+    s.terminals.views[i].number = .None
+    s.terminals.views[i].look = .None
+}
+
+// ------------------------------------------------------------------- pasting
+
+/// What the clipboard had. False when the message box or another field asked for it.
+fn State.paste_in_terminal(mut s: State, text: str, mut cmds: ui.Cmds<Msg>) -> bool needs { protocol.Harness } {
+    let .Some(id) = std.mem.take(mut s.terminals.pasting) else { return false }
+    let .Some(i) = s.terminals.view_of(id) else { return true }
+    if text.is_empty() { return true }
+    // The marks around a pasted text need room too.
+    if text.len() + 64 > protocol.MOST_TYPED { s.notice = .Some("That is too much to paste into a terminal at once"); return true }
+    let whole = s.terminals.views[i].pane.term.modes().bracketed_paste
+    let safe = vt.check_paste(if whole { text.clone() } else { without_last_breaks(text) }) is .Safe
+    if safe || !s.settings.local.ask_paste { s.paste_now(id, text); return true }
+    s.terminals.question = .Some(.Paste { id, text: text.clone() })
+    cmds.focus(confirm_id("cancel"))
+    true
+}
+
+priv fn without_last_breaks(text: str) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn State.paste_now(mut s: State, id: str, text: str) needs { protocol.Harness } {
+    let .Some(i) = s.terminals.view_of(id) else { return }
+    let actions: Vec<ui.terminal.PaneAction> = []
+    let now = s.clock_ns()
+    s.terminals.views[i].pane.handle_input(.Paste(text.clone()), now, mut actions)
+    // `ui.terminal` has a question of its own. Ours was asked already.
+    s.terminals.views[i].pane.confirm_paste(mut actions)
+    s.terminals.typed_at = s.now_ms
+    s.obey(i, actions)
+}
+
+// ---------------------------------------------------------------- the server
+
+fn State.terminals_changed(mut s: State) { s.terminals.stale = true }
+
+/// Every answer that is on its way is lost with the connection. What is shown stays.
+fn State.terminals_lost(mut s: State) {
+    s.terminals.fetching = .None
+    s.terminals.opening = false
+    s.terminals.wanted = .None
+    for v in mut s.terminals.views { v.look = .None; v.coming = .None; v.number = .None; v.past = FEW_LINES; v.back_to = 0 }
+}
+
+/// Another server may be there now, or the same one after a restart.
+fn State.terminals_connected(mut s: State) { s.terminals.stale = true; for v in mut s.terminals.views { v.trouble = "" } }
+
+/// Asks for whatever is missing on screen.
+fn State.follow_terminals(mut s: State) needs { protocol.Harness } {
+    let here = s.shows_terminals()
+    let running = s.running_programs(.None)
+    if s.settings.running != running { s.settings.running = running }
+    let machine = if s.server is .Some(p) && !p.is_here { printable(p.name) } else { "" }
+    if s.settings.machine != machine { s.settings.machine = machine }
+    if !here && s.terminals.focused { s.terminals.focused = false; s.terminals.dragging = false }
+    if !(s.connection is .Connected) || !s.can(protocol.CAN_TERMINAL) { return }
+    if s.terminals.stale && s.terminals.fetching.is_none() {
+        s.terminals.stale = false
+        s.terminals.fetching = .Some(s.ask(.ListTerminals, .Terminals { what: .List }))
+    }
+    let at = s.terminals.place
+    if !here || at.rows == 0 { return }
+    if s.terminals.wanted.clone() is .Some(project_id) && !s.terminals.opening {
+        s.terminals.wanted = .None
+        if s.current_project() is .Some(p) && p.id == project_id {
+            s.terminals.opening = true
+            let _ = s.ask(.OpenTerminal { project_id: project_id.clone(), rows: at.rows, cols: at.cols }, .Terminals { what: .Open { project_id } })
+        }
+    }
+    let .Some(id) = s.shown_terminal() else { return }
+    s.view_terminal(id)
+    let .Some(i) = s.terminals.view_of(id) else { return }
+    let v = s.terminals.views[i]
+    if v.ended.is_some() && v.number.is_some() || !v.trouble.is_empty() { return }
+    let resized = v.rows != at.rows || v.cols != at.cols
+    if v.look.is_some() && !resized { return }
+    let (after, past) = (v.number, v.past)
+    let look = s.ask(.LookAtTerminal { terminal_id: id.clone(), after, rows: at.rows, cols: at.cols, past }, .Terminals { what: .Look { id } })
+    s.terminals.views[i].look = .Some(look)
+    s.terminals.views[i].rows = at.rows
+    s.terminals.views[i].cols = at.cols
+}
+
+fn State.terminals_answered(mut s: State, ask: u64, what: TermAskFor, move reply: protocol.Reply, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match what {
+        .Type => ()
+        .List => { if s.terminals.fetching == .Some(ask) && move reply is .Terminals { terminals } { s.terminals.fetching = .None; s.set_terminals(move terminals) } }
+        .Look { id } => { if move reply is .TerminalScreen { screen } { s.screen_came(ask, id, screen) } }
+        .Open { project_id } => {
+            s.terminals.opening = false
+            let .Terminal { terminal } = move reply else { return }
+            let id = terminal.id.clone()
+            if !s.terminals.all.any({ t => t.id == id }) { s.terminals.all.push(move terminal) }
+            s.terminals.shown.insert(project_id.clone(), id.clone())
+            // Stay put if the user has gone elsewhere in the meantime.
+            if s.shows_terminals() && s.current_project() is .Some(p) && p.id == project_id { s.view_terminal(id); cmds.focus(terminal_screen_id()) }
+        }
+        .Close { id } => {
+            let had_focus = s.terminals.focused || s.page == Page.Chat && !s.composer_focused
+            let was_shown = s.shown_terminal() == .Some(id.clone())
+            s.terminals.all.retain({ t => t.id != id })
+            s.terminals.views.retain({ v => v.id != id })
+            if !was_shown || !s.has_terminals() { return }
+            if s.own_terminals().is_empty() {
+                s.update_panels(.Show { panel: .Terminals, on: false }, mut cmds)
+                if had_focus { cmds.focus(composer_id()) }
+            } else if s.shown_terminal() is .Some(next) { s.view_terminal(next); if had_focus { cmds.focus(terminal_screen_id()) } }
+        }
+    }
+}
+
+/// False when the user should learn of it.
+fn State.terminals_refused(mut s: State, ask: u64, what: TermAskFor, error: protocol.Error) -> bool {
+    match what {
+        .List => { if s.terminals.fetching == .Some(ask) { s.terminals.fetching = .None }; true }
+        .Open { .. } => { s.terminals.opening = false; false }
+        .Look { id } => {
+            let .Some(i) = s.terminals.view_of(id) else { return true }
+            if s.terminals.views[i].look != .Some(ask) { return true }
+            s.terminals.views[i].look = .None
+            s.terminals.views[i].trouble = told(error_words(error), 200)
+            s.terminals.stale = true
+            true
+        }
+        .Type => { s.terminals.stale = true; error.kind == .NotFound }
+        .Close { .. } => { s.terminals.stale = true; error.kind == .NotFound }
+    }
+}
+
+priv fn State.set_terminals(mut s: State, move all: Vec<protocol.TerminalInfo>) {
+    s.terminals.all = move all
+    s.terminals.known = true
+    let there: Set<str> = Set.new()
+    for t in s.terminals.all { let _ = there.insert(t.id.clone()) }
+    s.terminals.views.retain({ v => there.contains(v.id) })
+    let gone = match s.terminals.question { .Some(.Close { id }) | .Some(.Paste { id, .. }) => !there.contains(id), .None => false }
+    if gone { s.terminals.question = .None }
+}
+
+/// The next step of what a terminal shows.
+priv fn State.screen_came(mut s: State, ask: u64, id: str, screen: protocol.TerminalScreen) needs { protocol.Harness } {
+    let .Some(i) = s.terminals.view_of(id) else { return }
+    // Another question has taken its place, whose answer begins where we are or anew.
+    if s.terminals.views[i].look != .Some(ask) { return }
+    let now = s.clock_ns()
+    // With another size, everything is sent anew.
+    let begins = screen.fresh || s.terminals.views[i].shown_rows != screen.rows || s.terminals.views[i].shown_cols != screen.cols
+    let fresh = if begins { Option.Some(s.new_pane(screen.rows, screen.cols)) } else { Option<ui.terminal.PaneState>.None }
+    if screen.text.len() > 0 { s.terminals.came_at = s.now_ms }
+    let v = std.mem.replace(mut s.terminals.views[i], TermView { id: id.clone(), pane: ui.terminal.PaneState.new(1, 1, .Dark) })
+    v.look = .None
+    v.number = .Some(screen.number)
+    v.shown_rows = screen.rows
+    v.shown_cols = screen.cols
+    v.secret = screen.secret
+    v.lacks_past = screen.lacks_past
+    if fresh.is_some() { v.coming = move fresh }
+    // What it wants done comes from the server, so it isn't.
+    let ignored: Vec<ui.terminal.PaneAction> = []
+    if std.mem.take(mut v.coming) is .Some(next) {
+        next.feed(std.bytes.of_str(screen.text), now, mut ignored)
+        if screen.more { v.coming = .Some(move next) } else {
+            v.pane = move next
+            let back = std.mem.replace(mut v.back_to, 0)
+            if back > 0 { v.scroll(back.to_i64()) }
+        }
+    } else { v.pane.feed(std.bytes.of_str(screen.text), now, mut ignored) }
+    v.pane.set_password_input(screen.secret)
+    let ends = v.ended.is_none() && screen.ended.is_some()
+    let was_seen = v.rows > 0 && !screen.fresh
+    v.ended = screen.ended.clone()
+    s.terminals.views[i] = move v
+    // A shell that the user has left has nothing more to say. With `exit` or Ctrl+D, its code is that of the last
+    // command, so that says little.
+    let was_left = screen.ended is .Some(.Exited { code }) && (code == 0 || s.now_ms - s.terminals.typed_at < LEAVING_MS)
+    if ends && was_seen && !screen.more && was_left && s.shows_terminals() && s.shown_terminal() == .Some(id.clone()) { s.close_terminal(id) }
+}
