@@ -185,6 +185,15 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Change the address of a server while there is text that isn't saved. The form warns first.
 - [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
 
+## New: saved prompts
+
+- [ ] In **Settings > General > Saved prompts**, add one with `{{topic}}` twice and `{{length}}` once in its text.
+- [ ] Type `/` in an empty message box. Your prompts are listed, and in a thread of a harness below its commands.
+- [ ] Choose it with the arrows and Enter. Nothing is sent. Type a topic and press Tab: both places have it, and the next one is selected.
+- [ ] Press Enter with a place still empty. It goes to that place instead of sending. Esc leaves the places as text, and then Enter sends.
+- [ ] ⌘Z brings back what you typed before.
+- [ ] A prompt for one project is offered only there.
+
 ## Not in this version
 
 The rest of the [small features](phases/small-features.md) is planned.
