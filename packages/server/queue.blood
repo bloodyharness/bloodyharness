@@ -28,13 +28,19 @@ priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str) -> Optio
     if !core.is_active(id) {
         let thread = load_thread(id)?
         if thread.queue.messages.is_empty() {
+            let waits = core.state.with({ mut s => match s.find_idle(id) { .Some(i) => { s.idle[i].queue_goes_on = true; true }, .None => false } })
+            if waits { core.push_queued(work, id, text)?; return .None }
             if core.state.with({ mut s => s.refusal(id) }) is .Some(message) { fail error(.Busy, message) }
             return .Some(core.launch(.Some(work.clone()), core.prepare_reply(thread, .Send { text: text.clone() })?)?)
         }
     }
+    core.push_queued(work, id, text)?
+    .None
+}
+
+priv fn Core.push_queued(core: Core, work: Work, id: str, text: str) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
     let queued = protocol.Queued { id: new_id("q")?, text: text.clone() }
     core.change_queue(work, id, { mut q => q.messages.push(queued.clone()); .None })?
-    .None
 }
 
 priv fn check_queued_text(text: str) fails { protocol.Error } { if text.trim().is_empty() { fail error(.Invalid, "The message is empty") } }
@@ -81,7 +87,9 @@ priv fn Core.change_queue(core: Core, work: Work, id: str, change: |mut protocol
         core.set_queue(id, queue)
         try { core.save_reply(reply_id)? } catch { e => { core.set_queue(id, before); fail e } }
     } else {
+        // The file says that it waits: see [[load_thread]]. That is right if the server is killed now.
         thread.queue = queue.clone()
+        if core.state.with({ mut s => s.queue_goes_on(id) }) { queue.paused = false }
         protocol.Store.save_thread(thread)?
     }
     core.answer_and_emit(work, .Done, .QueueChanged { thread_id: id.clone(), queue })
@@ -90,6 +98,9 @@ priv fn Core.change_queue(core: Core, work: Work, id: str, change: |mut protocol
 priv fn Core.set_queue(core: Core, id: str, queue: protocol.Queue) {
     core.state.with({ mut s => if s.find(id) is .Some(i) { s.active[i].thread.queue = queue.clone(); s.active[i].unsaved = true } })
 }
+
+/// Whether the queue of a thread without a reply goes on by itself, because the thread is only being compacted.
+fn State.queue_goes_on(s: State, id: str) -> bool { if s.find_idle(id) is .Some(i) { s.idle[i].queue_goes_on } else { false } }
 
 /// Makes the queue of an ending reply wait.
 fn State.hold_queue(mut s: State, i: u64) {
@@ -124,7 +135,7 @@ fn Core.start_next(core: Core, ended: str, thread: protocol.Thread, queued_id: s
 }
 
 /// Tells clients that a queue waits that was meant to go on. The file needs no change: see [[load_thread]].
-priv fn Core.tell_waiting(core: Core, thread: protocol.Thread) {
+fn Core.tell_waiting(core: Core, thread: protocol.Thread) {
     if thread.queue.messages.is_empty() { return }
     core.state.with({ mut s => s.emit(.QueueChanged { thread_id: thread.id.clone(), queue: protocol.Queue { paused: true, ..thread.queue.clone() } }) })
     core.waker.wake()
@@ -141,7 +152,11 @@ priv fn Core.stop_and_start(core: Core, work: Work, id: str, start: Start) -> st
     defer core.editing.release(1)
     let active = core.state.with({ mut s => match s.find(id) { .Some(i) => Option.Some((s.active[i].thread.clone(), s.active[i].thread.messages[s.active[i].reply()].id.clone())), .None => Option.None } })
     if core.state.with({ mut s => s.refusal(id, true) }) is .Some(message) { fail error(.Busy, message) }
-    let .Some((now, reply_id)) = active else { return core.launch(.Some(work.clone()), core.prepare_reply(load_thread(id)?, start)?)? }
+    let .Some((now, reply_id)) = active else {
+        let ready = core.prepare_reply(load_thread(id)?, start)?
+        let _ = core.end_idle(id, .None, false)
+        return core.launch(.Some(work.clone()), ready)?
+    }
     // A reply isn't stopped for a message that can't be sent.
     let _ = core.prepare_reply(now, start)?
     let ended = core.end_reply(reply_id, .Stopped, .None, .None, true)
