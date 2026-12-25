@@ -162,6 +162,8 @@ Handing the Linux programs to others needs the licence texts of musl (MIT) and c
 
 **Drafts** are sent to the server after a short pause, so every window has them. Each window makes up a name for itself, the `writer`, and ignores changes that carry it. The app sends a draft 0.8 seconds after the last key, at the latest after 5 seconds of steady typing, and at once when you leave the thread or close the window. A draft from another window never replaces what was typed here in the last 3 seconds. After that, the last one to type wins.
 
+A draft also says where the places of a saved prompt are that are still to be filled in, as positions in bytes. So another `{{topic}}` in the text, such as in pasted code, is only text and is sent as it is. The app leaves out a position where no place begins, for example after an older app has changed the text.
+
 **`Reload`** means that any event may be missing, also the end of a reply. A server drops events when more than 1 MB waits for a client that reads too slowly. The client then loads the thread list and its open thread again. Answers to commands are never dropped.
 
 ## Compacting

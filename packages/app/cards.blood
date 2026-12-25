@@ -3,7 +3,11 @@
 namespace app
 
 @derive(Copy, Eq, Show)
-pub enum PaneKind { Question, Diff, Output }
+pub enum PaneKind {
+    Question, Diff, Output
+    /// What a harness called its tool with.
+    Input
+}
 
 pub struct CardView {
     /// The user's choice. Without one, the view decides.
@@ -18,6 +22,7 @@ pub struct CardView {
     question_at: PaneAt = PaneAt {}
     diff_at: PaneAt = PaneAt {}
     output_at: PaneAt = PaneAt {}
+    input_at: PaneAt = PaneAt {}
     /// What the call was doing when we last looked.
     state: Option<protocol.ToolState> = .None
     /// [[State.now_ms]] when it began to run. With `late`, it was already running when we first saw it.
@@ -64,6 +69,8 @@ pub enum CardAct {
     Copy { pane: PaneKind }
     Note { change: ui.FieldChange }
     Allow, AllowInThread, AllowInProject, Refuse
+    /// To a question of a harness, which has answers of its own.
+    Answer { answer: protocol.Answer }
     Undo
     /// Show the call's file in the file manager, or open it in the editor.
     ShowFile { edit: bool }
@@ -87,7 +94,7 @@ pub fn CardView.is_complete(c: CardView) -> bool { c.detail is .Some(d) && !d.qu
 /// Whether we know what allowing more than this one call covers. Without that, nobody can agree to it.
 pub fn CardView.has_reach(c: CardView) -> bool { c.detail is .Some(d) && !d.asks.is_empty() }
 
-pub fn CardView.scrolled(c: CardView, pane: PaneKind) -> PaneAt { match pane { .Question => c.question_at, .Diff => c.diff_at, .Output => c.output_at } }
+pub fn CardView.scrolled(c: CardView, pane: PaneKind) -> PaneAt { match pane { .Question => c.question_at, .Diff => c.diff_at, .Output => c.output_at, .Input => c.input_at } }
 
 /// Where a call of the thread is.
 priv fn find_call(t: protocol.Thread, id: str) -> Option<(u64, u64)> {
@@ -114,13 +121,14 @@ pub fn State.card(mut s: State, id: str, move act: CardAct, mut cmds: ui.Cmds<Ms
     match move act {
         .Toggle { open, pin } => { s.scroll = pin; if open { s.open_card(id) } else { s.close_card(id) } }
         .Load => s.load_card(id)
-        .Look { pane, at, end } => s.cards.change(id, { mut c => match pane { .Question => { c.question_at = at; if end { c.read = true } }, .Diff => { c.diff_at = at }, .Output => { c.output_at = at } } })
+        .Look { pane, at, end } => s.cards.change(id, { mut c => match pane { .Question => { c.question_at = at; if end { c.read = true } }, .Diff => { c.diff_at = at }, .Output => { c.output_at = at }, .Input => { c.input_at = at } } })
         .Copy { pane } => { if s.pane_text(id, pane) is .Some(text) { s.copy_text(move text, mut cmds) } }
         .Note { change } => s.cards.change(id, { mut c => let _ = c.note.apply_change(change) })
         .Allow => s.answer(id, .Allow, mut cmds)
         .AllowInThread => s.answer(id, .AllowInThread, mut cmds)
         .AllowInProject => s.answer(id, .AllowInProject, mut cmds)
         .Refuse => { let note = if s.cards.view_of(id) is .Some(c) { c.note.value.trim() } else { "" }; s.answer(id, .Refuse { note }, mut cmds) }
+        .Answer { answer } => s.answer(id, answer, mut cmds)
         .Undo => s.undo(id)
         .ShowFile { edit } => s.show_file(id, edit)
     }
@@ -179,8 +187,12 @@ pub fn State.reload_cards(mut s: State, again: bool) needs { protocol.Harness } 
 }
 
 priv fn State.pane_text(s: State, id: str, pane: PaneKind) -> Option<str> {
+    if pane == .Input {
+        if s.thread is .Some(t) && find_call(t, id) is .Some((i, k)) && t.messages[i].parts[k].body is .ToolCall { arguments, .. } { return .Some(protocol.harness_call(arguments).input) }
+        return .None
+    }
     if s.cards.view_of(id) is .Some(c) && c.detail is .Some(d) {
-        let text: view str = match pane { .Question => d.question, .Diff => d.diff, .Output => d.output }
+        let text: view str = match pane { .Question => d.question, .Diff => d.diff, .Output | .Input => d.output }
         if !text.is_empty() || pane != PaneKind.Output { return .Some(text.to_owned()) }
     }
     let .Some(t) = s.thread else { return .None }
@@ -194,7 +206,9 @@ priv fn State.answer(mut s: State, id: str, answer: protocol.Answer, mut cmds: u
     let .Some(t) = s.thread else { return }
     if !is_asking(t, id) || !(s.connection is .Connected) { return }
     if s.cards.view_of(id) is .Some(c) && (c.sent.is_some() || c.elsewhere) { return }
-    if !(answer is .Refuse { .. }) && !s.can_allow(id) { return }
+    let detail: Option<protocol.ToolDetail> = if s.cards.view_of(id) is .Some(c) { c.detail.clone() } else { .None }
+    if answer is .Choose { id: choice } && !(detail is .Some(d) && d.choices.any({ x => x.id == choice })) { return }
+    if answer_allows(detail, answer) && !s.can_allow(id) { return }
     if (answer is .AllowInThread | .AllowInProject) && !(s.cards.view_of(id) is .Some(c) && c.has_reach()) { return }
     let _ = s.ask(.AnswerTool { thread_id: t.id.clone(), call_id: id.clone(), answer: answer.clone() }, .Answer { call_id: id.clone() })
     s.cards.change(id, { mut c => c.sent = .Some(answer.clone()); c.problem = "" })
@@ -274,10 +288,10 @@ pub fn State.follow_calls(mut s: State, fetched: bool) needs { protocol.Harness 
         let last = t.messages[t.messages.len() - 1]
         let is_first = true
         for p in last.parts {
-            let .ToolCall { id, state, .. } = p.body else { continue }
+            let .ToolCall { id, tool, state, .. } = p.body else { continue }
             let known: Option<protocol.ToolState> = if s.cards.view_of(id) is .Some(c) { c.state } else { .None }
-            // Calls run one after another. Only the first unfinished one has begun.
-            let begun = state != protocol.ToolState.Running || is_first
+            // Our own calls run one after another. Only the first unfinished one has begun.
+            let begun = state != protocol.ToolState.Running || is_first || tool == protocol.HARNESS_TOOL
             if state != protocol.ToolState.Finished { is_first = false }
             if last.status != protocol.MessageStatus.Streaming && state != protocol.ToolState.Finished { continue }
             let is_news = if known is .Some(k) { k != state || (fetched && state == protocol.ToolState.Waiting && s.cards.view_of(id) is .Some(c) && c.elsewhere) } else { state != protocol.ToolState.Finished }

@@ -5,11 +5,11 @@
 | [1. Chat](phases/phase-1.md) | Headless server and desktop app. Set up providers, run several threads at once, streaming replies | Building |
 | [3. Projects and tools](phases/phase-3.md) | Open a folder as a project, and let the model read, edit and run things in it | Built, needs its review and tests by hand |
 | [App after the first test](phases/app-feedback.md) | Sidebar, message layout, queue, versions, thinking, appearance | Partly built |
-| [Small features](phases/small-features.md) | Finding, tidying, writing, notifications, export, a real macOS app | First group being built |
+| [Small features](phases/small-features.md) | Finding, tidying, writing, notifications, export, a real macOS app | Mostly released. Writing features come next |
 | [Compacting](phases/compacting.md) | Long conversations go on by themselves when the model's limit is reached | Built, not tried with a real model |
 | [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Built, needs a real network, Linux and tests by hand |
-| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | Planned |
-| [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | In progress: the server's part of the terminal is done |
+| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | Screens built. The server part is being built |
+| [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Files and the app's side of the terminal are being built. The server's part of the terminal is done |
 | [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, MCP, browser, AWS | Notes |
 
 ## Order

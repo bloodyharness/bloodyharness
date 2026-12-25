@@ -18,10 +18,12 @@ pub fn State.receive(mut s: State, move item: protocol.Incoming, mut cmds: ui.Cm
         }
         .Event { notice } => {
             // Another window may have saved them. The Settings screens keep them for all of us.
+            let before = s.last_seen
             if notice.event is .SettingsChanged { cmds.send(.Settings { msg: .Refresh }) }
             s.receive_event(notice)
+            s.renew_settings(before, notice.seq, notice.event is .Reload, mut cmds)
         }
-        .Skipped { seq } => { let _ = s.advance(seq, false) }
+        .Skipped { seq } => { let before = s.last_seen; let _ = s.advance(seq, false); s.renew_settings(before, seq, false, mut cmds) }
         .Reply { id, reply } => {
             s.sidebar_rev += 1
             match s.asks.remove(id) {
@@ -41,6 +43,15 @@ pub fn State.receive(mut s: State, move item: protocol.Incoming, mut cmds: ui.Cm
     }
 }
 
+/// The Settings screens have their own copies. They are fetched again when an event is missing.
+priv fn State.renew_settings(mut s: State, before: Option<u64>, seq: u64, reload: bool, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    if !reload && !(before is .Some(seen) && seq > seen + 1) || (before is .Some(seen) && seq <= seen) { return }
+    cmds.send(.Settings { msg: .Refresh })
+    s.settings.reload_harnesses()
+    s.settings.reload_prompts()
+    s.usage_changed()
+}
+
 priv fn State.set_connection(mut s: State, move state: protocol.Connection) needs { protocol.Harness } {
     s.sidebar_rev += 1
     s.connection = move state
@@ -55,9 +66,7 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         s.refetch()
         s.renew_archive()
         s.search_again()
-        if s.can(protocol.CAN_DRAFTS) { let _ = s.ask(.ListNewDrafts, .NewDrafts) }
-        let _ = s.ask(.ListAccounts, .Accounts)
-        let _ = s.ask(.GetSettings, .Prefs)
+        s.fetch_the_rest()
         s.reports_connected()
         return
     }
@@ -65,6 +74,7 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         for (_, why) in move std.mem.replace(mut s.asks, Map.new<u64, Ask>()).into_entries() {
             if why is .Create { text, project_id, .. } { s.creating = false; s.restore(new_draft_key(project_id), text) }
             if why is .NewRules { thread_id, text } { s.creating = false; s.restore(thread_id, text) }
+            if why is .NewOptions { thread_id, text, .. } { s.creating = false; s.restore(thread_id, text) }
             if why is .StopOther { s.other_answered("The connection was lost before it answered.") }
         }
         for x in mut s.sending { x.unsure = true }
@@ -77,10 +87,18 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         s.fetching_thread = .None
         s.archive.fetching = .None
         s.going = .None
+        s.batch_lost()
         s.held.clear()
         s.doubt_drafts()
         if std.mem.take(mut s.exporting).is_some() { s.notice = .Some("The connection was lost, so nothing was exported") }
     }
+}
+
+/// Asks for what else can have changed without our knowing.
+priv fn State.fetch_the_rest(mut s: State) needs { protocol.Harness } {
+    if s.can(protocol.CAN_DRAFTS) { let _ = s.ask(.ListNewDrafts, .NewDrafts) }
+    let _ = s.ask(.ListAccounts, .Accounts)
+    let _ = s.ask(.GetSettings, .Prefs)
 }
 
 /// Asks for the thread list and the open thread again.
@@ -106,7 +124,7 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .Threads => { if s.fetching_threads == Option.Some(id) && move reply is .Threads { threads, seq } { s.set_threads(move threads, seq) } }
         .Accounts => { if move reply is .Accounts { accounts } { s.accounts = move accounts; s.accounts_loaded = true; s.count_report() } }
         .Prefs => { if move reply is .Settings { settings, .. } { s.prefs = move settings; s.follow_view() } }
-        .Open { .. } => { if s.fetching_thread == Option.Some(id) && move reply is .Thread { thread, seq } { s.draft_came(thread.id, thread.draft, .Some(id)); s.set_thread(move thread, seq); s.go_on(id) } }
+        .Open { .. } => { if s.fetching_thread == Option.Some(id) && move reply is .Thread { thread, seq } { s.draft_came(thread.id, protocol.Draft { text: thread.draft.clone(), places: thread.draft_places.clone() }, .Some(id)); s.set_thread(move thread, seq); s.go_on(id) } }
         .GoTo => s.version_chosen()
         .Search => s.search_answered(id, move reply)
         .NewDrafts => { if move reply is .NewDrafts { drafts } { s.new_drafts_came(drafts, id) } }
@@ -116,21 +134,21 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
             let .Thread { thread, seq } = move reply else { s.restore(new_draft_key(project_id), text); return }
             let thread_id = thread.id.clone()
             if s.drafting.moved is .Some((from, _)) { let key = from.clone(); s.drafting.moved = .Some((key, thread_id.clone())) }
-            let plain = rules == (protocol.Permissions {})
-            // It must not start with other permissions than the user chose.
-            if !plain {
-                s.creating = true
-                let _ = s.ask(.SetThreadPermissions { thread_id: thread_id.clone(), permissions: rules.clone() }, .NewRules { thread_id: thread_id.clone(), text: text.clone() })
-                thread.permissions = rules.clone()
-            }
+            thread.permissions = rules.clone()
+            let options = s.take_options(thread.account_id)
+            if options is .Some(o) && std.mem.take(mut thread.harness) is .Some(h) { h.effort = o.effort.clone(); h.mode = o.mode.clone(); thread.harness = .Some(move h) }
             // Stay put if the user has gone elsewhere in the meantime.
             if s.open is .None && s.page == Page.Chat && s.projects.new_in == project_id {
                 // Keep what was typed since.
                 s.open = .Some(thread_id.clone())
                 s.set_thread(move thread, seq)
             }
-            if plain { s.send_to(thread_id, text) }
+            if options is .Some(o) {
+                s.creating = true
+                let _ = s.ask(.SetHarnessOptions { thread_id: thread_id.clone(), effort: o.effort.clone(), mode: o.mode.clone() }, .NewOptions { thread_id, text: text.clone(), rules: rules.clone() })
+            } else { s.set_new_rules(thread_id, text, rules) }
         }
+        .NewOptions { thread_id, text, rules } => { s.creating = false; s.set_new_rules(thread_id, text, rules) }
         .NewRules { thread_id, text } => { s.creating = false; s.send_to(thread_id, text) }
         .Projects => { if move reply is .Projects { projects } { s.set_projects(id, move projects); s.count_report() } }
         .Archive => { if move reply is .Threads { threads, seq } { s.set_archive(id, move threads, seq) } }
@@ -153,7 +171,8 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .ExportUsage => s.export_answered(id, move reply)
         .DeleteUsage { range } => s.usage_deleted(range, "")
         .Alert { thread_id, what } => s.alert_answered(thread_id, what, .Some(move reply))
-        .Retry { .. } | .Answer { .. } | .Rules { .. } | .OpenProject | .Beside | .Draft | .Other => ()
+        .Together => s.batch_answered(.None)
+        .Retry { .. } | .Answer { .. } | .Rules { .. } | .OpenProject | .Beside | .Draft | .Options | .Other => ()
     }
 }
 
@@ -167,7 +186,7 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
             if error.kind == protocol.ErrorKind.NotFound { s.forget(thread_id) } else { s.load_error = .Some(error_words(error)); return }
         }
         .Create { text, project_id, .. } => { s.creating = false; s.restore(new_draft_key(project_id), text) }
-        .NewRules { thread_id, text } => { s.creating = false; s.restore(thread_id, text); s.fetch_thread() }
+        .NewRules { thread_id, text } | .NewOptions { thread_id, text, .. } => { s.creating = false; s.restore(thread_id, text); s.fetch_thread() }
         // An older server has none.
         .Projects => { s.projects.fetching = .None; if error.kind == .UnknownMethod { return } }
         .Folders | .OpenProject => { s.folder_refused(id, error_words(error)); return }
@@ -182,8 +201,9 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Retry { thread_id } => s.retrying.retain({ x => x != thread_id })
         .Edit { thread_id, message_id } => { s.retrying.retain({ x => x != thread_id }); s.edit_answered(message_id, false) }
         .Detail { .. } | .Answer { .. } | .Undo { .. } => { s.fail_card(id, why, error); return }
+        .Together => { s.batch_answered(.Some(error.clone())); return }
         // It may have been shown as done already, so look again.
-        .Other => s.refetch()
+        .Other | .Options => s.refetch()
         // The defaults do.
         .Prefs => return
         .Archive => s.archive_refused(id)
@@ -195,6 +215,13 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Accounts | .Fork { .. } => ()
     }
     s.notice = .Some(printable(error_words(error)))
+}
+
+/// Sends the first message of a new thread. It must not start with other permissions than the user chose.
+priv fn State.set_new_rules(mut s: State, thread_id: str, text: str, rules: protocol.Permissions) needs { protocol.Harness } {
+    if rules == (protocol.Permissions {}) { s.send_to(thread_id, text); return }
+    s.creating = true
+    let _ = s.ask(.SetThreadPermissions { thread_id: thread_id.clone(), permissions: rules.clone() }, .NewRules { thread_id: thread_id.clone(), text: text.clone() })
 }
 
 /// Takes back a message the server refused and returns its text to the message box.
@@ -279,6 +306,7 @@ priv fn State.advance(mut s: State, seq: u64, reload: bool) -> bool needs { prot
         s.retrying.clear()
         s.held.clear()
         s.refetch()
+        s.fetch_the_rest()
         s.renew_archive()
     }
     true
@@ -289,6 +317,8 @@ priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.H
     if s.fetching_threads is .Some(_) || s.fetching_thread is .Some(_) { s.held.push(n.clone()) }
     if n.event is .AccountsChanged { let _ = s.ask(.ListAccounts, .Accounts) }
     if n.event is .ProjectsChanged { s.fetch_projects() }
+    if n.event is .PromptsChanged { s.settings.reload_prompts() }
+    if n.event is .HarnessesChanged { s.settings.reload_harnesses() }
     if n.event is .ReplyFinished { .. } { s.usage_changed() }
     if n.event is .ThreadSettingsChanged { thread_id } && s.open == Option.Some(thread_id.clone()) { s.reload_cards(true) }
     // An answer that is on its way may not have it yet, so this doesn't wait for that one.
@@ -297,8 +327,8 @@ priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.H
     if n.event is .ServerStopping { reason: .Asked } { s.settings.server_state = .Stopped }
     s.apply_to_archive(n)
     match n.event {
-        .DraftChanged { thread_id, text, writer } => { if writer != s.writer { s.draft_came(thread_id, text, .None) } }
-        .NewDraftChanged { project_id, text, writer } => { if writer != s.writer { s.draft_came(new_draft_key(project_id), text, .None) } }
+        .DraftChanged { thread_id, text, writer, places } => { if writer != s.writer { s.draft_came(thread_id, protocol.Draft { text: text.clone(), places: places.clone() }, .None) } }
+        .NewDraftChanged { project_id, text, writer, places } => { if writer != s.writer { s.draft_came(new_draft_key(project_id), protocol.Draft { text: text.clone(), places: places.clone() }, .None) } }
         _ => ()
     }
     if n.seq > s.threads_seq { s.apply_to_list(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.reply_began(thread_id) }
@@ -322,7 +352,7 @@ priv fn State.apply_to_list(mut s: State, event: protocol.Event) {
             s.sort_threads()
         }
         .ThreadDeleted { thread_id } => s.forget(thread_id)
-        .TextAdded { .. } | .PartSet { .. } | .AccountsChanged | .ProjectsChanged | .SettingsChanged | .QueueChanged { .. } | .ThreadRewritten { .. } | .ThreadSettingsChanged { .. } | .DraftChanged { .. } | .NewDraftChanged { .. } | .Compacted { .. } | .HarnessesChanged | .TerminalsChanged | .PlanChanged { .. } | .ThreadHarnessChanged { .. } | .ServerStopping { .. } | .Reload => ()
+        .TextAdded { .. } | .PartSet { .. } | .AccountsChanged | .ProjectsChanged | .SettingsChanged | .QueueChanged { .. } | .ThreadRewritten { .. } | .ThreadSettingsChanged { .. } | .DraftChanged { .. } | .NewDraftChanged { .. } | .Compacted { .. } | .HarnessesChanged | .TerminalsChanged | .PromptsChanged | .PlanChanged { .. } | .ThreadHarnessChanged { .. } | .ServerStopping { .. } | .Reload => ()
     }
 }
 
@@ -365,13 +395,14 @@ priv fn State.forget(mut s: State, thread_id: str) {
 /// The open thread's messages. Fetches the thread again if an event doesn't fit.
 priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { protocol.Harness } {
     if event is .QueueChanged { thread_id, queue } { if s.open == Option.Some(thread_id.clone()) { s.show_queue(queue) }; return }
+    if event is .ThreadHarnessChanged { thread_id, harness } { s.harness_changed(thread_id, harness); return }
     let compacted = match event { .Compacting { thread_id, .. } | .Compacted { thread_id, .. } => thread_id.clone(), _ => "" }
     if !compacted.is_empty() {
         if s.open == Option.Some(compacted) && !s.compact_event(event) { s.repair_thread() }
         return
     }
     let id = match event {
-        .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .PartSet { thread_id, .. } | .ReplyFinished { thread_id, .. } => thread_id.clone()
+        .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .PartSet { thread_id, .. } | .ReplyFinished { thread_id, .. } | .PlanChanged { thread_id, .. } => thread_id.clone()
         _ => return
     }
     if s.open != Option.Some(id.clone()) { s.retrying.retain({ x => x != id }); return }
@@ -412,6 +443,11 @@ priv fn apply_to_messages(mut messages: Vec<protocol.Message>, event: protocol.E
             let .Some(i) = messages.find_index({ m => m.id == message_id }) else { return false }
             if part > messages[i].parts.len() { return false }
             if part == messages[i].parts.len() { messages[i].parts.push(value.clone()) } else { messages[i].parts[part] = value.clone() }
+            true
+        }
+        .PlanChanged { message_id, plan, .. } => {
+            let .Some(i) = messages.find_index({ m => m.id == message_id }) else { return false }
+            messages[i].plan = plan.clone()
             true
         }
         .ReplyFinished { message_id, status, finish, error, stats, .. } => {

@@ -204,3 +204,24 @@ Before this starts, these should be released: search and tidying, the user's own
 - A thread with a harness needs a project, because the harness works in a folder. Changing between an account and a harness is possible only while the thread is empty.
 - A harness decides itself when it asks. "Never asks" answers yes to every question. Our rules for files and commands don't apply to it, and its edits can't be undone here.
 - What a harness says a turn cost is an estimate, and is shown apart from real costs.
+
+### The screens
+
+Built and tested against the pretend server. They stay hidden until a server announces the feature. No real harness has been tried with them yet.
+
+- **Settings > Harnesses** lists them, with a form, a test that shows each step, and their models. The welcome page mentions harnesses to a new user.
+- **A harness belongs to the server it was added on**, and runs on that server's computer. Its pages name that computer, and the login is the one it has there.
+- **Hidden variables** are never shown again. A variable that gets another name needs its value again.
+- **A form keeps what was typed** when saving fails, the connection is lost, or another window changes the harness. If the harness was deleted there, the form becomes a new one.
+- **Mode and effort** count from the next message. Chosen before the first message, they are set before it is sent. If that fails, the message stays in the box.
+- **Editing, trying again and forking** are offered only where the harness can do them. So is Undo.
+- **Tool calls** show the harness's own title behind the kind of call, such as "Run: npm test". The title can say anything, so the open card also shows the files it leaves out and what the tool was called with. A harness may change a call while it runs, and the card follows.
+- **Questions** have the harness's own answers. An answer that allows something works only once the whole question was on screen, as with our own tools. When a name doesn't begin with a plain yes or no, what the answer does stands before it. What "always" covers is up to the harness. There is always a way to refuse.
+- **The plan** stands at the end of the reply. It is open while the harness works, and one line afterwards.
+- **Commands** appear after typing `/`. Up and Down choose, Tab or Enter picks, Escape hides them. A command typed in full is sent by Enter. The harness names its commands only after the first message, so a new thread has none.
+- **The context** is what the harness says. Without that nothing is shown, and our own compacting never touches such a thread.
+- **Estimated costs** say "About". Reports keep them out of the cost, in a tile and a chart of their own. One turn counts as one request.
+- **Everything a harness sends** is plain text, cut when long, with hidden characters made visible. Commands whose names hide something aren't offered.
+- After a missing event, the app fetches accounts, harnesses and settings again, besides the threads.
+
+Missing: a button to copy a harness's settings to a new one, and one to send something into a running turn, for which the protocol has no command.
