@@ -1,6 +1,6 @@
 # Other coding harnesses
 
-Status: planned, 2026-12-25. Building starts after the features now in progress are released. The facts below come from official pages and source code read on that day. Nothing was tried with a real account yet.
+Status: ACP compatible harnesses work, tested with a pretend harness only. The rest is planned. The facts below come from official pages and source code read on 2026-12-25. Nothing was tried with a real harness or a real account yet.
 
 ## Goal
 
@@ -174,8 +174,8 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 
 ## Milestones
 
-- [ ] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
-- [ ] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness and the real OpenCode.
+- [x] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
+- [ ] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness. The real OpenCode comes next.
 - [ ] **2. Claude Code.** Our server program as its permission hook.
 - [ ] **3. OpenCode** through its own server, with steering, undo and versions.
 - [ ] **4. Codex.** Needs its installation on this Mac.
@@ -200,14 +200,30 @@ Before this starts, these should be released: search and tidying, the user's own
 
 ## Built so far
 
-- The shared parts: the protocol, storage and the pretend server (`bloodyharness --demo` has three harnesses). The types are in `packages/protocol/harnesses.blood`. The real server refuses the commands and doesn't announce the feature yet.
+- The shared parts: the protocol, storage and the pretend server (`bloodyharness --demo` has three harnesses). The types are in `packages/protocol/harnesses.blood`.
 - A thread with a harness needs a project, because the harness works in a folder. Changing between an account and a harness is possible only while the thread is empty.
 - A harness decides itself when it asks. "Never asks" answers yes to every question. Our rules for files and commands don't apply to it, and its edits can't be undone here.
 - What a harness says a turn cost is an estimate, and is shown apart from real costs.
 
+### The server
+
+`packages/harnesses` speaks ACP version 1 over a program's input and output. `acp.blood` reads and writes the messages, `agent.blood` gives them their meaning, and `live.blood` keeps the programs. A harness gets no file or terminal services from us.
+
+- **One program for each thread.** It stays between turns, and ends after the idle time in Settings. The next message starts it again with the same session, if the harness can take one up. If it can't, the reply says so, and a new thread is needed.
+- **Everything it started ends with it,** also what left for a session of its own, as Node programs do with `detached`. That includes a server that it left running on purpose. After `kill -9` of our server, the next one does it from a note. What left its session in the last 5 seconds before a kill, between turns, can be missing there. On Linux, a process whose parent ended before we saw it can't be recognised.
+- **Turned off or deleted, its programs end,** and with them the secrets that they were given. A reply may end first when the entry is turned off or changed. When it is deleted, the reply is stopped.
+- **A question shows exactly what is answered.** If a harness asks about a call that has ended, or twice about one, each question gets a card of its own. The card doesn't change while it waits. A question whose text had to be cut can only be refused.
+- **After its reply it may go on.** Then the thread shows as working, and Stop ends the program. What it says then isn't shown, and its questions are refused. A harness that works on in silence can't be noticed. "End the harness's program" in the command palette ends it anyway.
+- **Hidden values and values from the server** are taken out of errors, also when they were cut. In a reply they stay, because that is what the harness said. Values under 4 characters are left alone.
+- **Limits:** 64 MB of output and changes for one reply, on disk. 32 MB of open calls in memory. Text, titles, paths and lists have limits of their own.
+- **Its questions are not a sandbox.** It runs with your rights, so it can do anything without asking, and it can reach our server's socket as every program of yours can. Settings says so.
+- **Stop during the start** ends the program if no session exists yet. Nothing is lost then, because nothing was said.
+
+`packages/mock_harness` is the pretend harness, `mock-harness`. The first word of a message says what it does: `think`, `tools`, `ask`, `plan`, `crash`, `endless` and more. The list is `BEHAVIOURS` in its `main.blood`, and `mock-harness --help` shows the ways it can start.
+
 ### The screens
 
-Built and tested against the pretend server. They stay hidden until a server announces the feature. No real harness has been tried with them yet.
+Built and tested against the pretend server, and once through with the real server and the mock harness: adding, testing, a conversation, a question, Stop, and a killed server. No real harness has been tried with them yet.
 
 - **Settings > Harnesses** lists them, with a form, a test that shows each step, and their models. The welcome page mentions harnesses to a new user.
 - **A harness belongs to the server it was added on**, and runs on that server's computer. Its pages name that computer, and the login is the one it has there.
@@ -218,7 +234,7 @@ Built and tested against the pretend server. They stay hidden until a server ann
 - **Tool calls** show the harness's own title behind the kind of call, such as "Run: npm test". The title can say anything, so the open card also shows the files it leaves out and what the tool was called with. A harness may change a call while it runs, and the card follows.
 - **Questions** have the harness's own answers. An answer that allows something works only once the whole question was on screen, as with our own tools. When a name doesn't begin with a plain yes or no, what the answer does stands before it. What "always" covers is up to the harness. There is always a way to refuse.
 - **The plan** stands at the end of the reply. It is open while the harness works, and one line afterwards.
-- **Commands** appear after typing `/`. Up and Down choose, Tab or Enter picks, Escape hides them. A command typed in full is sent by Enter. The harness names its commands only after the first message, so a new thread has none.
+- **Commands** appear after typing `/`. Up and Down choose, Tab or Enter picks, Escape hides them. A command typed in full is sent by Enter. A new thread offers what the harness said when it was last tested or synced.
 - **The context** is what the harness says. Without that nothing is shown, and our own compacting never touches such a thread.
 - **Estimated costs** say "About". Reports keep them out of the cost, in a tile and a chart of their own. One turn counts as one request.
 - **Everything a harness sends** is plain text, cut when long, with hidden characters made visible. Commands whose names hide something aren't offered.
