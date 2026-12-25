@@ -71,3 +71,9 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 ## Window
 
 `ui.app.Runner.next(mut state, shell, draw, update)` in a `while` loop. Declare the window and `sh.every("name", std.time.millis(33), .Tick)` in `shell`, and drain a channel with `try_recv` in `update`. Turns stayed at about 33 ms while replies streamed.
+
+- `ui`'s own multi-line editor draws only on desktop and takes no input by itself. Ours is built on `v.on_input`, `ui.edit_key` and `ui.edit_step`.
+- An app can't set the position of `v.scroll`. To stay at the bottom, use `v.list` with your own `ui.ListAt`.
+- Focusing an ID that doesn't exist does nothing and gives no error. The top container's ID is `ui.key("its-name")`.
+- `Scene.input_with` and `dispatch_with` refuse an update that needs a service. `packages/app/screen_tests.blood` shows what to do instead.
+- `Runner.open_headless` with `with_window` and `sh.screenshot(path)` makes PNGs without touching the screen. Render every new screen and look at it, in dark and light.

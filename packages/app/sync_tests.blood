@@ -1,0 +1,311 @@
+namespace app
+
+/// One turn, without a window.
+priv fn turn(mut s: State, move msg: Msg) needs { protocol.Harness } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+}
+
+priv fn ticks(mut s: State, count: u64) needs { protocol.Harness } { for _ in 0..count { turn(mut s, .Tick) } }
+
+/// Polls until nothing is under way.
+priv fn settle(mut s: State) needs { protocol.Harness } {
+    for _ in 0..2000u64 { turn(mut s, .Tick); if !s.is_active() { return } }
+    assert false
+}
+
+priv fn connected() -> State needs { protocol.Harness } {
+    let s = State.new()
+    ticks(mut s, 3)
+    assert s.connection is .Connected && s.threads.len() == 3 && s.accounts.len() == 3
+    s
+}
+
+priv fn type_and_send(mut s: State, text: str) needs { protocol.Harness } { s.composer.insert(text); turn(mut s, .Send) }
+priv fn messages(s: State) -> Vec<protocol.Message> { if s.thread is .Some(t) { t.messages.clone() } else { [] } }
+
+/// Feeds an event straight in, as if the server had sent it.
+priv fn event(mut s: State, seq: u64, move event: protocol.Event) needs { protocol.Harness } {
+    let cmds = ui.Cmds.new<Msg>()
+    s.receive(.Event { notice: protocol.Notice { seq, event: move event } }, mut cmds)
+}
+
+/// A thread with one streaming reply "abc", current to event 10.
+priv fn streaming() -> State {
+    let reply = protocol.Message { id: "m2", role: .Assistant, text: "abc", status: .Streaming }
+    State {
+        connection: .Connected, open: .Some("t"), last_seen: .Some(10), threads_seq: 10, thread_seq: 10
+        threads: [protocol.ThreadSummary { id: "t", state: .Working }, protocol.ThreadSummary { id: "other" }]
+        thread: .Some(protocol.Thread { id: "t", messages: [protocol.Message { id: "m1", role: .User, text: "q" }, reply] })
+    }
+}
+
+priv fn added(at: u64, text: str) -> protocol.Event { .TextAdded { thread_id: "t", message_id: "m2", at, text: text.clone() } }
+
+test "a new thread is created on the first send, streams and finishes" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        assert s.open is .None
+        type_and_send(mut s, "Hello there")
+        assert s.composer.text.is_empty() && s.is_active()
+        ticks(mut s, 4)
+        let id = s.open.clone().get()?
+        assert s.threads[0].id == id && s.is_working(id)
+        let half = messages(s)
+        assert half.len() == 2 && half[0].text == "Hello there" && half[1].status == protocol.MessageStatus.Streaming && !half[1].text.is_empty()
+        settle(mut s)
+        let done = messages(s)
+        assert done.len() == 2 && done[1].status == protocol.MessageStatus.Complete
+        assert done[1].text == scripted_text("Hello there", "slow")
+        assert s.threads[0].title == "Hello there" && !s.is_unread(id)
+    }
+}
+
+test "threads keep working while others are open, and finish unread" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        let ids = [t.id.clone() for t in s.threads]
+        turn(mut s, .Open { thread_id: ids[1].clone() }); ticks(mut s, 2)
+        type_and_send(mut s, "first question"); ticks(mut s, 3)
+        turn(mut s, .Open { thread_id: ids[2].clone() }); ticks(mut s, 2)
+        type_and_send(mut s, "second question"); ticks(mut s, 3)
+        assert s.is_working(ids[1]) && s.is_working(ids[2])
+        turn(mut s, .Open { thread_id: ids[1].clone() }); ticks(mut s, 3)
+        assert messages(s).len() == 4
+        settle(mut s)
+        assert messages(s)[3].text == scripted_text("first question", "slow")
+        assert s.is_unread(ids[2]) && !s.is_unread(ids[1])
+        turn(mut s, .Open { thread_id: ids[2].clone() })
+        assert !s.is_unread(ids[2])
+        settle(mut s)
+        assert messages(s)[3].text == scripted_text("second question", "quick")
+    }
+}
+
+test "a reply that ends while Settings is open is unread" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        let id = s.threads[2].id.clone()
+        turn(mut s, .Open { thread_id: id.clone() }); ticks(mut s, 2)
+        type_and_send(mut s, "hi"); ticks(mut s, 3)
+        turn(mut s, .OpenSettings)
+        settle(mut s)
+        assert s.is_unread(id)
+        turn(mut s, .Open { thread_id: id.clone() })
+        assert !s.is_unread(id) && messages(s).len() == 4
+    }
+}
+
+test "drafts stay with their thread" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        let ids = [t.id.clone() for t in s.threads]
+        s.composer.insert("for a new thread")
+        turn(mut s, .Open { thread_id: ids[0].clone() })
+        assert s.composer.text == ""
+        s.composer.insert("for the first")
+        turn(mut s, .Open { thread_id: ids[1].clone() })
+        turn(mut s, .OpenSettings)
+        turn(mut s, .Open { thread_id: ids[0].clone() })
+        assert s.composer.text == "for the first"
+        turn(mut s, .NewThread)
+        assert s.composer.text == "for a new thread"
+    }
+}
+
+test "stop keeps the text so far, and retry replaces it" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        turn(mut s, .Open { thread_id: s.threads[1].id.clone() }); ticks(mut s, 2)
+        type_and_send(mut s, "tell me"); ticks(mut s, 6)
+        turn(mut s, .Stop); ticks(mut s, 2)
+        let id = s.open.clone().get()?
+        assert !s.is_working(id)
+        let stopped = messages(s)
+        assert stopped.len() == 4 && stopped[3].status == protocol.MessageStatus.Stopped && !stopped[3].text.is_empty()
+        turn(mut s, .Retry)
+        assert s.is_working(id)
+        settle(mut s)
+        assert messages(s).len() == 4 && messages(s)[3].status == protocol.MessageStatus.Complete
+    }
+}
+
+test "a failed reply shows its error and can be retried" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        turn(mut s, .PickModel { account_id: "acc-1", model: "flaky" })
+        type_and_send(mut s, "hi")
+        settle(mut s)
+        let id = s.open.clone().get()?
+        let failed = messages(s)
+        assert failed[1].status == protocol.MessageStatus.Failed && failed[1].error is .Some(_) && !failed[1].text.is_empty()
+        assert s.summary(id).get()?.state == protocol.ThreadState.Failed
+        turn(mut s, .PickModel { account_id: "acc-1", model: "quick" })
+        turn(mut s, .Retry)
+        settle(mut s)
+        assert messages(s).len() == 2 && messages(s)[1].status == protocol.MessageStatus.Complete
+        assert s.summary(id).get()?.state == protocol.ThreadState.Idle
+    }
+}
+
+test "text the server refuses goes back to its message box" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        let id = s.threads[0].id.clone()
+        turn(mut s, .Open { thread_id: id.clone() }); ticks(mut s, 2)
+        let _ = protocol.Harness.send(.SendMessage { thread_id: id.clone(), text: "from another client" })
+        type_and_send(mut s, "mine")
+        assert messages(s).len() == 3
+        s.composer.insert("typed since")
+        turn(mut s, .Tick)
+        assert s.composer.text == "mine\ntyped since" && s.notice is .Some(_)
+        settle(mut s)
+        // The other client's message is found by fetching the thread again.
+        assert messages(s).len() == 4 && messages(s)[2].text == "from another client"
+    }
+}
+
+test "a model change shows at once and is undone when refused" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        turn(mut s, .Open { thread_id: s.threads[1].id.clone() }); ticks(mut s, 2)
+        let before = s.current_model()
+        turn(mut s, .PickModel { account_id: "gone", model: "x" })
+        assert s.current_model().account_id == "gone"
+        settle(mut s)
+        assert s.current_model() == before && s.notice is .Some(_)
+    }
+}
+
+test "rename and delete" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        let id = s.threads[1].id.clone()
+        turn(mut s, .Open { thread_id: id.clone() })
+        turn(mut s, .StartRename { thread_id: id.clone() })
+        let r = s.rename.clone().get()?
+        r.field.set("New name")
+        s.rename = .Some(r)
+        turn(mut s, .SaveRename)
+        settle(mut s)
+        assert s.summary(id).get()?.title == "New name"
+        turn(mut s, .AskDelete { thread_id: id.clone() })
+        turn(mut s, .CancelDelete)
+        settle(mut s)
+        assert s.summary(id) is .Some(_)
+        turn(mut s, .AskDelete { thread_id: id.clone() })
+        turn(mut s, .ConfirmDelete)
+        settle(mut s)
+        assert s.summary(id) is .None && s.open is .None && s.threads.len() == 2
+    }
+}
+
+test "added text is neither lost nor doubled" {
+    provide { MemoryHarness(MemoryWorld {}) } {
+        let s = streaming()
+        event(mut s, 11, added(3, "de"))
+        event(mut s, 11, added(3, "de"))
+        event(mut s, 9, added(0, "zz"))
+        assert messages(s)[1].text == "abcde"
+        event(mut s, 12, added(4, "ef"))
+        assert messages(s)[1].text == "abcdef"
+        event(mut s, 13, added(0, "ab"))
+        assert messages(s)[1].text == "abcdef" && s.fetching_thread is .None
+        // Text missing in between, a split character, and an unknown message all fetch the thread.
+        event(mut s, 14, added(u64.MAX, "x"))
+        assert messages(s)[1].text == "abcdef" && s.fetching_thread is .Some(_)
+        let t = streaming()
+        event(mut t, 11, added(2, "é"))
+        assert messages(t)[1].text == "abc" && t.fetching_thread is .Some(_)
+    }
+}
+
+test "a gap or a reload fetches the list and the open thread again" {
+    provide { MemoryHarness(MemoryWorld {}) } {
+        let s = streaming()
+        event(mut s, 12, added(3, "d"))
+        assert s.fetching_threads is .Some(_) && s.fetching_thread is .Some(_)
+        let r = streaming()
+        event(mut r, 11, .Reload)
+        assert r.fetching_threads is .Some(_) && r.fetching_thread is .Some(_)
+    }
+}
+
+test "events that arrive during a fetch are applied on top of the answer" {
+    provide { MemoryHarness(MemoryWorld {}) } {
+        let s = streaming()
+        event(mut s, 11, .Reload)
+        event(mut s, 12, added(3, "d"))
+        event(mut s, 13, added(4, "e"))
+        let id = s.fetching_thread.get()?
+        // The server's copy already has event 12.
+        let copy = s.thread.clone().get()?
+        copy.messages[1].text = "abcd"
+        let cmds = ui.Cmds.new<Msg>()
+        s.receive(.Reply { id, reply: .Thread { thread: copy, seq: 12 } }, mut cmds)
+        assert messages(s)[1].text == "abcde"
+    }
+}
+
+test "events for other threads only touch the list" {
+    provide { MemoryHarness(MemoryWorld {}) } {
+        let s = streaming()
+        event(mut s, 11, .ReplyStarted { thread_id: "other", message: protocol.Message { id: "o1", role: .Assistant } })
+        assert s.is_working("other") && messages(s).len() == 2
+        event(mut s, 12, .TextAdded { thread_id: "other", message_id: "o1", at: 0, text: "hi" })
+        event(mut s, 13, .ReplyFinished { thread_id: "other", message_id: "o1", status: .Failed, error: .Some("no") })
+        assert s.is_unread("other") && s.threads[1].state == protocol.ThreadState.Failed
+        assert messages(s).len() == 2 && messages(s)[1].text == "abc" && s.fetching_thread is .None
+    }
+}
+
+test "after reconnecting a lost message comes back and one that arrived doesn't" {
+    for arrived in [false, true] {
+        provide { MemoryHarness(MemoryWorld {}) } {
+            let s = streaming()
+            s.send_to("t", "important")
+            let cmds = ui.Cmds.new<Msg>()
+            s.receive(.Connection { state: .Lost { reason: "gone" } }, mut cmds)
+            assert s.blocked() is .Some(_) && !s.is_working("other")
+            s.receive(.Connection { state: .Connected }, mut cmds)
+            let copy = protocol.Thread { id: "t", messages: [protocol.Message { id: "m1", role: .User, text: "q" }, protocol.Message { id: "m2", role: .Assistant, text: "abc" }] }
+            if arrived { copy.messages.push(protocol.Message { id: "m3", role: .User, text: "important" }) }
+            s.receive(.Reply { id: s.fetching_thread.get()?, reply: .Thread { thread: copy, seq: 1 } }, mut cmds)
+            assert s.composer.text == if arrived { "" } else { "important" }
+            assert messages(s).len() == if arrived { 3 } else { 2 }
+            assert s.sending.is_empty()
+        }
+    }
+}
+
+test "losing the connection while creating a thread keeps the text" {
+    provide { MemoryHarness(MemoryWorld.demo()) } {
+        let s = connected()
+        type_and_send(mut s, "important")
+        let cmds = ui.Cmds.new<Msg>()
+        s.receive(.Connection { state: .Lost { reason: "gone" } }, mut cmds)
+        assert s.composer.text == "important"
+        turn(mut s, .Send)
+        assert s.composer.text == "important"
+    }
+}
+
+test "the picker hides disabled accounts and hidden models and starts with favourites" {
+    let world = MemoryWorld.demo()
+    world.accounts[0].account.overrides.push(protocol.ModelOverride { model: "broken", settings: protocol.ModelSettings { hidden: true } })
+    world.accounts[0].account.overrides.push(protocol.ModelOverride { model: "flaky", settings: protocol.ModelSettings { display_name: .Some("Renamed") } })
+    let groups = model_groups(world.accounts)
+    assert [g.label.clone() for g in groups] == ["OpenAI work", "Azure Sweden"]
+    assert [c.name.clone() for c in groups[0].choices] == ["Slow and thorough", "Quick", "Renamed"]
+    assert !is_offered(groups, ModelRef { account_id: "acc-1", model: "retired" })
+    assert describe_model(world.accounts, ModelRef { account_id: "acc-1", model: "retired" }) == "retired · OpenAI work"
+}
+
+test "answers to requests of the Settings screens go to them" {
+    provide { MemoryHarness(MemoryWorld {}) } {
+        let s = streaming()
+        let cmds = ui.Cmds.new<Msg>()
+        s.receive(.Reply { id: 99, reply: .Done }, mut cmds)
+        assert cmds.len() == 1
+    }
+}

@@ -1,0 +1,287 @@
+/// A small pretend server, so the interface can be run and tested without a real one.
+namespace app
+
+/// What the pretend server knows. Replies move on by one piece each time it is polled.
+pub struct MemoryWorld {
+    pub accounts: Vec<protocol.AccountView> = []
+    pub threads: Vec<protocol.Thread> = []
+    pub settings: protocol.Settings = protocol.Settings {}
+    active: Vec<MemoryReply> = []
+    failed: Vec<str> = []
+    outbox: Vec<protocol.Incoming> = []
+    polls: u64 = 0
+    requests: u64 = 0
+    ids: u64 = 0
+    seq: u64 = 0
+    /// Unix milliseconds. Moves on by a second per command.
+    now: i64 = 1766600000000
+}
+
+priv struct MemoryReply {
+    thread_id: str
+    pieces: Vec<str>
+    next: u64 = 0
+    error: Option<str> = .None
+}
+
+/// Models that behave in different ways: `slow` replies at length, `flaky` fails midway and
+/// `broken` fails before any text.
+priv fn demo_models() -> protocol.ModelList {
+    protocol.ModelList { models: [
+        protocol.ModelInfo { id: "quick", name: "Quick" }
+        protocol.ModelInfo { id: "slow", name: "Slow and thorough" }
+        protocol.ModelInfo { id: "flaky", name: "Flaky (fails midway)" }
+        protocol.ModelInfo { id: "broken", name: "Broken (always fails)" }
+        protocol.ModelInfo { id: "embedder", name: "Embedder", can_chat: .Some(false) }
+    ], synced_at: .Some(1766600000000) }
+}
+
+/// Accounts of several kinds and a few threads.
+pub fn MemoryWorld.demo() -> MemoryWorld {
+    let work = protocol.Account { id: "acc-1", label: "OpenAI work", api: .OpenAI, overrides: [
+        protocol.ModelOverride { model: "slow", settings: protocol.ModelSettings { favourite: true } }
+    ] }
+    let sweden = protocol.Account { id: "acc-2", label: "Azure Sweden", api: .OpenAI, hosting: .Azure { resource: "sweden" }, custom_models: ["my-deployment"] }
+    let off = protocol.Account { id: "acc-3", label: "Old account", api: .Anthropic, enabled: false }
+    let w = MemoryWorld { accounts: [
+        protocol.AccountView { account: work, has_key: true, models: demo_models() }
+        protocol.AccountView { account: sweden, has_key: true }
+        protocol.AccountView { account: off, has_key: true, models: demo_models() }
+    ] }
+    for (title, model) in [("Plan a weekend in Kathmandu", "quick"), ("Explain Unix sockets", "slow"), ("Rename my variables", "retired")] {
+        let id = w.new_id("thread")
+        w.now += 60000
+        let now = w.now
+        w.threads.push(protocol.Thread {
+            id: id.clone(), title: title.clone(), account_id: "acc-1", model: model.clone(), created_at: now, updated_at: now
+            messages: [
+                protocol.Message { id: "$id-1", role: .User, text: title.clone(), created_at: now }
+                protocol.Message { id: "$id-2", role: .Assistant, text: scripted_text(title, "quick"), account_id: "acc-1", model: model.clone(), created_at: now }
+            ]
+        })
+    }
+    w
+}
+
+priv fn scripted_text(question: str, model: str) -> str {
+    let once = "You asked about “$question”.\n\nHere is a short answer with a few lines, so there is something to read while it arrives. It includes words of different lengths, an emoji 🙂, some 漢字, and a second paragraph.\n\n1. First, think about what matters.\n2. Then do the simplest thing that works.\n3. Finally, check it.\n"
+    if model != "slow" { return once }
+    let long = once.clone()
+    for part in 2..13u64 { long.push("\nPart $part. "); long.push("A longer reply keeps going for a while, which makes it easy to switch threads and come back while it is still working. ") }
+    long
+}
+
+/// `text` in pieces of about `size` bytes, never splitting a character.
+priv fn pieces(text: str, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece = ""
+    for c in text.chars() {
+        piece.push_char(c)
+        if piece.len() >= size { out.push(std.mem.take(mut piece)) }
+    }
+    if !piece.is_empty() { out.push(move piece) }
+    out
+}
+
+priv fn MemoryWorld.new_id(mut w: MemoryWorld, kind: str) -> str { w.ids += 1; "$kind-${w.ids}" }
+priv fn MemoryWorld.emit(mut w: MemoryWorld, move event: protocol.Event) {
+    w.seq += 1
+    w.outbox.push(.Event { notice: protocol.Notice { seq: w.seq, event: move event } })
+}
+priv fn MemoryWorld.find(w: MemoryWorld, id: str) -> u64 fails { protocol.Error } {
+    w.threads.find_index({ t => t.id == id }) ?? fail protocol.Error { kind: .NotFound, message: "That thread no longer exists" }
+}
+priv fn MemoryWorld.find_account(w: MemoryWorld, id: str) -> u64 fails { protocol.Error } {
+    w.accounts.find_index({ a => a.account.id == id }) ?? fail protocol.Error { kind: .NotFound, message: "That account no longer exists" }
+}
+
+priv fn MemoryWorld.summary(w: MemoryWorld, i: u64) -> protocol.ThreadSummary {
+    let t = w.threads[i]
+    let state: protocol.ThreadState = if w.active.find_index({ a => a.thread_id == t.id }) is .Some(_) { .Working } else if w.failed.contains(t.id) { .Failed } else { .Idle }
+    protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
+}
+
+priv fn MemoryWorld.changed(mut w: MemoryWorld, i: u64) {
+    let thread = w.summary(i)
+    w.emit(.ThreadChanged { thread })
+}
+
+priv fn MemoryWorld.start_reply(mut w: MemoryWorld, i: u64, question: str) fails { protocol.Error } {
+    let account = w.accounts[w.find_account(w.threads[i].account_id)?].account.clone()
+    if !account.enabled { fail protocol.Error { kind: .Invalid, message: "${account.label} is turned off" } }
+    let thread_id = w.threads[i].id.clone()
+    let model = w.threads[i].model.clone()
+    let message = protocol.Message { id: w.new_id("message"), role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: model.clone(), created_at: w.now }
+    w.threads[i].messages.push(message.clone())
+    w.failed.retain({ id => id != thread_id })
+    let all = pieces(scripted_text(question, model), 9)
+    let error: Option<str> = .None
+    if model == "flaky" { all.truncate(all.len() / 2); error = .Some("The provider closed the connection (scripted)") }
+    if model == "broken" { all.clear(); error = .Some("401: the API key was refused (scripted)") }
+    w.active.push(MemoryReply { thread_id: thread_id.clone(), pieces: move all, error: move error })
+    w.emit(.ReplyStarted { thread_id, message })
+    w.changed(i)
+}
+
+priv fn MemoryWorld.finish_reply(mut w: MemoryWorld, thread_id: str, status: protocol.MessageStatus, error: Option<str>) fails { protocol.Error } {
+    let i = w.find(thread_id)?
+    w.active.retain({ a => a.thread_id != thread_id })
+    let last = w.threads[i].messages.len() - 1
+    w.threads[i].messages[last].status = status
+    w.threads[i].messages[last].error = error.clone()
+    if status == protocol.MessageStatus.Failed { w.failed.push(thread_id.clone()) }
+    let message_id = w.threads[i].messages[last].id.clone()
+    w.emit(.ReplyFinished { thread_id: thread_id.clone(), message_id, status, error: error.clone() })
+    w.changed(i)
+}
+
+/// Moves every active reply on by one piece.
+priv fn MemoryWorld.advance(mut w: MemoryWorld) {
+    for a in w.active.clone() {
+        try {
+            if a.next >= a.pieces.len() {
+                w.finish_reply(a.thread_id, if a.error is .Some(_) { .Failed } else { .Complete }, a.error)?
+                continue
+            }
+            let i = w.find(a.thread_id)?
+            let last = w.threads[i].messages.len() - 1
+            let at = w.threads[i].messages[last].text.len()
+            let text = a.pieces[a.next].clone()
+            w.threads[i].messages[last].text.push(text)
+            let message_id = w.threads[i].messages[last].id.clone()
+            for b in mut w.active { if b.thread_id == a.thread_id { b.next += 1 } }
+            w.emit(.TextAdded { thread_id: a.thread_id.clone(), message_id, at, text })
+        } catch { protocol.Error { .. } => w.active.retain({ b => b.thread_id != a.thread_id }) }
+    }
+}
+
+priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> protocol.Reply fails { protocol.Error } {
+    w.now += 1000
+    match command {
+        .Hello { .. } => .Welcome { version: protocol.VERSION, server: "memory" }
+        .ListThreads => {
+            let threads = [w.summary(i) for i in 0..w.threads.len()]
+            threads.sort_by({ a, b => std.Ord.cmp(b.updated_at, a.updated_at) })
+            .Threads { threads, seq: w.seq }
+        }
+        .CreateThread { account_id, model } => {
+            let _ = w.find_account(account_id)?
+            let thread = protocol.Thread { id: w.new_id("thread"), account_id: account_id.clone(), model: model.clone(), created_at: w.now, updated_at: w.now }
+            w.threads.push(thread.clone())
+            w.changed(w.threads.len() - 1)
+            .Thread { thread, seq: w.seq }
+        }
+        .OpenThread { thread_id } => .Thread { thread: w.threads[w.find(thread_id)?].clone(), seq: w.seq }
+        .RenameThread { thread_id, title } => {
+            let i = w.find(thread_id)?
+            w.threads[i].title = title.clone()
+            w.changed(i)
+            .Done
+        }
+        .DeleteThread { thread_id } => {
+            let i = w.find(thread_id)?
+            let _ = w.threads.remove(i) ?? protocol.Thread { id: "" }
+            w.active.retain({ a => a.thread_id != thread_id })
+            w.emit(.ThreadDeleted { thread_id: thread_id.clone() })
+            .Done
+        }
+        .SetThreadModel { thread_id, account_id, model } => {
+            let i = w.find(thread_id)?
+            let _ = w.find_account(account_id)?
+            w.threads[i].account_id = account_id.clone()
+            w.threads[i].model = model.clone()
+            w.changed(i)
+            .Done
+        }
+        .SendMessage { thread_id, text } => {
+            let i = w.find(thread_id)?
+            if w.active.find_index({ a => a.thread_id == thread_id }) is .Some(_) { fail protocol.Error { kind: .Busy, message: "This thread is still working" } }
+            let _ = w.find_account(w.threads[i].account_id)?
+            let id = w.new_id("message")
+            w.threads[i].messages.push(protocol.Message { id, role: .User, text: text.clone(), created_at: w.now })
+            w.threads[i].updated_at = w.now
+            if w.threads[i].title.is_empty() { w.threads[i].title = text[0..text.floor_char_boundary(60)].clone() }
+            w.start_reply(i, text)?
+            .Done
+        }
+        .StopReply { thread_id } => {
+            if w.active.find_index({ a => a.thread_id == thread_id }) is .Some(_) { w.finish_reply(thread_id, .Stopped, .None)? }
+            .Done
+        }
+        .RetryReply { thread_id } => {
+            let i = w.find(thread_id)?
+            let last = w.threads[i].messages.pop() ?? fail protocol.Error { kind: .Invalid, message: "There is nothing to retry" }
+            if last.role == protocol.Role.User { w.threads[i].messages.push(last.clone()) }
+            let question = if w.threads[i].messages.get_cloned(w.threads[i].messages.len() - 1) is .Some(m) { m.text.clone() } else { "" }
+            w.start_reply(i, question)?
+            .Done
+        }
+        .ListAccounts => .Accounts { accounts: w.accounts.clone() }
+        .SaveAccount { account } => {
+            let saved = account.clone()
+            if saved.id.is_empty() {
+                saved.id = w.new_id("account")
+                w.accounts.push(protocol.AccountView { account: saved.clone(), models: demo_models() })
+            } else { w.accounts[w.find_account(saved.id)?].account = saved.clone() }
+            w.emit(.AccountsChanged)
+            .Account { account: w.accounts[w.find_account(saved.id)?].clone() }
+        }
+        .DuplicateAccount { account_id } => {
+            let copy = w.accounts[w.find_account(account_id)?].clone()
+            copy.account.id = w.new_id("account")
+            copy.account.label = "${copy.account.label} copy"
+            copy.has_key = false
+            w.accounts.push(copy.clone())
+            w.emit(.AccountsChanged)
+            .Account { account: copy }
+        }
+        .DeleteAccount { account_id } => {
+            let _ = w.accounts.remove(w.find_account(account_id)?) ?? fail protocol.Error { kind: .Internal, message: "Not removed" }
+            w.emit(.AccountsChanged)
+            .Done
+        }
+        .SetKey { account_id, key } => {
+            w.accounts[w.find_account(account_id)?].has_key = key is .Some(_)
+            w.emit(.AccountsChanged)
+            .Done
+        }
+        .TestAccount { account_id } => { let _ = w.find_account(account_id)?; .Tested { chat_api: .Responses, message: "It works (pretend server)" } }
+        .SyncModels { account_id } => {
+            let i = w.find_account(account_id)?
+            w.accounts[i].models = demo_models()
+            w.emit(.AccountsChanged)
+            .Account { account: w.accounts[i].clone() }
+        }
+        .GetSettings => .Settings { settings: w.settings.clone(), data_dir: "(memory)", problems: [] }
+        .SaveSettings { settings } => { w.settings = settings.clone(); .Done }
+        .Status => .Status { active_replies: w.active.len(), clients: 1, uptime_ms: 0 }
+        .Shutdown => .Done
+    }
+}
+
+/// Queues the answer to a command and returns the command's number.
+pub fn MemoryWorld.send(mut w: MemoryWorld, command: protocol.Command) -> u64 {
+    w.requests += 1
+    let id = w.requests
+    let answer = try { protocol.Incoming.Reply { id, reply: w.answer(command)? } } catch { e => protocol.Incoming.Failed { id, error: e } }
+    w.outbox.push(move answer)
+    id
+}
+
+/// Moves replies on and returns what happened since the last call. Connects on the second.
+pub fn MemoryWorld.poll(mut w: MemoryWorld) -> Vec<protocol.Incoming> {
+    w.polls += 1
+    if w.polls == 1 { return [protocol.Incoming.Connection { state: .Connecting }] }
+    if w.polls == 2 { w.outbox.push(.Connection { state: .Connected }) }
+    w.advance()
+    std.mem.take(mut w.outbox)
+}
+
+priv fn share(world: MemoryWorld) -> std.sync.Shared<std.sync.Mutex<MemoryWorld>> { std.sync.Shared.new_mutex(world.clone()) }
+
+/// Pass `MemoryWorld.demo()`, or `MemoryWorld {}` for a first run.
+pub layer MemoryHarness(world: MemoryWorld): protocol.Harness {
+    let shared: std.sync.Shared<std.sync.Mutex<MemoryWorld>> = share(world)
+    fn send(command: protocol.Command) -> u64 { std.sync.Shared.with_mutex(shared, { mut w => w.send(command) }) }
+    fn poll() -> Vec<protocol.Incoming> { std.sync.Shared.with_mutex(shared, { mut w => w.poll() }) }
+}
