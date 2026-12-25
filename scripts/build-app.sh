@@ -11,12 +11,21 @@ set -eu
 cd "$(dirname "$0")/.."
 scripts/build.sh
 version=$(build/bloodyharness-server --version | cut -d' ' -f2)
+# What we ship has parts of Blood and of what it is made from, whose licences ask to come along.
+toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
+copy_licences() {
+    mkdir "$1"
+    cp "$toolchain/LICENSE" "$1/Blood.txt"
+    cp "$toolchain/UNICODE-LICENSE.txt" "$1/Unicode.txt"
+    cp "$toolchain/THIRD-PARTY-NOTICES.md" "$1/Parts of Blood.md"
+}
 
 if [ "$(uname -s)" != Darwin ]; then
     rm -rf build/BloodyHarness.new
     mkdir build/BloodyHarness.new
     cp build/bloodyharness build/bloodyharness-server build/BloodyHarness.new/
     if [ -d build/servers ]; then cp -R build/servers build/BloodyHarness.new/; fi
+    copy_licences build/BloodyHarness.new/licences
     cp scripts/app/icon.svg build/BloodyHarness.new/bloodyharness.svg
     sed "s|FOLDER|$PWD/build/BloodyHarness|" scripts/app/bloodyharness.desktop >build/BloodyHarness.new/bloodyharness.desktop
     rm -rf build/BloodyHarness
@@ -29,6 +38,7 @@ rm -rf build/BloodyHarness.app.new
 inside=build/BloodyHarness.app.new/Contents
 mkdir -p "$inside/MacOS" "$inside/Resources/icon.iconset"
 cp build/bloodyharness build/bloodyharness-server "$inside/MacOS/"
+copy_licences "$inside/Resources/licences"
 sed "s|VERSION|$version|" scripts/app/Info.plist >"$inside/Info.plist"
 if [ -d build/servers ]; then
     # They run on other machines and speak with this app, so they must be of the same version.

@@ -142,6 +142,12 @@ Use `mock-slow` to have time.
 
 A thread takes instructions once its first message is sent.
 
+## New: the window, the first start and About
+
+- [ ] Move and resize the window, quit, and start again. It opens in the same place with the same thread. Settings can turn off opening the thread.
+- [ ] Settings > About: the version, where your data is and how to use another folder, and details for a problem report without anything private.
+- [ ] Without any account, the first page leads to adding one, and then to choosing a model. `BloodyHarness.app` shows it if you haven't added an account there.
+
 ## New: servers on other machines
 
 `build/latest/bloodyharness --demo` shows pretend servers without any real machine: `build-box` works, `off-pi` is turned off, and `new-box` asks to install.
