@@ -67,6 +67,8 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 | `open_project`, `edit_project`, `forget_project`, `save_prompt`, `delete_prompt`, `save_settings` | unique names; reading, changing and saving belong together | projects |
 | `open_terminal` | its project isn't removed between the look at it and the terminal's place on the list | projects. So removing a project finds the terminal and refuses, or the terminal finds no project |
 | closing the terminals of a project that is removed | that none is left in a project that is gone | projects, and one step in `state` that refuses if a program runs, and otherwise closes them all |
+| `end_left_terminals`, a job at the start | it waits for programs that a killed server left, so it holds nothing while it does | none. Each terminal's note changes in one step in `state`, and `noting_terminals` keeps the saves in order |
+| `families`: what runs for a model, whose programs may not use the server | a new connection sees the whole list or none of it | `state`, in one step each |
 | the terminals themselves | what they show and who looks at them | none of these: only a terminal's own task touches it |
 | what the user sees of files (`show_files`, `find_names`, watching) | nothing: it is only read | none |
 | `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
