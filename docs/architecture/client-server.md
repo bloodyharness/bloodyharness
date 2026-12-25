@@ -160,6 +160,8 @@ They exist for everything (in Settings), for a model, a project and a thread. Th
 
 - A change counts from the next reply. A running reply keeps what it began with.
 - A reply that paused after many steps can't go on after a change. It can be tried again.
+- Settings has the ones for everything and for a model. The menus of a project and a thread have theirs.
+- An app leaves them out of `SaveSettings` unless you changed them there. Otherwise it could undo a change from another window.
 - Only the user writes them. Nothing from a project's files gets in by itself.
 
 ## Search and exports
