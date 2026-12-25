@@ -1,6 +1,6 @@
 # Where we stopped
 
-Friday, 2026-12-25. Everything finished is on `main`. No agent is working and no worktree is left.
+Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
@@ -14,7 +14,8 @@ Friday, 2026-12-25. Everything finished is on `main`. No agent is working and no
 ## Open problems
 
 - **A server sometimes dies while starting, in the end-to-end tests.** Nothing is printed and `.bloodyharness` isn't created. One case was captured. A handful of other failures, in the full checks of four agents on a busy machine, may have the same cause. It is not known whether it can happen outside of tests. The app would start another server.
-  - Ruled out: a slow first start of a new program (0.6 s), tests sharing a folder, and starting the server by itself (264 of 264 worked during a full check).
+  - Seen again at a load of only 5, right after the program was built.
+  - Ruled out: a slow first start of a new program (0.6 s), tests sharing a folder, a test's clean-up ending other servers, and starting it outside of the tests: 264 starts during a full check, 168 of programs never seen before, six at once, and 180 of a known one.
   - Next step: print how the dead server ended, by signal or with a status, and look at what runs at the same moment. A failed test now prints its error, the server's output and the process list.
 - **A command can outlive the server** if the server is killed between starting it and noting it down. `tools` has to hold the command back until `started` has returned.
 - **Memory on macOS** can show up to 250 MB for a while after tool output of 10 MB, although the server holds about 2 MB. `MallocLargeCache=0` avoids it, but commands would inherit it. A failed attempt is on `park/server-memory`.
