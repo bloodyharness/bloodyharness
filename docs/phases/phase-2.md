@@ -170,7 +170,7 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 **0. Shared parts first.** Lead only.
 
 - [ ] `SavedServer`, `Reach`, `app.Servers`, and the list of connection problems as an enum, so the app and `client` agree.
-- [ ] A Linux machine for tests, x86-64 or ARM. Run the server tests there.
+- [ ] The user has a Linux machine and tests on it by hand. Give them one script that runs the server tests and reports the result.
 - [ ] Decide how the Linux programs are built. x86-64 [builds on a Mac](../reference/experiments.md#building-the-linux-server-on-a-mac), but hasn't been run yet.
 
 **1. Build the parts**, at the same time:
@@ -180,7 +180,7 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 | Connect | `packages/client`: SSH command, skipping greetings, problems, reconnecting | A fake `ssh` program, then a temporary SSH server on the same machine |
 | Install | `packages/client/install`: finding the system, sending, checking, updating | The same |
 | App | `packages/app/servers` and the menu | Several in-memory servers |
-| Builds | Build scripts for all four server programs | A Linux machine |
+| Builds | Build scripts for all four server programs | The user's Linux machine, tested by hand |
 
 **2. Connect and test**
 
@@ -201,5 +201,4 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 ## Questions for you
 
 1. **Is it fine that you must trust a new machine once in a terminal,** rather than in the app? Recommended: yes. It keeps that decision with `ssh`.
-2. **Is there a Linux machine we can use,** and is it x86-64 or ARM? Without one, this phase can't be finished. Recommended: a small cloud machine, plus a Raspberry Pi or similar if you have one.
-3. **Which small devices matter to you?** Recommended: 64-bit only.
+2. **Which small devices matter to you?** Recommended: 64-bit only.

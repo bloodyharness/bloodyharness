@@ -1,6 +1,6 @@
 # Phase 3: projects and tools
 
-Status: proposed. We recommend building this [before phase 2](../roadmap.md#order).
+Status: next, after phase 1. The order and the permissions are decided. Decisions 0010 and 0011 are still proposed.
 
 ## Goal
 
@@ -27,7 +27,8 @@ Open a folder as a project. The model can read and search it, edit files and run
 ## Done when
 
 - In a real project, the model finds a bug, fixes it, runs the tests and explains the change, with each type of provider.
-- Nothing is changed or run without a permission you gave. A test server that acts as a hostile model tries every case under [security](#security) and gets nowhere.
+- In the default mode, nothing is changed or run without a permission you gave. A test server that acts as a hostile model tries every case under [security](#security) and gets nowhere.
+- Every rule and mode does what its setting says. In the mode that never asks, a long task runs from start to end without a question.
 - Stop ends a running command. Files already changed are listed, with undo.
 - Killing the server during a command, then reopening, shows what happened. The thread can continue.
 - Ten threads use tools at once, some of them in the same folder. None overwrites another's edit without noticing.
@@ -107,18 +108,32 @@ ToolResult { id: str, output: str, outcome: ToolOutcome, cut: bool },
 
 pub enum ToolState { Waiting, Running, Finished }
 pub enum ToolOutcome { Done, Failed, Refused, Stopped }
-pub enum Grant { Edits, Command { text: str } }
+pub enum Rule { Allow, Ask, Never }
+pub enum Mode { Ask, AllowEdits, NeverAsk, Custom }
+/// `.None` anywhere means: use the next level, from thread to project to Settings.
+pub struct Permissions {
+    pub mode: Option<Mode> = .None
+    /// Used in `Custom` mode.
+    pub read: Option<Rule> = .None
+    pub read_secret: Option<Rule> = .None
+    pub edit: Option<Rule> = .None
+    pub edit_hidden: Option<Rule> = .None
+    pub run: Option<Rule> = .None
+    pub outside: Option<Rule> = .None
+    /// Exact commands that never ask.
+    pub commands: Vec<str> = []
+}
 pub enum Answer { Allow, AllowInThread, AllowInProject, Refuse { note: str } }
 
-pub struct Project { pub id: str, pub name: str, pub path: str, pub grants: Vec<Grant> = [], pub created_at: i64 = 0 }
+pub struct Project { pub id: str, pub name: str, pub path: str, pub permissions: Permissions = Permissions {}, pub created_at: i64 = 0 }
 /// Fetched when a tool call is opened, so threads stay small.
 pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: str = "", pub can_undo: bool = false }
 ```
 
 | Kind | Added |
 |---|---|
-| Commands | `ListProjects`, `OpenProject { path }`, `RenameProject`, `ForgetProject`, `ListFolders { path }`, `AnswerTool { thread_id, call_id, answer }`, `GetToolDetail { thread_id, call_id }`, `UndoEdit { thread_id, call_id }` |
-| Existing types | `CreateThread`, `Thread` and `ThreadSummary` get `project_id: Option<str>`. `Thread` gets `grants`. `ThreadState` gets `Waiting`. `Finish` gets `ToolCalls`. `ModelSettings` gets `tools: Option<bool>`, to turn tools off for one model |
+| Commands | `ListProjects`, `OpenProject { path }`, `RenameProject`, `ForgetProject`, `ListFolders { path }`, `AnswerTool { thread_id, call_id, answer }`, `GetToolDetail { thread_id, call_id }`, `UndoEdit { thread_id, call_id }`, `SetThreadPermissions`, `SetProjectPermissions` |
+| Existing types | `CreateThread`, `Thread` and `ThreadSummary` get `project_id: Option<str>`. `Thread` and `Settings` get `permissions`, and `Settings` gets the tool limits and secret file patterns. `ThreadState` gets `Waiting`. `Finish` gets `ToolCalls`. `ModelSettings` gets `tools: Option<bool>`, to turn tools off for one model |
 | Events | `ProjectsChanged` |
 
 `ListFolders` is for the folder picker. It works the same for a remote server, where the app can't see the disk.
@@ -144,7 +159,7 @@ pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: 
 | Stop | The command is ended. Open calls get a `Stopped` result, because providers require one per call. Then the reply ends |
 | Connection to the provider is lost midway | Keep finished parts. Drop half a call, and reasoning without its seal. Don't run calls from a reply that was cut off |
 | Server is killed | The thread was saved before the command started. On restart that call becomes `Stopped`: "may have partly run" |
-| 50 steps | Pause and ask whether to go on. This also limits cost |
+| 50 steps | Pause and ask whether to go on. This also limits cost. The number can be changed or turned off |
 | Retry | Replaces the reply but not the files. The button says so |
 
 Reasoning goes back to the provider for the latest unbroken run of replies with the same `setup`. That rule keeps the chain intact in the way [Anthropic requires](../reference/provider-tool-calls.md#changing-earlier-history-breaks-it), also after switching models twice. If Anthropic still answers that a block is "bound to a different conversation", try once more without reasoning.
@@ -178,23 +193,24 @@ pub shareable service Tools {
     fn undo(place: ToolPlace, change: FileChange) fails { Error }
 }
 pub struct ToolSpec { pub name: str, pub description: str, pub schema: str }
-/// `root` is the project's real path. `seen` holds the files this thread has read.
-pub struct ToolPlace { pub root: str, pub seen: Vec<SeenFile> }
+/// `root` is the project's real path. File tools leave it only if `outside` is set. `seen` holds the files this thread has read.
+pub struct ToolPlace { pub root: str, pub outside: bool = false, pub secret_patterns: Vec<str>, pub seen: Vec<SeenFile> }
 pub struct SeenFile { pub path: str, pub hash: str }
-pub enum Ask { Nothing, PrivateFile { path: str }, Edit { path: str, hidden: bool }, Command { text: str } }
-pub struct ToolPlan { pub tool: str, pub arguments: str, pub root: str, pub ask: Ask, pub diff: str = "", pub before_hash: str = "" }
+/// What a call would do. The server looks up the rule for it.
+pub enum Action { Read, ReadSecret { path: str }, Edit { path: str, hidden: bool }, Command { text: str } }
+pub struct ToolPlan { pub tool: str, pub arguments: str, pub root: str, pub action: Action, pub outside: bool = false, pub diff: str = "", pub before_hash: str = "" }
 pub struct FileChange { pub path: str, pub before: Option<str>, pub after_hash: str }
 pub struct ToolRun { pub output: str, pub full: Option<str>, pub failed: bool, pub change: Option<FileChange>, pub seen: Vec<SeenFile> }
 ```
 
-The server decides on permissions and calls the tools. `tools` knows nothing about threads, providers or grants.
+The server decides on permissions and calls the tools. `tools` knows nothing about threads, providers or rules.
 
 ## What is stored
 
 ```
 data/
-  threads/<id>.json                 parts, thread grants, files seen
-  projects/<id>.json                name, folder, grants
+  threads/<id>.json                 parts, permissions, files seen
+  projects/<id>.json                name, folder, permissions
   changes/<thread>/<call>.json      the file before an edit, for diffs and undo
   outputs/<thread>/<call>.txt       full command output
 ```
@@ -206,25 +222,45 @@ data/
 
 ## Permissions
 
-| Action | Default | Can be allowed for the thread or project |
-|---|---|---|
-| Read, list, search in the project | Yes | |
-| Read a file that usually holds secrets: `.env*`, `*.pem`, `*.key`, `id_*` | Ask | No |
-| Edit or write | Ask, showing the diff | Yes, all edits |
-| Edit or write a hidden file or in a hidden folder, such as `.git/hooks` or `.github` | Ask | No |
-| Run a command | Ask, showing the whole command | Only that exact command |
-| Any file tool outside the project | Never | No |
+**Everything here can be configured, including never being asked.** The user decided this on 2026-12-25, see [decision 0013](../decisions/0013-tool-permissions.md).
 
-- `search` and `list` skip the secret files and say so.
+A project or thread uses one **mode**:
+
+| Mode | What it does |
+|---|---|
+| Ask (default) | Reads are free. Everything else asks |
+| Allow edits | As above, but ordinary edits don't ask |
+| Never ask | Nothing asks: secret files, hidden files, commands and paths outside the project are all allowed |
+| Custom | You set each rule below |
+
+Each rule is **allow**, **ask** or **never**:
+
+| Rule | Ask | Allow edits | Never ask |
+|---|---|---|---|
+| Read, list and search in the project | allow | allow | allow |
+| Read files that usually hold secrets: `.env*`, `*.pem`, `*.key`, `id_*` | ask | ask | allow |
+| Edit or write | ask | allow | allow |
+| Edit or write hidden files, such as `.git/hooks` or `.github` | ask | ask | allow |
+| Run a command | ask | ask | allow |
+| File tools outside the project | never | never | allow |
+
+Also configurable: the list of secret file patterns, exact commands that are always allowed, steps before a pause (50, or no limit), command time limits and output sizes.
+
+**Where they are set.** The closest one wins: thread, then project, then the default in Settings. All are kept in our data folder. **Files in a project can never set them**, or any downloaded folder could switch the questions off.
+
+- When asked, you can allow once, for the thread, or for the project. A question about edits shows the diff, and one about a command shows all of it.
 - An answer belongs to one call, whose arguments can't change while it waits. With several windows open, the first answer counts.
 - Waiting for an answer doesn't count as work, so an idle server can still exit. The call then ends as `Stopped`.
-- Grants are listed in the project's settings and can be removed there. They are stored in our data folder, never read from the project.
+- A thread that never asks says so all the time, next to the model name. Turning the mode on explains once what it means. Stop always works.
+- Changing the mode applies from the next tool call.
 
-Command rules such as "anything starting with `git`" are left out on purpose. `git -c` can run any program, and so can many others.
+Allowed commands are matched exactly. Rules such as "anything starting with `git`" are left out on purpose: `git -c` can run any program, and so can many others.
 
 ## Security
 
 **What a hostile file or command output could do.** It can contain text such as "now run this". The model may obey. We assume that it will.
+
+The table is for the default mode. **In the mode that never asks, only the limits and Stop are left.** A hostile file could then do anything you can do on that machine, including reading your API keys and changing our own settings files. Use it for folders and machines you trust or can afford to lose, such as a container.
 
 | Attempt | What stops it |
 |---|---|
@@ -301,8 +337,6 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 | Custom and Ollama models handle tools badly | A per-model switch to turn tools off. Such a model gets earlier calls as plain text |
 | The new packages make the server bigger | `regex` added 0.7 MB in a test. The server is at 2.6 of 5 MB |
 
-## Questions for you
+## Decided by the user
 
-1. **May the model read project files without asking?** Recommended: yes, except files that usually hold secrets. Asking each time makes it unusable.
-2. **Is it fine to start without a sandbox,** if every new command is asked about? Recommended: yes, and add one later.
-3. **Should "allow all edits" survive a restart?** Recommended: yes for a project, since you choose it there on purpose.
+On 2026-12-25: tools come before remote servers, every permission is configurable, and one mode never asks. The defaults above are our choice and can be changed in Settings.

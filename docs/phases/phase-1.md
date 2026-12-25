@@ -102,7 +102,7 @@ Each one ends with `blood check` and `blood test` passing.
 **6. Finish on macOS, then Linux**
 
 - [ ] Run "Done when" on macOS with real providers.
-- [ ] On a Linux machine, run the server tests, then the app.
+- [ ] On the user's Linux machine, tested by hand: the server tests, then the app.
 - [x] Project README with setup steps.
 
 ## Risks

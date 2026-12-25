@@ -16,4 +16,4 @@ One short file per choice: what we decided, why, and what it costs. To reverse o
 | [0010](0010-messages-as-parts.md) | Store a message as a list of parts | Proposed |
 | [0011](0011-history-only-grows.md) | Only ever add to a conversation | Proposed |
 | [0012](0012-system-ssh.md) | Reach other machines only with the system's SSH | Proposed |
-| [0013](0013-tool-permissions.md) | Ask before a tool changes or runs anything | Proposed |
+| [0013](0013-tool-permissions.md) | Tool permissions are configurable, and ask by default | Accepted |
