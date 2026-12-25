@@ -1,0 +1,140 @@
+/// Stands in for our server: one terminal, one app, one message in each line.
+namespace host
+
+@derive(std.Json)
+pub struct Ask {
+    /// "open", "type", "size", "seen" (the app has drawn the last message) or "stop"
+    pub what: str
+    pub data: str = ""
+    pub args: Vec<str> = []
+    pub rows: u64 = 0
+    pub cols: u64 = 0
+}
+
+@derive(std.Json)
+pub struct News {
+    /// What to feed to the app's own terminal.
+    pub screen: str = ""
+    pub title: str = ""
+    /// The program waits for something secret.
+    pub secret: bool = false
+    pub ended: Option<str> = .None
+    /// Another reply's words, to see whether they still get through.
+    pub word: u64 = 0
+}
+
+const STDIN: std.sys.Token = std.sys.Token { raw: 1 }
+const PTY: std.sys.Token = std.sys.Token { raw: 2 }
+
+bundle World = { std.sys.Host, pty.PtySys, std.os.Libc }
+
+/// Not more than 60 screens a second.
+const PACE_NS: u64 = 16000000
+
+/// `budget`: how many bytes a program may print for one screen that the app gets. Then it waits, so that
+/// `yes` doesn't keep two cores busy for nothing.
+pub fn serve(lines: u64, budget: u64) needs { World } fails { std.sys.IoError } { serve_with(lines, budget, { _ => () })? }
+
+pub fn serve_guarded(mut guard: std.sys.IoChild) needs { World } fails { std.sys.IoError } { serve_with(10000, 1048576, { id => { guard.write_all(std.bytes.of_str("$id\n")) ?? () } })? }
+
+priv fn serve_with(lines: u64, budget: u64, started: |u32| -> ()) needs { World } fails { std.sys.IoError } {
+    let from = std.bytes.Bytes.new()
+    while !(from.view_of().any({ b => b == 10 })) { if std.sys.Stdio.read_in(mut from)? == 0 { return } }
+    let first = next_line(mut from) ?? ""
+    let .Ok(open) = try std.json.decode<Ask>(first) else { fail std.sys.io(.Invalid, "open") }
+    let p = pty.Pty.spawn(open.data, open.args, pty.SpawnOptions { env: .Overlay([("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]), size: pty.WinSize.new(open.rows.to_u16(), open.cols.to_u16()) })?
+    defer { let _ = p.kill_and_close() }
+    started(p.process_id().raw())
+    let fd = p.wait_handle().as_raw_fd() ?? -1
+    std.os.fcntl_nonblocking(fd, true) catch { std.os.Errno { code } => fail std.sys.io_of(code, "pty") }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, 0, STDIN, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register(mut poller, fd, PTY, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let kept = Kept.new(open.rows, open.cols, lines)
+    let seen = Seen {}
+    let input = std.bytes.Bytes.new()
+    let waiting = false
+    let changed = false
+    let said = News {}
+    let happened: Vec<vt.Event> = []
+    let got = std.bytes.Bytes.new()
+    let word_at = std.sys.Clock.now()
+    let word = 0u64
+    let sent_at = 0u64
+    let since = 0u64
+    let reading = true
+    loop {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if changed && !waiting && !(kept.term.modes().sync_output) { (sent_at + PACE_NS).saturating_sub(std.sys.Clock.now()) } else { 20000000u64 }))?
+        let (typed, printed) = (events.any({ e => e.token == STDIN }), events.any({ e => e.token == PTY }))
+        // The first message may have brought others along.
+        if typed && std.sys.Stdio.read_in(mut from)? == 0 { return }
+        if from.len() > 0 {
+            while next_line(mut from) is .Some(line) {
+                let .Ok(ask) = try std.json.decode<Ask>(line) else { continue }
+                match ask.what {
+                    "type" => input.push_str(ask.data)
+                    "seen" => { waiting = false }
+                    "size" => { p.resize(pty.WinSize.new(ask.rows.to_u16(), ask.cols.to_u16()))?; kept.term.resize(ask.rows, ask.cols); changed = true }
+                    _ => return
+                }
+            }
+        }
+        let ended = false
+        if printed && reading {
+            got.clear()
+            for _ in 0..64u64 {
+                let n = p.read_some(mut got) catch { std.sys.IoError { kind, .. } => if kind == .WouldBlock { 0 } else { ended = true; 0 } }
+                if p.is_eof() { ended = true }
+                if n == 0 { break }
+            }
+            since += got.len()
+            if got.len() > 0 { kept.term.feed(got.view_of()); changed = true }
+            kept.term.drain_events(mut happened)
+            for e in happened { if e is .Reply(b) && is_safe_answer(b.view_of()) { input.push_bytes(b.view_of()) } }
+        }
+        if input.len() > 0 {
+            let n = p.write_some(input.view_of()) catch { _ => 0 }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(input.view_of()[n..input.len()])
+            input = move rest
+        }
+        // A reply in another thread, with a word every 20 ms.
+        let now = std.sys.Clock.now()
+        if now - word_at > 20000000 { word_at = now; word += 1; send(News { word })? }
+        if (changed && !waiting && now - sent_at >= PACE_NS && !(kept.term.modes().sync_output)) || ended {
+            changed = false
+            sent_at = now
+            since = 0
+            let news = News { screen: kept.changes(mut seen), title: kept.term.title(), secret: p.line_mode().is_password_prompt() }
+            if ended { news.ended = .Some("${p.try_wait()}") }
+            if !news.screen.is_empty() || news.title != said.title || news.secret != said.secret || ended { send(news)?; waiting = true }
+            said = News { title: news.title.clone(), secret: news.secret }
+            if ended { return }
+        }
+        if reading != (since < budget) {
+            reading = since < budget
+            if reading { std.sys.Poll.register(mut poller, fd, PTY, std.sys.Interest.of(.Readable))? } else { std.sys.Poll.deregister(mut poller, fd)? }
+        }
+    }
+}
+
+priv fn send(n: News) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.json.encode(n)
+    line.push("\n")
+    std.sys.Stdio.write_out(std.bytes.of_str(line))?
+}
+
+/// The first line of `from`, which it no longer has afterwards.
+pub fn next_line(mut from: std.bytes.Bytes) -> Option<str> {
+    let all = from.view_of()
+    let end = 0u64
+    while end < all.len() && all[end] != 10 { end += 1 }
+    if end == all.len() { return .None }
+    let line = std.text.from_utf8_lossy(all[0..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(all[end + 1..all.len()])
+    from = move rest
+    .Some(line)
+}
