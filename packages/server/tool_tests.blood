@@ -1,0 +1,656 @@
+/// Replies that use tools, over the pretend ones. [[testkit.PretendTools]] says what each call does.
+namespace server
+
+priv fn two(a: protocol.Piece, b: protocol.Piece) -> Vec<protocol.Piece> { [a.clone(), b.clone()] }
+
+/// Model names and what they do in each step.
+priv fn scripts() -> Map<str, Vec<Vec<protocol.Piece>>> {
+    let all: Map<str, Vec<Vec<protocol.Piece>>> = Map.new()
+    for command in ["ls", "wait", "deaf", "fail", "big 40000"] { all.insert(command.clone(), [[testkit.a_call("run", command)]]) }
+    all.insert("edit", [[testkit.a_call("edit", "a.txt")]])
+    all.insert("edit-hidden", [[testkit.a_call("edit", ".git/hooks/x")]])
+    all.insert("secret", [[testkit.a_call("read", ".env")]])
+    all.insert("outside", [[testkit.a_call("read", "/etc/x")]])
+    all.insert("read-run", [[.Text { text: "Let me look." }, testkit.a_call("read", "a.txt")], [.Text { text: "And run." }, testkit.a_call("run", "ls")]])
+    all.insert("three", [[testkit.a_call("read", "a.txt"), testkit.a_call("run", "wait"), testkit.a_call("edit", "b.txt")]])
+    all.insert("twice", [two(testkit.a_call("edit", "a.txt"), testkit.a_call("edit", "b.txt"))])
+    all.insert("run-twice", [two(testkit.a_call("run", "ls"), testkit.a_call("run", "ls"))])
+    all.insert("odd", [[testkit.a_call("fly", "away"), testkit.a_call("edit", "stale"), testkit.a_call("run", "fail")]])
+    all.insert("many", [[testkit.a_call("read", "$i")] for i in 0..10u64])
+    all.insert("huge", [[testkit.a_call("run", "big 3000000")] for _ in 0..10u64])
+    all.insert("moved", [[testkit.a_call("edit", "moved")]])
+    all
+}
+
+/// Calls whatever the message says, such as `read output:c1`, one line for each call.
+layer Obedient: protocol.Provider needs { protocol.Provider } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        if request.model == "cut-off" { on_piece(testkit.a_call("run", "ls")); fail error(.Unreachable, "cut off") }
+        if request.model == "too-long" { fail error(.Provider, "This model's maximum context length is 8 tokens") }
+        if request.model == "limit" { on_piece(testkit.a_call("run", "ls")); return protocol.Ending { finish: .MaxTokens } }
+        if request.model != "obey" { return protocol.Provider.stream(request, cancel, { p => on_piece(p) })? }
+        let last = request.messages[request.messages.len() - 1]
+        if last.role == .Assistant { on_piece(.Text { text: "done" }); return protocol.Ending { finish: .Complete } }
+        for line in protocol.joined_text(last.parts).lines() {
+            let space = line.find(" ") ?? 0
+            if space > 0 { on_piece(testkit.a_call(line[0..space].clone(), line[space + 1..line.len()].clone())) }
+        }
+        protocol.Ending { finish: .ToolCalls }
+    }
+    ..
+}
+
+/// Keeps the last request: its setup, system prompt and number of tools, as the key `request`.
+layer Spy: protocol.Provider needs { protocol.Provider, protocol.Store } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let user = ""
+        for m in request.messages { if m.role == .User { user = said(protocol.Message { id: "", role: .User, parts: m.parts.clone() }) } }
+        protocol.Store.set_key("request", .Some("${request.setup}|${request.tools.len()}|${request.settings.system_prompt ?? "none"}|$user"))?
+        protocol.Provider.stream(request, cancel, { p => on_piece(p) })?
+    }
+    ..
+}
+
+priv fn Tester.project(mut t: Tester, b: Bench, path: str) -> str needs { std.tasks.Tasks } {
+    let o = t.ask(b, .OpenProject { path: path.clone() })
+    if o is .Reply { reply: .Project { project }, .. } { project.id.clone() } else { "" }
+}
+
+priv fn Tester.project_thread(mut t: Tester, b: Bench, account: str, project: str, model: str) -> str needs { std.tasks.Tasks } {
+    let o = t.ask(b, .CreateThread { account_id: account.clone(), model: model.clone(), project_id: .Some(project.clone()) })
+    if o is .Reply { reply: .Thread { thread, .. }, .. } { thread.id.clone() } else { "" }
+}
+
+/// Waits until the thread asks something new, and answers the ID of the call.
+priv fn Tester.question(_t: Tester, b: Bench, id: str) -> str needs { std.tasks.Tasks } {
+    for _ in 0..5000 {
+        if open_question(b, id) is .Some(call) { return call }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    ""
+}
+
+priv fn open_question(b: Bench, id: str) -> Option<str> {
+    b.core.state.with({ mut s =>
+        let .Some(i) = s.find(id) else { return Option.None }
+        if s.active[i].stage != .Waiting { return Option.None }
+        if s.active[i].asking is .Some(a) { Option.Some(a.call.clone()) } else { Option.None }
+    })
+}
+
+priv fn Tester.reply_with(mut t: Tester, b: Bench, id: str, call: str, answer: protocol.Answer) -> Outgoing needs { std.tasks.Tasks } {
+    t.ask(b, .AnswerTool { thread_id: id.clone(), call_id: call.clone(), answer: answer.clone() })
+}
+
+/// Sends, and waits until the reply ends.
+priv fn Tester.run_all(mut t: Tester, b: Bench, id: str) -> protocol.Message needs { std.tasks.Tasks } {
+    t.log.clear()
+    if !is_started(t.say(b, id, "go")) || !t.wait_finished(b, id) { return protocol.Message { id: "never ended", role: .User } }
+    t.last(b, id)
+}
+
+priv fn Tester.last(mut t: Tester, b: Bench, id: str) -> protocol.Message needs { std.tasks.Tasks } {
+    let (thread, _) = t.open(b, id)
+    thread.messages.get(thread.messages.len() - 1) ?? protocol.Message { id: "none", role: .User }
+}
+
+/// Each part in a word: text, call or the outcome of a result.
+priv fn outline(m: protocol.Message) -> str {
+    std.text.join([match p.body {
+        .Text { text } => text.clone()
+        .Reasoning { .. } => "thinking"
+        .ToolCall { tool, state, .. } => if state == .Finished { tool.clone() } else { "$tool?" }
+        .ToolResult { outcome, .. } => "$outcome".replace("ToolOutcome.", "")
+    } for p in m.parts], " ")
+}
+
+priv fn results(m: protocol.Message) -> Vec<str> { [output.clone() for p in m.parts if p.body is .ToolResult { output, .. }] }
+
+/// A client with an account and a project.
+@inline
+priv fn with_tools(body: |Bench, mut Tester, str, str| -> () fails E) needs { Services, std.sys.Env, std.sys.Poll } fails { std.sys.IoError, E } {
+    let d = std.r#test.TempDir.with_prefix("tools")?
+    defer std.r#test.TempDir.close(move d)?
+    let b = Bench.new()?
+    defer b.close()
+    scope {
+        let pump = fork { b.pump() }
+        defer std.tasks.Task.cancel(move pump)
+        let t = b.join(1)
+        let account = t.account(b, "Work")
+        let project = t.project(b, d.path())
+        body(b, mut t, account, project)?
+    }
+}
+
+test "a reply reads, asks, runs and goes on as one message, answered from a second window" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let other = b.join(2)
+            let id = t.project_thread(b, account, project, "read-run")
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            assert outline(t.last(b, id)) == "Let me look. read Done And run. run?"
+            // Nothing works on it, and everyone can see that it waits, also on disk.
+            assert b.core.state.with({ mut s => s.streams }) == 0
+            assert t.ask(b, .Status) is .Reply { reply: .Status { active_replies: 0, .. }, .. }
+            assert t.ask(b, .ListThreads) is .Reply { reply: .Threads { threads, .. }, .. } && threads[0].state == .Waiting && threads[0].project_id == .Some(project.clone())
+            assert refused_with(t.say(b, id, "more")) == .Some(.Busy)
+            let detail = t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() })
+            assert detail is .Reply { reply: .ToolDetail { detail: d }, .. } && d.question == "ls" && d.reason == "Commands ask first. A command can do anything that you can." && !d.can_undo
+            assert !testkit.lines_of(log).contains("run run ls")
+            // An answer to another call, or in another thread, answers nothing.
+            assert refused_with(t.reply_with(b, id, "c1", .Allow)) == .Some(.NotFound)
+            assert is_done(other.reply_with(b, id, call, .Allow))
+            assert refused_with(t.reply_with(b, id, call, .Refuse { note: "" })) == .Some(.NotFound)
+            assert t.wait_finished(b, id) && other.wait_finished(b, id)
+            let (thread, _) = t.open(b, id)
+            assert thread.messages.len() == 2 && outline(thread.messages[1]) == "Let me look. read Done And run. run Done done"
+            assert results(thread.messages[1]) == ["text of a.txt", "ls\n"]
+            assert follow_parts(t.log, id) == thread.messages[1].parts && follow_parts(other.log, id) == thread.messages[1].parts
+            assert testkit.lines_of(log) == ["prepare read a.txt", "run read a.txt", "prepare run ls", "run run ls"]
+            // What clients don't get is kept: the provider's own ID and the files seen.
+            let kept = protocol.Store.thread(id)?
+            assert kept.seen.len() == 1 && thread.seen.is_empty()
+            assert kept.messages[1].parts[1].extra == Option.Some("{\"id\":\"theirs\"}") && thread.messages[1].parts[1].extra is .None
+        }?
+    }
+}
+
+test "calls that can't run tell the model why, and it goes on" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Obedient } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "odd")
+            assert is_started(t.say(b, id, "go"))
+            for _ in 0..2 { assert is_done(t.reply_with(b, id, t.question(b, id), .Allow)) }
+            assert t.wait_finished(b, id)
+            let reply = t.last(b, id)
+            assert outline(reply) == "fly edit run Failed Failed Failed done"
+            assert results(reply) == ["There is no tool \"fly\"", "stale changed in the meantime", "no\n[Exit status 1]\n"]
+
+            let refused = t.project_thread(b, account, project, "ls")
+            assert is_started(t.say(b, refused, "go"))
+            assert is_done(t.reply_with(b, refused, t.question(b, refused), .Refuse { note: " Use make " }))
+            assert t.wait_finished(b, refused)
+            assert outline(t.last(b, refused)) == "run Refused done" && results(t.last(b, refused)) == ["The user refused this call. Nothing was done. They said: Use make"]
+
+            assert is_done(t.ask(b, .SetThreadPermissions { thread_id: refused.clone(), permissions: protocol.Permissions { mode: .Some(.Custom), run: .Some(.Never) } }))
+            assert results(t.run_all(b, refused)) == ["Not allowed: the user doesn't let you run commands here. Nothing was done, and asking won't help."]
+            // In the default mode, outside paths fail before anything could be asked.
+            assert results(t.run_all(b, t.project_thread(b, account, project, "outside")))[0].contains("outside")
+
+            // A step that didn't end in calls runs none of them.
+            for (model, status) in [("cut-off", protocol.MessageStatus.Failed), ("limit", protocol.MessageStatus.Complete)] {
+                let cut = t.run_all(b, t.project_thread(b, account, project, model))
+                assert cut.status == status && results(cut) == ["Nothing was done, because the reply ended early before this call's turn."]
+            }
+            let long = t.run_all(b, t.project_thread(b, account, project, "too-long"))
+            assert long.error is .Some(e) && e.message.starts_with("This thread no longer fits") && e.message.contains("8 tokens")
+            assert !testkit.lines_of(log).contains("run run ls")
+        }?
+    }
+}
+
+test "every mode does what it says, and a new one counts from the next call" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            // By mode, the models that run without a question.
+            for (mode, free) in [(protocol.Mode.Ask, ""), (.AllowEdits, "edit"), (.NeverAsk, "edit edit-hidden secret ls outside")] {
+                assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(mode) } }) is .Reply { reply: .Project { .. }, .. }
+                for model in ["edit", "edit-hidden", "secret", "ls"] {
+                    let id = t.project_thread(b, account, project, model)
+                    if free.split(" ").contains(model) { let reply = t.run_all(b, id); assert outline(reply).contains("Done done") } else {
+                        assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+                        assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+                    }
+                }
+                assert outline(t.run_all(b, t.project_thread(b, account, project, "outside"))) == (if free.contains("outside") { "read Done done" } else { "read Failed done" })
+            }
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions {} }) is .Reply { .. }
+            // The question that is open stays. The next call follows the new mode.
+            let id = t.project_thread(b, account, project, "twice")
+            assert is_started(t.say(b, id, "go"))
+            let first = t.question(b, id)
+            assert is_done(t.ask(b, .SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.AllowEdits) } }))
+            assert protocol.Store.thread(id)?.permissions.mode == .Some(.AllowEdits)
+            assert t.question(b, id) == first
+            assert is_done(t.reply_with(b, id, first, .Refuse { note: "" }))
+            assert t.wait_finished(b, id) && outline(t.last(b, id)) == "edit edit Refused Done done"
+        }?
+    }
+}
+
+test "allowing for the thread or project covers calls like it, and lets others go on" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "run-twice")
+            assert is_started(t.say(b, id, "go"))
+            assert is_done(t.reply_with(b, id, t.question(b, id), .AllowInThread))
+            assert t.wait_finished(b, id)
+            let (thread, _) = t.open(b, id)
+            assert outline(thread.messages[1]) == "run run Done Done done" && thread.permissions == protocol.Permissions { commands: ["ls"] }
+
+            // Three threads ask the same, a fourth something else, and a fifth is in another project.
+            let place = std.r#test.TempDir.with_prefix("other")?
+            defer std.r#test.TempDir.close(move place)?
+            let elsewhere = t.project_thread(b, account, t.project(b, place.path()), "edit")
+            let same = [t.project_thread(b, account, project, "edit"), t.project_thread(b, account, project, "edit"), t.project_thread(b, account, project, "twice")]
+            let hidden = t.project_thread(b, account, project, "edit-hidden")
+            for one in [same[0].clone(), same[1].clone(), same[2].clone(), hidden.clone(), elsewhere.clone()] { assert is_started(t.say(b, one, "go")) && !t.question(b, one).is_empty() }
+            assert is_done(t.reply_with(b, same[0], t.question(b, same[0]), .AllowInProject))
+            for one in same { assert t.wait_finished(b, one) && !outline(t.last(b, one)).contains("Refused") }
+            assert open_question(b, hidden).is_some() && open_question(b, elsewhere).is_some()
+            let p = find_project(project)?
+            assert p.permissions == protocol.Permissions { mode: .Some(.Custom), edit: .Some(.Allow) }
+        }?
+    }
+}
+
+priv fn all_rules(t: protocol.Permissions, p: protocol.Permissions, s: protocol.Permissions) -> Vec<protocol.Rule> { [protocol.rule_for(t, p, s, name).rule for name in protocol.RULE_NAMES] }
+
+test "allowing a kind of call loosens no other rule, whatever the levels say" {
+    let kinds: Vec<protocol.Permissions> = [protocol.Permissions {}]
+    for mode in [protocol.Mode.Ask, .AllowEdits, .NeverAsk, .Custom] {
+        let pairs: Vec<(Option<protocol.Rule>, Option<protocol.Rule>)> = [(.None, .None), (.Some(.Ask), .Some(.Never)), (.Some(.Allow), .Some(.Ask))]
+        for (edit, hidden) in pairs {
+            // `read_secret` and `run` stand for rules left over from an earlier `Custom`.
+            kinds.push(protocol.Permissions { mode: .Some(mode), edit, edit_hidden: hidden, read_secret: .Some(.Allow), run: .Some(.Allow), outside: .Some(.Ask) })
+        }
+    }
+    kinds.push(protocol.Permissions { run: .Some(.Allow), read_secret: .Some(.Allow) })
+    let path = "x"
+    let actions: Vec<protocol.Action> = [.Read, .ReadSecret { path: path.clone() }, .Edit { path: path.clone(), hidden: false, secret: false }, .Edit { path: path.clone(), hidden: true, secret: false }, .Edit { path: path.clone(), hidden: true, secret: true }]
+    let tried = 0u64
+    for t in kinds { for p in kinds { for s in kinds { for action in actions { for outside in [false, true] {
+        if protocol.decide(t, p, s, action, outside).rule != .Ask { continue }
+        tried += 1
+        let names = rules_that_ask(t, p, s, action, outside)
+        let before = all_rules(t, p, s)
+        // For the thread, and for the project with the thread where that is needed.
+        let (t1, t2, p2) = (t.clone(), t.clone(), p.clone())
+        allow_rules(mut t1, names)
+        allow_rules(mut p2, names)
+        allow_rules(mut t2, rules_that_ask(t, p2, s, action, outside))
+        for (tt, pp) in [(t1, p.clone()), (t2, p2.clone())] {
+            assert protocol.decide(tt, pp, s, action, outside).rule == .Allow
+            let after = all_rules(tt, pp, s)
+            for i in 0..protocol.RULE_NAMES.len() { assert after[i] == before[i] || (names.contains(protocol.RULE_NAMES[i]) && after[i] == .Allow) }
+        }
+        // Someone else's thread without rules of its own gets nothing more either.
+        let (old, new) = (all_rules(protocol.Permissions {}, p, s), all_rules(protocol.Permissions {}, p2, s))
+        for i in 0..old.len() { assert new[i] == old[i] || (names.contains(protocol.RULE_NAMES[i]) && new[i] == .Allow) }
+    } } } } }
+    assert tried > 1000
+}
+
+test "Stop is quick while asking and while running, and every call gets a result" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "three")
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+            let reply = t.last(b, id)
+            assert outline(reply) == "read run edit Done Stopped Stopped" && reply.status == .Stopped
+            assert results(reply)[1] == "Nothing was done, because the user stopped the reply before the user answered whether this may run."
+            assert results(reply)[2] == "Nothing was done, because the user stopped the reply before this call's turn."
+            assert refused_with(t.reply_with(b, id, call, .Allow)) == .Some(.NotFound)
+            assert follow_parts(t.log, id) == reply.parts
+
+            // `deaf` takes a second to stop, but nobody waits for that.
+            for model in ["wait", "deaf"] {
+                let id = t.project_thread(b, account, project, model)
+                assert is_started(t.say(b, id, "go"))
+                let call = t.question(b, id)
+                assert is_done(t.reply_with(b, id, call, .Allow))
+                while !testkit.lines_of(log).contains("run run $model") { std.tasks.sleep(std.time.millis(1))? }
+                assert protocol.Store.running_calls()?.len() == 1
+                let from = std.sys.Clock.now()
+                assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+                assert std.sys.Clock.now() - from < 200000000
+                assert results(t.last(b, id)) == ["Stopped while it ran, because the user stopped the reply. It may have been done partly."]
+                // What it did until then is kept for the user once it has ended.
+                while !testkit.lines_of(log).contains("stopped $model") || !protocol.Store.running_calls()?.is_empty() { std.tasks.sleep(std.time.millis(1))? }
+                assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.output.starts_with("half done")
+            }
+        }?
+    }
+}
+
+test "when the server stops, waiting and running calls end with a clear text" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let asks = t.project_thread(b, account, project, "ls")
+            let runs = t.project_thread(b, account, project, "deaf")
+            for id in [asks.clone(), runs.clone()] { assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty() }
+            assert is_done(t.reply_with(b, runs, t.question(b, runs), .Allow))
+            while !testkit.lines_of(log).contains("run run deaf") { std.tasks.sleep(std.time.millis(1))? }
+            let from = std.sys.Clock.now()
+            b.core.stop(.Asked)
+            b.core.end_all()
+            assert std.sys.Clock.now() - from < 200000000
+            assert b.core.has_tools_at_work()
+            assert results(last_of(protocol.Store.thread(asks)?)) == ["Nothing was done, because the server stopped before the user answered whether this may run."]
+            assert results(last_of(protocol.Store.thread(runs)?)) == ["Stopped while it ran, because the server stopped. It may have been done partly."]
+            while b.core.has_tools_at_work() { std.tasks.sleep(std.time.millis(1))? }
+            assert protocol.Store.running_calls()?.is_empty()
+        }?
+    }
+}
+
+priv fn last_of(t: protocol.Thread) -> protocol.Message { t.messages[t.messages.len() - 1].clone() }
+
+test "a server asked to stop when quiet doesn't wait for an answer" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "ls")
+            assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+            assert is_done(t.ask(b, .Shutdown { when: .WhenQuiet }))
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ServerStopping { .. } })
+        }?
+    }
+}
+
+priv fn call_part(id: str, tool: str, state: protocol.ToolState) -> protocol.Part { protocol.Part { body: .ToolCall { id: id.clone(), tool: tool.clone(), arguments: "x", state } } }
+
+test "after a crash, open calls get results that never change and commands are ended" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        // As a killed server leaves them.
+        for (id, state) in [("ran", protocol.ToolState.Running), ("asked", .Waiting)] {
+            let parts: Vec<protocol.Part> = [call_part("${id}1", "run", state), call_part("${id}2", "read", .Running)]
+            protocol.Store.save_thread(protocol.Thread { id: id.clone(), messages: [protocol.Message { id: "q", role: .User, parts: [protocol.text_part("go")] }, protocol.Message { id: "a", role: .Assistant, status: .Streaming, parts }] })?
+        }
+        protocol.Store.save_tool_record("ran", "ran1", protocol.ToolRecord { detail: protocol.ToolDetail { question: "make" }, running: .Some(protocol.CommandRecord { session: 7, started: "then" }) })?
+        with_tools { b, mut t, _account, _project =>
+            for _ in 0..2 {
+                assert results(t.last(b, "ran")) == ["The server was ended while this call was open. It may have been done, or done partly.", "Nothing was done, because the server was ended before this call's turn."]
+                assert results(t.last(b, "asked"))[0] == "Nothing was done, because the server was ended before the user answered whether this may run."
+            }
+            assert outline(t.last(b, "ran")) == "run read Stopped Stopped" && t.last(b, "ran").status == .Stopped
+            while !protocol.Store.running_calls()?.is_empty() { std.tasks.sleep(std.time.millis(1))? }
+            assert testkit.lines_of(log) == ["end then"]
+            assert t.ask(b, .GetToolDetail { thread_id: "ran", call_id: "ran1" }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question == "make" && detail.output.contains("has been ended")
+        }?
+    }
+}
+
+/// Is never sure what is left of a command.
+layer Unsure: protocol.Tools needs { protocol.Tools } {
+    fn end_leftover(_record: protocol.CommandRecord) -> protocol.Leftover { .Left { processes: [41, 42] } }
+    ..
+}
+
+test "processes that may be left of a command are named in its result" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Unsure } {
+        protocol.Store.save_thread(protocol.Thread { id: "t", messages: [protocol.Message { id: "a", role: .Assistant, status: .Streaming, parts: [call_part("c", "run", .Running)] }] })?
+        protocol.Store.save_tool_record("t", "c", protocol.ToolRecord { running: .Some(protocol.CommandRecord { session: 7, started: "then" }) })?
+        with_tools { b, mut t, _account, _project =>
+            while !protocol.Store.running_calls()?.is_empty() { std.tasks.sleep(std.time.millis(1))? }
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ThreadSettingsChanged { .. } })
+            assert results(t.last(b, "t")) == ["The server was ended while this command ran. These processes may still belong to it: 41, 42."]
+        }?
+    }
+}
+
+test "an undone edit is told with the next message, once, and changes nothing before it" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Spy } {
+        with_tools { b, mut t, account, project =>
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.AllowEdits) } }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "twice")
+            let _ = t.run_all(b, id)
+            let (before, _) = t.open(b, id)
+            let calls = [call.clone() for p in before.messages[1].parts if p.body is .ToolCall { id: call, .. }]
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: calls[0].clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.can_undo && detail.diff == "-old\n+new\n" && detail.output == "Edited a.txt."
+            assert is_done(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: calls[0].clone() }))
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ThreadSettingsChanged { .. } })
+            assert refused_with(t.ask(b, .UndoEdit { thread_id: id.clone(), call_id: calls[0].clone() })) == .Some(.Invalid)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: calls[0].clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.undone && !detail.can_undo
+            let (now, _) = t.open(b, id)
+            assert now.messages == before.messages && now.undone.is_empty()
+            let _ = t.run_all(b, id)
+            let told = "go\n\n[Since your last reply, the user undid changes you made to: a.txt. Read a file again before you change it.]"
+            assert (protocol.Store.key("request")? ?? "").ends_with("|$told")
+            let (after, _) = t.open(b, id)
+            assert after.messages[0..2] == before.messages[0..2] && said(after.messages[2]) == told
+            let _ = t.run_all(b, id)
+            assert (protocol.Store.key("request")? ?? "").ends_with("|go")
+
+            // One that can't be undone says why, and calls that changed nothing have nothing to undo.
+            let moved = t.project_thread(b, account, project, "moved")
+            let _ = t.run_all(b, moved)
+            let last = t.last(b, moved)
+            assert last.parts[0].body is .ToolCall { id: call, .. } && message_of(t.ask(b, .UndoEdit { thread_id: moved.clone(), call_id: call.clone() })).contains("can't be restored")
+            assert refused_with(t.ask(b, .UndoEdit { thread_id: moved.clone(), call_id: calls[0].clone() })) == .Some(.NotFound)
+        }?
+    }
+}
+
+test "a reply pauses after its steps and goes on in the same message" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { tools: protocol.ToolSettings { max_steps: 4 } } }))
+            let id = t.project_thread(b, account, project, "many")
+            let first = t.run_all(b, id)
+            assert first.finish == .Some(.StepLimit) && first.status == .Complete && results(first).len() == 4
+            t.log.clear()
+            assert is_started(t.ask(b, .ContinueReply { thread_id: id.clone() }))
+            assert t.wait_finished(b, id)
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .ReplyStarted { reply, replaces, .. } && replaces == .Some(first.id.clone()) && reply.id == first.id && reply.parts == first.parts })
+            let second = t.last(b, id)
+            assert second.id == first.id && results(second).len() == 8 && second.finish == .Some(.StepLimit)
+            // Not after a change that breaks the provider's reasoning.
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "ls" }))
+            assert refused_with(t.ask(b, .ContinueReply { thread_id: id.clone() })) == .Some(.Invalid)
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "many" }))
+            assert is_started(t.ask(b, .ContinueReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+            let (thread, _) = t.open(b, id)
+            assert thread.messages.len() == 2 && results(thread.messages[1]).len() == 10 && thread.messages[1].finish == .Some(.Complete)
+            assert refused_with(t.ask(b, .ContinueReply { thread_id: id.clone() })) == .Some(.Invalid)
+            // 0 means no limit.
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { tools: protocol.ToolSettings { max_steps: 0 } } }))
+            assert results(t.run_all(b, t.project_thread(b, account, project, "many"))).len() == 10
+        }?
+    }
+}
+
+test "a model reads all output of its own commands, and of no other thread's" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Obedient } {
+        with_tools { b, mut t, account, project =>
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "obey")
+            let other = t.project_thread(b, account, project, "obey")
+            assert is_started(t.say(b, id, "run big 40000\nrun ls\nread a.txt")) && t.wait_finished(b, id)
+            let reply = t.last(b, id)
+            assert outline(reply) == "run run read Done Done Done done"
+            // Clients get the start of a long result, and the rest when they ask.
+            assert reply.parts[3].body is .ToolResult { output, cut: true, .. } && output.len() == 4096
+            assert reply.parts[4].body is .ToolResult { cut: false, .. }
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .PartSet { value, .. } && value.body is .ToolResult { output, cut: true, .. } && output.len() == 4096 })
+            let calls = [call.clone() for p in reply.parts if p.body is .ToolCall { id: call, .. }]
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: calls[0].clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.output.len() == 40000
+            assert refused_with(t.ask(b, .GetToolDetail { thread_id: other.clone(), call_id: calls[0].clone() })) == .Some(.NotFound)
+            assert protocol.Store.thread(id)?.messages[1].parts[3].body is .ToolResult { output, cut: false, .. } && output.len() == 32768
+
+            let ask = "read output:${calls[0]}\nread output:${calls[1]}\nread output:${calls[2]}\nread output:../x"
+            for thread in [id.clone(), other.clone()] {
+                t.log.clear()
+                assert is_started(t.say(b, thread, ask)) && t.wait_finished(b, thread)
+            }
+            let own = protocol.Store.thread(id)?.messages[3]
+            assert results(own)[0].len() == 40000 && results(own)[1] == "ls\n" && results(own)[2] == "There is no stored output" && results(own)[3] == "There is no stored output"
+            assert results(t.last(b, other)) == ["There is no stored output" for _ in 0..4]
+        }?
+    }
+}
+
+test "many threads can wait at once, and go on as there is room" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let ids: Vec<str> = []
+            for _ in 0..80 { ids.push(t.project_thread(b, account, project, "wait")) }
+            for id in ids { assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty() }
+            assert b.core.state.with({ mut s => s.streams }) == 0
+            // One answer lets all of them go on, but only 64 have a task.
+            assert is_done(t.reply_with(b, ids[0], t.question(b, ids[0]), .AllowInProject))
+            for _ in 0..3000 { if testkit.lines_of(log).count({ l => l == "run run wait" }) == 64 { break }; std.tasks.sleep(std.time.millis(1))? }
+            std.tasks.sleep(std.time.millis(50))?
+            assert testkit.lines_of(log).count({ l => l == "run run wait" }) == 64
+            assert refused_with(t.say(b, t.project_thread(b, account, project, "ls"), "go")) == .Some(.Busy)
+            for id in ids { assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) }
+            for id in ids { assert t.wait_finished(b, id) }
+            for _ in 0..3000 { if b.core.state.with({ mut s => s.streams + s.tools_at_work }) == 0 { break }; std.tasks.sleep(std.time.millis(1))? }
+            assert b.core.state.with({ mut s => s.streams + s.tools_at_work + s.active.len() }) == 0
+            assert protocol.Store.running_calls()?.is_empty()
+        }?
+    }
+}
+
+test "a reply that results make too long is ended, and its thread can be opened and used" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { tools: protocol.ToolSettings { permissions: protocol.Permissions { mode: .Some(.NeverAsk) }, limits: protocol.ToolLimits { output: 10000000 } } } }))
+            let id = t.project_thread(b, account, project, "huge")
+            let reply = t.run_all(b, id)
+            assert outline(reply) == "run Done run Done run Done" && reply.status == .Failed
+            assert reply.error is .Some(e) && e.message.contains("too long, with the results of its tools")
+            assert results(protocol.Store.thread(id)?.messages[1])[2] == "This call ended, but its result no longer fits in the reply."
+            assert json_size(protocol.Store.thread(id)?) < protocol.MAX_MESSAGE_BYTES
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account, model: "ls" }))
+            assert t.run_all(b, id).status == .Complete
+        }?
+    }
+}
+
+test "tools are offered only in a project, unless turned off, and that changes the setup" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Spy } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "nothing")
+            let plain = t.thread(b, account, "nothing")
+            let sent: Vec<Vec<str>> = []
+            let _ = t.run_all(b, id)
+            sent.push((protocol.Store.key("request")? ?? "").split("|"))
+            let _ = t.run_all(b, id)
+            assert (protocol.Store.key("request")? ?? "").split("|") == sent[0]
+            let _ = t.run_all(b, plain)
+            sent.push((protocol.Store.key("request")? ?? "").split("|"))
+            assert t.save_settings(b, account, protocol.ModelSettings { tools: .Some(false) }) is .Reply { .. }
+            let _ = t.run_all(b, id)
+            sent.push((protocol.Store.key("request")? ?? "").split("|"))
+            assert t.save_settings(b, account, protocol.ModelSettings { system_prompt: .Some("Be brief") }) is .Reply { .. }
+            let _ = t.run_all(b, id)
+            sent.push((protocol.Store.key("request")? ?? "").split("|"))
+            assert t.save_settings(b, account, protocol.ModelSettings {}) is .Reply { .. }
+            assert is_done(t.ask(b, .ForgetProject { project_id: project.clone() }))
+            let _ = t.run_all(b, id)
+            sent.push((protocol.Store.key("request")? ?? "").split("|"))
+            assert [s[1].clone() for s in sent] == ["3", "0", "0", "3", "0"]
+            let path = find_path(sent[0][2])
+            assert sent[0][2].contains("AGENTS.md") && path.starts_with("/") && sent[3][2] == "${sent[0][2]}\n\nBe brief"
+            assert sent[1][2] == "none" && sent[2][2] == "none" && sent[4][2] == "none"
+            // Without tools it is the setup of a plain chat, and with them another.
+            assert sent[0][0] != sent[1][0] && sent[2][0] == sent[1][0] && sent[3][0] != sent[0][0] && sent[4][0] == sent[1][0]
+            assert protocol.Store.thread(id)?.messages[1].setup == sent[0][0]
+            assert refused_with(t.ask(b, .CreateThread { account_id: account.clone(), model: "ls", project_id: .Some(project.clone()) })) == .Some(.NotFound)
+        }?
+    }
+}
+
+priv fn Tester.save_settings(mut t: Tester, b: Bench, account: str, settings: protocol.ModelSettings) -> Outgoing needs { std.tasks.Tasks } {
+    t.ask(b, .SaveAccount { account: protocol.Account { id: account.clone(), label: "Work", api: .Ollama, overrides: [protocol.ModelOverride { model: "nothing", settings: settings.clone() }] } })
+}
+
+priv fn find_path(prompt: str) -> str { prompt.split("\"").get_cloned(1) ?? "" }
+
+test "a project forgotten while a question is open takes its tools with it" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "run-twice")
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            assert is_done(t.ask(b, .ForgetProject { project_id: project.clone() }))
+            assert is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+            assert outline(t.last(b, id)) == "run run Failed Failed done" && results(t.last(b, id)).all({ r => r.contains("project was removed") })
+            assert !testkit.lines_of(log).contains("run run ls")
+        }?
+    }
+}
+
+test "our own folders and the accounts' variables are secret, unless nothing ever asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut _t, _account, project =>
+            protocol.Store.save_account(protocol.Account { id: "env", label: "Env", api: .OpenAI, sign_in: .Env { name: "MY_LOGIN" } })?
+            let p = find_project(project)?
+            let ask = Levels { thread: protocol.Permissions {}, project: p.clone(), tools: protocol.ToolSettings {} }
+            let normal = b.core.place(ask, [], "c1")?
+            assert normal.root == p.path && !normal.outside && normal.call == "c1" && normal.secret_folders == ["/ours"]
+            assert normal.secret_patterns == protocol.SECRET_PATTERNS.to_vec() && normal.secret_variables.contains("MY_LOGIN") && normal.secret_variables.contains("*KEY*")
+            let own = b.core.place(Levels { tools: protocol.ToolSettings { secret_files: .Some(["x"]), secret_variables: .Some([]) }, ..ask.clone() }, [], "c1")?
+            assert own.secret_patterns == ["x"] && own.secret_variables == ["MY_LOGIN"] && own.secret_folders == ["/ours"]
+            let outside = b.core.place(Levels { thread: protocol.Permissions { mode: .Some(.Custom), outside: .Some(.Ask) }, ..ask.clone() }, [], "c1")?
+            assert outside.outside && outside.secret_folders == ["/ours"]
+            let free = b.core.place(Levels { thread: protocol.Permissions { mode: .Some(.NeverAsk) }, ..ask }, [], "c1")?
+            assert free.outside && free.secret_patterns.is_empty() && free.secret_folders.is_empty() && free.secret_variables.is_empty()
+        }?
+    }
+}
+
+test "projects are folders that exist, once each, and folders can be listed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, _account, project =>
+            let root = find_project(project)?.path
+            for name in ["b", "A", ".hidden"] { std.sys.Fs.make_dir_all("$root/$name")? }
+            std.sys.write_text("$root/file", "x")?
+            std.sys.Fs.make_dir_all("$root/b/deep")?
+            for same in [root.clone(), "$root/", "$root/b/..", " $root "] { assert t.project(b, same) == project }
+            assert t.project(b, "$root/b") != project
+            for (bad, kind) in [("$root/none", protocol.ErrorKind.NotFound), ("$root/file", .Invalid), ("b", .Invalid), ("", .Invalid), ("$root/b\0", .Invalid)] {
+                assert refused_with(t.ask(b, .OpenProject { path: bad.clone() })) == .Some(kind)
+                assert refused_with(t.ask(b, .ListFolders { path: .Some(bad.clone()) })) == .Some(kind)
+            }
+            assert t.ask(b, .RenameProject { project_id: project.clone(), name: " My\nproject " }) is .Reply { reply: .Project { project: p }, .. } && p.name == "My project"
+            assert refused_with(t.ask(b, .RenameProject { project_id: "nope", name: "x" })) == .Some(.NotFound)
+            assert t.ask(b, .ListProjects) is .Reply { reply: .Projects { projects }, .. } && projects.len() == 2
+            assert t.ask(b, .ListFolders { path: .Some(root.clone()) }) is .Reply { reply: .Folders { path, parent, names }, .. } && path == root && parent.is_some() && names == [".hidden", "A", "b"]
+            assert t.ask(b, .ListFolders { path: .None }) is .Reply { reply: .Folders { path, .. }, .. } && path == std.sys.Fs.resolve("/tmp")?
+            assert t.ask(b, .ListFolders { path: .Some("/") }) is .Reply { reply: .Folders { path: "/", parent: .None, .. }, .. }
+            let long = protocol.Permissions { commands: [std.text.repeat("x", 300000)] }
+            assert refused_with(t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: long })) == .Some(.Invalid)
+        }?
+    }
+}
+
+test "what is too long for one message is shortened in the details" {
+    let long = std.text.repeat("é\n", 4000000)
+    let d = fitting(protocol.ToolDetail { question: "make", output: long, diff: "+x" })
+    assert json_size(d) <= 8388608 && d.question == "make" && d.diff == "+x" && d.output.contains("bytes are not shown") && d.output.starts_with("é\n") && d.output.ends_with("é\n")
+}
