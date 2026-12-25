@@ -130,7 +130,7 @@ data/
 - Nothing is written into the project folder except by the tools.
 - Deleting a thread deletes its changes and outputs. The dialog says that undo goes with it.
 - **To clients,** results are shortened to 4 KB and `extra` is left out. `GetToolDetail` fetches the rest. This matters because a message can be at most 16 MB.
-- The whole thread file is still rewritten about once a second while text streams. Measure this with 200 calls. If it is slow, keep the unfinished reply in a file of its own. That would change only `store`.
+- The whole thread file is rewritten about once a second while text streams. [Measured](../architecture/storage.md#thread-list) with 200 calls: fast enough.
 
 ## Permissions
 
