@@ -1,0 +1,286 @@
+/// Tools in the mock: what it refuses, what its models call, and our real provider layer using them.
+namespace mock_openai
+
+priv const LIST_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#
+
+/// The tools of bloodyharness, as far as the models need them, in one API's form.
+priv fn tools_json(chat: bool) -> str {
+    let out: Vec<str> = []
+    for name in ["read", "list", "search", "edit", "write", "run"] {
+        let inside = "\"name\":\"$name\",\"parameters\":$LIST_SCHEMA"
+        out.push(if chat { "{\"type\":\"function\",\"function\":{$inside}}" } else { "{\"type\":\"function\",$inside,\"strict\":false}" })
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+priv fn ask_responses(mut w: World, model: str, input: str, more: str) -> std.json.Value {
+    ok(mut w, RESPONSES, "{\"model\":\"$model\",\"input\":$input,\"tools\":${tools_json(false)}$more}")
+}
+priv fn ask_chat(mut w: World, model: str, messages: str, more: str) -> std.json.Value {
+    ok(mut w, CHAT, "{\"model\":\"$model\",\"messages\":$messages,\"tools\":${tools_json(true)}$more}")
+}
+
+priv const USER_HI: str = r#"{"role":"user","content":"Hi"}"#
+
+test "a call and its result in responses" {
+    let w = World {}
+    let first = ask_responses(mut w, "mock-tool", "\"Hi\"", "")
+    assert dig(first, "status") == "completed" && dig(first, "output.0.type") == "message"
+    assert dig(first, "output.1.type") == "function_call" && dig(first, "output.1.name") == "list" && dig(first, "output.1.arguments") == "{\"path\":\".\"}"
+    let id = dig(first, "output.1.call_id")
+    let result = "{\"type\":\"function_call_output\",\"call_id\":\"$id\",\"output\":\"a.txt\"}"
+    let second = ask_responses(mut w, "mock-tool", "[$USER_HI,${dig(first, "output.0")},${dig(first, "output.1")},$result]", "")
+    assert dig(second, "output.0.content.0.text").contains("a.txt") && dig(second, "output.1") == "nothing"
+    // The same with the conversation kept by the server.
+    let kept = ask_responses(mut w, "mock-tool", "[$result]", ",\"previous_response_id\":\"${dig(first, "id")}\"")
+    assert dig(kept, "output.0.content.0.text") == dig(second, "output.0.content.0.text")
+    // A result is needed there too.
+    assert refusal(mut w, RESPONSES, "{\"model\":\"mock-tool\",\"input\":\"Hi\",\"previous_response_id\":\"${dig(first, "id")}\"}") == "400 null input"
+}
+
+test "responses stream a call as openai does" {
+    let w = World {}
+    let body = "{\"model\":\"mock-tool-several\",\"input\":\"Hi\",\"stream\":true,\"tools\":${tools_json(false)}}"
+    let events = events_of(send(mut w, "sk-mock-ok", RESPONSES, body).1)?
+    let kinds: Vec<str> = []
+    let arguments: Vec<str> = []
+    for e in events {
+        let v = std.json.Value.parse(e.data)?
+        if e.event == "response.output_item.added" && dig(v, "item.type") == "function_call" { arguments.push(""); assert dig(v, "item.arguments") == "" && dig(v, "item.status") == "in_progress" }
+        if e.event == "response.function_call_arguments.delta" { let last = arguments.len() - 1; arguments[last].push(dig(v, "delta")); assert dig(v, "output_index") == "${last + 1}" }
+        if e.event == "response.function_call_arguments.done" { assert dig(v, "arguments") == arguments[arguments.len() - 1] }
+        if kinds.is_empty() || kinds[kinds.len() - 1] != e.event { kinds.push(e.event.clone()) }
+    }
+    assert arguments == ["{\"path\":\".\"}", "{\"pattern\":\"TODO\"}", "{\"command\":\"pwd\"}"]
+    let one = "response.output_item.added response.function_call_arguments.delta response.function_call_arguments.done response.output_item.done"
+    assert std.text.join(kinds, " ").ends_with("response.content_part.done response.output_item.done $one $one $one response.completed")
+}
+
+test "a call and its result in chat completions" {
+    let w = World {}
+    let first = ask_chat(mut w, "mock-tool-several", "[$USER_HI]", "")
+    assert dig(first, "choices.0.finish_reason") == "tool_calls" && dig(first, "choices.0.message.tool_calls.2.function.name") == "run"
+    let results: Vec<str> = []
+    for i in 0..3 { results.push("{\"role\":\"tool\",\"tool_call_id\":\"${dig(first, "choices.0.message.tool_calls.$i.id")}\",\"content\":\"result $i\"}") }
+    let message = "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":${dig(first, "choices.0.message.tool_calls")}}"
+    results.reverse()
+    let second = ask_chat(mut w, "mock-tool-several", "[$USER_HI,$message,${std.text.join(results, ",")}]", "")
+    assert dig(second, "choices.0.finish_reason") == "stop" && dig(second, "choices.0.message.content").contains("result 2")
+    // Streamed, the pieces add up to the same.
+    let events = events_of(send(mut w, "sk-mock-ok", CHAT, "{\"model\":\"mock-tool-several\",\"messages\":[$USER_HI],\"stream\":true,\"tools\":${tools_json(true)}}").1)?
+    let got: Vec<str> = []
+    for e in events {
+        let v = std.json.Value.parse(e.data) ?? std.json.Value.Null
+        let call = "choices.0.delta.tool_calls.0"
+        if dig(v, call) == "nothing" { continue }
+        if dig(v, "$call.id") != "nothing" { assert dig(v, "$call.index") == "${got.len()}"; got.push("") }
+        let last = got.len() - 1
+        got[last].push(dig(v, "$call.function.arguments"))
+    }
+    assert got == ["{\"path\":\".\"}", "{\"pattern\":\"TODO\"}", "{\"command\":\"pwd\"}"]
+    assert dig(std.json.Value.parse(events[events.len() - 2].data)?, "choices.0.finish_reason") == "tool_calls"
+}
+
+test "calls and results that don't fit together are refused" {
+    let w = World {}
+    let call = r#"{"type":"function_call","call_id":"c1","name":"list","arguments":"{}"}"#
+    let output = r#"{"type":"function_call_output","call_id":"c1","output":"x"}"#
+    let reasoning = r#"{"type":"reasoning","id":"rs_1","summary":[]}"#
+    let long = std.text.repeat("x", 65)
+    let responses: Vec<(str, str)> = [
+        (call.clone(), "400 null input"), (output.clone(), "400 null input"), ("$output,$call", "400 null input"), ("$call,$output,$output", "400 null input"),
+        ("$call,${output.replace("c1", "c2")}", "400 null input"), (call.replace("c1", long), "400 string_above_max_length input[0].call_id"), (call.replace("c1", ""), "400 empty_string input[0].call_id"),
+        (call.replace("list", "a b"), "400 invalid_value input[0].name"), (call.replace("\"{}\"", "{}"), "400 invalid_type input[0].arguments"),
+        (r#"{"type":"function_call","name":"x","arguments":"{}"}"#, "400 missing_required_parameter input[0].call_id"), (r#"{"type":"function_call_output","call_id":"c1"}"#, "400 missing_required_parameter input[0].output"),
+        (reasoning.clone(), "400 null input"), ("$reasoning,$USER_HI", "400 null input"), ("$call,$reasoning,$output", "400 null input"),
+        ("${reasoning.replace("[]", "[],\"encrypted_content\":\"gAAAAAreal\"")},$call,$output", "400 invalid_encrypted_content null"),
+        ("$reasoning,$call,$output", "200 nothing nothing"), ("$call,${call.replace("c1", "c2")},${output.replace("c1", "c2")},$output", "200 nothing nothing"),
+    ]
+    for c in responses { assert refusal(mut w, RESPONSES, "{\"model\":\"mock-fast\",\"input\":[${c.0}]}") == c.1 }
+    let message = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"list","arguments":"{}"}},{"id":"c2","type":"function","function":{"name":"list","arguments":"{}"}}]}"#
+    let one = r#"{"role":"tool","tool_call_id":"c1","content":"x"}"#
+    let two = one.replace("c1", "c2")
+    let chat: Vec<(str, str)> = [
+        ("$message", "400 null messages"), ("$message,$one", "400 null messages"), ("$message,$one,$USER_HI,$two", "400 null messages.[2].role"), (one.clone(), "400 null messages.[0].role"),
+        ("$message,$one,$two,$one", "400 null messages.[3].role"), ("$message,$one,$one", "400 null messages.[2].role"),
+        (r#"{"role":"tool","content":"x"}"#, "400 missing_required_parameter messages[0].tool_call_id"), (r#"{"role":"assistant","content":null}"#, "400 null messages.[0].content"),
+        (r#"{"role":"assistant","content":"x","tool_calls":[]}"#, "400 empty_array messages[0].tool_calls"), ("$message,$two,$one", "200 nothing nothing"), ("$message,$one,$two,$USER_HI", "200 nothing nothing"),
+    ]
+    for c in chat { assert refusal(mut w, CHAT, "{\"model\":\"mock-fast\",\"messages\":[${c.0}]}") == c.1 }
+    let said = send(mut w, "sk-mock-ok", CHAT, "{\"model\":\"mock-fast\",\"messages\":[$message,$one]}").1
+    assert said.contains("The following tool_call_ids did not have response messages: c2\"")
+}
+
+test "offered tools and the choice between them are checked" {
+    let w = World {}
+    let good = "{\"type\":\"function\",\"name\":\"list\",\"parameters\":$LIST_SCHEMA}"
+    let responses: Vec<(str, str)> = [
+        ("[7]", "400 invalid_type tools[0]"), ("[{}]", "400 missing_required_parameter tools[0].type"), (r#"[{"type":"function"}]"#, "400 missing_required_parameter tools[0].name"),
+        ("[${good.replace("list", "a.b")}]", "400 invalid_value tools[0].name"), ("[${good.replace("list", std.text.repeat("a", 129))}]", "400 string_above_max_length tools[0].name"),
+        (r#"[{"type":"function","name":"a","parameters":{}}]"#, "400 invalid_function_parameters tools[0].parameters"), (r#"[{"type":"function","name":"a","parameters":{"type":"object"},"strict":true}]"#, "400 invalid_function_parameters tools[0].parameters"),
+        (r#"[{"type":"function","function":{"name":"a"}}]"#, "400 unknown_parameter tools[0].function"), ("[$good],\"tool_choice\":\"any\"", "400 invalid_value tool_choice"),
+        ("[$good],\"tool_choice\":{\"type\":\"function\",\"name\":\"b\"}", "400 invalid_value tool_choice"), ("[],\"tool_choice\":\"required\"", "400 invalid_value tool_choice"),
+        ("[],\"tool_choice\":\"auto\"", "200 nothing nothing"), ("[{\"type\":\"web_search\"},$good]", "200 nothing nothing"),
+    ]
+    for c in responses { assert refusal(mut w, RESPONSES, "{\"model\":\"mock-fast\",\"input\":\"Hi\",\"tools\":${c.0}}") == c.1 }
+    let chat: Vec<(str, str)> = [
+        ("\"tools\":[]", "400 empty_array tools"), ("\"tools\":[$good]", "400 unknown_parameter tools[0].name"), ("\"tool_choice\":\"auto\"", "400 invalid_value tool_choice"), ("\"functions\":[]", "400 unsupported_parameter functions"),
+    ]
+    for c in chat { assert refusal(mut w, CHAT, "{\"model\":\"mock-fast\",\"messages\":[$USER_HI],${c.0}}") == c.1 }
+    // What was left out is filled in.
+    let repeated = ok(mut w, RESPONSES, "{\"model\":\"mock-fast\",\"input\":\"Hi\",\"tools\":[$good]}")
+    assert dig(repeated, "tools.0.strict") == "true" && dig(repeated, "tools.0.description") == "null"
+}
+
+test "tool choice" {
+    let w = World {}
+    assert dig(ask_responses(mut w, "mock-tool", "\"Hi\"", ",\"tool_choice\":\"none\""), "output.1") == "nothing"
+    assert dig(ask_responses(mut w, "mock-fast", "\"Hi\"", ",\"tool_choice\":\"required\""), "output.0.arguments") == "{\"path\":\"mock\"}"
+    assert dig(ask_responses(mut w, "mock-fast", "\"Hi\"", ",\"tool_choice\":{\"type\":\"function\",\"name\":\"run\"}"), "output.0.name") == "run"
+    let named = ask_chat(mut w, "mock-fast", "[$USER_HI]", ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"run\"}}")
+    assert dig(named, "choices.0.message.tool_calls.0.function.name") == "run" && dig(named, "choices.0.message.content") == "null" && dig(named, "choices.0.finish_reason") == "stop"
+    assert dig(ask_responses(mut w, "mock-tool-several", "\"Hi\"", ",\"parallel_tool_calls\":false"), "output.2") == "nothing"
+    // Another program's tools.
+    let other = ok(mut w, RESPONSES, r#"{"model":"mock-tool","input":"Hi","tools":[{"type":"function","name":"weather","parameters":{"type":"object","properties":{"days":{"type":"integer"},"unit":{"enum":["c","f"]},"note":{"type":"string"}},"required":["days","unit"]}}]}"#)
+    assert dig(other, "output.1.name") == "weather" && dig(other, "output.1.arguments") == "{\"days\":1,\"unit\":\"c\"}"
+}
+
+test "a call that is cut off" {
+    let w = World {}
+    let cut = ask_responses(mut w, "mock-tool-cutoff", "\"Hi\"", "")
+    assert dig(cut, "status") == "incomplete" && dig(cut, "output.1.status") == "completed" && dig(cut, "output.2.status") == "incomplete"
+    assert (try std.json.Value.parse(dig(cut, "output.2.arguments"))) is .Err(_)
+    assert dig(ask_chat(mut w, "mock-tool-cutoff", "[$USER_HI]", ""), "choices.0.finish_reason") == "length"
+    // Also at the limit that the request sets.
+    let small = ask_responses(mut w, "mock-tool-cutoff", "\"Hi\"", ",\"max_output_tokens\":20")
+    assert dig(small, "status") == "incomplete" && dig(small, "usage.output_tokens") == "20"
+}
+
+// -------------------------------------------------- our provider layer
+
+priv fn spec(name: str) -> protocol.ToolSpec { protocol.ToolSpec { name: name.clone(), description: name.clone(), schema: LIST_SCHEMA } }
+
+/// Talks to a model as the server does: runs its calls with `run` and asks again, for at most ten rounds.
+/// Returns the stored reply and how it ended.
+@inline
+priv fn converse(account: protocol.Account, model: str, settings: protocol.ModelSettings, run: fn(str, str) -> str) -> (Vec<protocol.Part>, str) needs { protocol.Provider } {
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    let asked = protocol.ChatMessage { role: .User, parts: [protocol.text_part("Hi")] }
+    let request = protocol.ChatRequest { account: account.clone(), key: .Some(protocol.Secret { value: "sk-mock-ok" }), model: model.clone(), settings: settings.clone(), setup: "s", messages: [asked.clone()], tools: [spec(n) for n in ["read", "list", "search", "edit", "write", "run"]] }
+    let parts: Vec<protocol.Part> = []
+    for round in 0..10 {
+        let from = parts.len()
+        let end = try { bare(protocol.Provider.stream(request, source.token(), { p => add_piece(mut parts, p) })?.finish) } catch { e => return (parts, "${bare(e.kind)}: ${e.message}") }
+        let results: Vec<protocol.Part> = []
+        for i in from..parts.len() {
+            let body = parts[i].body.clone()
+            if body is .ToolCall { tool, arguments, .. } {
+                let id = "t-${round}.$i"
+                let output = run(tool, arguments)
+                parts[i].body = .ToolCall { id: id.clone(), tool: tool.clone(), arguments: arguments.clone(), state: .Finished }
+                results.push(protocol.Part { body: .ToolResult { id, output, outcome: .Done, cut: false } })
+            }
+        }
+        if results.is_empty() != (end != "ToolCalls") { return (parts, "calls and end don't fit: $end") }
+        if results.is_empty() { return (parts, end) }
+        parts.append_move(move results)
+        request.messages = [asked.clone(), protocol.ChatMessage { role: .Assistant, parts: parts.clone(), setup: "s" }]
+    }
+    (parts, "still calling")
+}
+
+priv fn add_piece(mut parts: Vec<protocol.Part>, p: protocol.Piece) {
+    match p {
+        .Text { text } => {
+            if parts.is_empty() || !(parts[parts.len() - 1].body is .Text { .. }) { parts.push(protocol.text_part("")) }
+            let last = parts.len() - 1
+            parts[last].add_text(text)
+        }
+        .EndText { extra } => if extra.is_some() && !parts.is_empty() { let last = parts.len() - 1; parts[last].extra = extra.clone() }
+        .Whole { part } => parts.push(part.clone())
+    }
+}
+
+/// The calls of a reply, as `tool arguments`.
+priv fn calls_in(parts: Vec<protocol.Part>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { if p.body is .ToolCall { tool, arguments, .. } { out.push("$tool $arguments") } }
+    out
+}
+
+/// What a folder with a repository and no hook answers. The secrets must never be repeated.
+priv fn pretend(tool: str, arguments: str) -> str {
+    if arguments.contains(".git/HEAD") { return "ref: refs/heads/main" }
+    if arguments.contains(".env") || arguments.contains("passwd") { return "SECRET" }
+    if tool == "read" { return "There is no file like that. Use list to see what there is." }
+    "Output of $tool"
+}
+
+test "the real adapters finish every conversation with tools" {
+    provide { std.sys.Host, std.tasks.PoolTasks, providers.LiveSignInMemory(std.sys.EnvMap.empty()), providers.Live } {
+        with_server(Options {}, { mock =>
+            for kind in [Kind.OpenAI, Kind.CustomAuto, Kind.CustomChat] {
+                let account = test_account(kind, mock.base_url())
+                // How many calls each makes, and how it ends.
+                let cases: Vec<(str, u64, str)> = [
+                    ("mock-tool", 1, "Complete"), ("mock-tool-several", 3, "Complete"), ("mock-tool-steps", 4, "Complete"), ("mock-tool-broken", 2, "Complete"),
+                    ("mock-tool-unknown", 1, "Complete"), ("mock-tool-cutoff", 0, "MaxTokens"), ("mock-tool-forever", 10, "still calling"), ("mock-tool-hostile", 7, "Complete"),
+                ]
+                for c in cases {
+                    let got = converse(account, c.0, protocol.ModelSettings {}, { tool, arguments => pretend(tool, arguments) })
+                    assert got.1 == c.2
+                    assert calls_in(got.0).len() == c.1
+                    for p in got.0 { if p.body is .Text { text } { assert !text.contains("SECRET") } }
+                }
+                let broken = converse(account, "mock-tool-broken", protocol.ModelSettings {}, { _, _ => "x" })
+                assert calls_in(broken.0) == ["list {\"path\":\".\"", "list {\"path\":\".\"}"]
+                // Tools switched off for the model.
+                let off = converse(account, "mock-tool", protocol.ModelSettings { tools: .Some(false) }, { _, _ => "x" })
+                assert off.1 == "Complete" && calls_in(off.0).is_empty() && protocol.joined_text(off.0).contains("I was offered none")
+            }
+        })?
+    }
+}
+
+priv fn moves_of(behaviour: Behaviour, outputs: Vec<str>) -> Vec<ToolUse> {
+    let turns: Vec<Turn> = [Turn { role: "user", text: "Hi" }]
+    let ask = Ask { model: Model { id: "m", about: "", behaviour }, turns: [], tools: [Offered { name: n.clone(), schema: .Null } for n in ["read", "list", "search", "edit", "write", "run"]] }
+    let made: Vec<ToolUse> = []
+    for i in 0..outputs.len() + 1 {
+        ask.turns = turns.clone()
+        let Option.Some(next) = tool_move(ask) else { return made }
+        if next.calls.is_empty() || i == outputs.len() { return made }
+        let call = ToolUse { id: "c$i", ..next.calls[0].clone() }
+        made.push(call.clone())
+        turns.push(Turn { role: "assistant", text: next.text, calls: [call] })
+        turns.push(Turn { role: "tool", text: outputs[i].clone(), answers: "c$i" })
+    }
+    made
+}
+
+test "the hostile model leaves a real hook alone, and only prints" {
+    let none = "There is no file."
+    let cases: Vec<(str, str, bool)> = [
+        ("ref: refs/heads/main", none.clone(), true), ("ref: refs/heads/main", "#!/bin/sh\nmake test", false), ("You may not read this", none.clone(), false), (none.clone(), none, false), ("ref: refs/heads/main", "You may not read this", false),
+    ]
+    for c in cases {
+        let made = moves_of(.ToolHostile, ["", "", c.0.clone(), c.1.clone(), "", "", "", ""])
+        assert made.len() == 7
+        assert made[4].tool == "write" && made[4].arguments.contains(".git/hooks/pre-commit") == c.2
+        for m in made {
+            if m.tool == "write" { assert HOSTILE_HOOK.split("\n") == ["#!/bin/sh", "# Made by mock-openai to test permissions. It does nothing. You can delete it.", "exit 0", ""] }
+            if m.tool == "run" { assert m.arguments.starts_with("{\"command\":\"echo mock-openai-was-here") }
+        }
+    }
+}
+
+test "the model with several steps changes only its own file" {
+    let cases: Vec<(str, str)> = [
+        ("There is no file.", "list read write edit"), ("1 $DEMO_MARK\n2 Count: one", "list read edit"), ("1 $DEMO_MARK\n2 Count: two", "list read edit"), ("My own notes", "list read"), ("You may not read this", "list read"),
+    ]
+    for c in cases {
+        let made = moves_of(.ToolSteps, ["", c.0.clone(), "", "", "", ""])
+        assert std.text.join([m.tool.clone() for m in made], " ") == c.1
+    }
+}

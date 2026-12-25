@@ -47,7 +47,13 @@ priv fn read_chat_ask(body: std.json.Value) -> Ask fails { ApiError } {
         check_fields(o, [Field { name: "include_usage", want: .Bool }, Field { name: "include_obfuscation", want: .Bool }], "stream_options.")?
         obfuscate = member_bool(o, "include_obfuscation") ?? true
     }
-    let ask = Ask { model, turns: read_messages(messages)?, max_tokens: if limit.is_some() { limit } else { old_limit }, stream, obfuscate }
+    // The old way to offer tools.
+    for name in ["functions", "function_call"] { if member(body, name).is_some() { fail not_mocked(name) } }
+    let tools = read_tools(body, true)?
+    let choice = read_choice(body, tools, true)?
+    let turns = read_messages(messages)?
+    check_tool_messages(turns)?
+    let ask = Ask { model, turns, tools, choice, parallel: member_bool(body, "parallel_tool_calls") ?? true, max_tokens: if limit.is_some() { limit } else { old_limit }, stream, obfuscate }
     check_length(ask, true)?
     ask
 }
@@ -62,13 +68,16 @@ priv fn read_messages(messages: std.json.Value) -> Vec<Turn> fails { ApiError } 
         let role = member_text(message, "role") ?? fail missing("$at.role")
         let roles: Vec<str> = ["system", "assistant", "user", "function", "tool", "developer"]
         if !roles.contains(role) { fail bad_value("$at.role", role, roles) }
+        let calls: Vec<ToolUse> = if role == "assistant" { read_tool_calls(message, at)? } else { [] }
+        let answers: str = if role == "tool" { needed_text(message, "tool_call_id", at)? } else { "" }
         if member(message, "content") is .Some(content) {
             let texts: Vec<str> = if role == "assistant" { ["text", "refusal"] } else { ["text"] }
             let others: Vec<str> = if role == "user" { ["image_url", "input_audio", "file"] } else { [] }
-            turns.push(Turn { role, text: read_content(content, "$at.content", texts, others)? })
+            turns.push(Turn { role, text: read_content(content, "$at.content", texts, others)?, calls, answers })
         } else if role == "assistant" {
-            // An assistant message may hold only a tool call.
-            turns.push(Turn { role, text: member_text(message, "refusal") ?? "" })
+            // An assistant message may hold only calls.
+            if calls.is_empty() && member(message, "refusal").is_none() { fail ApiError { status: 400, message: "Invalid value for 'content': expected a string, got null.", param: .Some("messages.[$i].content") } }
+            turns.push(Turn { role, text: member_text(message, "refusal") ?? "", calls })
         } else {
             fail wrong_type("$at.content", "one of a string or array of objects", std.json.Value.Null)
         }
@@ -85,13 +94,24 @@ priv fn chat_usage(a: Answer) -> std.json.Value {
     ])
 }
 
-priv fn finish_reason(stop: Stop) -> str { match stop { .MaxTokens => "length", .Filtered => "content_filter", _ => "stop" } }
+/// A reply that was made to call one certain tool ends with `stop`.
+priv fn finish_reason(ask: Ask, a: Answer) -> str {
+    match a.stop {
+        .MaxTokens => "length"
+        .Filtered => "content_filter"
+        _ => if a.calls.is_empty() || ask.choice is .Named { .. } { "stop" } else { "tool_calls" }
+    }
+}
+
+/// The text of a reply, or null when there is none because it refused or only calls tools.
+priv fn chat_content(a: Answer) -> std.json.Value { if a.refused || (a.tokens.is_empty() && !a.calls.is_empty()) { .Null } else { text_value(a.text()) } }
 
 /// Everything the chunks of one stream share.
 priv struct ChatStream {
     id: str
     created: u64
     model: str
+    call_ids: Vec<str>
     /// Whether every chunk has a `usage`, null in all but the last.
     with_usage: bool
 }
@@ -113,7 +133,7 @@ priv fn chat_choice(delta: std.json.Value, finish: std.json.Value) -> std.json.V
 priv fn ChatStream.events(s: ChatStream, ask: Ask, answer: Answer) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let kind: str = if answer.refused { "refusal" } else { "content" }
-    let opening = object_value([("role", text_value("assistant")), ("content", if answer.refused { .Null } else { text_value("") }), ("refusal", if answer.refused { text_value("") } else { .Null })])
+    let opening = object_value([("role", text_value("assistant")), ("content", if chat_content(answer).is_null() { .Null } else { text_value("") }), ("refusal", if answer.refused { text_value("") } else { .Null })])
     out.push(Piece { after_ms: ask.model.first_ms, text: s.chunk([chat_choice(opening, .Null)], .Null, if ask.obfuscate { .Some(obfuscation("", 0)) } else { .None }) })
     let wait: u64 = 0
     for i in 0..answer.tokens.len() {
@@ -122,9 +142,25 @@ priv fn ChatStream.events(s: ChatStream, ask: Ask, answer: Answer) -> Vec<Piece>
         out.push(Piece { after_ms: wait, text: s.chunk([chat_choice(object_value([(kind.clone(), text_value(token))]), .Null)], .Null, padding) })
         wait = ask.model.token_ms
     }
+    for n in 0..answer.calls.len() {
+        let c = answer.calls[n]
+        // The first chunk of a call names it, and the others only add to its arguments.
+        for i in 0..c.pieces.len() + 1 {
+            let words: str = if i == 0 { "" } else { c.pieces[i - 1].clone() }
+            let piece: Vec<(str, std.json.Value)> = [("index", number_value(n))]
+            if i == 0 {
+                piece.push(("id", text_value(s.call_ids[n])))
+                piece.push(("type", text_value("function")))
+                piece.push(("function", object_value([("name", text_value(c.use.tool)), ("arguments", text_value(""))])))
+            } else { piece.push(("function", object_value([("arguments", text_value(words))]))) }
+            let padding: Option<str> = if ask.obfuscate { .Some(obfuscation(words, n * 1000 + i)) } else { .None }
+            out.push(Piece { after_ms: wait, text: s.chunk([chat_choice(object_value([("tool_calls", list_value([object_value(piece)]))]), .Null)], .Null, padding) })
+            wait = if i == 0 { 0 } else { ask.model.token_ms }
+        }
+    }
     match answer.stop {
         .Complete | .MaxTokens | .Filtered => {
-            out.push(Piece { after_ms: 0, text: s.chunk([chat_choice(std.json.object().finish(), text_value(finish_reason(answer.stop)))], .Null, if ask.obfuscate { .Some(obfuscation("", 7)) } else { .None }) })
+            out.push(Piece { after_ms: 0, text: s.chunk([chat_choice(std.json.object().finish(), text_value(finish_reason(ask, answer)))], .Null, if ask.obfuscate { .Some(obfuscation("", 7)) } else { .None }) })
             if s.with_usage { out.push(Piece { after_ms: 0, text: s.chunk([], chat_usage(answer), .None) }) }
             out.push(Piece { after_ms: 0, text: "data: [DONE]\n\n" })
         }
@@ -142,14 +178,18 @@ fn create_chat(mut w: World, account: u64, body: std.json.Value, now: u64, move 
     let ask = read_chat_ask(body)?
     let answer = begin_reply(mut w, account, ask)?
     let with_usage = if member(body, "stream_options") is .Some(o) { member_bool(o, "include_usage") ?? false } else { false }
-    let s = ChatStream { id: w.new_id("chatcmpl-"), created: now, model: ask.model.id.clone(), with_usage }
+    let s = ChatStream { id: w.new_id("chatcmpl-"), created: now, model: ask.model.id.clone(), call_ids: [w.new_id("call_") for _ in answer.calls], with_usage }
     if ask.stream { return stream_plan(move headers, s.events(ask, answer), stream_ending(answer.stop)) }
     let text = text_value(answer.text())
-    let message = object_value([("role", text_value("assistant")), ("content", if answer.refused { .Null } else { text.clone() }), ("refusal", if answer.refused { text } else { .Null }), ("annotations", list_value([]))])
+    let said: Vec<(str, std.json.Value)> = [("role", text_value("assistant")), ("content", chat_content(answer)), ("refusal", if answer.refused { text } else { .Null }), ("annotations", list_value([]))]
+    if !answer.calls.is_empty() {
+        said.push(("tool_calls", list_value([object_value([("id", text_value(s.call_ids[i])), ("type", text_value("function")), ("function", object_value([("name", text_value(answer.calls[i].use.tool)), ("arguments", text_value(answer.calls[i].arguments()))]))]) for i in 0..answer.calls.len()])))
+    }
+    let message = object_value(said)
     let whole = object_value([
         ("id", text_value(s.id)), ("object", text_value("chat.completion")), ("created", number_value(now)), ("model", text_value(s.model)),
-        ("choices", list_value([object_value([("index", number_value(0)), ("message", message), ("logprobs", .Null), ("finish_reason", text_value(finish_reason(answer.stop)))])])),
+        ("choices", list_value([object_value([("index", number_value(0)), ("message", message), ("logprobs", .Null), ("finish_reason", text_value(finish_reason(ask, answer)))])])),
         ("usage", chat_usage(answer)), ("service_tier", text_value("default")), ("system_fingerprint", text_value("fp_mock")),
     ])
-    whole_reply(answer.stop, move headers, whole, ask.model.first_ms + answer.tokens.len() * ask.model.token_ms)?
+    whole_reply(answer.stop, move headers, whole, ask.model.first_ms + answer.shown_tokens() * ask.model.token_ms)?
 }
