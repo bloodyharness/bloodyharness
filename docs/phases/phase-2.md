@@ -92,6 +92,8 @@ What that means when you switch:
 - **Forms** with unsaved text, such as instructions, are still there when you come back.
 - **An export** goes on. The question where to save it comes even if you look at another server, and "Saved as" stands where you asked for it.
 - **Notifications** come from every connected server, and a click leads to the right one. The number on the icon counts the questions of all.
+- **The thread that was open last** is remembered with its server, and opens again if that server is the one shown at the start.
+- **Files of another machine** can't be opened in Finder or in your editor.
 - **What a server can do** is asked of each one, so an older server offers less.
 - **How the app looks, and the notification settings,** belong to this computer and are the same for all servers.
 

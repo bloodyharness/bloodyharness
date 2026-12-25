@@ -121,6 +121,7 @@ The app starts `ssh` with `ServerAliveInterval=15`, so a dead link is noticed af
 - **`client.Fleet`** does the work, in one task and one more for each connection, test and installation.
 - **A request is noted before its task starts.** A task may begin much later than `fork`. A stop that came in between was once forgotten, and the app then waited forever when closing.
 - **Every answer goes back to the server that asked:** a saved file, pasted text, a timer or a click on a notification. A notification's ID is `server/thread`.
+- **A path from another machine is never opened here.** "Show in Finder" and "Open in editor" are only for the server on this computer.
 - **Nothing meant for one address goes to another.** After a change of the address, what the old connection still had is thrown away and the screens start afresh.
 
 ## Size and speed
@@ -208,3 +209,7 @@ An SDK bundles or finds the server program, starts it with its own data folder, 
 - Tools need permission rules and must be kept inside the project folder. That needs its own design first.
 - Two threads working in the same project can overwrite each other's files. That design has to cover it.
 - Settings found inside an opened project are untrusted. They must not redirect the data folder, change providers or grant permissions.
+
+## Settings of one computer
+
+`app/computer.json` belongs to the app, not to a server: the notification switches, the open thread and whether it opens again, the window's size and place, and the editor. The place counts from the lower left and is kept only on a Mac.
