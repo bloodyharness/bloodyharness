@@ -112,7 +112,7 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
 - Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
 
-The app starts `ssh` with `ServerAliveInterval=15`, so a dead link is noticed after about 45 seconds. With a command of your own, that is up to the command.
+The app starts `ssh` with `ServerAliveInterval=15` and `ServerAliveCountMax=2`, so a dead link is noticed after about 45 seconds: `ssh` asks after 15 and 30 seconds of silence, and gives up when it would ask a third time. With a command of your own, that is up to the command.
 
 ### Several servers
 
