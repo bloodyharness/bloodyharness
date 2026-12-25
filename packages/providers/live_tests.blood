@@ -1,0 +1,302 @@
+/// The network layer against a small server on 127.0.0.1. The model name, or the path for other
+/// requests, picks what the server does.
+namespace providers
+
+priv struct Calls { heads: Vec<str> = [], stop: bool = false }
+
+priv bundle ServerNeeds = { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+/// Runs `body` with a server that is stopped afterwards. Inlined so that `body` can use `assert`.
+@inline
+priv fn with_server(body: |str, std.sync.Shared<std.sync.Mutex<Calls>>| -> ()) needs { ServerNeeds } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let log = std.sync.Shared.new_mutex(Calls {})
+    defer std.sync.Shared.release_mutex(move log)
+    scope {
+        let server = fork { serve(listener, log) }
+        body("http://127.0.0.1:$port/v1", log)
+        std.sync.Shared.with_mutex(log, { mut c => c.stop = true })
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+priv fn serve(listener: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Calls>>) needs { ServerNeeds } {
+    let sockets = std.sync.Channel.new<std.os.Fd>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.sync.Shared.with_mutex(log, { mut c => c.stop }) {
+            let got = try std.sys.Net.accept(listener)
+            match move got {
+                .Ok(fd) => {
+                    match move sockets.try_send(move fd) {
+                        .Ok(_) => ()
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                    }
+                    workers.push_linear(fork { if move (try sockets.recv()) is .Ok(own) { answer(move own, log) } })
+                }
+                .Err(_) => std.tasks.sleep(std.time.millis(2)) ?? ()
+            }
+        }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    std.sync.Channel.close(sockets)
+    std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        let text = buffer.to_str() ?? ""
+        // Every body in these tests is a JSON object with no spaces at its end.
+        if text.contains("\r\n\r\n") && (text.starts_with("GET") || text.ends_with("}")) { break text }
+        if (std.sys.Net.recv(fd, mut buffer) ?? 0) == 0 { break text }
+    }
+}
+
+priv fn send_text(fd: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(fd, std.bytes.of_str(text)) ?? () }
+
+priv fn send_reply(fd: std.os.Fd, status: str, body: str) needs { std.sys.Net } {
+    send_text(fd, "HTTP/1.1 $status\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+priv fn send_delta(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    send_text(fd, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"$text\"}\n\n")
+}
+
+priv fn answer(move fd: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Calls>>) needs { ServerNeeds } {
+    defer std.sys.Net.close_quiet(move fd)
+    // On macOS an accepted socket copies the listener's non-blocking mode.
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let head = read_request(fd)
+    std.sync.Shared.with_mutex(log, { mut c => c.heads.push(head.clone()) })
+    let path = head.split(" ").get(1) ?? ""
+    let auth_ok = !head.contains("Bearer stale")
+    if !auth_ok { send_reply(fd, "401 Unauthorized", r#"{"error":{"message":"Expired token stale"}}"#); return }
+    if path == "/v1/messages" {
+        let sse = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        if head.contains("claude-long-error") {
+            // The key sits across the point where the adapter cuts long messages.
+            send_text(fd, "${sse}data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"${std.text.repeat("a", 497)}sk-secret\"}}\n\n")
+            return
+        }
+        send_text(fd, "${sse}data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n")
+        return
+    }
+    if path == "/v1/models" { send_reply(fd, "200 OK", r#"{"data":[{"id":"a"},{"id":"b"}]}"#); return }
+    if path == "/api/tags" { send_reply(fd, "200 OK", r#"{"models":[{"name":"llama3:8b"}]}"#); return }
+    if path.starts_with("/chatonly/") && !path.ends_with("/chat/completions") { send_reply(fd, "404 Not Found", "{}"); return }
+    if path.starts_with("/none/") { send_reply(fd, "404 Not Found", "<html>no</html>"); return }
+    if head.ends_with("\r\n\r\n{}") { send_reply(fd, "400 Bad Request", r#"{"error":{"message":"model is required"}}"#); return }
+
+    let model = head.split("\"model\":\"").get(1) ?? ""
+    model = model.split("\"").get(0) ?? ""
+    if model == "bad-key" { send_reply(fd, "401 Unauthorized", r#"{"error":{"message":"Incorrect API key provided: sk-secret"}}"#); return }
+    if model == "limited" { send_reply(fd, "429 Too Many Requests", r#"{"error":{"message":"Slow down","code":"rate_limit_exceeded"}}"#); return }
+    if model == "broken" { send_reply(fd, "500 Internal Server Error", "<html>oops</html>"); return }
+    if model == "moved" { send_text(fd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/\r\nContent-Length: 0\r\n\r\n"); return }
+    if model == "not-a-stream" { send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":\"Unexpected endpoint\"}"); return }
+    if model == "no-answer" { wait_for_close(fd); return }
+
+    send_text(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+    if path.ends_with("/chat/completions") {
+        send_text(fd, "data: {\"choices\":[{\"delta\":{\"content\":\"Hé\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"length\"}]}\n\n")
+        return
+    }
+    if model == "late-key-error" {
+        send_delta(fd, "a")
+        send_text(fd, "data: {\"type\":\"error\",\"code\":\"invalid_api_key\",\"message\":\"Expired\"}\n\n")
+        return
+    }
+    send_delta(fd, "one ")
+    if model == "silent" { wait_for_close(fd); return }
+    if model == "cut" { return }
+    if model == "slow" { std.tasks.sleep(std.time.millis(1000)) ?? () }
+    // A character split across two packets.
+    let split = std.bytes.of_str("data: {\"type\":\"response.output_text.delta\",\"delta\":\"é\"}\n\n")
+    let middle = split.len() - 5
+    std.sys.Net.send(fd, split[0..middle]) ?? ()
+    std.tasks.sleep(std.time.millis(10)) ?? ()
+    std.sys.Net.send(fd, split[middle..split.len()]) ?? ()
+    send_text(fd, "data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+}
+
+/// Says nothing until the client gives up.
+priv fn wait_for_close(fd: std.os.Fd) needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut rest) ?? 0) > 0 {}
+}
+
+priv fn local_account(base: str) -> protocol.Account {
+    protocol.Account { label: "x", api: .Custom, chat_api: .Responses, base_url: .Some(base.clone()) }
+}
+
+/// The text, then how it ended.
+priv fn chat(account: protocol.Account, model: str, cancel: std.tasks.CancelToken) -> str needs { protocol.Provider } {
+    let request = protocol.ChatRequest { account: account.clone(), key: .Some("sk-secret"), model: model.clone(), messages: [protocol.ChatMessage { role: .User, text: "Hi" }] }
+    let text = ""
+    let end = try { bare(protocol.Provider.stream(request, cancel, { t => text.push(t) })?) } catch {
+        protocol.Error { kind, message } => "${bare(kind)}: $message"
+    }
+    "$text|$end"
+}
+
+priv fn listed_ids(a: protocol.Account) -> str needs { protocol.Provider } {
+    std.text.join([m.id.clone() for m in protocol.Provider.list_models(a, .Some("k")) ?? []], ",")
+}
+
+priv fn calls(log: std.sync.Shared<std.sync.Mutex<Calls>>) -> u64 { std.sync.Shared.with_mutex(log, { mut c => c.heads.len() }) }
+
+test "live replies and failures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, log =>
+            let account = local_account(base)
+            assert chat(account, "ok", source.token()) == "one é|Complete"
+            assert chat(account, "bad-key", source.token()) == "|BadKey: Incorrect API key provided: [key]"
+            assert chat(account, "limited", source.token()) == "|RateLimited: Slow down"
+            assert chat(account, "broken", source.token()) == "|Provider: The provider answered with HTTP 500"
+            assert chat(account, "moved", source.token()).starts_with("|Provider: The address redirects elsewhere (HTTP 307)")
+            assert chat(account, "cut", source.token()) == "one |Unreachable: The connection closed before the reply was finished"
+            assert chat(account, "not-a-stream", source.token()) == "|Provider: Unexpected endpoint"
+            // One request each: nothing is retried, and a redirect is never followed.
+            assert calls(log) == 7
+            assert std.sync.Shared.with_mutex(log, { mut c => c.heads[0].contains("authorization: Bearer sk-secret\r\n") })
+        })?
+    }
+}
+
+test "live refuses what it can't reach" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        assert chat(local_account("http://127.0.0.1:1/v1"), "ok", source.token()) == "|Unreachable: Can't connect to 127.0.0.1"
+        assert chat(local_account("http://no-such-host.invalid/v1"), "ok", source.token()).starts_with("|Unreachable: Can't ")
+    }
+}
+
+test "live runs 40 replies at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, _ =>
+            let account = local_account(base)
+            let started = std.sys.Clock.now()
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for _ in 0..40 { tasks.push_linear(fork { chat(account, "slow", source.token()) }) }
+                for t in move tasks { assert std.tasks.Task.join_ok(move t) == "one é|Complete" }
+            }
+            // One after another would take 40 seconds.
+            assert std.sys.Clock.now() - started < 5000000000
+        })?
+    }
+}
+
+test "live cancels a silent server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        with_server({ base, _ =>
+            let account = local_account(base)
+            for (model, want) in [("silent", "one |Cancelled"), ("no-answer", "|Cancelled")] {
+                let source = std.tasks.CancelSource.new()
+                defer source.close()
+                scope {
+                    let task = fork { chat(account, model, source.token()) }
+                    std.tasks.sleep(std.time.millis(200)) ?? ()
+                    let asked = std.sys.Clock.now()
+                    source.cancel()
+                    assert std.tasks.Task.join_ok(move task) == want
+                    assert std.sys.Clock.now() - asked < 500000000
+                }
+            }
+        })?
+    }
+}
+
+priv fn command_account(base: str, script: str) -> protocol.Account {
+    protocol.Account { sign_in: .Command { program: "/bin/sh", args: ["-c", script.clone()] }, ..local_account(base) }
+}
+
+test "live refreshes a token once, and never after text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let dir = std.r#test.TempDir.with_prefix("live")?
+        defer dir.close() ?? ()
+        let ran = dir.join("ran")?
+        with_server({ base, log =>
+            // Prints `stale` the first time, which the server refuses, and `fresh` after that.
+            let account = command_account(base, "if mkdir '$ran' 2>/dev/null; then echo stale; else echo fresh; fi")
+            assert chat(account, "ok", source.token()) == "one é|Complete"
+            assert calls(log) == 2
+            assert chat(account, "bad-key", source.token()).starts_with("|BadKey")
+            assert calls(log) == 4
+            assert chat(account, "late-key-error", source.token()) == "a|BadKey: Expired"
+            assert calls(log) == 5
+            let always_stale = command_account(base, "echo stale")
+            assert (try protocol.Provider.list_models(always_stale, .None)) is .Err(protocol.Error { kind: .BadKey, .. })
+            assert calls(log) == 7
+        })?
+    }
+}
+
+test "live cancels a slow sign-in command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let account = command_account("http://127.0.0.1:1/v1", "exec sleep 20")
+        scope {
+            let task = fork { chat(account, "ok", source.token()) }
+            std.tasks.sleep(std.time.millis(200)) ?? ()
+            let asked = std.sys.Clock.now()
+            source.cancel()
+            let end = std.tasks.Task.join_ok(move task)
+            assert end == "|Cancelled"
+            assert std.sys.Clock.now() - asked < 1000000000
+        }
+    }
+}
+
+test "live lists models and tests accounts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, _ =>
+            let root = std.text.strip_suffix(base, "/v1") ?? ""
+            let auto = protocol.Account { chat_api: .Auto, ..local_account(base) }
+            let chat_only = protocol.Account { chat_api: .Auto, ..local_account("$root/chatonly") }
+            let nothing = protocol.Account { chat_api: .Auto, ..local_account("$root/none") }
+            let ollama = protocol.Account { api: .Ollama, ..local_account(root) }
+            assert listed_ids(auto) == "a,b" && listed_ids(ollama) == "llama3:8b"
+            assert (try protocol.Provider.probe(auto, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(chat_only, .Some("k"))) is .Ok(.ChatCompletions)
+            assert (try protocol.Provider.probe(ollama, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(protocol.Account { api: .OpenAI, ..local_account(base) }, .Some("k"))) is .Ok(.Responses)
+            assert (try protocol.Provider.probe(nothing, .Some("k"))).is_err()
+            // An untested server still works, in either style.
+            assert chat(chat_only, "ok", source.token()) == "Hé!|MaxTokens"
+            assert chat(auto, "ok", source.token()) == "one é|Complete"
+        })?
+    }
+}
+
+test "live works with the other adapters" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, log =>
+            let claude = protocol.Account { api: .Anthropic, ..local_account(base) }
+            assert chat(claude, "claude-x", source.token()) == "Hi|MaxTokens"
+            assert !std.sync.Shared.with_mutex(log, { mut c => std.text.lower(c.heads[0]).split("content-type:").len() > 2 })
+            assert !chat(claude, "claude-long-error", source.token()).contains("sk")
+            let hosted = protocol.Account { hosting: .Azure { resource: "r" }, ..claude.clone() }
+            assert (try protocol.Provider.probe(hosted, .Some("k"))) is .Err(protocol.Error { kind: .Invalid, .. })
+            assert calls(log) == 2
+            assert (try protocol.Provider.probe(protocol.Account { custom_models: ["claude-x"], ..hosted }, .Some("k"))).is_ok()
+        })?
+    }
+}

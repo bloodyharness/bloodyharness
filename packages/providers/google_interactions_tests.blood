@@ -1,0 +1,113 @@
+namespace providers
+
+priv fn gemini(hosting: protocol.Hosting, settings: protocol.ModelSettings) -> protocol.ChatRequest {
+    protocol.ChatRequest {
+        account: protocol.Account { id: "g", label: "x", api: .Google, hosting: hosting.clone() }, key: .None, model: "gemini-helium", settings: settings.clone(),
+        messages: [protocol.ChatMessage { role: .User, text: "Hi" }, protocol.ChatMessage { role: .Assistant, text: "Hello" }, protocol.ChatMessage { role: .User, text: "Grüße 👋" }]
+    }
+}
+
+priv const GEMINI_INPUT: str = r#""input":[{"type":"user_input","content":[{"type":"text","text":"Hi"}]},{"type":"model_output","content":[{"type":"text","text":"Hello"}]},{"type":"user_input","content":[{"type":"text","text":"Grüße 👋"}]}],"store":false,"stream":true"#
+
+test "google direct request" {
+    let call = google_interactions_chat(gemini(.Direct, protocol.ModelSettings {}), .Key { value: "k1" })?
+    assert call.post && call.url == "https://generativelanguage.googleapis.com/v1beta/interactions"
+    assert lines(call.headers) == ["x-goog-api-key: k1", "content-type: application/json"]
+    assert call.body == "{\"model\":\"gemini-helium\",$GEMINI_INPUT}"
+    assert lines(google_interactions_chat(gemini(.Direct, protocol.ModelSettings {}), .Token { value: "t1" })?.headers)[0] == "authorization: Bearer t1"
+}
+
+test "google cloud request" {
+    let call = google_interactions_chat(gemini(.GoogleCloud { project: "p-1", location: "global" }, protocol.ModelSettings {}), .Token { value: "t1" })?
+    assert call.url == "https://aiplatform.googleapis.com/v1/projects/p-1/locations/global/interactions"
+    assert lines(call.headers) == ["authorization: Bearer t1", "content-type: application/json"]
+    assert call.body == "{\"model\":\"gemini-helium\",$GEMINI_INPUT}"
+    assert error_of(try google_interactions_chat(gemini(.GoogleCloud { project: "p-1", location: "global" }, protocol.ModelSettings {}), .Key { value: "k1" })).starts_with("BadKey")
+    assert error_of(try google_interactions_chat(gemini(.Azure { resource: "r" }, protocol.ModelSettings {}), .None)).starts_with("Invalid")
+}
+
+test "google settings and extra fields" {
+    let extra = r#"{"store":true,"stream":false,"input":"x","model":"y","generation_config":{"thinking_level":"low","temperature":1},"service_tier":"flex"}"#
+    let r = gemini(.Direct, protocol.ModelSettings { system_prompt: .Some("Be brief"), temperature: .Some(0.5), max_output_tokens: .Some(100), extra_json: .Some(extra) })
+    assert google_interactions_chat(r, .None)?.body == "{\"model\":\"gemini-helium\",\"system_instruction\":\"Be brief\",\"generation_config\":{\"max_output_tokens\":100,\"temperature\":1,\"thinking_level\":\"low\"},$GEMINI_INPUT,\"service_tier\":\"flex\"}"
+}
+
+priv const GEMINI_START: str = r#"event: interaction.created
+data: {"interaction":{"id":"v1_...","status":"in_progress","object":"interaction","model":"gemini-helium"},"event_type":"interaction.created"}
+
+event: interaction.status_update
+data: {"interaction_id":"v1_...","status":"in_progress","event_type":"interaction.status_update"}
+
+event: step.start
+data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"signature":"...","type":"thought_signature"},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index": 0, "delta": {"type": "thought_summary", "content": {"type": "text", "text": "I need to find the GCD..."}}, "event_type": "step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"1, 2, 3, ","type":"text"},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"vier é👋","type":"text"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":1,"event_type":"step.stop"}
+
+"#
+
+test "google recorded streams" {
+    let text = "1, 2, 3, vier é👋"
+    for case in [("completed", "[Complete]"), ("incomplete", "[MaxTokens]"), ("new_status", "[Complete]"), ("failed", "[Provider: Google: the reply failed]"), ("requires_action", "[Provider: Google stopped before the reply was finished (requires_action)]")] {
+        let ending = "event: interaction.completed\ndata: {\"interaction\":{\"id\":\"v1_...\",\"status\":\"${case.0}\",\"usage\":{\"total_tokens\":346},\"object\":\"interaction\",\"model\":\"gemini-helium\"},\"event_type\":\"interaction.completed\"}\n\n"
+        assert replay("$GEMINI_START$ending", true) == "$text${case.1}"
+    }
+    let done = "event: done\ndata: [DONE]\n\n"
+    // Cut off: `[DONE]` alone is not an ending.
+    assert replay("$GEMINI_START$done", true) == text
+    let detail = "data: {\"interaction\":{\"status\":\"failed\",\"errors\":[{\"code\":\"quota_exceeded\",\"message\":\"Daily quota\"}]},\"event_type\":\"interaction.completed\"}\n\n"
+    assert replay(detail, true) == "[RateLimited: Google: Daily quota]"
+}
+
+test "google errors, refusals and malformed events" {
+    let error = "event: error\ndata: {\"error\":{\"message\":\"Deadline expired before operation could complete.\",\"code\":\"gateway_timeout\"},\"event_type\":\"error\"}\n\n"
+    assert replay(error, true) == "[TimedOut: Google: Deadline expired before operation could complete.]"
+    for case in [("safety", "[Refused]"), ("content_blocked", "[Refused]"), ("authentication", "[BadKey: Google: m]"), ("model_not_found", "[UnknownModel: Google: m]"), ("rate_limit_exceeded", "[RateLimited: Google: m]"), ("api_error", "[Provider: Google: m]")] {
+        assert replay("data: {\"error\":{\"message\":\"m\",\"code\":\"${case.0}\"},\"event_type\":\"error\"}\n\n", true) == case.1
+    }
+    assert replay("data: {\"event_type\":\"error\"}\n\n", true) == "[Provider: Google: the reply failed]"
+    for bad in ["{\"index\":1,\"delta\":{\"te", "[]", "null"] {
+        assert replay("data: $bad\n\n", true) == "[Provider: Google sent a reply that could not be read]"
+    }
+    for odd in ["{}", "{\"event_type\":\"step.delta\"}", "{\"event_type\":\"step.delta\",\"delta\":{\"type\":\"text\",\"text\":null}}", "{\"event_type\":\"future.event\"}"] {
+        assert replay("data: $odd\n\n", true) == ""
+    }
+}
+
+test "google model list" {
+    let a = protocol.Account { label: "x", api: .Google }
+    let first = google_interactions_models(a, .Key { value: "k1" }, .None)?
+    assert !first.post && first.url == "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000"
+    assert lines(first.headers) == ["x-goog-api-key: k1"]
+    assert google_interactions_models(a, .None, .Some("a+/="))?.url.ends_with("&pageToken=a%2B%2F%3D")
+    let page = google_interactions_read_models(r#"{"models":[{"name":"models/gemini-helium","displayName":"Gemini Helium","inputTokenLimit":1048576,"outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]},{"name":"models/plain"},{"name":"models/"},null],"nextPageToken":"n1"}"#)?
+    assert page.models == [
+        protocol.ModelInfo { id: "gemini-helium", name: "Gemini Helium", context_tokens: .Some(1048576), max_output_tokens: .Some(65536), can_chat: .Some(true) },
+        protocol.ModelInfo { id: "embed", can_chat: .Some(false) }, protocol.ModelInfo { id: "plain" },
+    ]
+    assert page.next == Option.Some("n1")
+    assert google_interactions_read_models("{}")? == ModelPage { models: [] }
+    for bad in ["", "[]", "{\"models\":1}"] {
+        assert try { let _ = google_interactions_read_models(bad)?; false } catch { protocol.Error { kind, .. } => kind == protocol.ErrorKind.Provider }
+    }
+    a.hosting = .GoogleCloud { project: "p", location: "global" }
+    assert error_of(try google_interactions_models(a, .None, .None)).starts_with("Invalid: Listing models")
+}

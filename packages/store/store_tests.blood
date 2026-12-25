@@ -1,0 +1,533 @@
+namespace store
+
+priv fn under(d: std.r#test.TempDir, rel: str) -> str { std.path.join(d.path(), rel) }
+
+priv fn at(d: std.r#test.TempDir) -> Places { Places { base: under(d, "base"), data: under(d, "base/data") } }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file(path, text, .None)? }
+
+priv fn mode_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.mode.to_u64() & 0o777 }
+
+priv fn message(id: str, text: str, status: protocol.MessageStatus) -> protocol.Message {
+    protocol.Message { id: id.clone(), role: .User, text: text.clone(), status, created_at: 5 }
+}
+
+priv fn a_thread(id: str, title: str, at: i64) -> protocol.Thread {
+    protocol.Thread { id: id.clone(), title: title.clone(), account_id: "acc", model: "m", messages: [message("1", "hello", .Complete)], created_at: 1, updated_at: at }
+}
+
+priv fn an_account(id: str) -> protocol.Account {
+    protocol.Account { id: id.clone(), label: "Work", api: .OpenAI, hosting: .Azure { resource: "res" }, custom_models: ["mine"],
+        overrides: [protocol.ModelOverride { model: "mine", settings: protocol.ModelSettings { temperature: .Some(0.5) } }] }
+}
+
+test "everything survives a restart" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let settings = protocol.Settings { when_idle: .Never, idle_minutes: 3, data_dir: .Some("~/x") }
+        let models = protocol.ModelList { models: [protocol.ModelInfo { id: "m1", context_tokens: .Some(9) }], synced_at: .Some(7), error: .Some("late") }
+        provide { Files(at(d)) } {
+            assert protocol.Store.settings()? == protocol.Settings {}
+            assert protocol.Store.accounts()?.is_empty() && protocol.Store.thread_summaries()?.is_empty()
+            assert protocol.Store.models("a")? == protocol.ModelList {}
+            protocol.Store.save_settings(settings)?
+            protocol.Store.save_account(an_account("a"))?
+            protocol.Store.set_key("a", .Some("sk-secret"))?
+            protocol.Store.save_models("a", models)?
+            protocol.Store.save_thread(a_thread("t1", "old", 1))?
+            protocol.Store.save_thread(a_thread("t2", "new", 2))?
+        }
+        provide { Files(at(d)) } {
+            assert protocol.Store.settings()? == settings
+            assert protocol.Store.accounts()? == [an_account("a")]
+            assert protocol.Store.key("a")? == Option.Some("sk-secret")
+            assert protocol.Store.models("a")? == models
+            assert [t.id.clone() for t in protocol.Store.thread_summaries()?] == ["t2", "t1"]
+            assert protocol.Store.thread("t1")? == a_thread("t1", "old", 1)
+            assert protocol.Store.data_dir() == under(d, "base/data")
+            assert protocol.Store.problems().is_empty()
+            protocol.Store.delete_thread("t1")?
+            protocol.Store.delete_thread("t1")?
+            assert (try protocol.Store.thread("t1")).err() is .Some(e) && e.kind == .NotFound
+            protocol.Store.delete_account("a")?
+            assert protocol.Store.accounts()?.is_empty() && protocol.Store.key("a")? is .None
+            assert protocol.Store.models("a")? == protocol.ModelList {}
+        }
+        // Nothing of a deleted key is left, not even in the backup.
+        for f in ["base/secrets.json", "base/secrets.json.bak"] { assert !std.sys.Fs.read_text(under(d, f))?.contains("sk-secret") }
+        assert !std.sys.Fs.exists(under(d, "base/data/threads/t1.json.bak"))?
+    }
+}
+
+test "folders and files are private" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        std.sys.Fs.create_dir_mode(under(d, "base"), 0o755)?
+        put(under(d, "base/secrets.json"), "{\"keys\":{\"a\":\"k\"}}")?
+        set_mode(under(d, "base/secrets.json"), 0o644)?
+        provide { Files(at(d)) } {
+            assert mode_of(under(d, "base/secrets.json"))? == 0o600
+            protocol.Store.set_key("b", .Some("k2"))?
+            assert protocol.Store.key("a")? == Option.Some("k")
+            protocol.Store.save_thread(a_thread("t", "", 1))?
+        }
+        for f in ["base", "base/run", "base/data", "base/data/providers", "base/data/models", "base/data/threads"] { assert mode_of(under(d, f))? == 0o700 }
+        for f in ["base/secrets.json", "base/secrets.json.bak", "base/data/threads/t.json"] { assert mode_of(under(d, f))? == 0o600 }
+    }
+}
+
+test "a broken file of any kind falls back to its good copy and is not touched" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let files = ["base/config.json", "base/secrets.json", "base/data/providers/a.json", "base/data/models/a.json", "base/data/threads/t.json"]
+        provide { Files(at(d)) } {
+            protocol.Store.save_settings(protocol.Settings { idle_minutes: 77 })?
+            protocol.Store.set_key("a", .Some("sk-secret"))?
+            protocol.Store.save_account(an_account("a"))?
+            protocol.Store.save_models("a", protocol.ModelList { synced_at: .Some(4) })?
+            protocol.Store.save_thread(a_thread("t", "kept", 1))?
+        }
+        let good = std.sys.Fs.read_text(under(d, files[0]))?
+        let deep = ""
+        for _ in 0..5000 { deep.push("[") }
+        let not_text: Vec<u8> = [123, 34, 255, 254, 34, 58, 49, 125]
+        let damage: Vec<Vec<u8>> = [std.bytes.of_str(""), std.bytes.of_str(good[0..good.len() / 2]), not_text, std.bytes.of_str("[1]"), std.bytes.of_str("{\"a\": sk-secret}"), std.bytes.of_str(deep)]
+        for bytes in damage {
+            for f in files { write_file(under(d, f), bytes, .None)? }
+            // Both a running server and a fresh one must cope.
+            provide { Files(at(d)) } {
+                for _ in 0..2 {
+                    assert protocol.Store.settings()?.idle_minutes == 77
+                    assert protocol.Store.key("a")? == Option.Some("sk-secret")
+                    assert protocol.Store.accounts()? == [an_account("a")]
+                    assert protocol.Store.models("a")?.synced_at == Option.Some(4)
+                    assert protocol.Store.thread_summaries()?[0].title == "kept"
+                    assert protocol.Store.thread("t")?.title == "kept"
+                    let found = protocol.Store.problems()
+                    assert found.len() == 5
+                    for p in found { assert p.using_backup && !p.message.contains("sk-secret") }
+                }
+            }
+            for f in files { assert std.sys.Fs.read(under(d, f))? == bytes }
+        }
+    }
+}
+
+test "broken files with no good copy lose only themselves" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            for f in ["base/config.json", "base/secrets.json", "base/data/providers/bad.json", "base/data/models/bad.json", "base/data/threads/bad.json"] { put(under(d, f), "{oops")? }
+            protocol.Store.save_account(an_account("fine"))?
+            protocol.Store.save_thread(a_thread("fine", "", 1))?
+            assert protocol.Store.settings()? == protocol.Settings {}
+            assert protocol.Store.key("fine")? is .None
+            assert protocol.Store.accounts()?.len() == 1 && protocol.Store.thread_summaries()?.len() == 1
+            assert (try protocol.Store.thread("bad")).is_err()
+            assert protocol.Store.models("bad")? == protocol.ModelList {}
+            assert protocol.Store.problems().len() == 5
+            // Fixing or deleting a file clears its problem without a restart.
+            put(under(d, "base/config.json"), "{\"idle_minutes\": 4}")?
+            std.sys.Fs.remove(under(d, "base/data/threads/bad.json"))?
+            assert protocol.Store.settings()?.idle_minutes == 4
+            assert protocol.Store.problems().len() == 3
+        }
+    }
+}
+
+test "saving over a broken file keeps it aside" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let config = under(d, "base/config.json")
+        provide { Files(at(d)) } {
+            put(config, "{\"theme\": \"dark\", \"idle_minutes\": 4}")?
+            assert protocol.Store.settings()?.idle_minutes == 4
+            put(config, "{first")?
+            protocol.Store.save_settings(protocol.Settings { idle_minutes: 5 })?
+            assert std.sys.Fs.read_text("$config.broken-1")? == "{first"
+            assert mode_of("$config.broken-1")? == 0o600
+            // Unknown fields then come from the good copy.
+            assert std.sys.Fs.read_text(config)?.contains("dark")
+            put(config, "{\"idle_minutes\": \"soon\"}")?
+            protocol.Store.save_settings(protocol.Settings { idle_minutes: 6 })?
+            assert std.sys.Fs.read_text("$config.broken-2")?.contains("soon")
+            assert protocol.Store.settings()?.idle_minutes == 6
+            assert protocol.Store.problems().len() == 2
+            std.sys.Fs.remove("$config.broken-1")?
+            assert protocol.Store.problems().len() == 1
+            // Something we can't read is left alone, even with a good copy.
+            let hidden: std.os.Fd = std.sys.Fs.open(config, .Read)?
+            defer std.sys.Fs.close_quiet(move hidden)
+            std.sys.set_file_mode(hidden, 0o000)?
+            assert protocol.Store.settings()?.idle_minutes == 6
+            assert (try protocol.Store.save_settings(protocol.Settings {})).is_err()
+            std.sys.set_file_mode(hidden, 0o600)?
+            assert protocol.Store.settings()?.idle_minutes == 6
+            std.sys.Fs.create_dir(under(d, "base/data/threads/odd.json"))?
+            assert (try protocol.Store.save_thread(a_thread("odd", "", 1))).is_err()
+        }
+    }
+}
+
+test "one bad value loses only that value" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            put(under(d, "base/config.json"), "{\"when_idle\":\"Never\",\"idle_minutes\":-1,\"data_dir\":\"relative/path\"}")?
+            assert protocol.Store.settings()? == protocol.Settings { when_idle: .Never }
+            put(under(d, "base/secrets.json"), "{\"keys\":{\"a\":\"k\",\"sk-pasted\":5}}")?
+            assert protocol.Store.key("a")? == Option.Some("k")
+            put(under(d, "base/data/providers/a.json"), r#"{"id":"other","label":7,"api":"OpenAI","custom_models":["x",3,"y"],"overrides":[{"model":"x","settings":{"hidden":true,"temperature":"hot"}},5]}"#)?
+            let a = protocol.Store.accounts()?[0].clone()
+            assert a.id == "a" && a.label == "a" && a.enabled && a.custom_models == ["x", "y"]
+            assert a.overrides.len() == 1 && a.overrides[0].settings.hidden && a.overrides[0].settings.temperature is .None
+            // Guessing where to send a key is not safe, so the account is switched off.
+            put(under(d, "base/data/providers/a.json"), r#"{"label":"L","api":"OpenAI","hosting":"Mars"}"#)?
+            assert !protocol.Store.accounts()?[0].enabled
+            put(under(d, "base/data/threads/t.json"), r#"{"title":"T","updated_at":99999999999999999999,"messages":[{"id":"1","role":"User","text":"hi"},4,{"role":"Assistant","text":"yo","status":"Odd"}]}"#)?
+            let t = protocol.Store.thread("t")?
+            assert t.title == "T" && t.updated_at == 0 && t.messages.len() == 2 && t.messages[1].text == "yo"
+            put(under(d, "base/data/models/a.json"), r#"{"version":99,"models":[{"id":"m","context_tokens":"big"},{}]}"#)?
+            assert protocol.Store.models("a")?.models.len() == 1
+            let found = protocol.Store.problems()
+            assert found.len() == 5
+            for p in found { assert !p.using_backup && !p.message.contains("sk-pasted") }
+        }
+    }
+}
+
+test "unknown fields survive a save" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let account = under(d, "base/data/providers/a.json")
+        provide { Files(at(d)) } {
+            put(account, r#"{"label":"L","api":"OpenAI","note":{"x":[1.50]},"hosting":{"Azure":{"resource":"r","zone":"z1"}},"overrides":[{"model":"gone","mark":1},{"model":"m","mark":2,"settings":{"seed":42,"hidden":true}}]}"#)?
+            let a = protocol.Store.accounts()?[0].clone()
+            a.overrides.retain({ o => o.model == "m" })
+            a.label = "New"
+            protocol.Store.save_account(a)?
+            let doc = std.json.Doc.parse(std.sys.Fs.read_text(account)?)?
+            let text = std.sys.Fs.read_text(account)?
+            for part in ["1.50", "z1", "42", "\"mark\": 2", "New"] { assert text.contains(part) }
+            assert !text.contains("\"mark\": 1") && doc.root().get("version").is_some()
+            // Another variant doesn't inherit the old one's fields.
+            a.hosting = .GoogleCloud { project: "p", location: "l" }
+            protocol.Store.save_account(a)?
+            assert protocol.Store.accounts()?[0].hosting == a.hosting
+            assert !std.sys.Fs.read_text(account)?.contains("Azure")
+            put(under(d, "base/secrets.json"), r#"{"keys":{"a":"k","b":"k2"},"hint":"mine"}"#)?
+            protocol.Store.set_key("a", .None)?
+            let secrets = std.sys.Fs.read_text(under(d, "base/secrets.json"))?
+            assert secrets.contains("hint") && secrets.contains("k2") && !secrets.contains("\"k\"")
+            put(under(d, "base/data/threads/t.json"), r#"{"pinned":true,"messages":[{"id":"1","role":"User","text":"hi","stars":5}]}"#)?
+            let t = protocol.Store.thread("t")?
+            t.messages.push(message("2", "more", .Complete))
+            protocol.Store.save_thread(t)?
+            let saved = std.sys.Fs.read_text(under(d, "base/data/threads/t.json"))?
+            assert saved.contains("pinned") && saved.contains("stars") && saved.contains("more")
+            assert protocol.Store.problems().is_empty()
+        }
+    }
+}
+
+test "odd numbers can't produce a file we can't read back" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            put(under(d, "base/data/providers/a.json"), r#"{"api":"OpenAI","overrides":[{"model":"m","settings":{"temperature":1e999}}]}"#)?
+            let a = protocol.Store.accounts()?[0].clone()
+            protocol.Store.save_account(a)?
+            let zero: f64 = 0.0
+            a.overrides[0].settings.temperature = .Some(zero / zero)
+            protocol.Store.save_account(a)?
+            assert protocol.Store.accounts()?.len() == 1
+            for p in protocol.Store.problems() { assert p.path.contains(".broken-") }
+        }
+    }
+}
+
+test "a reply left unfinished by an earlier run is stopped" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let t = protocol.Thread { id: "t", messages: [message("1", "hal", .Streaming)] }
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(t)?
+            assert protocol.Store.thread("t")?.messages[0].status == .Streaming
+        }
+        provide { Files(at(d)) } {
+            assert protocol.Store.thread("t")?.messages[0].status == .Stopped
+            t.messages[0].status = .Failed
+            protocol.Store.save_thread(t)?
+            assert protocol.Store.thread_summaries()?[0].state == .Failed
+        }
+    }
+}
+
+test "hostile IDs are refused everywhere" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let long = ""
+        for _ in 0..65 { long.push("a") }
+        provide { Files(at(d)) } {
+            for id in ["", ".", "..", "../x", "a/b", "/etc/passwd", "a\u{0}b", "a.json", "Abc", "é", "index", long] {
+                let tries = [
+                    (try protocol.Store.save_account(an_account(id))).err(), (try protocol.Store.delete_account(id)).err(),
+                    (try protocol.Store.key(id)).err(), (try protocol.Store.set_key(id, .Some("k"))).err(),
+                    (try protocol.Store.models(id)).err(), (try protocol.Store.save_models(id, protocol.ModelList {})).err(),
+                    (try protocol.Store.thread(id)).err(), (try protocol.Store.save_thread(a_thread(id, "", 1))).err(), (try protocol.Store.delete_thread(id)).err(),
+                ]
+                for t in tries { assert t is .Some(e) && e.kind == .Invalid }
+            }
+            protocol.Store.save_thread(a_thread("a-b_9", "", 1))?
+        }
+    }
+}
+
+test "the thread index is rebuilt when missing, damaged or stale" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let index = under(d, "base/data/threads/index.json")
+        provide { Files(at(d)) } {
+            for i in 0..5 { protocol.Store.save_thread(a_thread("t$i", "old", 1))? }
+            assert protocol.Store.thread_summaries()?.len() == 5
+        }
+        let good = std.sys.Fs.read_text(index)?
+        for text in ["", "{", "[]", good[0..good.len() / 2].clone(), "{\"version\":2,\"threads\":[]}"] {
+            put(index, text)?
+            provide { Files(at(d)) } {
+                assert protocol.Store.thread_summaries()?.len() == 5
+                assert protocol.Store.problems().is_empty()
+            }
+            assert std.sys.Fs.read_text(index)? == good
+        }
+        std.sys.Fs.remove(index)?
+        // Changed, added and removed behind our back.
+        put(under(d, "base/data/threads/t1.json"), "{\"title\":\"edited\",\"updated_at\":9}")?
+        put(under(d, "base/data/threads/t7.json"), "{\"title\":\"added\",\"updated_at\":8}")?
+        std.sys.Fs.remove(under(d, "base/data/threads/t2.json"))?
+        provide { Files(at(d)) } {
+            assert [t.title.clone() for t in protocol.Store.thread_summaries()?] == ["edited", "added", "old", "old", "old"]
+        }
+        // A good index is trusted: only the files it doesn't match are read.
+        put(index, std.sys.Fs.read_text(index)?.replace("added", "from the index"))?
+        provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?[1].title == "from the index" }
+    }
+}
+
+test "leftovers of a killed save are removed" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } { protocol.Store.save_thread(a_thread("t", "", 1))? }
+        let half = under(d, "base/data/threads/.t.json.blood-tmp-1-1")
+        put(half, "{\"tit")?
+        provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?.len() == 1 }
+        assert !std.sys.Fs.exists(half)?
+    }
+}
+
+test "only one holder of a data folder" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let first = lock_data(at(d))?
+        let second: Option<protocol.Error> = try { DataLock.release(lock_data(at(d))?); .None } catch { e => .Some(e) }
+        assert second is .Some(e) && e.kind == .Busy
+        DataLock.release(move first)
+        DataLock.release(lock_data(at(d))?)
+        put(under(d, "file"), "")?
+        let blocked = Places { base: under(d, "base"), data: under(d, "file/data") }
+        let third: Option<protocol.Error> = try { DataLock.release(lock_data(blocked)?); .None } catch { e => .Some(e) }
+        assert third is .Some(e) && e.kind == .Storage
+    }
+}
+
+priv fn lock_error(p: Places) -> Option<protocol.Error> needs { std.sys.Fs } {
+    try { DataLock.release(lock_data(p)?); .None } catch { e => .Some(e) }
+}
+
+priv fn is_busy(e: Option<protocol.Error>, folder: str) -> bool {
+    if e is .Some(x) { x.kind == .Busy && x.message.ends_with(" $folder") } else { false }
+}
+
+test "a lock covers both folders, and a refused one holds neither" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let first = lock_data(places_of(under(d, "b1"), under(d, "d1")))?
+        defer DataLock.release(move first)
+        assert is_busy(lock_error(places_of(under(d, "b1"), under(d, "d2"))), under(d, "b1"))
+        assert is_busy(lock_error(places_of(under(d, "b2"), under(d, "d1"))), under(d, "d1"))
+        assert lock_error(places_of(under(d, "b2"), under(d, "d2"))) is .None
+        // Both folders may be the same one.
+        assert lock_error(places_of(under(d, "b3"), under(d, "b3"))) is .None
+    }
+}
+
+/// The test below starts its own program again with this set, to get a second real process.
+priv const HOLDER: str = "BLOODYHARNESS_TEST_LOCK_HOLDER"
+
+priv fn holder_places(root: str) -> Places { places_of(std.path.join(root, "base"), std.path.join(root, "data")) }
+
+test "a lock holds between processes and ends when its holder is killed" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var(HOLDER) is .Some(root) {
+            let held = lock_data(holder_places(root))?
+            defer DataLock.release(move held)
+            std.sys.Stdio.write_out("held\n")?
+            // Waits to be killed; ends by itself if the parent goes away.
+            let input = std.bytes.Bytes.new()
+            while std.sys.Stdio.read_in(mut input)? > 0 {}
+            return
+        }
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let p = holder_places(d.path())
+        let vars = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+        vars.push("$HOLDER=${d.path()}")
+        let again = std.sys.Command { args: std.os.args(), env: .Some(vars), ..std.sys.command(std.sys.Process.self_path()?) }
+        let child = std.sys.spawn_io(again, std.sys.SpawnOptions.piped())?
+        let said = std.bytes.Bytes.new()
+        let started = try {
+            while !(said.to_str() ?? "").contains("held") { if child.read_stdout_within(mut said, 10000000000)? == 0 { break } }
+            (said.to_str() ?? "").contains("held")
+        } catch { std.sys.IoError { .. } => false }
+        let while_held = lock_error(p)
+        let killed = try { std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+        let ended = try { child.wait_within(10000000000)? } catch { std.sys.IoError { .. } => .None }
+        std.sys.IoChild.abort(move child)
+        assert started && killed
+        assert is_busy(while_held, p.base)
+        assert ended is .Some(exit) && exit == .Signal { number: 9 }
+        assert lock_error(p) is .None
+    }
+}
+
+test "deleting a key never only seems to work" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let secrets = under(d, "base/secrets.json")
+        let broken = "{\"keys\":{\"a\":\"sk-secret\""
+        provide { Files(at(d)) } {
+            // Nothing stored yet, so nothing to do and nothing to create.
+            protocol.Store.set_key("a", .None)?
+            assert !std.sys.Fs.exists(secrets)?
+            protocol.Store.save_account(an_account("a"))?
+            protocol.Store.save_models("a", protocol.ModelList { synced_at: .Some(4) })?
+            // Damaged with no usable backup: refuse, and change nothing.
+            put(secrets, broken)?
+            for damaged_backup in [false, true] {
+                if damaged_backup { put("$secrets.bak", broken)? }
+                for e in [(try protocol.Store.set_key("a", .None)).err(), (try protocol.Store.delete_account("a")).err()] {
+                    assert e is .Some(x) && x.kind == .Storage && x.message.contains(secrets) && !x.message.contains("sk-secret")
+                }
+                assert std.sys.Fs.read_text(secrets)? == broken
+                assert !std.sys.Fs.exists("$secrets.broken-1")?
+                assert protocol.Store.accounts()?.len() == 1 && protocol.Store.models("a")?.synced_at == Option.Some(4)
+            }
+            // Damaged with a good copy that lacks the key: the damaged file may still hold it.
+            put("$secrets.bak", "{\"keys\":{\"b\":\"k2\"}}")?
+            protocol.Store.set_key("a", .None)?
+            for f in [secrets.clone(), "$secrets.bak"] { assert !std.sys.Fs.read_text(f)?.contains("sk-secret") }
+            assert protocol.Store.key("b")? == Option.Some("k2")
+            assert std.sys.Fs.read_text("$secrets.broken-1")? == broken
+        }
+        // The warning about the copy outlives a restart, and ends when the copy is deleted.
+        provide { Files(at(d)) } {
+            protocol.Store.set_key("b", .None)?
+            let found = protocol.Store.problems()
+            assert found.len() == 1 && found[0].path == "$secrets.broken-1"
+            assert found[0].message.contains("may still hold API keys") && !found[0].message.contains("sk-secret")
+            std.sys.Fs.remove("$secrets.broken-1")?
+            assert protocol.Store.problems().is_empty()
+            // A key left only in the backup goes too.
+            std.sys.Fs.remove(secrets)?
+            put("$secrets.bak", "{\"keys\":{\"a\":\"sk-secret\"}}")?
+            protocol.Store.set_key("a", .None)?
+            assert !std.sys.Fs.read_text("$secrets.bak")?.contains("sk-secret")
+            // An account that can't be removed keeps its key.
+            protocol.Store.set_key("a", .Some("k"))?
+            std.sys.Fs.remove(under(d, "base/data/models/a.json"))?
+            std.sys.Fs.create_dir(under(d, "base/data/models/a.json"))?
+            assert (try protocol.Store.delete_account("a")).is_err()
+            assert protocol.Store.key("a")? == Option.Some("k") && protocol.Store.accounts()?.len() == 1
+        }
+    }
+}
+
+priv fn places_of(base: str, data: str) -> Places { Places { base: base.clone(), data: data.clone() } }
+
+priv fn located(vars: [(str, str)], project: str) -> Places needs { std.sys.Fs } fails { protocol.Error, std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from(vars)?) } { locate(project)? }
+}
+
+test "folders are chosen in the documented order" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let home = std.sys.Fs.resolve(d.path())?
+        let project = std.path.join(home, "project")
+        std.sys.Fs.make_dir_all(std.path.join(home, ".bloodyharness"))?
+        std.sys.Fs.make_dir_all(project)?
+        let usual = "$home/.bloodyharness"
+        assert located([("HOME", home.clone())], project)? == places_of(usual, "$usual/data")
+        put("$usual/config.json", "{\"data_dir\":\"~/elsewhere\"}")?
+        assert located([("HOME", home.clone())], project)? == places_of(usual, "$home/elsewhere")
+        assert !std.sys.Fs.exists("$usual/config.json.bak")?
+        let dev = "$project/.bloodyharness"
+        assert located([("HOME", home.clone()), ("BLOODYHARNESS_DEV", "1")], project)? == places_of(dev, "$dev/data")
+        assert located([("HOME", home.clone()), ("BLOODYHARNESS_DEV", "yes")], project)?.base == usual
+        assert located([("HOME", home.clone()), ("BLOODYHARNESS_DEV", "1"), ("BLOODYHARNESS_DATA_DIR", "$home/env")], project)? == places_of(dev, "$home/env")
+        assert located([("HOME", home.clone()), ("BLOODYHARNESS_DATA_DIR", "$home/env")], project)? == places_of(usual, "$home/env")
+        for bad in ["{\"data_dir\":\"not/full\"}", "{\"data_dir\":5}", "{oops", ""] {
+            put("$usual/config.json", bad)?
+            assert located([("HOME", home.clone()), ("BLOODYHARNESS_DATA_DIR", "")], project)?.data == "$usual/data"
+        }
+        assert (try { let _ = located([], project)?; false } catch { protocol.Error { .. } => true, std.Malformed { .. } => false })
+    }
+}
+
+priv fn busy_writer(n: u64) -> u64 needs { protocol.Store } {
+    let failures: u64 = 0
+    for round in 0..15 {
+        try {
+            protocol.Store.save_thread(a_thread("t$n", "round $round", round.to_i64()))?
+            protocol.Store.save_thread(a_thread("shared", "by $n", round.to_i64()))?
+            protocol.Store.set_key("k$n", .Some("key $round"))?
+            if protocol.Store.thread("t$n")?.title != "round $round" { failures = failures + 1 }
+            let _ = protocol.Store.thread_summaries()?
+            if round % 5 == 0 { failures = failures + protocol.Store.problems().len() }
+        } catch { _ => { failures = failures + 1 } }
+    }
+    failures
+}
+
+test "many tasks can save at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<u64, std.tasks.NoError>>()
+                for n in 0..10 { tasks.push_linear(fork { busy_writer(n) }) }
+                for t in move tasks { assert std.tasks.Task.join_ok(move t) == 0 }
+            }
+            assert protocol.Store.thread_summaries()?.len() == 11
+            // No key was lost to another task's save.
+            for n in 0..10 { assert protocol.Store.key("k$n")? == Option.Some("key 14") }
+        }
+        provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?.len() == 11 && protocol.Store.problems().is_empty() }
+    }
+}
