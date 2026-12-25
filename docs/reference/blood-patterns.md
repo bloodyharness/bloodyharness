@@ -33,6 +33,15 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 
 - A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
 
+- A layer's `let` needs a written type. A layer can use `fails`, with `let x: T = f()?`.
+- A `linear` struct can't be state in a shareable layer. Hold the `Shared` directly.
+- For a lock held during I/O, use a `Semaphore` with one permit: `acquire(1)`, then `defer release(1)`.
+
+## Tests
+
+- Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.
+- To test two real processes, a test can start itself again with `std.sys.Process.self_path()`, the same arguments and a marker environment variable. See `packages/store/store_tests.blood`.
+
 ## Untrusted data
 
 - `Value.get_view`, `at_view` and the `as_*` functions return `.None` instead of trapping.
