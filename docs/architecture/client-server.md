@@ -184,6 +184,7 @@ A thread is called by the start of its first message. If the user chose a model 
 - If the request fails or brings nothing usable, the title stays as it is. It isn't tried again.
 - The threads of a harness are left out unless `harnesses` is on, because their content would go to another provider. The server's harness code hands over a title with `Core.take_harness_title`.
 - Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
+- **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
 ## Your own instructions
 
