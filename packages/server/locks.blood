@@ -1,0 +1,85 @@
+/// The lock that each thread has for itself. docs/architecture/concurrency.md says what it covers, and in which
+/// order locks are taken.
+namespace server
+
+/// Made in [[State]] when the first task asks for it, and gone when the last one lets go. So two tasks never have
+/// different locks for one thread, whether the thread exists or not.
+struct ThreadLock {
+    id: str
+    /// The tasks that hold it or wait for it.
+    users: u64 = 1
+    gate: std.sync.Shared<std.sync.Semaphore>
+}
+
+fn ThreadLock.close(move l: ThreadLock) {
+    let ThreadLock { gate, .. } = move l
+    gate.release()
+}
+
+/// Waits until nobody else works on this thread. Whoever holds it sees its file and memory agree, and nobody holds
+/// two. [[Core.let_go]] must follow.
+fn Core.hold(core: Core, thread_id: str) {
+    let gate = core.state.with({ mut s =>
+        if s.locks.find_index({ l => l.id == thread_id }) is .Some(i) { s.locks[i].users += 1; return s.locks[i].gate.share() }
+        let gate = std.sync.Shared.new(std.sync.Semaphore.new(1))
+        let own = gate.share()
+        s.locks.push_linear(ThreadLock { id: thread_id.clone(), gate: move own })
+        gate
+    })
+    gate.with({ g => g.acquire(1) })
+    gate.release()
+}
+
+fn Core.let_go(core: Core, thread_id: str) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.locks.find_index({ l => l.id == thread_id }) else { return }
+        s.locks[i].gate.with({ g => g.release(1) })
+        s.locks[i].users -= 1
+        if s.locks[i].users == 0 { if s.locks.try_remove(i) is .Some(l) { l.close() } }
+    })
+}
+
+// ------------------------------------------------------------ room for replies
+
+/// Checks whether a reply can start on a thread and takes its place, in one step. Between that and the reply lies a
+/// save, and meanwhile the place counts like a reply: for the limits, for a quiet stop and for the end of the server.
+/// Only then may the caller read the account or harness, so that a deletion finds this place or is seen. The caller
+/// holds the thread. [[Core.launch]] uses the place up, and otherwise [[Core.give_place_back]] must follow.
+fn Core.take_place(core: Core, thread_id: str, instead: bool = false) fails { protocol.Error } {
+    let refused = core.state.with({ mut s =>
+        let why = s.refusal(thread_id, instead)
+        if why.is_none() { s.starting.push(thread_id.clone()) }
+        why
+    })
+    if refused is .Some(message) { fail error(.Busy, message) }
+}
+
+fn State.leave_place(mut s: State, thread_id: str) { s.starting.retain({ id => id != thread_id }) }
+
+/// Nothing started, so others can have the room.
+fn Core.give_place_back(core: Core, thread_id: str) {
+    core.state.with({ mut s => s.leave_place(thread_id) })
+    core.after_end()
+}
+
+// ----------------------------------------------------------------- stopping
+
+/// Has the work on a thread stop at once, without waiting for its lock or the disk: whatever writes or runs is
+/// cancelled, and nothing more is added. Clients hear of it. Whoever calls this ends the reply with
+/// [[Core.stop_held]] as soon as it holds the thread.
+fn Core.halt(core: Core, thread_id: str) {
+    core.state.with({ mut s =>
+        if s.find(thread_id) is .Some(i) {
+            if s.active[i].ended || s.active[i].halted { return }
+            s.send_text(i)
+            s.active[i].halted = true
+            s.active[i].cancel.cancel()
+        } else if s.find_idle(thread_id) is .Some(i) {
+            if s.idle[i].halted { return }
+            s.idle[i].halted = true
+            s.idle[i].cancel.cancel()
+        } else { return }
+        s.emit(.ReplyStopping { thread_id: thread_id.clone() })
+    })
+    core.waker.wake()
+}
