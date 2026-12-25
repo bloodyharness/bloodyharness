@@ -28,7 +28,7 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 - [x] **Archive** threads instead of deleting them, and show the archive.
 - [x] **Group by time:** today, yesterday, last 7 days, older.
 - [x] **Select several** threads to archive, bring back or delete, with ⌘ and ⇧ and a click, or by keyboard.
-- [ ] **Titles written by a model**, off by default because it costs a request. You choose the model.
+- [x] **Titles written by a model**, off by default because it costs a request. You choose the model.
 - [x] **Previous and next thread** by keyboard.
 
 ## 4. Writing
