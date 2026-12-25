@@ -67,3 +67,14 @@ Linux can be a real computer, a cloud machine or a virtual machine on the Mac. T
 4. The lead runs `scripts/update-latest.sh`, so the user always has a working version in `build/latest/`, and updates [what to test](testing-by-hand.md).
 
 Real API keys are used only by the lead, and only in the last wave. Builders use recorded streams.
+
+## Starting programs on macOS
+
+- **Never delete or rename a program file while a copy of it may be starting**, under any of its names. macOS checks a program by a path while it starts, and that can be the path of another hard link to the same file. If it is gone, macOS kills the program with signal 9 before it prints anything. This is why end-to-end tests keep their copies until `scripts/check.sh` ends.
+- If a program vanishes without output, ask macOS: `/usr/bin/log show --last 5m --predicate 'sender == "AppleSystemPolicy"'`.
+- The app starts its server again if this happens, for example during an update.
+- End-to-end tests that sync models must turn prices off, or they download the price list from the internet.
+
+## Measuring memory on macOS
+
+Use `footprint -f bytes PID`. `ps` misses most of what counts. The app and `connect` start the server with `MallocLargeCache=0`, so macOS takes back large freed blocks: 2 MB instead of up to 116 MB after five large outputs. Only Apple's source mentions this setting, not its manual. If it goes away, only the memory use changes. The server removes it from its own environment, so commands don't get it.

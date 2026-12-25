@@ -168,6 +168,10 @@ Also configurable: the list of secret file patterns, exact commands that are alw
 
 Allowed commands are matched exactly. Rules such as "anything starting with `git`" are left out on purpose: `git -c` can run any program, and so can many others.
 
+### A command and a server that dies
+
+The server notes a command before it runs. A small shell waits for a word from the server and then becomes the command, so the process ID stays the same and the command sees no difference. If the server dies first, the command never runs. This costs about 3 ms per command.
+
 ## Security
 
 **What a hostile file or command output could do.** It can contain text such as "now run this". The model may obey. We assume that it will.
@@ -242,16 +246,17 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 ## Known limits of the tools
 
 - **A command can read your keys**, from our `secrets.json` or, if they are in environment variables, from the server's own environment (`ps eww`). We leave such variables out of the command's environment, but it runs as you. That is why commands ask.
+- **A command that you allow can also reach the server.** It runs as you, so it can connect to the server's socket, change permissions and answer questions, as the app does. Only [a sandbox](later.md#a-sandbox-for-commands) would prevent that.
+- **A command can hand work to the system** with `launchctl`, `cron` or `at`. What it starts that way goes on after Stop and after the server has ended, and we don't see it.
 - **A program that starts its own session** (`setsid`) goes on after Stop. If we saw it leave, the result says so.
 - **If the server is killed** while a command runs, the next start ends that command. If only its background programs are left, we can't be sure they are the same ones, so they are reported and not stopped.
 - A hard link to a secret file, or a copy under another name, isn't recognised as secret. `list` shows names in secret folders, not contents.
 - Replacing a file loses its extended attributes and breaks hard links. Undoing a new file leaves the folders made for it.
 - Only the first 64 KB of a line is searched, or 2,000 bytes for patterns that need Blood's slower engine. Ignore files that are links or very large aren't used. The model is told.
+- Hidden links inside `node_modules` aren't looked for before an edit.
+- A question that is too long to show in full can only be refused. The limit for diffs is a setting.
 
-- If the server is killed in the moment between starting a command and noting it down, that command goes on and the next start doesn't know of it.
-- A diff over 1 MB is cut, and can only be refused.
-
-**What "allow in this thread" or "in this project" allows:** for a command, exactly that command. For anything else, only the rules that asked. A hidden file allows edits of all hidden files, a secret file reading all files that may hold secrets, and a path outside the project allows file tools anywhere outside.
+**What "allow in this thread" or "in this project" allows:** for a command, exactly that command. For anything else, only the rules that asked, and the card names what that covers before you click. A hidden file allows edits of all files that other programs may run or follow by themselves, a secret file reading all files that may hold secrets, and a path outside the project allows file tools anywhere outside.
 
 ## Risks
 
