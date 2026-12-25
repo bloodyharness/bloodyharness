@@ -1,0 +1,121 @@
+/// The app's own state against the real server: prices and effort of a model, and the reports.
+namespace e2e
+
+priv struct Screen { s: app.State }
+
+/// Does what the user or the window did, and everything that follows from it.
+priv fn Screen.turn(mut x: Screen, move msg: app.Msg) needs { protocol.Harness } {
+    let todo: Vec<app.Msg> = [move msg]
+    while !todo.is_empty() {
+        let next = todo.remove(0) ?? return
+        let cmds = ui.Cmds.new<app.Msg>()
+        app.update(mut x.s, move next, mut cmds)
+        cmds.drain({ move effect => match move effect { .Send { msg: more } => todo.push(move more), _ => () } })
+    }
+}
+
+/// Until every answer has come and no reply is under way.
+priv fn Screen.settle(mut x: Screen) needs { Using } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    let quiet: u64 = 0
+    while quiet < 20 {
+        if std.sys.Clock.now() - from > PATIENCE { fail problem("The app never came to rest: ${x.s.notice ?? "nothing said"}") }
+        x.turn(.Tick)
+        if x.s.is_active() || !(x.s.connection is .Connected) { quiet = 0 } else { quiet += 1 }
+        std.tasks.sleep(std.time.millis(2)) ?? ()
+    }
+}
+
+priv fn Screen.set(mut x: Screen, move msg: app.settings.Msg) needs { Using } fails { protocol.Error } { x.turn(.Settings { msg: move msg }); x.settle()? }
+priv fn Screen.report(mut x: Screen, move msg: app.ReportMsg) needs { Using } fails { protocol.Error } { x.turn(.Reports { msg: move msg }); x.settle()? }
+priv fn Screen.write(mut x: Screen, slot: app.settings.Slot, text: str) needs { Using } {
+    let all = ui.FieldSelection { anchor: 0, caret: x.s.settings.inputs.text(slot).len() }
+    x.turn(.Settings { msg: .Type { slot, change: ui.FieldChange { operation: .Paste, selection: all, text: text.clone() } } })
+}
+priv fn Screen.say(mut x: Screen, account: str, model: str) needs { Using } fails { protocol.Error } {
+    x.turn(.NewThread)
+    x.turn(.PickModel { account_id: account.clone(), model: model.clone() })
+    x.turn(.Pasted { text: "hello" })
+    x.turn(.Send)
+    x.settle()?
+}
+priv fn Screen.line(x: Screen, name: str) -> app.Sum { x.s.reports.lines.find({ t => t.name == name }) ?? app.Sum {} }
+
+@tag("e2e")
+test "prices, effort and reports of the app with the real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let link = client.Link.new(home.local()?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { client.Connected(link) } {
+                    let x = Screen { s: app.State.new() }
+                    let now = std.sys.Clock.wall()
+                    x.s.clock = app.Clock { unix_ms: now.ns / 1000000, minutes_east: std.sys.Clock.zone_offset(now)? / 60 }
+                    x.settle()?
+                    assert x.s.can(protocol.CAN_USAGE)
+                    // Nothing may be looked up outside this computer.
+                    x.turn(.OpenSettings)
+                    x.set(.Go { to: .General })?
+                    x.set(.LookUpPrices { on: false })?
+                    x.set(.Save)?
+                    assert !(x.s.settings.saved_settings().get()?.prices.enabled)
+                    // Made by another app, which this one hears of.
+                    let other = home.join()?
+                    defer other.close()
+                    let .Account { account: view_ } = other.ask(.SaveAccount { account: protocol.Account { label: "Mock", api: .Custom, base_url: .Some(provider.url.clone()), chat_api: .ChatCompletions, sign_in: .None, custom_models: ["count-5", "say-5", "count-6"] } })? else { assert false; return }
+                    let id = view_.account.id.clone()
+                    x.settle()?
+                    // A price and an effort of its own for one model, typed on its page.
+                    x.set(.Go { to: .Models { account_id: id.clone() } })?
+                    x.set(.EditModel { model: "count-5" })?
+                    x.turn(.Settings { msg: .OwnPrice { on: true } })
+                    x.write(.PriceIn, "2.50")
+                    x.write(.PriceOut, "10")
+                    x.write(.Effort, "high")
+                    x.set(.Save)?
+                    let saved = app.settings.settings_of(x.s.accounts[0].account, "count-5")
+                    assert saved.effort == .Some("high") && saved.price == .Some(protocol.Price { rates: protocol.Rates { input: 2.5, output: 10.0 } })
+                    // One that nobody counts tokens for has no known cost with a price, and one without a price here is free, because it is local.
+                    x.set(.EditModel { model: "say-5" })?
+                    x.turn(.Settings { msg: .OwnPrice { on: true } })
+                    x.write(.PriceIn, "1")
+                    x.write(.PriceOut, "1")
+                    x.set(.Save)?
+                    for model in ["count-5", "count-5", "say-5", "count-6"] { x.say(id, model)? }
+                    assert provider.calls().len() == 4 && provider.calls()[0].body.contains("\"reasoning_effort\":\"high\"") && !provider.calls()[2].body.contains("reasoning_effort")
+
+                    x.turn(.OpenReports)
+                    x.settle()?
+                    let t = x.s.reports.total
+                    assert t.requests == 4 && t.unknown == 1 && (t.cost - 0.009).abs() < 0.0000001 && t.usage.input_tokens == 3000 && t.usage.output_tokens == 600
+                    assert x.line("count-5").cost_text() == "$$0.0090" && x.line("say-5").cost_text() == "Not known" && x.line("count-6").cost_text() == "$$0"
+                    x.report(.Choose { span: .Today })?
+                    assert x.s.reports.total.requests == 4 && x.s.reports.bars.all.len() == 1
+                    x.report(.Choose { span: .AllTime })?
+                    assert x.s.reports.total.requests == 4
+
+                    x.report(.Export)?
+                    let text = ""
+                    for w in x.s.wants { if w is .SaveFile { text: all, .. } { text = all.clone() } }
+                    assert text.split("\r\n").len() == 6 && text.contains("count-5") && !text.contains("hello")
+
+                    x.report(.Choose { span: .Today })?
+                    x.report(.AskDelete)?
+                    x.report(.Delete)?
+                    assert x.s.reports.said is .Some(said) && !said.1 && x.s.reports.total.requests == 0
+                    assert home.status("grep -rq count-5 .bloodyharness/data/usage")? == 1
+                    assert x.s.threads.len() == 4
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,473 @@
+/// The Reports page: what was used and what it cost, from the records that the server keeps of each
+/// request. The server answers with one row for each day, account, model and project; here they are
+/// filtered and added up. `draw_reports` shows the result.
+namespace app
+
+/// Which days a report covers.
+@derive(Copy, Eq, Show)
+pub enum Period { Today, Week, Days30, ThisMonth, AllTime, Own }
+
+pub const SPANS: [Period; 6] = [.Today, .Week, .Days30, .ThisMonth, .AllTime, .Own]
+
+pub fn Period.label(x: Period) -> str {
+    match x { .Today => "Today", .Week => "7 days", .Days30 => "30 days", .ThisMonth => "This month", .AllTime => "All time", .Own => "Choose days" }
+}
+
+/// What a table has a line for.
+@derive(Copy, Eq, Hash, Show)
+pub enum By { Model, Account, Project, Day }
+
+pub const TABLES: [By; 4] = [.Model, .Account, .Project, .Day]
+/// Those with a filter of their own.
+pub const FILTERS: [By; 3] = [.Account, .Model, .Project]
+
+pub fn By.label(b: By) -> str { match b { .Model => "Model", .Account => "Account", .Project => "Project", .Day => "Day" } }
+
+/// What the bars of the chart show.
+@derive(Copy, Eq, Show)
+pub enum Measure { Cost, Tokens, Requests }
+
+pub const MEASURES: [Measure; 3] = [.Cost, .Tokens, .Requests]
+
+pub fn Measure.label(m: Measure) -> str { match m { .Cost => "Cost", .Tokens => "Tokens", .Requests => "Requests" } }
+
+/// Rows added up.
+@derive(Eq, Show)
+pub struct Sum {
+    /// From [[row_key]].
+    pub key: str = ""
+    pub name: str = ""
+    /// What else to say about it, such as the provider.
+    pub detail: str = ""
+    /// Of a [[By.Day]], or the first one of a bar.
+    pub day: i64 = 0
+    pub requests: u64 = 0
+    pub failed: u64 = 0
+    /// Requests whose cost nobody knows. They are missing from `cost`.
+    pub unknown: u64 = 0
+    pub cost: f64 = 0.0
+    pub usage: protocol.Usage = protocol.Usage {}
+    pub total_ms: u64 = 0
+    pub writing_ms: u64 = 0
+}
+
+pub fn Sum.add(mut t: Sum, r: protocol.UsageRow) {
+    t.requests = t.requests.saturating_add(r.requests)
+    t.failed = t.failed.saturating_add(r.failed)
+    t.unknown = t.unknown.saturating_add(r.without_cost)
+    t.cost += r.cost
+    t.total_ms = t.total_ms.saturating_add(r.total_ms)
+    t.writing_ms = t.writing_ms.saturating_add(r.writing_ms)
+    t.usage = protocol.Usage {
+        input_tokens: t.usage.input_tokens.saturating_add(r.usage.input_tokens)
+        output_tokens: t.usage.output_tokens.saturating_add(r.usage.output_tokens)
+        cached_tokens: t.usage.cached_tokens.saturating_add(r.usage.cached_tokens)
+        cache_write_tokens: t.usage.cache_write_tokens.saturating_add(r.usage.cache_write_tokens)
+        reasoning_tokens: t.usage.reasoning_tokens.saturating_add(r.usage.reasoning_tokens)
+    }
+}
+
+pub fn Sum.tokens(t: Sum) -> u64 { t.usage.input_tokens.saturating_add(t.usage.output_tokens) }
+
+/// Never looks complete when it isn't.
+pub fn Sum.cost_text(t: Sum) -> str {
+    if t.unknown == 0 { return cost_words(t.cost) }
+    if t.unknown >= t.requests { "Not known" } else if t.cost > 0.0 { "At least ${cost_words(t.cost)}" } else { "$$0 or more" }
+}
+
+/// While it was writing. `.None` when nothing was counted.
+pub fn Sum.speed(t: Sum) -> Option<str> {
+    if t.writing_ms < 100 || t.usage.output_tokens == 0 { return .None }
+    let per = t.usage.output_tokens.to_f64() * 1000.0 / t.writing_ms.to_f64()
+    .Some(if per < 10.0 { fixed(per, 1) } else { grouped(per.round().to_u64()) })
+}
+
+pub fn Sum.height(t: Sum, m: Measure) -> f64 { match m { .Cost => t.cost, .Tokens => t.tokens().to_f64(), .Requests => t.requests.to_f64() } }
+
+/// 9,876, 12.3K, 4.56M
+pub fn short_count(n: u64) -> str {
+    if n < 10000 { return grouped(n) }
+    let x = n.to_f64()
+    let (part, sign) = if x < 999500.0 { (x / 1000.0, "K") } else if x < 999500000.0 { (x / 1000000.0, "M") } else { (x / 1000000000.0, "B") }
+    "${if part >= 1000.0 { grouped(part.round().to_u64()) } else if part >= 100.0 { fixed(part, 0) } else if part >= 10.0 { fixed(part, 1) } else { fixed(part, 2) }}$sign"
+}
+
+// --------------------------------------------------------------------- days
+
+priv const DAY_MS: i64 = 86400000
+/// The days that a record can be from. See [[protocol.is_usage_time]].
+priv const LAST_DAY: i64 = 84005
+
+/// From the platform, which knows the time and where we are.
+@derive(Copy, Eq, Show)
+pub struct Clock { pub unix_ms: i64 = 0, pub minutes_east: i64 = 0 }
+
+pub fn Clock.today(c: Clock) -> i64 { std.num.clamp((c.unix_ms + c.minutes_east * 60000) / DAY_MS, 0, LAST_DAY) }
+
+priv fn date_of(day: i64) -> std.time.Date { std.time.civil_from_days(std.num.clamp(day, -1, LAST_DAY + 1)) }
+
+/// Dec 25, with the year if it isn't `year`.
+priv fn short_date(day: i64, year: i32) -> str {
+    let d = date_of(day)
+    let words = "${std.time.month_short(d.month)} ${d.day.to_i64()}"
+    if d.year == year { words } else { "$words, ${d.year}" }
+}
+
+/// December 25, 2026
+priv fn long_date(day: i64) -> str { let d = date_of(day); "${std.time.month_long(d.month)} ${d.day.to_i64()}, ${d.year}" }
+
+/// The days of a report, for a sentence.
+pub fn range_words(r: protocol.UsageRange) -> str {
+    if r.from_day <= 0 && r.to_day >= LAST_DAY { return "all days" }
+    if r.from_day == r.to_day { long_date(r.from_day) } else { "${long_date(r.from_day)} to ${long_date(r.to_day)}" }
+}
+
+pub fn date_text(day: i64) -> str { std.time.format_date(date_of(day)) }
+
+/// Reads 2026-12-25.
+priv fn read_day(text: str) -> Option<i64> {
+    let day = std.time.days_from_civil(std.time.parse_date(text.trim()) catch { std.Malformed { .. } => return .None })
+    if day >= 0 && day <= LAST_DAY { .Some(day) } else { .None }
+}
+
+// -------------------------------------------------------------------- state
+
+/// Everything the report lets the user export.
+pub struct Export {
+    pub range: protocol.UsageRange
+    pub text: str = ""
+    ask: u64 = 0
+}
+
+pub struct Reports {
+    pub span: Period = .Days30
+    pub from: ui.TextField = ui.TextField {}
+    pub to: ui.TextField = ui.TextField {}
+    /// Why the dates that were typed can't be used.
+    pub dates_problem: Option<str> = .None
+    /// The days that `rows` are from, or will be.
+    pub range: protocol.UsageRange = protocol.UsageRange { from_day: 0, to_day: 0 }
+    /// `.None` until the first answer.
+    pub rows: Option<Vec<protocol.UsageRow>> = .None
+    pub error: Option<str> = .None
+    /// The newest question. Older answers are ignored.
+    asked: Option<u64> = .None
+    /// Something was used since that question.
+    stale: bool = false
+    /// Which [[row_key]] each filter lets through, with its name.
+    pub filters: Map<By, (str, str)> = Map.new()
+    pub measure: Measure = .Cost
+    pub table: By = .Model
+    pub scroll: f32 = 0.0
+    pub export: Option<Export> = .None
+    /// What came of the last export or deletion, and whether it went wrong.
+    pub said: Option<(str, bool)> = .None
+    /// The days whose records are to be deleted, while the user is asked.
+    pub question: Option<protocol.UsageRange> = .None
+    pub deleting: bool = false
+    /// What the page shows of `rows`. See [[State.count_report]].
+    pub total: Sum = Sum {}
+    pub bars: Bars = Bars {}
+    pub lines: Vec<Sum> = []
+    /// Of the filter whose menu is open.
+    pub options: Vec<Sum> = []
+}
+
+pub enum ReportMsg {
+    Choose { span: Period }
+    From { change: ui.FieldChange }
+    To { change: ui.FieldChange }
+    /// Takes the dates that were typed.
+    UseDates
+    Reload
+    ShowFilter { by: By }
+    /// `.None` lets everything through.
+    Filter { by: By, pick: Option<(str, str)> }
+    ClearFilters
+    Show { measure: Measure }
+    Table { by: By }
+    ScrollTo { y: f32 }
+    /// Tab. Scrolls so that the control is on screen.
+    FocusOn { id: ui.Id, y: f32 }
+    Export
+    /// What the platform did with [[Want.SaveFile]]: where it is, or why not. Neither when the user changed their mind.
+    Saved { path: Option<str>, problem: Option<str> }
+    AskDelete
+    Keep
+    Delete
+}
+
+fn Period.range(x: Period, clock: Clock, old: protocol.UsageRange) -> protocol.UsageRange {
+    let today = clock.today()
+    let from = match x {
+        .Today => today
+        .Week => today - 6
+        .Days30 => today - 29
+        .ThisMonth => today - date_of(today).day.to_i64() + 1
+        .AllTime => 0
+        .Own => old.from_day
+    }
+    let to = match x { .AllTime => LAST_DAY, .Own => old.to_day, _ => today }
+    protocol.UsageRange { from_day: std.num.max(from, 0), to_day: to, offset_minutes: clock.minutes_east }
+}
+
+/// Shows the page and fetches what is new.
+fn State.open_reports(mut s: State) needs { protocol.Harness } {
+    s.page = .Reports
+    s.menu = .None
+    s.reports.said = .None
+    s.reports.question = .None
+    s.load_report()
+    s.count_report()
+}
+
+priv fn State.load_report(mut s: State) needs { protocol.Harness } {
+    let range = s.reports.span.range(s.clock, s.reports.range)
+    if range != s.reports.range { s.reports.rows = .None; s.reports.range = range }
+    s.reports.stale = false
+    s.reports.error = .None
+    if !(s.connection is .Connected) || !s.can(protocol.CAN_USAGE) { return }
+    let id = s.ask(.GetUsage { from_day: range.from_day, to_day: range.to_day, offset_minutes: range.offset_minutes }, .Usage)
+    s.reports.asked = .Some(id)
+}
+
+/// A reply has ended, so there is more to count. Not while an answer is on its way, so that many replies
+/// at once don't ask many times.
+fn State.usage_changed(mut s: State) needs { protocol.Harness } {
+    if s.page != Page.Reports { return }
+    if s.reports.asked is .Some(_) { s.reports.stale = true } else { s.load_report() }
+}
+
+fn State.reports_connected(mut s: State) needs { protocol.Harness } { if s.page == Page.Reports { s.load_report() } }
+
+fn State.reports_lost(mut s: State) {
+    s.reports.asked = .None
+    if s.reports.export is .Some(_) { s.reports.export = .None; s.reports.said = .Some(("Not exported: the connection to the server was lost.", true)) }
+    if s.reports.deleting { s.reports.deleting = false; s.reports.said = .Some(("The connection to the server was lost before it said whether the records are deleted.", true)) }
+}
+
+fn State.update_reports(mut s: State, move msg: ReportMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    let counts = msg is .Choose { .. } | .UseDates | .Filter { .. } | .ClearFilters | .Table { .. }
+    match move msg {
+        .Choose { span } => {
+            s.reports.said = .None
+            s.reports.question = .None
+            if span is .Own {
+                // Starts with the days on screen, so far as they have dates worth typing.
+                let r = if s.reports.span is .AllTime { Period.Days30.range(s.clock, s.reports.range) } else { s.reports.range }
+                s.reports.from.set(date_text(r.from_day))
+                s.reports.to.set(date_text(r.to_day))
+                s.reports.dates_problem = .None
+                s.reports.range = r
+                if s.reports.span is .AllTime { s.reports.rows = .None }
+                cmds.focus(report_id("dates", "from"))
+            }
+            s.reports.span = span
+            s.load_report()
+        }
+        .From { change } => { let _ = s.reports.from.apply_change(change); s.reports.dates_problem = .None }
+        .To { change } => { let _ = s.reports.to.apply_change(change); s.reports.dates_problem = .None }
+        .UseDates => {
+            let from = read_day(s.reports.from.value)
+            let to = read_day(s.reports.to.value)
+            if from is .None || to is .None {
+                s.reports.dates_problem = .Some("Write both dates like ${date_text(s.clock.today())}")
+                cmds.focus(report_id("dates", if from is .None { "from" } else { "to" }))
+                return
+            }
+            let (a, b) = (from ?? 0, to ?? 0)
+            if a > b { s.reports.dates_problem = .Some("The first day comes after the last one"); return }
+            s.reports.said = .None
+            s.reports.range = protocol.UsageRange { from_day: a, to_day: b, offset_minutes: s.clock.minutes_east }
+            s.reports.rows = .None
+            s.load_report()
+        }
+        .Reload => s.load_report()
+        .ShowFilter { by } => { s.menu = .Filter { by }; s.reports.options = s.table(s.filtered(.Some(by)), by); cmds.focus(filter_item_id(0)) }
+        .Filter { by, pick } => {
+            s.menu = .None
+            if pick is .Some(p) { s.reports.filters.insert(by, p.clone()) } else { let _ = s.reports.filters.remove(by) }
+            cmds.focus(report_id("filters", "$by"))
+        }
+        .ClearFilters => { s.reports.filters = Map.new(); cmds.focus(report_id("filters", "${By.Account}")) }
+        .Show { measure } => { s.reports.measure = measure }
+        .Table { by } => { s.reports.table = by }
+        .ScrollTo { y } => { s.reports.scroll = y }
+        .FocusOn { id, y } => { s.reports.scroll = y; cmds.focus(id) }
+        .Export => {
+            if s.reports.export is .Some(_) || !(s.connection is .Connected) { return }
+            s.reports.said = .None
+            s.ask_piece(Export { range: s.reports.range }, 0)
+        }
+        .Saved { path, problem } => {
+            s.reports.said = if problem is .Some(why) { .Some(("Not saved: ${printable(why)}", true)) } else if path is .Some(p) { .Some(("Saved to ${printable(p)}", false)) } else { .None }
+        }
+        .AskDelete => { s.reports.said = .None; s.reports.question = .Some(s.reports.range); cmds.focus(keep_records_id()) }
+        .Keep => { s.reports.question = .None }
+        .Delete => {
+            // Exactly the days that the question named.
+            let .Some(r) = std.mem.take(mut s.reports.question) else { return }
+            if !(s.connection is .Connected) { return }
+            s.reports.deleting = true
+            let _ = s.ask(.DeleteUsage { from_day: r.from_day, to_day: r.to_day, offset_minutes: r.offset_minutes }, .DeleteUsage { range: r })
+        }
+    }
+    if counts { s.count_report() }
+}
+
+priv fn State.ask_piece(mut s: State, move e: Export, skip: u64) needs { protocol.Harness } {
+    let r = e.range
+    e.ask = s.ask(.ExportUsage { from_day: r.from_day, to_day: r.to_day, offset_minutes: r.offset_minutes, skip }, .ExportUsage)
+    s.reports.export = .Some(move e)
+}
+
+// ------------------------------------------------------------------ answers
+
+fn State.usage_answered(mut s: State, id: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    if s.reports.asked != Option.Some(id) { return }
+    s.reports.asked = .None
+    if move reply is .Usage { rows } { s.reports.rows = .Some(move rows); s.count_report() }
+    if s.reports.stale && s.page == Page.Reports { s.load_report() }
+}
+
+fn State.usage_refused(mut s: State, id: u64, why: str) {
+    if s.reports.asked != Option.Some(id) { return }
+    s.reports.asked = .None
+    s.reports.rows = .None
+    s.count_report()
+    s.reports.error = .Some(why.clone())
+}
+
+fn State.export_answered(mut s: State, id: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    let .Some(e) = std.mem.take(mut s.reports.export) else { return }
+    if e.ask != id { s.reports.export = .Some(move e); return }
+    let .UsageCsv { text, next } = move reply else { s.reports.said = .Some(("Not exported: the server sent an unexpected answer.", true)); return }
+    e.text.push(text)
+    // An answer that doesn't get further would go on for ever.
+    if next is .Some(skip) && !text.is_empty() { s.ask_piece(move e, skip); return }
+    let days = if e.range.to_day >= LAST_DAY { "all" } else { "${date_text(e.range.from_day)} to ${date_text(e.range.to_day)}" }
+    s.wants.push(.SaveFile { name: "BloodyHarness usage $days.csv", text: move e.text })
+}
+
+fn State.export_refused(mut s: State, why: str) { s.reports.export = .None; s.reports.said = .Some(("Not exported: ${printable(why)}", true)) }
+
+/// `problem` is empty when it worked.
+fn State.usage_deleted(mut s: State, range: protocol.UsageRange, problem: str) needs { protocol.Harness } {
+    s.reports.deleting = false
+    s.reports.said = .Some(if problem.is_empty() { ("Deleted the records of ${range_words(range)}.", false) } else { ("Not deleted: ${printable(problem)}", true) })
+    if s.page == Page.Reports { s.load_report() }
+}
+
+// ------------------------------------------------------------------ adding up
+
+/// Rows with the same key belong together.
+pub fn row_key(r: protocol.UsageRow, by: By) -> str {
+    match by { .Model => "${r.api} ${r.model}", .Account => r.account_id.clone(), .Project => if r.project_id is .Some(p) { p.clone() } else { "" }, .Day => "${r.day}" }
+}
+
+/// How a row's group is called, and what else to say about it. What is gone has the name it had, if anyone knows it.
+priv fn State.name_of(s: State, r: protocol.UsageRow, by: By) -> (str, str) {
+    match by {
+        .Model => (printable(r.model), app.settings.type_name(r.api))
+        .Account => {
+            let now = s.accounts.find({ a => a.account.id == r.account_id })
+            let name = if now is .Some(a) { a.account.label.clone() } else if r.account_label.is_empty() { "An unknown account" } else { r.account_label.clone() }
+            (printable(name), if now is .None && s.accounts_loaded { "${app.settings.type_name(r.api)}, deleted" } else { app.settings.type_name(r.api) })
+        }
+        .Project => {
+            let .Some(id) = r.project_id else { return ("No project", "Plain chats") }
+            if s.project(id) is .Some(p) { (printable(p.name), printable(p.path)) } else { ("A forgotten project", printable(id)) }
+        }
+        .Day => (short_date(r.day, date_of(s.clock.today()).year), std.time.weekday_long(std.time.weekday(date_of(r.day))))
+    }
+}
+
+/// The rows that every filter lets through, except the one for `but`.
+pub fn State.filtered(s: State, but: Option<By>) -> Vec<protocol.UsageRow> {
+    let .Some(rows) = s.reports.rows else { return [] }
+    let picks: Vec<(By, str)> = []
+    for by in FILTERS { if Option.Some(by) != but && s.reports.filters.get_view(by) is .Some(p) { picks.push((by, p.0.clone())) } }
+    [r.clone() for r in rows if picks.all({ p => row_key(r, p.0) == p.1 })]
+}
+
+pub fn total(rows: Vec<protocol.UsageRow>) -> Sum {
+    let t = Sum {}
+    for r in rows { t.add(r) }
+    t
+}
+
+/// The rows added up by `by`: the newest day first, or else what cost most.
+pub fn State.table(s: State, rows: Vec<protocol.UsageRow>, by: By) -> Vec<Sum> {
+    let places: Map<str, u64> = Map.new()
+    let sums: Vec<Sum> = []
+    for r in rows {
+        let key = row_key(r, by)
+        if !places.contains(key) { places.insert(key.clone(), sums.len()); sums.push(Sum { key: key.clone(), day: r.day }) }
+        let at = places.lookup(key) ?? continue
+        // Rows come by day, so the latest name counts.
+        let (name, detail) = s.name_of(r, by)
+        sums[at].name = name
+        sums[at].detail = detail
+        sums[at].add(r)
+    }
+    if by is .Day { sums.sort_by({ a, b => std.Ord.cmp(b.day, a.day) }) }
+    else { sums.sort_by({ a, b => if a.cost != b.cost { if a.cost > b.cost { .Less } else { .Greater } } else { std.Ord.cmp((b.requests, a.name.clone(), a.key.clone()), (a.requests, b.name.clone(), b.key.clone())) } }) }
+    sums
+}
+
+/// How much one bar of the chart covers.
+@derive(Copy, Eq, Show)
+pub enum Unit { Day, Month, Year }
+
+/// The bars of the chart from left to right, also those without any use.
+pub struct Bars { pub unit: Unit = .Day, pub all: Vec<Sum> = [] }
+
+/// More bars than this are too thin to point at.
+priv const MOST_BARS: i64 = 92
+
+priv fn Unit.place(u: Unit, day: i64) -> i64 {
+    let d = date_of(day)
+    match u { .Day => day, .Month => d.year.to_i64() * 12 + d.month.to_i64() - 1, .Year => d.year.to_i64() }
+}
+
+pub fn State.bars(s: State, rows: Vec<protocol.UsageRow>) -> Bars {
+    let today = s.clock.today()
+    let (first, last) = (s.reports.range.from_day, s.reports.range.to_day)
+    if last - first >= MOST_BARS {
+        // From the first use, until today or the last one.
+        let used: Option<i64> = .None
+        let newest = std.num.min(today, last)
+        for r in rows { used = .Some(std.num.min(used ?? r.day, r.day)); newest = std.num.max(newest, r.day) }
+        first = std.num.max(first, used ?? newest)
+        last = std.num.max(newest, first)
+    }
+    let unit = Unit.Day
+    for wider in [Unit.Month, Unit.Year] { if unit.place(last) - unit.place(first) >= MOST_BARS { unit = wider } }
+    let (from, to) = (unit.place(first), unit.place(last))
+    let year = date_of(today).year
+    let all: Vec<Sum> = []
+    for at in from..to + 1 {
+        let name = match unit { .Day => short_date(at, year), .Month => "${std.time.month_short(std.time.Month((at % 12 + 1).to_u8()))} ${at / 12}", .Year => "$at" }
+        all.push(Sum { name, day: at })
+    }
+    for r in rows { let at = unit.place(r.day) - from; if at >= 0 && at.to_u64() < all.len() { all[at.to_u64()].add(r) } }
+    Bars { unit, all: move all }
+}
+
+/// Works out what the page shows. Only when something changes, because there can be many thousands of rows.
+fn State.count_report(mut s: State) {
+    let rows = s.filtered(.None)
+    s.reports.total = total(rows)
+    s.reports.bars = s.bars(rows)
+    s.reports.lines = s.table(rows, s.reports.table)
+}
+
+/// What the highest line of the chart stands for: 1, 2, 2.5 or 5 times a power of ten. Whole for things that are counted.
+pub fn chart_top(most: f64, whole: bool) -> f64 {
+    if !(most > 0.0) { return 1.0 }
+    let step = 1.0f64
+    while step < most && step < 1.0e18f64 { step *= 10.0 }
+    while step / 10.0 >= most && step > 0.000001 { step /= 10.0 }
+    for part in [0.2f64, 0.25, 0.5] { let x = step * part; if x >= most && (!whole || x == x.round()) { return x } }
+    step
+}
