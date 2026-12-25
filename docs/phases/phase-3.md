@@ -1,6 +1,6 @@
 # Phase 3: projects and tools
 
-Status: next, after phase 1. The order and the permissions are decided. Decisions 0010 and 0011 are still proposed.
+Status: next, after phase 1. The order and the permissions are decided. The [shared changes](#change-now) come first and are being built.
 
 ## Goal
 
@@ -38,7 +38,7 @@ Open a folder as a project. The model can read and search it, edit files and run
 
 ## Change now
 
-These touch types that five packages share. There are no users yet, so change them in one go, before the settings and end-to-end work grows on top. Decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md) need a yes first.
+These touch types that five packages share. There are no users yet, so change them in one go, before the settings and end-to-end work grows on top. See decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md).
 
 **Yes, `Message.text` should become a list of parts.**
 

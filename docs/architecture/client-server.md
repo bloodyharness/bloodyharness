@@ -67,7 +67,7 @@ We don't open a network port. Without SSH that would need our own login and encr
 - Opening a thread returns its content so far, including any unfinished reply, and the sequence number it is current to. The client then applies only later events.
 - If a client sees a gap or reconnects, it fetches the open thread and thread list again. The server doesn't keep an event history.
 
-The server keeps a limited queue per client. If a client falls too far behind, the server drops its queue and tells it to reload, so one slow connection can't use up memory or delay others.
+The server keeps a limited queue per client. If a client falls too far behind, the server drops its queue and tells it to reload, so one slow connection can't use up memory or delay others. An answer over 16 MiB is replaced by an error, and an event by a reload.
 
 ## Running in the background
 

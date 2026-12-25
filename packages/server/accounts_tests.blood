@@ -1,0 +1,207 @@
+/// Accounts and their keys, over the stand-in store and provider.
+namespace server
+
+/// Refuses to save an address with `other` in it while the account still has a key. An address with
+/// `full` can't be saved at all, and the key `stuck` can't be removed.
+layer GuardedStore: protocol.Store needs { protocol.Store } {
+    fn save_account(account: protocol.Account) fails { protocol.Error } {
+        let url = account.base_url ?? ""
+        if url.contains("full") { fail error(.Storage, "Disk full") }
+        if url.contains("other") && protocol.Store.key(account.id)?.is_some() { fail error(.Internal, "The key would go to $url") }
+        protocol.Store.save_account(account)?
+    }
+    fn set_key(account_id: str, key: Option<str>) fails { protocol.Error } {
+        if key is .None && protocol.Store.key(account_id)? == .Some("stuck") { fail error(.Storage, "Can't remove the key") }
+        protocol.Store.set_key(account_id, key)?
+    }
+    ..
+}
+
+/// Tests fail and model lists hold one model, both naming the key they got. Each takes 300 ms.
+layer KeyTeller: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, _cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
+        on_text("key: ${request.key ?? "none"}")
+        .Complete
+    }
+    fn list_models(_account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
+        std.tasks.sleep(std.time.millis(300)) catch { _ => () }
+        [protocol.ModelInfo { id: "key: ${key ?? "none"}" }]
+    }
+    fn probe(account: protocol.Account, key: Option<str>) -> protocol.ChatApi fails { protocol.Error } {
+        std.tasks.sleep(std.time.millis(300)) catch { _ => () }
+        if account.label == "tell" { fail error(.BadKey, "key: ${key ?? "none"}") }
+        .ChatCompletions
+    }
+    ..
+}
+
+priv fn custom(label: str, base_url: str) -> protocol.Account {
+    protocol.Account { label: label.clone(), api: .Custom, base_url: .Some(base_url.clone()) }
+}
+
+/// Saves an account and answers it as the server now shows it.
+priv fn Tester.save(mut t: Tester, b: Bench, account: protocol.Account) -> protocol.AccountView needs { std.tasks.Tasks } {
+    let o = t.ask(b, .SaveAccount { account: account.clone() })
+    if o is .Reply { reply: .Account { account }, .. } { account.clone() } else { protocol.AccountView { account: custom("not saved", "") } }
+}
+
+priv fn message_of(o: Outgoing) -> str { if o is .Failed { error, .. } { error.message.clone() } else { "" } }
+
+test "a stored key never follows an account to another address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), GuardedStore } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let first = t.save(b, custom("Mine", "https://api.example.com/v1")).account
+            let same: [str] = ["https://api.example.com/v2/deeper", "https://API.example.com:443/v1/", " https://api.example.com "]
+            for url in same {
+                protocol.Store.set_key(first.id, .Some("sk-1"))?
+                let shown = t.save(b, protocol.Account { base_url: .Some(url.clone()), label: "Renamed", ..first.clone() })
+                assert shown.has_key && shown.account.base_url == Option.Some(url.clone())
+                assert protocol.Store.key(first.id)? == Option.Some("sk-1")
+            }
+            let moved = [
+                protocol.Account { base_url: .Some("https://other.example.com/v1"), ..first.clone() },
+                protocol.Account { base_url: .Some("http://api.example.com/v1"), ..first.clone() },
+                protocol.Account { base_url: .Some("https://api.example.com:8443/v1"), ..first.clone() },
+                protocol.Account { base_url: .Some("https://api.example.com@other.com/v1"), ..first.clone() },
+                protocol.Account { base_url: .None, api: .OpenAI, ..first.clone() },
+                protocol.Account { api: .OpenAI, ..first.clone() },
+                protocol.Account { hosting: .Azure { resource: "one" }, ..first.clone() },
+                protocol.Account { hosting: .Azure { resource: "two" }, ..first.clone() },
+            ]
+            for account in moved {
+                protocol.Store.set_key(first.id, .Some("sk-1"))?
+                let shown = t.save(b, account)
+                assert shown.account == account && !shown.has_key
+                assert protocol.Store.key(first.id)? is .None
+            }
+            // If the key can't be removed, or the account not saved, the old key never meets the new address.
+            assert t.save(b, first).account == first
+            protocol.Store.set_key(first.id, .Some("stuck"))?
+            assert refused_with(t.ask(b, .SaveAccount { account: moved[0].clone() })) == .Some(.Storage)
+            assert find_account(first.id)? == first
+            protocol.Store.set_key(first.id, .Some("sk-1"))?
+            let full = protocol.Account { base_url: .Some("https://full.example.com"), ..first.clone() }
+            assert refused_with(t.ask(b, .SaveAccount { account: full })) == .Some(.Storage)
+            assert find_account(first.id)? == first && protocol.Store.key(first.id)? is .None
+        }
+    }
+}
+
+test "an account that is turned off is neither tested nor synced" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.save(b, protocol.Account { enabled: false, ..custom("Off", "https://x.example") }).account.id
+            let commands: [protocol.Command] = [.TestAccount { account_id: id.clone() }, .SyncModels { account_id: id.clone() }]
+            for command in commands {
+                let answer = t.ask(b, command)
+                assert refused_with(answer) == .Some(.Invalid) && message_of(answer).contains("turned off")
+            }
+            assert protocol.Store.models(id)?.models.is_empty()
+        }
+    }
+}
+
+test "a stored key goes only to accounts that use one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), KeyTeller } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let first = t.save(b, custom("tell", "https://x.example")).account
+            let id = first.id.clone()
+            let cases: [(protocol.SignIn, str)] = [(.StoredKey, "key: sk-1"), (.None, "key: none"), (.Env { name: "X" }, "key: none"), (.Command { program: "x", args: [] }, "key: none")]
+            for (sign_in, want) in cases {
+                let _ = t.save(b, protocol.Account { sign_in: sign_in.clone(), ..first.clone() })
+                protocol.Store.set_key(id, .Some("sk-1"))?
+                assert message_of(t.ask(b, .TestAccount { account_id: id.clone() })) == want
+                assert t.ask(b, .SyncModels { account_id: id.clone() }) is .Reply { .. }
+                assert protocol.Store.models(id)?.models[0].id == want
+                let thread = t.thread(b, id, "m")
+                assert is_done(t.say(b, thread, "hi"))
+                assert t.wait_finished(b, thread)
+                assert protocol.Store.thread(thread)?.messages[1].text == want
+            }
+        }
+    }
+}
+
+test "a test or sync keeps edits made meanwhile, and says so when they matter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), KeyTeller } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let first = t.save(b, custom("Mine", "https://x.example/v1")).account
+            let id = first.id.clone()
+            // A new name doesn't matter to the test, and must survive it.
+            let test_id = t.send(b, .TestAccount { account_id: id.clone() })
+            std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+            let _ = t.save(b, protocol.Account { label: "Renamed", ..first.clone() })
+            assert t.wait(b, { o => o is .Reply { id: i, reply: .Tested { .. } } && i == test_id })
+            assert find_account(id)? == protocol.Account { label: "Renamed", chat_api: .ChatCompletions, ..first.clone() }
+            let edits = [
+                protocol.Account { base_url: .Some("https://x.example/v2"), ..first.clone() },
+                protocol.Account { sign_in: .None, ..first.clone() },
+                protocol.Account { api: .Ollama, ..first.clone() },
+                protocol.Account { hosting: .Azure { resource: "r" }, ..first.clone() },
+            ]
+            for edited in edits {
+                let _ = t.save(b, first)
+                let test_id = t.send(b, .TestAccount { account_id: id.clone() })
+                let sync_id = t.send(b, .SyncModels { account_id: id.clone() })
+                std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+                let _ = t.save(b, edited)
+                for sent in [test_id, sync_id] {
+                    assert t.wait(b, { o => o is .Failed { id: i, error } && i == .Some(sent) && error.kind == .Busy && error.message.contains("changed") })
+                }
+                assert find_account(id)? == edited
+                assert protocol.Store.models(id)? == protocol.ModelList {}
+            }
+        }
+    }
+}
+
+/// Lists as many models as the account's label says, and one with an endless name and ID.
+layer ManyModels: protocol.Provider needs { protocol.Provider } {
+    fn list_models(account: protocol.Account, _key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
+        let models = [protocol.ModelInfo { id: "$i", name: std.text.repeat("n", 1000) } for i in 0..(std.num.parse_u64(account.label) ?? 0)]
+        if account.label == "1" { models.push(protocol.ModelInfo { id: std.text.repeat("i", 1000) }) }
+        models
+    }
+    ..
+}
+
+test "a huge model list is cut, and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), ManyModels } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            for (label, kept, cut) in [("20000", 5000u64, true), ("5000", 5000u64, false), ("1", 1u64, true)] {
+                let id = t.save(b, custom(label, "https://x.example")).account.id
+                assert t.ask(b, .SyncModels { account_id: id.clone() }) is .Reply { .. }
+                let list = protocol.Store.models(id)?
+                assert list.models.len() == kept && list.models[0].id == "0" && list.models[0].name.len() < 250
+                assert list.synced_at.is_some() && list.note.is_some() == cut && list.error.is_none()
+                assert !cut || (list.note ?? "").contains("cut")
+            }
+            assert json_size(account_views()?) < protocol.MAX_MESSAGE_BYTES
+        }
+    }
+}

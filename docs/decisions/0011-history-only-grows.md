@@ -1,6 +1,6 @@
 # 0011: Only ever add to a conversation
 
-Status: proposed, 2026-12-25
+Status: accepted by the lead, 2026-12-25. The user asked for tools next, and tools need this
 
 **Proposal.** What was sent to a provider stays exactly as it was. We store what was really sent, shorten tool output before sending it the first time, and put news at the end. Reasoning goes back only for the latest unbroken run of replies made with the same account, model, system prompt and tools.
 

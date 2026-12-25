@@ -18,7 +18,7 @@ priv struct Known {
     stamp: Stamp
     /// `.None` when neither the file nor its backup is usable.
     summary: Option<protocol.ThreadSummary>
-    /// Only files without mistakes go in the index, so that problems are found again next time.
+    /// Only files without problems go in the index, so that problems are found again next time.
     clean: bool
 }
 
@@ -76,17 +76,19 @@ priv fn load_noted<T>(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str,
     loaded.value
 }
 
-/// Saves a file and clears its problem. The caller holds the file's lock.
-priv fn save_noted(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, json: str, pretty: bool, check: |std.json.DocNode, mut Vec<str>| -> ()) needs { std.sys.Fs } fails { protocol.Error } {
-    let aside = save(path, json, pretty, { n =>
+/// Saves a file and remembers or clears its problem. True when its backup was written too. The caller
+/// holds the file's lock.
+priv fn save_noted(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, json: str, pretty: bool, check: |std.json.DocNode, mut Vec<str>| -> ()) -> bool needs { std.sys.Fs } fails { protocol.Error } {
+    let saved = save(path, json, pretty, { n =>
         let bad: Vec<str> = []
         check(n, mut bad)
         bad.is_empty()
     })?
-    note(memory, path, .None)
-    if aside is .Some(copy) {
+    note(memory, path, saved.backup_problem)
+    if saved.aside is .Some(copy) {
         note(memory, copy, .Some(protocol.FileProblem { path: copy.clone(), message: "This damaged version was kept when the file was saved again. Delete it once you don't need it." }))
     }
+    saved.backup_problem is .None
 }
 
 /// IDs become file names. Lower case only, because macOS treats `A` and `a` as the same file.
@@ -184,11 +186,11 @@ priv fn load_thread(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id
 
 /// Saves a thread and remembers its summary. The caller holds the file's lock.
 priv fn store_thread(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, t: protocol.Thread) needs { std.sys.Fs } fails { protocol.Error } {
-    save_noted(memory, path, versioned(t), false, { n, mut bad => let _ = read_thread(n, t.id, mut bad) })?
+    let clean = save_noted(memory, path, versioned(t), false, { n, mut bad => let _ = read_thread(n, t.id, mut bad) })?
     let after = stamp_of(path)
     std.sync.Shared.with_mutex(memory, { mut st =>
         let _ = st.ours.insert(t.id.clone())
-        if after is .Some(stamp) { st.threads.insert(t.id.clone(), Known { stamp, summary: .Some(summary_of(t)), clean: true }) }
+        if after is .Some(stamp) { st.threads.insert(t.id.clone(), Known { stamp, summary: .Some(summary_of(t)), clean }) }
     })
 }
 
@@ -210,7 +212,13 @@ priv fn store_key(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, path
         let _ = keys.shift_remove(id)
     }
     // Deleting saves even when we see no such key, so the file and its backup surely lack it.
-    save_noted(memory, path, versioned(Secrets { keys }), true, { n, mut bad => let _ = read_keys(n, mut bad) })?
+    let backed_up = save_noted(memory, path, versioned(Secrets { keys }), true, { n, mut bad => let _ = read_keys(n, mut bad) })?
+    if key is .None && !backed_up {
+        // The old backup may still hold the key.
+        try { remove_if_there(backup_of(path))? } catch {
+            e => fail storage_error("The key was removed from $path but may still be in ${backup_of(path)}, which can't be deleted: ${e.kind.message()}. Delete that file yourself.")
+        }
+    }
 }
 
 /// Fails if we can't tell which keys `path` holds, since one of them may be the key to delete.
@@ -250,7 +258,7 @@ priv fn read_index(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) nee
     })
 }
 
-/// Compares every thread file with what we know, and reads only those that changed.
+/// Compares every thread file with what we know, and reads only those that changed or had problems.
 priv fn list_threads(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.ThreadSummary> needs { std.sys.Fs } fails { protocol.Error } {
     let folder = threads_dir(s.places)
     s.listing.acquire(1)
@@ -261,7 +269,7 @@ priv fn list_threads(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -
     for id in ids_in(folder)? {
         let path = file_of(folder, id)
         let .Some(stamp) = stamp_of(path) else { continue }
-        let known = std.sync.Shared.with_mutex(memory, { mut st => if st.threads.get_view(id) is .Some(k) { k.stamp == stamp } else { false } })
+        let known = std.sync.Shared.with_mutex(memory, { mut st => if st.threads.get_view(id) is .Some(k) { k.clean && k.stamp == stamp } else { false } })
         if !known { let _ = with_file(s, path, { => load_thread(s, memory, id) }) }
         let now = std.sync.Shared.with_mutex(memory, { mut st => st.threads.lookup(id) })
         if now is .Some(k) && k.summary is .Some(summary) {
@@ -312,7 +320,7 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
     fn save_account(account: protocol.Account) fails { protocol.Error } {
         check_id(account.id)?
         let path = file_of(accounts_dir(shelf.places), account.id)
-        with_file(shelf, path, { => save_noted(memory, path, versioned(account), true, { n, mut bad => let _ = read_account(n, account.id, mut bad) })? })?
+        with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(account), true, { n, mut bad => let _ = read_account(n, account.id, mut bad) })? })?
     }
     fn delete_account(id: str) fails { protocol.Error } {
         check_id(id)?
@@ -340,7 +348,7 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
     fn save_models(account_id: str, models: protocol.ModelList) fails { protocol.Error } {
         check_id(account_id)?
         let path = file_of(models_dir(shelf.places), account_id)
-        with_file(shelf, path, { => save_noted(memory, path, versioned(models), false, { n, mut bad => let _ = read_models(n, mut bad) })? })?
+        with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(models), false, { n, mut bad => let _ = read_models(n, mut bad) })? })?
     }
     fn thread_summaries() -> Vec<protocol.ThreadSummary> fails { protocol.Error } { list_threads(shelf, memory)? }
     fn thread(id: str) -> protocol.Thread fails { protocol.Error } {
@@ -365,9 +373,9 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
         if settings.data_dir is .Some(dir) && !is_usable_dir(dir) {
             fail protocol.Error { kind: .Invalid, message: "The data folder must be a full path, or start with ~/" }
         }
-        if settings.idle_minutes > MAX_IDLE_MINUTES { fail protocol.Error { kind: .Invalid, message: "The idle time can be at most $MAX_IDLE_MINUTES minutes" } }
+        if settings.idle_minutes == 0 || settings.idle_minutes > MAX_IDLE_MINUTES { fail protocol.Error { kind: .Invalid, message: "The idle time must be between 1 and $MAX_IDLE_MINUTES minutes" } }
         let path = config_file(shelf.places)
-        with_file(shelf, path, { => save_noted(memory, path, versioned(settings), true, { n, mut bad => let _ = read_settings(n, mut bad) })? })?
+        with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(settings), true, { n, mut bad => let _ = read_settings(n, mut bad) })? })?
     }
     fn data_dir() -> str { shelf.places.data.clone() }
     fn problems() -> Vec<protocol.FileProblem> { find_problems(shelf, memory) }

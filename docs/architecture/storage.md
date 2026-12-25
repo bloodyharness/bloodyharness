@@ -70,6 +70,8 @@ We use JSON for everything. Other formats can also have syntax errors, so what m
 - **Deleting a key** removes it from `secrets.json` and its `.bak`. If `secrets.json` is damaged with no good copy, deleting fails and says so, because the key may still be in there. Any `secrets.json.broken-*` copy is reported, since it may still hold keys.
 - **An account whose type, hosting, sign-in or address can't be read is loaded disabled.** Guessing could send a key to the wrong company.
 - **A missing file is not a broken one:** its `.bak` is ignored, because the user may have deleted it.
+- **A value that makes no sense**, such as an idle time of 0, is replaced by its default and reported.
+- **If only the `.bak` can't be written**, the save still counts, and the problem is listed until it is fixed.
 - The `.bak` copy is updated only after a file has loaded or saved correctly. The copy of `secrets.json` is also `0600`.
 - One file per provider and thread limits any damage to that one.
 - Tests cover each row, plus empty, cut-off and non-text files.

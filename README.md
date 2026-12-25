@@ -31,7 +31,7 @@ API keys are stored unencrypted in `secrets.json`, in a file only you can read. 
 build/bloodyharness-server --help
 ```
 
-`bloodyharness-server connect` accepts one JSON command per line and starts the server if needed. See [client and server](docs/architecture/client-server.md).
+`bloodyharness-server connect` accepts one JSON command per line and starts the server if needed. If it can't, it prints a reason and ends with status 1. See [client and server](docs/architecture/client-server.md).
 
 ## Work on it
 

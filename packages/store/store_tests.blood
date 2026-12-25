@@ -181,6 +181,10 @@ test "one bad value loses only that value" {
         provide { Files(at(d)) } {
             put(under(d, "base/config.json"), "{\"when_idle\":\"Never\",\"idle_minutes\":-1,\"data_dir\":\"relative/path\"}")?
             assert protocol.Store.settings()? == protocol.Settings { when_idle: .Never }
+            // At 0 minutes the server would end before anyone could connect.
+            put(under(d, "base/config.json"), "{\"when_idle\":\"Never\",\"idle_minutes\":0,\"data_dir\":\"relative/path\"}")?
+            assert protocol.Store.settings()? == protocol.Settings { when_idle: .Never }
+            assert (try protocol.Store.save_settings(protocol.Settings { idle_minutes: 0 })) is .Err(protocol.Error { kind: .Invalid, .. })
             put(under(d, "base/secrets.json"), "{\"keys\":{\"a\":\"k\",\"sk-pasted\":5}}")?
             assert protocol.Store.key("a")? == Option.Some("k")
             put(under(d, "base/data/providers/a.json"), r#"{"id":"other","label":7,"api":"OpenAI","custom_models":["x",3,"y"],"overrides":[{"model":"x","settings":{"hidden":true,"temperature":"hot"}},5]}"#)?
@@ -529,5 +533,91 @@ test "many tasks can save at once" {
             for n in 0..10 { assert protocol.Store.key("k$n")? == Option.Some("key 14") }
         }
         provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?.len() == 11 && protocol.Store.problems().is_empty() }
+    }
+}
+
+test "saving a thread again stays quick when it has very many messages" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            let t = a_thread("t", "", 1)
+            t.messages = [message("m$i", "hi", .Complete) for i in 0..20000]
+            protocol.Store.save_thread(t)?
+            let from = std.sys.Clock.now()
+            protocol.Store.save_thread(t)?
+            // It takes about 0.05 seconds. It took over 4 when each message was looked up from the start.
+            assert std.sys.Clock.now() - from < 2000000000
+            assert protocol.Store.thread("t")? == t
+        }
+    }
+}
+
+/// A disk on which no backup can be replaced.
+layer NoBackups: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if to.to_str_lossy().ends_with(".bak") { fail std.sys.io(.Denied, "backup") }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "a save that worked isn't reported as failed because its backup did" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let backup = under(d, "base/data/threads/t.json.bak")
+        provide { Files(at(d)) } {
+            std.sys.Fs.make_dir_all("$backup/x")?
+            protocol.Store.save_thread(a_thread("t", "saved", 1))?
+            for _ in 0..2 {
+                let found = protocol.Store.problems()
+                assert found.len() == 1 && found[0].path.ends_with("t.json") && found[0].message.contains("backup") && !found[0].using_backup
+            }
+            assert protocol.Store.thread("t")?.title == "saved" && protocol.Store.thread_summaries()?.len() == 1
+            std.sys.Fs.remove_tree(backup)?
+            assert protocol.Store.problems().is_empty()
+            assert std.sys.Fs.exists(backup)?
+        }
+    }
+}
+
+test "a deleted key doesn't stay in a backup that can't be replaced" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let backup = under(d, "base/secrets.json.bak")
+        provide { Files(at(d)) } { protocol.Store.set_key("a", .Some("sk-secret"))? }
+        assert std.sys.Fs.read_text(backup)?.contains("sk-secret")
+        provide { NoBackups, Files(at(d)) } {
+            protocol.Store.set_key("a", .None)?
+            assert !std.sys.Fs.exists(backup)?
+        }
+        provide { Files(at(d)) } {
+            protocol.Store.set_key("a", .Some("sk-secret"))?
+            // Neither replaced nor removed: that has to be said.
+            std.sys.Fs.remove(backup)?
+            std.sys.Fs.make_dir_all("$backup/x")?
+            assert (try protocol.Store.set_key("a", .None)) is .Err(e) && e.kind == .Storage && e.message.contains(backup)
+        }
+    }
+}
+
+test "a thread edited by hand is noticed although the index is good" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let file = under(d, "base/data/threads/t.json")
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(a_thread("t", "old", 1))?
+            assert protocol.Store.thread_summaries()?[0].title == "old"
+            // While running, and with the same size.
+            put(file, std.sys.Fs.read_text(file)?.replace("old", "new"))?
+            assert protocol.Store.thread_summaries()?[0].title == "new"
+        }
+        // While stopped.
+        put(file, std.sys.Fs.read_text(file)?.replace("new", "newest"))?
+        assert std.sys.Fs.read_text(under(d, "base/data/threads/index.json"))?.contains("new")
+        provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?[0].title == "newest" }
     }
 }
