@@ -19,8 +19,8 @@ priv fn responses_fields() -> Vec<Field> {
     ]
 }
 
-/// Input items that aren't messages. They are accepted and have no effect.
-priv const OTHER_ITEMS: Vec<str> = ["reasoning", "item_reference", "function_call", "function_call_output", "file_search_call", "web_search_call", "computer_call", "computer_call_output", "code_interpreter_call", "image_generation_call", "local_shell_call", "local_shell_call_output", "shell_call", "shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "mcp_call", "custom_tool_call", "custom_tool_call_output", "compaction"]
+/// Input items that are neither messages nor function calls. They are accepted and have no effect.
+priv const OTHER_ITEMS: Vec<str> = ["reasoning", "item_reference", "file_search_call", "web_search_call", "computer_call", "computer_call_output", "code_interpreter_call", "image_generation_call", "local_shell_call", "local_shell_call_output", "shell_call", "shell_call_output", "apply_patch_call", "apply_patch_call_output", "mcp_list_tools", "mcp_approval_request", "mcp_approval_response", "mcp_call", "custom_tool_call", "custom_tool_call_output", "compaction"]
 
 /// Checks a request body and reads what the reply depends on. `earlier` is the conversation of
 /// `previous_response_id`.
@@ -53,7 +53,10 @@ priv fn read_responses_ask(body: std.json.Value, move earlier: Vec<Turn>) -> Ask
     if member(body, "input") is .Some(input) { turns.append_move(move read_input(input)?) } else if turns.is_empty() {
         fail missing("input")
     }
-    let ask = Ask { model, turns, instructions: member_text(body, "instructions"), max_tokens, stream, obfuscate }
+    check_outputs(turns)?
+    let tools = read_tools(body, false)?
+    let choice = read_choice(body, tools, false)?
+    let ask = Ask { model, turns, tools, choice, parallel: member_bool(body, "parallel_tool_calls") ?? true, instructions: member_text(body, "instructions"), max_tokens, stream, obfuscate }
     check_length(ask, false)?
     ask
 }
@@ -68,8 +71,11 @@ priv fn read_input(input: std.json.Value) -> Vec<Turn> fails { ApiError } {
         let .Some(item) = input.at_view(i) else { break }
         if !item.is_object() { fail wrong_type(at, "an object", item) }
         let kind = member_text(item, "type") ?? "message"
+        if kind == "function_call" { turns.push(read_call_item(item, at)?); continue }
+        if kind == "function_call_output" { turns.push(read_output_item(item, at)?); continue }
+        if kind == "reasoning" { check_reasoning_item(input, i)? }
         if kind != "message" {
-            if !OTHER_ITEMS.contains(kind) { let known: Vec<str> = ["message"]; known.append_cloned(OTHER_ITEMS); fail bad_value("$at.type", kind, known) }
+            if !OTHER_ITEMS.contains(kind) { let known: Vec<str> = ["message", "function_call", "function_call_output"]; known.append_cloned(OTHER_ITEMS); fail bad_value("$at.type", kind, known) }
             continue
         }
         let role = member_text(item, "role") ?? fail missing("$at.role")
@@ -87,6 +93,8 @@ priv struct Reply {
     id: str
     message_id: str
     reasoning_id: str
+    /// For each call its item's ID, then the ID that its output names.
+    call_ids: Vec<(str, str)>
     created: u64
     body: std.json.Value
     ask: Ask
@@ -119,7 +127,7 @@ priv fn Reply.object(r: Reply, status: str, output: Vec<std.json.Value>, error: 
         ("reasoning", object_value([("effort", effort), ("summary", summary)])), ("service_tier", text_value(if done { "default" } else { "auto" })),
         ("store", asked_or(r.body, "store", bool_value(true))), ("temperature", asked_or(r.body, "temperature", number_value(1))),
         ("text", object_value([("format", object_value([("type", text_value("text"))]))])), ("tool_choice", asked_or(r.body, "tool_choice", text_value("auto"))),
-        ("tools", asked_or(r.body, "tools", list_value([]))), ("top_p", asked_or(r.body, "top_p", number_value(1))), ("truncation", asked_or(r.body, "truncation", text_value("disabled"))),
+        ("tools", repeated_tools(r.body)), ("top_p", asked_or(r.body, "top_p", number_value(1))), ("truncation", asked_or(r.body, "truncation", text_value("disabled"))),
         ("usage", if done && status != "failed" { responses_usage(r.answer) } else { .Null }), ("user", member_or_null(r.body, "user")), ("metadata", asked_or(r.body, "metadata", std.json.object().finish())),
     ])
 }
@@ -133,10 +141,19 @@ priv fn responses_usage(a: Answer) -> std.json.Value {
 }
 
 /// How long the whole reply takes at normal speed.
-priv fn Reply.duration_ms(r: Reply) -> u64 { r.ask.model.first_ms + r.answer.tokens.len() * r.ask.model.token_ms }
+priv fn Reply.duration_ms(r: Reply) -> u64 { r.ask.model.first_ms + r.answer.shown_tokens() * r.ask.model.token_ms }
 
 priv fn Reply.message(r: Reply, status: str, parts: Vec<std.json.Value>) -> std.json.Value {
-    object_value([("id", text_value(r.message_id)), ("type", text_value("message")), ("status", text_value(status)), ("role", text_value("assistant")), ("content", list_value(parts))])
+    let all: Vec<(str, std.json.Value)> = [("id", text_value(r.message_id)), ("type", text_value("message")), ("status", text_value(status)), ("role", text_value("assistant")), ("content", list_value(parts))]
+    if r.ask.model.reasoning_tokens > 0 { all.push(("phase", text_value(if r.answer.calls.is_empty() { "final_answer" } else { "commentary" }))) }
+    object_value(all)
+}
+
+/// Call number `i`, at its start or its end.
+priv fn Reply.call_item(r: Reply, i: u64, done: bool) -> std.json.Value {
+    let c = r.answer.calls[i]
+    let status: str = if !done { "in_progress" } else if c.whole { "completed" } else { "incomplete" }
+    object_value([("id", text_value(r.call_ids[i].0)), ("type", text_value("function_call")), ("status", text_value(status)), ("arguments", text_value(if done { c.arguments() } else { "" })), ("call_id", text_value(r.call_ids[i].1)), ("name", text_value(c.use.tool))])
 }
 
 priv fn Reply.part(r: Reply, text: str) -> std.json.Value {
@@ -152,7 +169,7 @@ priv fn Reply.wants_summary(r: Reply) -> bool {
 
 priv fn Reply.reasoning_item(r: Reply, done: bool) -> std.json.Value {
     let summary: Vec<std.json.Value> = if done && r.wants_summary() { [summary_part(SUMMARY)] } else { [] }
-    object_value([("id", text_value(r.reasoning_id)), ("type", text_value("reasoning")), ("summary", list_value(summary))])
+    object_value([("id", text_value(r.reasoning_id)), ("type", text_value("reasoning")), ("encrypted_content", text_value(seal_of(r.reasoning_id))), ("summary", list_value(summary))])
 }
 
 /// How the response ends, as its `status`.
@@ -164,7 +181,8 @@ priv fn Reply.output(r: Reply) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     if r.answer.reasoning_tokens > 0 { out.push(r.reasoning_item(true)) }
     // The limit can be reached while still thinking.
-    if !r.answer.tokens.is_empty() { out.push(r.message(if r.answer.stop is .Complete { "completed" } else { "incomplete" }, [r.part(r.answer.text())])) }
+    if !r.answer.tokens.is_empty() { out.push(r.message(if r.answer.text_whole() { "completed" } else { "incomplete" }, [r.part(r.answer.text())])) }
+    for i in 0..r.answer.calls.len() { out.push(r.call_item(i, true)) }
     out
 }
 
@@ -209,7 +227,8 @@ priv fn Reply.events(r: Reply) -> Vec<Piece> {
         e.add("response.output_item.done", [("output_index", at), ("item", r.reasoning_item(true))])
         index = 1
     }
-    if !r.answer.tokens.is_empty() { r.message_events(mut e, index) }
+    if !r.answer.tokens.is_empty() { r.message_events(mut e, index); index += 1 }
+    for i in 0..r.answer.calls.len() { r.call_events(mut e, i, index + i) }
     match r.answer.stop {
         .Complete | .MaxTokens | .Filtered => {
             let status = r.final_status()
@@ -263,7 +282,23 @@ priv fn Reply.message_events(r: Reply, mut e: Events, index: u64) {
     let text = r.answer.text()
     e.add("response.$kind.done", with_logprobs(r.answer.refused, move plus(place, if r.answer.refused { "refusal" } else { "text" }, text_value(text))))
     e.add("response.content_part.done", plus(place, "part", r.part(text)))
-    e.add("response.output_item.done", [("output_index", at), ("item", r.message(if r.answer.stop is .Complete { "completed" } else { "incomplete" }, [r.part(text)]))])
+    e.add("response.output_item.done", [("output_index", at), ("item", r.message(if r.answer.text_whole() { "completed" } else { "incomplete" }, [r.part(text)]))])
+}
+
+/// Call number `i`, from its start to its end or to where the limit cut it off.
+priv fn Reply.call_events(r: Reply, mut e: Events, i: u64, index: u64) {
+    let c = r.answer.calls[i]
+    let place: Vec<(str, std.json.Value)> = [("item_id", text_value(r.call_ids[i].0)), ("output_index", number_value(index))]
+    e.add("response.output_item.added", [("output_index", number_value(index)), ("item", r.call_item(i, false))])
+    for piece in c.pieces {
+        let members = plus(place, "delta", text_value(piece))
+        if r.ask.obfuscate { members.push(("obfuscation", text_value(obfuscation(piece, e.next)))) }
+        e.add("response.function_call_arguments.delta", members)
+        e.wait_ms = r.ask.model.token_ms
+    }
+    e.wait_ms = 0
+    e.add("response.function_call_arguments.done", plus(place, "arguments", text_value(c.arguments())))
+    e.add("response.output_item.done", [("output_index", number_value(index)), ("item", r.call_item(i, true))])
 }
 
 /// How the connection ends after a stream that stops this way.
@@ -281,11 +316,14 @@ fn create_response(mut w: World, account: u64, body: std.json.Value, now: u64, m
     }
     let ask = read_responses_ask(body, move earlier)?
     let answer = begin_reply(mut w, account, ask)?
-    let r = Reply { id: w.new_id("resp_"), message_id: w.new_id("msg_"), reasoning_id: w.new_id("rs_"), created: now, body: body.clone(), ask, answer }
+    let r = Reply { id: w.new_id("resp_"), message_id: w.new_id("msg_"), reasoning_id: w.new_id("rs_"), call_ids: [(w.new_id("fc_"), w.new_id("call_")) for _ in answer.calls], created: now, body: body.clone(), ask, answer }
     let whole = r.object(r.final_status(), r.output(), .Null)
     if (member_bool(body, "store") ?? true) && r.answer.stop is .Complete | .MaxTokens | .Filtered {
         let turns = r.ask.turns.clone()
-        turns.push(Turn { role: "assistant", text: r.answer.text() })
+        // A call that was cut off can't be answered, so it isn't part of the conversation.
+        let calls: Vec<ToolUse> = []
+        for i in 0..r.answer.calls.len() { if r.answer.calls[i].whole { calls.push(ToolUse { id: r.call_ids[i].1.clone(), ..r.answer.calls[i].use.clone() }) } }
+        turns.push(Turn { role: "assistant", text: r.answer.text(), calls })
         w.store(Stored { id: r.id.clone(), account, response: whole.clone(), turns })
     }
     if r.ask.stream { return stream_plan(move headers, r.events(), stream_ending(r.answer.stop)) }

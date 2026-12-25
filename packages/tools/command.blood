@@ -37,6 +37,8 @@ pub struct Finished {
     pub ended: Ended
     /// The shell's process ID, which was also its session's. It may belong to another program now.
     pub id: i32
+    /// False when `started` returned false, so that the command was ended at once.
+    pub recorded: bool
 }
 
 /// Keeps the start and the end of a stream of any length.
@@ -78,18 +80,28 @@ pub fn Output.text(mut o: Output) -> str {
 }
 
 /// Runs `command` with `/bin/sh` in `folder` and waits until it and everything it started has ended.
-/// It gets no input. Cancelling `cancel`, or the scope this runs in, stops it.
-pub fn run_command(command: str, folder: str, limits: CommandLimits, cancel: std.tasks.CancelToken) -> Finished
+/// It gets no input. Cancelling `cancel`, or the scope this runs in, stops it. `environment` holds
+/// `NAME=value`, see [[passed_on]]. `started` is called as soon as the command runs, and ends it by
+/// returning false.
+pub fn run_command(command: str, folder: str, environment: Vec<str>, limits: CommandLimits, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> Finished
     needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
-    let program = std.sys.Command { program: "/bin/sh", args: ["-c", "--", command.clone()], cwd: folder.clone(), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
+    let program = std.sys.Command { program: "/bin/sh", args: ["-c", "--", command.clone()], cwd: folder.clone(), env: .Some(environment.clone()), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
     let begun = std.sys.Clock.now()
     // `detached` gives it a session, and so no terminal to ask questions on.
     let child = std.sys.spawn_io(program, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
     let id = child.pid().to_i32()
     let output = Output.new(limits.output)
-    let outcome = watch(mut child, id, begun, limits, cancel, mut output)
+    let recorded = started(record_of(id))
+    let outcome = if recorded { watch(mut child, id, begun, limits, cancel, mut output) } else { Outcome.Stopped }
     // Also after an ordinary end, because the command may have left something running.
-    let ended = end_session(id, limits.grace_ns, limits.kill_ns)
+    let ending = provide { System } { try end_session(id, .None, limits.grace_ns, limits.kill_ns, { ns => read_for(mut child, mut output, ns) }) }
+    let ended = match move ending {
+        .Ok(e) => e
+        .Err(_) => {
+            end_blindly(id, limits.kill_ns, { ns => read_for(mut child, mut output, ns) })
+            Ended { left: [], escaped: [], checked: false, others: 0 }
+        }
+    }
     drain(mut child, mut output)
     if ended.left.contains(id) || !ended.checked && !has_ended(id) {
         // We may not signal it, so waiting for it could take forever.
@@ -101,7 +113,27 @@ pub fn run_command(command: str, folder: str, limits: CommandLimits, cancel: std
     } else {
         std.sys.IoChild.abort(move child)
     }
-    Finished { outcome, output, ended, id }
+    Finished { outcome, output, ended, id, recorded }
+}
+
+/// What finds process `id`, a child of ours, again after we are gone.
+priv fn record_of(id: i32) -> protocol.CommandRecord needs { SystemCalls, std.sys.Fs } {
+    let about = provide { System } { Processes.about(id) }
+    protocol.CommandRecord { session: id.to_u32(), started: if about is .Some(a) { a.started.clone() } else { "" } }
+}
+
+/// The variables that a command gets, as `NAME=value`: all of `variables`, except our own and those with
+/// a name that matches one of `secret`. A value that isn't text is left out as well, because Blood can't
+/// pass it on.
+priv fn passed_on(variables: Vec<std.sys.EnvEntryBytes>, secret: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for v in variables {
+        let read = try { (v.key.to_str()?, v.value.to_str()?) }
+        let .Ok((name, value)) = read else { continue }
+        if std.text.lower(name).starts_with("bloodyharness_") || has_secret_name([name.clone()], secret) { continue }
+        kept.push("$name=$value")
+    }
+    kept
 }
 
 /// How process `id`, a child of ours, ended. Doesn't collect it, so its number stays taken.
@@ -153,6 +185,28 @@ priv fn watch(mut child: std.sys.IoChild, id: i32, begun: u64, limits: CommandLi
                 if kind != .TimedOut && !std.tasks.scope_cancelled() { open = false }
             }
         }
+    }
+}
+
+/// Collects output for `ns` nanoseconds, so that a command that is cleaning up never waits for us.
+///
+/// Blood refuses every read in a scope that was cancelled. So when that is what stops the command, rather
+/// than its token, what it prints while cleaning up is lost, and it can hang until it is killed.
+priv fn read_for(mut child: std.sys.IoChild, mut output: Output, ns: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    let chunk = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        chunk.clear()
+        if (child.read_stdout_within(mut chunk, until - now) ?? 0) == 0 {
+            // Its end, or time is up, or the scope was cancelled.
+            let left = until - std.num.min(until, std.sys.Clock.now())
+            if left > 0 { std.sys.Clock.sleep(std.time.nanos(left)) }
+            drain(mut child, mut output)
+            break
+        }
+        output.add(chunk.view_of())
     }
 }
 

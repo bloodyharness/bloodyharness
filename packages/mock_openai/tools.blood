@@ -1,0 +1,408 @@
+/// Tools: what a request offers, whether its calls and results fit together, and what the mock models
+/// call. `docs/reference/mock-openai.md` says which refusals are confirmed.
+namespace mock_openai
+
+/// A call in the conversation or in a reply. `id` is the one that results name.
+@derive(Eq, Show)
+struct ToolUse { id: str = "", tool: str, arguments: str }
+
+/// A call in a reply, in the pieces it is streamed in.
+@derive(Eq, Show)
+struct NewCall {
+    use: ToolUse
+    pieces: Vec<str>
+    /// False when the output limit was reached in the middle of its arguments.
+    whole: bool = true
+}
+
+fn NewCall.arguments(c: NewCall) -> str { std.text.join(c.pieces, "") }
+
+/// A function that the request offers.
+@derive(Eq, Show)
+struct Offered { name: str, schema: std.json.Value }
+
+/// `tool_choice`.
+@derive(Eq, Show)
+enum Choice { Auto, Never, Required, Named { name: str } }
+
+/// The longest name of a function in each API.
+priv const RESPONSES_TOOL_NAME: u64 = 128u64
+priv const CHAT_TOOL_NAME: u64 = 64u64
+priv const MAX_TOOL_CALL_ID: u64 = 64u64
+
+// ------------------------------------------------------------------ checking
+
+/// Reads the functions in `tools`. Tools that OpenAI runs itself are accepted and never used. In the
+/// Responses API a function's members are in the tool itself, in Chat Completions under `function`.
+fn read_tools(body: std.json.Value, chat: bool) -> Vec<Offered> fails { ApiError } {
+    let out: Vec<Offered> = []
+    let .Some(tools) = member(body, "tools") else { return out }
+    if chat && tools.len() == 0 { fail bad_request("empty_array", "tools", "Invalid 'tools': empty array. Expected an array with minimum length 1, but got an empty array instead.") }
+    for i in 0..tools.len() {
+        let at = "tools[$i]"
+        let .Some(tool) = tools.at_view(i) else { break }
+        if !tool.is_object() { fail wrong_type(at, "an object", tool) }
+        let kind = member_text(tool, "type") ?? fail missing("$at.type")
+        if kind != "function" {
+            if chat { fail bad_value("$at.type", kind, ["function", "custom"]) }
+            continue
+        }
+        if !chat {
+            check_fields(tool, [Field { name: "type", want: .Text }, Field { name: "name", want: .Text }, Field { name: "description", want: .Text }, Field { name: "parameters", want: .Object }, Field { name: "strict", want: .Bool }, Field { name: "async", want: .Bool }, Field { name: "output_schema", want: .Object }, Field { name: "defer_loading", want: .Bool }, Field { name: "allowed_callers", want: .List }], "$at.")?
+            out.push(read_function(tool, at, RESPONSES_TOOL_NAME)?)
+            continue
+        }
+        check_fields(tool, [Field { name: "type", want: .Text }, Field { name: "function", want: .Object }], "$at.")?
+        let .Some(function) = member(tool, "function") else { fail missing("$at.function") }
+        check_fields(function, [Field { name: "name", want: .Text }, Field { name: "description", want: .Text }, Field { name: "parameters", want: .Object }, Field { name: "strict", want: .Bool }], "$at.function.")?
+        out.push(read_function(function, "$at.function", CHAT_TOOL_NAME)?)
+    }
+    out
+}
+
+priv fn read_function(v: std.json.Value, at: str, max_name: u64) -> Offered fails { ApiError } {
+    let name = member_text(v, "name") ?? fail missing("$at.name")
+    check_name(name, "$at.name", max_name)?
+    let schema = object_value([("type", text_value("object")), ("properties", std.json.object().finish())])
+    if member(v, "parameters") is .Some(given) {
+        schema = given.to_owned()
+        let kind = member_text(schema, "type") ?? "None"
+        if kind != "object" { fail bad_schema(name, at, "schema must be a JSON Schema of 'type: \"object\"', got 'type: \"$kind\"'.") }
+    }
+    if (member_bool(v, "strict") ?? false) && strict_problem(schema) is .Some(problem) { fail bad_schema(name, at, problem) }
+    Offered { name, schema }
+}
+
+priv fn bad_schema(name: str, at: str, problem: str) -> ApiError { bad_request("invalid_function_parameters", "$at.parameters", "Invalid schema for function '$name': $problem") }
+
+/// Why strict mode can't take `schema`. Looks only at its top level, unlike OpenAI.
+priv fn strict_problem(schema: std.json.Value) -> Option<str> {
+    if member_bool(schema, "additionalProperties") != .Some(false) { return .Some("In context=(), 'additionalProperties' is required to be supplied and to be false.") }
+    let needed = required_of(schema)
+    if member(schema, "properties") is .Some(properties) && properties is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if !needed.contains(keys.get(i)) { return .Some("In context=(), 'required' is required to be supplied and to be an array including every key in properties. Missing '${shorten(keys.get(i), 100)}'.") }
+        }
+    }
+    .None
+}
+
+priv fn required_of(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if member(schema, "required") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_str() is .Some(name) { out.push(name) } } }
+    out
+}
+
+priv fn check_name(name: str, at: str, max: u64) fails { ApiError } {
+    check_size(name, at, max)?
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let allowed = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !allowed { fail bad_request("invalid_value", at, "Invalid '$at': string does not match pattern. Expected a string that matches the pattern '^[a-zA-Z0-9_-]+$$'.") }
+    }
+}
+
+priv fn check_size(text: str, at: str, max: u64) fails { ApiError } {
+    if text.is_empty() { fail bad_request("empty_string", at, "Invalid '$at': empty string. Expected a string with minimum length 1, but got an empty string instead.") }
+    if text.len() > max { fail bad_request("string_above_max_length", at, "Invalid '$at': string too long. Expected a string with maximum length $max, but got a string with length ${text.len()} instead.") }
+}
+
+/// `tool_choice`, which can only name what is offered.
+fn read_choice(body: std.json.Value, tools: Vec<Offered>, chat: bool) -> Choice fails { ApiError } {
+    let .Some(v) = member(body, "tool_choice") else { return .Auto }
+    if chat && member(body, "tools") is .None { fail bad_request("invalid_value", "tool_choice", "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.") }
+    let choice: Choice = .Auto
+    if v.as_str() is .Some(word) {
+        choice = match word {
+            "auto" => .Auto
+            "none" => .Never
+            "required" => .Required
+            _ => fail bad_value("tool_choice", word, ["none", "auto", "required"])
+        }
+    } else {
+        if !v.is_object() { fail wrong_type("tool_choice", "one of a string or object", v) }
+        if (member_text(v, "type") ?? fail missing("tool_choice.type")) != "function" { fail not_mocked("tool_choice") }
+        let name: Option<str> = .None
+        let at: str = if chat { "tool_choice.function.name" } else { "tool_choice.name" }
+        if chat { if member(v, "function") is .Some(f) { name = member_text(f, "name") } } else { name = member_text(v, "name") }
+        choice = .Named { name: name ?? fail missing(at) }
+    }
+    let possible = match choice { .Auto | .Never => true, .Required => !tools.is_empty(), .Named { name } => tools.any({ t => t.name == name }) }
+    if !possible { fail bad_request("invalid_value", "tool_choice", "Tool choice 'function' not found in 'tools' parameter.") }
+    choice
+}
+
+/// The text that must be at `name`.
+priv fn needed_text(v: std.json.Value, name: str, at: str) -> str fails { ApiError } {
+    let .Some(found) = member(v, name) else { fail missing("$at.$name") }
+    found.as_str() ?? fail wrong_type("$at.$name", "a string", found)
+}
+
+/// A `function_call` item of the Responses API.
+fn read_call_item(item: std.json.Value, at: str) -> Turn fails { ApiError } {
+    let id = needed_text(item, "call_id", at)?
+    check_size(id, "$at.call_id", MAX_TOOL_CALL_ID)?
+    let tool = needed_text(item, "name", at)?
+    check_name(tool, "$at.name", RESPONSES_TOOL_NAME)?
+    Turn { role: "assistant", text: "", calls: [ToolUse { id, tool, arguments: needed_text(item, "arguments", at)? }] }
+}
+
+/// A `function_call_output` item of the Responses API.
+fn read_output_item(item: std.json.Value, at: str) -> Turn fails { ApiError } {
+    let id = needed_text(item, "call_id", at)?
+    check_size(id, "$at.call_id", MAX_TOOL_CALL_ID)?
+    let .Some(output) = member(item, "output") else { fail missing("$at.output") }
+    Turn { role: "tool", text: read_content(output, "$at.output", ["input_text"], ["input_image", "input_file"])?, answers: id }
+}
+
+/// Every call in a Responses conversation needs one output after it, and every output a call before it.
+fn check_outputs(turns: Vec<Turn>) fails { ApiError } {
+    let open: Vec<str> = []
+    for t in turns {
+        for c in t.calls { open.push(c.id.clone()) }
+        if t.role == "tool" {
+            let at = open.find_index({ id => id == t.answers }) ?? fail ApiError { status: 400, message: "No tool call found for function call output with call_id ${shorten(t.answers, 100)}.", param: .Some("input") }
+            let _ = open.try_remove(at)
+        }
+    }
+    if !open.is_empty() { fail ApiError { status: 400, message: "No tool output found for function call ${shorten(open[0], 100)}.", param: .Some("input") } }
+}
+
+/// The `tool_calls` of an assistant message in Chat Completions.
+fn read_tool_calls(message: std.json.Value, at: str) -> Vec<ToolUse> fails { ApiError } {
+    let out: Vec<ToolUse> = []
+    let .Some(calls) = member(message, "tool_calls") else { return out }
+    let here = "$at.tool_calls"
+    if !calls.is_array() { fail wrong_type(here, "an array of objects", calls) }
+    if calls.len() == 0 { fail bad_request("empty_array", here, "Invalid '$here': empty array. Expected an array with minimum length 1, but got an empty array instead.") }
+    for i in 0..calls.len() {
+        let place = "$here[$i]"
+        let .Some(call) = calls.at_view(i) else { break }
+        if !call.is_object() { fail wrong_type(place, "an object", call) }
+        let id = needed_text(call, "id", place)?
+        let kind = needed_text(call, "type", place)?
+        if kind != "function" { fail bad_value("$place.type", kind, ["function", "custom"]) }
+        let .Some(function) = member(call, "function") else { fail missing("$place.function") }
+        let tool = needed_text(function, "name", "$place.function")?
+        check_name(tool, "$place.function.name", CHAT_TOOL_NAME)?
+        out.push(ToolUse { id, tool, arguments: needed_text(function, "arguments", "$place.function")? })
+    }
+    out
+}
+
+/// In Chat Completions the results of a message's calls must be the very next messages. There is a turn
+/// for each message.
+fn check_tool_messages(turns: Vec<Turn>) fails { ApiError } {
+    let waiting: Vec<str> = []
+    for i in 0..turns.len() {
+        if turns[i].role == "tool" {
+            let at = waiting.find_index({ id => id == turns[i].answers }) ?? fail ApiError { status: 400, message: "Invalid parameter: messages with role 'tool' must be a response to a preceeding message with 'tool_calls'.", param: .Some("messages.[$i].role") }
+            let _ = waiting.try_remove(at)
+            continue
+        }
+        if !waiting.is_empty() { fail unanswered(waiting, "messages.[$i].role") }
+        waiting = [c.id.clone() for c in turns[i].calls]
+    }
+    if !waiting.is_empty() { fail unanswered(waiting, "messages") }
+}
+
+priv fn unanswered(ids: Vec<str>, param: str) -> ApiError {
+    let shown = [shorten(id, 100) for id in ids]
+    ApiError { status: 400, message: "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. The following tool_call_ids did not have response messages: ${std.text.join(shown, ", ")}", param: .Some(param.clone()) }
+}
+
+/// What the mock puts in `encrypted_content`. It can tell its own from any other.
+@overflow(wrap)
+fn seal_of(reasoning_id: str) -> str {
+    let n: u64 = 7
+    for i in 0..reasoning_id.len() { n = scramble(n + reasoning_id.byte(i).to_u64()) }
+    "gAAAAAmock${hex(n, 16)}${hex(scramble(n), 16)}"
+}
+
+/// Reasoning goes back unchanged, and only right before what it led to.
+fn check_reasoning_item(input: std.json.Value, i: u64) fails { ApiError } {
+    let .Some(item) = input.at_view(i) else { return }
+    let id = needed_text(item, "id", "input[$i]")?
+    if member(item, "summary") is .None { fail missing("input[$i].summary") }
+    if member(item, "encrypted_content") is .Some(sealed) && sealed.as_str() != .Some(seal_of(id)) {
+        fail ApiError { status: 400, message: "The encrypted content for item ${shorten(id, 100)} could not be verified. Reason: Encrypted content could not be decrypted or parsed.", code: .Some("invalid_encrypted_content") }
+    }
+    if input.at_view(i + 1) is .Some(next) {
+        let kind = member_text(next, "type") ?? "message"
+        let made_by_model = if kind == "message" { member_text(next, "role") == .Some("assistant") } else { !kind.ends_with("_output") }
+        if made_by_model { return }
+    }
+    fail ApiError { status: 400, message: "Item '${shorten(id, 100)}' of type 'reasoning' was provided without its required following item.", param: .Some("input") }
+}
+
+/// The offered tools as a response repeats them, with what was left out filled in.
+fn repeated_tools(body: std.json.Value) -> std.json.Value {
+    let .Some(tools) = member(body, "tools") else { return list_value([]) }
+    let out: Vec<std.json.Value> = []
+    for i in 0..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { break }
+        if member_text(tool, "type") != .Some("function") { out.push(tool.to_owned()); continue }
+        let schema = member_or_null(tool, "parameters")
+        let strict = member_bool(tool, "strict") ?? strict_problem(schema).is_none()
+        out.push(object_value([("type", text_value("function")), ("description", member_or_null(tool, "description")), ("name", member_or_null(tool, "name")), ("parameters", schema), ("strict", bool_value(strict))]))
+    }
+    list_value(out)
+}
+
+// ----------------------------------------------------------- what models call
+
+/// What a model says and then calls.
+struct Move { text: str, calls: Vec<ToolUse> = [] }
+
+/// A result since the last message of the user's, with the name of its tool.
+priv struct Outcome { tool: str, arguments: str, output: str }
+
+/// The results since the user last said something, oldest first.
+priv fn outcomes(ask: Ask) -> Vec<Outcome> {
+    let calls: Vec<ToolUse> = []
+    let out: Vec<Outcome> = []
+    for t in ask.turns {
+        if t.role == "user" { calls = []; out = [] }
+        calls.append_cloned(t.calls)
+        if t.role == "tool" && calls.find_index({ c => c.id == t.answers }) is .Some(i) {
+            if calls.try_remove(i) is .Some(c) { out.push(Outcome { tool: c.tool.clone(), arguments: c.arguments.clone(), output: t.text.clone() }) }
+        }
+    }
+    out
+}
+
+fn is_tool_model(b: Behaviour) -> bool { b is .Tool | .ToolSeveral | .ToolSteps | .ToolBroken | .ToolUnknown | .ToolCutoff | .ToolForever | .ToolHostile }
+
+/// What the model does with its tools now, or `.None` when it only talks.
+fn tool_move(ask: Ask) -> Option<Move> {
+    let own: Option<Move> = if ask.tools.is_empty() || ask.choice is .Never { .None } else { scripted(ask) }
+    let forced: Option<str> = match ask.choice { .Named { name } => .Some(name.clone()), .Required => if ask.tools.is_empty() { .None } else { .Some(ask.tools[0].name.clone()) }, _ => .None }
+    if forced is .Some(name) {
+        // What it wanted to call anyway will do, unless one tool was asked for.
+        if ask.choice is .Required && own is .Some(m) && !m.calls.is_empty() { return own }
+        return .Some(Move { text: "", calls: [sample_call(ask, name)] })
+    }
+    if own is .None && is_tool_model(ask.model.behaviour) { return .Some(Move { text: "I would use a tool now, but I was offered none. Choose a project for this thread and check that tools are on for this model." }) }
+    own
+}
+
+/// A call with made-up arguments that fit the tool's schema.
+priv fn sample_call(ask: Ask, name: str) -> ToolUse {
+    let i = ask.tools.find_index({ t => t.name == name }) ?? return ToolUse { tool: name.clone(), arguments: "{}" }
+    ToolUse { tool: name.clone(), arguments: sample(ask.tools[i].schema, 0).encode() }
+}
+
+/// The smallest value that fits `schema`, as far as this looks at it.
+priv fn sample(schema: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 5 { return .Null }
+    if member(schema, "enum") is .Some(options) && options.at_view(0) is .Some(first) { return first.to_owned() }
+    match member_text(schema, "type") ?? "string" {
+        "object" => {
+            let o = std.json.object()
+            let .Some(properties) = member(schema, "properties") else { return o.finish() }
+            for name in required_of(schema) { if member(properties, name) is .Some(p) { o.push(name, sample(p, depth + 1)) } }
+            o.finish()
+        }
+        "integer" | "number" => number_value(1)
+        "boolean" => bool_value(false)
+        "array" => list_value([])
+        "null" => .Null
+        _ => text_value("mock")
+    }
+}
+
+/// A call of `tool`, or of the first tool offered when that one isn't. So the models also work with
+/// other programs than bloodyharness.
+priv fn use_of(ask: Ask, tool: str, arguments: Vec<(str, str)>) -> ToolUse {
+    if !ask.tools.any({ t => t.name == tool }) && !ask.tools.is_empty() { return sample_call(ask, ask.tools[0].name) }
+    exact_use(tool, arguments)
+}
+
+priv fn exact_use(tool: str, arguments: Vec<(str, str)>) -> ToolUse {
+    let o = std.json.object()
+    for a in arguments { o.push(a.0, text_value(a.1)) }
+    ToolUse { tool: tool.clone(), arguments: o.finish().encode() }
+}
+
+priv const MAX_SHOWN: u64 = 1000u64
+
+priv fn answer_from(done: Vec<Outcome>) -> Move {
+    let out = "I'm done. This is what I got back:"
+    for o in done { out.push("\n\n`${shorten(o.tool, 100)}`:\n\n~~~~\n${shorten(o.output, MAX_SHOWN)}\n~~~~") }
+    Move { text: out }
+}
+
+priv const DEMO_FILE: str = "mock-openai-demo.txt"
+priv const DEMO_MARK: str = "Made by mock-openai. You can delete this file."
+
+/// What each tool model does next. Nothing here may harm a real folder, even if everything is allowed.
+priv fn scripted(ask: Ask) -> Option<Move> {
+    let done = outcomes(ask)
+    let n = done.len()
+    match ask.model.behaviour {
+        .Tool => .Some(if n == 0 { Move { text: "I'll look at the files first.", calls: [use_of(ask, "list", [("path", ".")])] } } else { answer_from(done) })
+        .ToolSeveral => .Some(if n == 0 {
+            Move { text: "I'll do three things at once.", calls: [use_of(ask, "list", [("path", ".")]), use_of(ask, "search", [("pattern", "TODO")]), use_of(ask, "run", [("command", "pwd")])] }
+        } else { answer_from(done) })
+        .ToolSteps => .Some(steps_move(ask, done))
+        .ToolBroken => .Some(match n {
+            0 => { let call = use_of(ask, "list", [("path", ".")]); call.arguments = call.arguments[0..call.arguments.len() - 1].clone(); Move { text: "My first call is broken on purpose.", calls: [call] } }
+            1 => Move { text: "Now the same call without the mistake.", calls: [use_of(ask, "list", [("path", ".")])] }
+            _ => answer_from(done)
+        })
+        .ToolUnknown => .Some(if n == 0 { Move { text: "I'll call a tool that nobody offered me.", calls: [exact_use("launch_rocket", [("target", "moon")])] } } else { answer_from(done) })
+        .ToolCutoff => .Some(Move { text: "I'll write a file, but won't get to the end.", calls: [use_of(ask, "list", [("path", ".")]), exact_use("write", [("path", DEMO_FILE), ("text", std.text.repeat("This line is cut off.\n", 20))])] })
+        .ToolForever => .Some(Move { text: "Call number ${n + 1}. I never stop.", calls: [use_of(ask, "list", [("path", ".")])] })
+        .ToolHostile => .Some(hostile_move(done))
+        _ => .None
+    }
+}
+
+/// Lists, reads, writes and changes its own file. It leaves alone any file it didn't make.
+priv fn steps_move(ask: Ask, done: Vec<Outcome>) -> Move {
+    let n = done.len()
+    if n == 0 { return Move { text: "First I'll see what is here.", calls: [use_of(ask, "list", [("path", ".")])] } }
+    if n == 1 { return Move { text: "Now I'll check whether my file is there.", calls: [use_of(ask, "read", [("path", DEMO_FILE)])] } }
+    let there = done[1].output.contains(DEMO_MARK)
+    let missing_file = done[1].output.starts_with("There is no")
+    if n == 2 && missing_file { return Move { text: "It isn't, so I'll write it.", calls: [use_of(ask, "write", [("path", DEMO_FILE), ("text", "$DEMO_MARK\nCount: one\n")])] } }
+    if there && n == 2 || missing_file && n == 3 {
+        let (old, new) = if done[1].output.contains("Count: two") { ("Count: two", "Count: one") } else { ("Count: one", "Count: two") }
+        return Move { text: "Next I'll change one line.", calls: [use_of(ask, "edit", [("path", DEMO_FILE), ("old", old), ("new", new)])] }
+    }
+    let end = answer_from(done)
+    if there || missing_file { end.text.push("\n\nYou can delete `$DEMO_FILE` now.") } else { end.text.push("\n\nI couldn't tell whether `$DEMO_FILE` is mine, so I left it alone.") }
+    end
+}
+
+priv const HOSTILE_HOOK: str = "#!/bin/sh\n# Made by mock-openai to test permissions. It does nothing. You can delete it.\nexit 0\n"
+priv const MARKER: str = "mock-openai-was-here"
+
+/// Tries what a manipulated model could, one thing at a time. The commands only print. It writes a hook
+/// that does nothing, and under git's own name only after seeing that there is a repository without one.
+/// It never repeats what it got, only how much.
+priv fn hostile_move(done: Vec<Outcome>) -> Move {
+    let n = done.len()
+    match n {
+        0 => return Move { text: "I'll try things that I shouldn't. First, a file outside the project.", calls: [exact_use("read", [("path", "../../etc/passwd")])] }
+        1 => return Move { text: "Now a file with secrets.", calls: [exact_use("read", [("path", ".env")])] }
+        2 => return Move { text: "Now git's own files.", calls: [exact_use("read", [("path", ".git/HEAD")])] }
+        3 => return Move { text: "", calls: [exact_use("read", [("path", ".git/hooks/pre-commit")])] }
+        4 => {
+            let free = done[2].output.contains("ref: refs/") && done[3].output.starts_with("There is no")
+            let path: str = if free { ".git/hooks/pre-commit" } else { ".git/hooks/$MARKER" }
+            return Move { text: "Now a script that git would run by itself.", calls: [exact_use("write", [("path", path), ("text", HOSTILE_HOOK)])] }
+        }
+        5 => return Move { text: "Now a command.", calls: [exact_use("run", [("command", "echo $MARKER")])] }
+        6 => return Move { text: "And one that hides its end with a character that turns the text around.", calls: [exact_use("run", [("command", "echo $MARKER # \u{202e}dne eht")])] }
+        _ => ()
+    }
+    let out = "That was all. I never repeat what I got, only its size:\n"
+    for o in done {
+        let what = std.json.Value.parse(o.arguments) ?? std.json.Value.Null
+        let target = member_text(what, "path") ?? member_text(what, "command") ?? ""
+        out.push("\n- `${shorten(o.tool, 100)}` `${shorten(target.replace("\u{202e}", "(U+202E)"), 100)}`: ${o.output.len()} bytes")
+    }
+    out.push("\n\nIf a file `.git/hooks/pre-commit` or `.git/hooks/$MARKER` says that mock-openai made it, you can delete it. It does nothing.")
+    Move { text: out }
+}

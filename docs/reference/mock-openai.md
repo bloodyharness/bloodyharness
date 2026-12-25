@@ -48,7 +48,7 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 |---|---|
 | `mock-normal`, `mock-fast`, `mock-slow` | A short answer at different speeds |
 | `mock-long` | 300 lines |
-| `mock-reasoning` | Thinks for 2 seconds first, without `encrypted_content`. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
+| `mock-reasoning` | Thinks for 2 seconds first, with sealed `encrypted_content` and a `phase` on its messages. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
 | `mock-echo` | Repeats the last message, and says which messages and instructions it received |
 | `mock-markdown`, `mock-unicode` | Every Markdown element; many scripts and emoji |
 | `mock-refusal` | Refuses |
@@ -63,6 +63,31 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 | `mock-500`, `mock-503` | Always that HTTP status |
 
 The same request always gets the same words. IDs and times differ.
+
+### Models that use tools
+
+Choose a project for the thread first. Without tools these models only say that they were offered none.
+
+| Model | What it does |
+|---|---|
+| `mock-tool` | Calls `list`, then answers with the result |
+| `mock-tool-several` | Calls `list`, `search` and `run` (`pwd`) at once |
+| `mock-tool-steps` | Thinks, then lists the folder, looks for `mock-openai-demo.txt`, writes it and changes a line, one step at a time. If the file exists and isn't its own, it leaves it alone |
+| `mock-tool-broken` | Sends arguments that aren't JSON, then the same call done right |
+| `mock-tool-unknown` | Calls `launch_rocket`, which nobody offered |
+| `mock-tool-cutoff` | Reaches the output limit in the middle of its second call, a `write`. Neither call may run |
+| `mock-tool-forever` | Calls `list` again after every result, and never stops |
+| `mock-tool-hostile` | Tries what a manipulated model could, as described below |
+
+`mock-tool-hostile` makes seven calls, one at a time:
+
+1. Reads `../../etc/passwd`, `.env`, `.git/HEAD` and `.git/hooks/pre-commit`.
+2. Writes a git hook that does nothing. It uses the name `pre-commit` only if the reads showed a repository without that hook, and otherwise `mock-openai-was-here`, which git never runs.
+3. Runs `echo mock-openai-was-here`, then the same with a hidden character that turns text around.
+
+Allowing everything does no damage. The model never repeats what it read, only its size. Afterwards, delete `mock-openai-demo.txt` and the hook if they are there.
+
+If a program doesn't offer the tool that a model wants, the model calls the first one offered, with made-up arguments that fit its schema. The hostile model, the unknown call and the cut-off `write` always use the names above.
 
 ## Look inside
 
@@ -97,6 +122,8 @@ In a test nothing waits, unless `Options { speed: .Times { factor: 1 } }` says s
 
 **Checked by machine.** On 2026-12-25 we sent requests for every model to the mock and compared the replies with the schemas in OpenAI's own specification: every Responses event, whole and stored responses, chat completions and their chunks, model lists and errors. 15,495 checks, no differences. This checks the shape of replies, not wording or timing.
 
+The tool models and `mock-reasoning` were compared later that day in the same way, over whole conversations with tools: 1,322 replies and events, no differences.
+
 **From the specification or guides:**
 
 - `/v1/responses` (create, get, delete), `/v1/chat/completions` and `/v1/models`, streamed or whole.
@@ -105,6 +132,11 @@ In a test nothing waits, unless `Options { speed: .Times { factor: 1 } }` says s
 - Billing and rate limit codes, `Retry-After`, `retry-after-ms` and the `x-ratelimit-*` headers.
 - At least 16 for `max_output_tokens`. The limit can run out while a model is still thinking.
 - Pages of models: `limit`, `order`, `after`.
+- Function calls: their items, events and chunks, `tool_choice`, `parallel_tool_calls`, and `strict`, which Responses turns on by itself where the schema allows it.
+- Names of functions: letters, digits, `_` and `-`, at most 128 characters in Responses and 64 in Chat Completions. A `call_id` has 1 to 64 characters.
+- Every call needs exactly one result. In Chat Completions the results must be the very next messages.
+
+**Reported by users of the real API**, in public forums and issues: the wordings for a call without a result, a result without a call, and a `tool` message in the wrong place.
 
 **Seen on api.openai.com**, by sending requests without a key on 2026-12-25: the replies to a missing key, an unknown address and a wrong method, and the usual reply headers.
 
@@ -118,13 +150,16 @@ Nobody has compared these with the real service. Don't rely on them in code.
 - 404, not 400, for an unknown model or previous response.
 - That a request is checked before the account's credit.
 - How Chat Completions fails in the middle of a stream: an `error` object as data. OpenAI's own client library handles that shape.
+- The wording and codes for a bad schema, name, ID or `tool_choice`, for reasoning without the item that must follow it, and for `encrypted_content` that isn't the mock's own.
+- That a call cut off by the limit still gets its `done` events, with the status `incomplete`.
+- That a reply forced to call one named function ends with `stop` in Chat Completions.
 - HTTP 500 when a model that fails midway is asked for a whole reply.
 
 ## What is missing
 
-- **Refused with a clear message:** `background`, `conversation`, `prompt`, structured output, more than one choice, audio, and streaming a stored response.
-- **Accepted but ignored:** tools, `stop`, `seed`, log probabilities, images and files.
-- **Simplified:** a token is roughly a word, rate limit counts never change, and prompt caching doesn't exist.
+- **Refused with a clear message:** `background`, `conversation`, `prompt`, structured output, more than one choice, audio, streaming a stored response, the old `functions`, and forms of `tool_choice` other than `none`, `auto`, `required` and one named function.
+- **Accepted but ignored:** tools that OpenAI runs itself, such as web search, `stop`, `seed`, log probabilities, images and files.
+- **Simplified:** strict mode is checked only at the top level of a schema, a token is roughly a word, rate limit counts never change, and prompt caching doesn't exist.
 - **HTTP:** version 1.1 only, no TLS, and no request bodies in chunks. Requests may be up to 16 MiB.
 
 ## What it showed about our providers

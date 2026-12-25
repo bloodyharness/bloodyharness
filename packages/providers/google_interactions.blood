@@ -1,9 +1,13 @@
 /// Google Interactions, direct or hosted on Google Cloud.
 namespace providers
 
+/// The longest name of a tool. Documented for the older API, whose tools are the same.
+priv const GOOGLE_MAX_NAME: u64 = 128u64
+
 pub fn google_interactions_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
     let steps: Vec<std.json.Value> = []
-    for t in hosted_history(r)? { google_interactions_add(mut steps, t) }
+    for t in history(r, GOOGLE_MAX_NAME)? { google_interactions_add(mut steps, t) }
+    let tools = [google_interactions_tool(t) for t in history_offers(r, GOOGLE_MAX_NAME)?]
     let config = std.json.object()
     if r.settings.max_output_tokens is .Some(n) { config.push("max_output_tokens", std.json.Value.from_u64(n)) }
     if r.settings.temperature is .Some(t) { config.push("temperature", std.json.Value.from_f64(t)) }
@@ -12,6 +16,7 @@ pub fn google_interactions_chat(r: protocol.ChatRequest, c: Credential) -> Call 
     body.push("model", .Str { value: r.model.clone() })
     if r.settings.system_prompt is .Some(system) { if !system.trim().is_empty() { body.push("system_instruction", .Str { value: system.clone() }) } }
     if generation.len() > 0 { body.push("generation_config", generation) }
+    if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     body.push("input", hosted_list(steps))
     body.push("store", .Bool { value: false })
     body.push("stream", .Bool { value: true })
@@ -31,25 +36,52 @@ priv fn google_interactions_base(a: protocol.Account) -> str fails { protocol.Er
     }
 }
 
-/// Adds one turn as `user_input` or `model_output`, with the reply's thoughts exactly as they came.
+priv fn google_interactions_tool(t: Offer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", hosted_str("function"))
+    o.push("name", hosted_str(t.name))
+    o.push("description", hosted_str(t.description))
+    o.push("parameters", t.schema)
+    o.finish()
+}
+
+/// Adds the steps of one turn, with the reply's thoughts and calls exactly as they came.
 priv fn google_interactions_add(mut steps: Vec<std.json.Value>, t: Turn) {
-    let .Some(parts) = t.exact else { steps.push(google_interactions_text(if t.role is .User { "user_input" } else { "model_output" }, t.text)); return }
-    for part in parts {
-        match part.body {
-            .Reasoning { .. } => if hosted_extra(part) is .Some(thought) { steps.push(thought) }
-            .ToolCall { .. } | .ToolResult { .. } => ()
-            .Text { text } => if !text.trim().is_empty() { steps.push(google_interactions_text("model_output", text)) }
+    for item in t.items {
+        match item {
+            .Reasoning { extra, .. } => steps.push(extra.clone())
+            .Text { text, .. } => if !text.trim().is_empty() { steps.push(google_interactions_text(if t.role is .User { "user_input" } else { "model_output" }, text)) }
+            .Call { id, tool, arguments, extra } => {
+                let step = if extra is .Some(kept) { hosted_without(kept, ["id", "name", "arguments"]) } else { let new = std.json.object(); new.push("type", hosted_str("function_call")); new }
+                step.push("id", hosted_str(id))
+                step.push("name", hosted_str(tool))
+                step.push("arguments", history_arguments(arguments))
+                steps.push(step.finish())
+            }
+            .Result { id, tool, output, failed } => {
+                let step = std.json.object()
+                step.push("type", hosted_str("function_result"))
+                step.push("name", hosted_str(tool))
+                step.push("call_id", hosted_str(id))
+                step.push("result", hosted_list([google_interactions_words(output)]))
+                if failed { step.push("is_error", .Bool { value: true }) }
+                steps.push(step.finish())
+            }
         }
     }
 }
 
-priv fn google_interactions_text(kind: str, text: str) -> std.json.Value {
+priv fn google_interactions_words(text: str) -> std.json.Value {
     let part = std.json.object()
     part.push("type", hosted_str("text"))
     part.push("text", hosted_str(text))
+    part.finish()
+}
+
+priv fn google_interactions_text(kind: str, text: str) -> std.json.Value {
     let step = std.json.object()
     step.push("type", hosted_str(kind))
-    step.push("content", hosted_list([part.finish()]))
+    step.push("content", hosted_list([google_interactions_words(text)]))
     step.finish()
 }
 
@@ -61,24 +93,19 @@ pub fn google_interactions_step(mut reader: Reader, event: http.SseEvent) -> Ste
     match hosted_text(v, "event_type") {
         "step.delta" => {
             let .Some(delta) = v.get_view("delta") else { return Step {} }
+            let index = hosted_count(v, "index")
             match hosted_text(delta, "type") {
-                "text" => {
-                    let text = hosted_text(delta, "text")
-                    if reader.held.is_empty() { return text_step(text) }
-                    let step = Step {}
-                    reader.release(mut step, !reader.incomplete)
-                    if text != "" { step.pieces.push(.Text { text }) }
-                    return step
-                }
+                "text" => return released_text(mut reader, hosted_text(delta, "text"))
+                "arguments_delta" => if delta.get_view("arguments") is .Some(more) { reader.more(index, true, more.as_str() ?? more.encode())? }
                 "thought_summary" => {
                     reader.gather(data.len())?
                     // Each delta is documented as a new entry of the summary, not more text for the last one.
-                    if delta.get_view("content") is .Some(entry) { for b in mut reader.open { b.summary.push(entry.to_owned()) } }
+                    if delta.get_view("content") is .Some(entry) { for b in mut reader.open { if b.index == index && !b.is_call { b.summary.push(entry.to_owned()) } } }
                 }
                 "thought_signature" => {
                     let signature = hosted_text(delta, "signature")
                     reader.gather(signature.len())?
-                    for b in mut reader.open { b.signature = signature.clone() }
+                    for b in mut reader.open { if b.index == index { b.signature = signature.clone() } }
                 }
                 _ => ()
             }
@@ -87,30 +114,38 @@ pub fn google_interactions_step(mut reader: Reader, event: http.SseEvent) -> Ste
         "step.start" => {
             let step = Step {}
             let .Some(start) = v.get_view("step") else { return step }
+            let index = hosted_count(v, "index")
             match hosted_text(start, "type") {
                 "thought" => {
                     reader.gather(data.len())?
                     let summary: Vec<std.json.Value> = []
                     if start.get_view("summary") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(entry) { summary.push(entry.to_owned()) } } }
-                    reader.open = [Block { start: start.to_owned(), signature: hosted_text(start, "signature"), summary }]
+                    reader.start(Block { index, start: start.to_owned(), signature: hosted_text(start, "signature"), summary })
                 }
-                "model_output" => reader.release(mut step, !reader.incomplete)
+                "function_call" => {
+                    reader.gather(data.len())?
+                    reader.start(Block { index, is_call: true, start: start.to_owned(), signature: hosted_text(start, "signature") })
+                }
+                "model_output" => reader.release(mut step, true)
                 _ => { reader.incomplete = true; reader.release(mut step, false) }
             }
             step
         }
         "step.stop" => {
-            let b = reader.open.pop() ?? return one_piece(.EndText { extra: .None })
-            reader.held.push(google_interactions_thought(b))
+            let index = hosted_count(v, "index")
+            let b = reader.stop(index) ?? return one_piece(.EndText { extra: .None })
+            reader.hold(index, if b.is_call { google_interactions_call(b) } else { google_interactions_thought(b) })
             Step {}
         }
         "interaction.completed" => {
             let step = Step {}
-            reader.release(mut step, false)
+            let status = if v.get_view("interaction") is .Some(interaction) { hosted_text(interaction, "status") } else { "" }
+            let for_tools = status == "requires_action" || status == "completed"
+            reader.finish(mut step, for_tools)
             let finish: protocol.Finish = .Complete
             let usage: Option<protocol.Usage> = .None
             if v.get_view("interaction") is .Some(interaction) {
-                finish = google_interactions_end(interaction)?
+                finish = if for_tools && reader.called { .ToolCalls } else { google_interactions_end(interaction)? }
                 // Google counts thinking apart from the answer. The others count it as output.
                 if interaction.get_view("usage") is .Some(u) && u.is_object() { usage = .Some(protocol.Usage { input_tokens: hosted_count(u, "total_input_tokens"), output_tokens: hosted_count(u, "total_output_tokens").saturating_add(hosted_count(u, "total_thought_tokens")) }) }
             }
@@ -123,6 +158,15 @@ pub fn google_interactions_step(mut reader: Reader, event: http.SseEvent) -> Ste
         }
         _ => Step {}
     }
+}
+
+/// A complete call, with its signature if it has one.
+priv fn google_interactions_call(b: Block) -> protocol.Part {
+    let arguments = b.text.clone()
+    if arguments.is_empty() && b.start.get_view("arguments") is .Some(given) { arguments = given.encode() }
+    let kept = hosted_without(b.start, ["name", "arguments", "signature"])
+    if !b.signature.is_empty() { kept.push("signature", hosted_str(b.signature)) }
+    made_call(hosted_text(b.start, "name"), arguments, kept.finish())
 }
 
 /// A complete thought. Without a signature it can't go back.

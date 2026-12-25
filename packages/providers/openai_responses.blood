@@ -7,8 +7,10 @@ pub fn openai_responses_chat(r: protocol.ChatRequest, c: Credential) -> Call fai
     body.push("model", .Str { value: r.model.clone() })
     if s.system_prompt is .Some(v) && !v.trim().is_empty() { body.push("instructions", .Str { value: v.clone() }) }
     let input: Vec<std.json.Value> = []
-    for t in hosted_history(r)? { responses_add(mut input, t) }
+    for t in history(r, RESPONSES_MAX_NAME)? { responses_add(mut input, t, r.account.api) }
     body.push("input", hosted_list(input))
+    let tools = [responses_tool(t) for t in history_offers(r, RESPONSES_MAX_NAME)?]
+    if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     if s.temperature is .Some(v) { body.push("temperature", std.json.Value.from_f64(v)) }
     if s.max_output_tokens is .Some(v) { body.push("max_output_tokens", std.json.Value.from_u64(v)) }
     body.push("stream", .Bool { value: true })
@@ -17,26 +19,50 @@ pub fn openai_responses_chat(r: protocol.ChatRequest, c: Credential) -> Call fai
     openai_call(r, c, "responses", body.finish())?
 }
 
-/// Adds a message to `input`. Reasoning goes back only together with the complete message that followed
-/// it, because the API refuses it alone.
-priv fn responses_add(mut input: Vec<std.json.Value>, t: Turn) {
-    let .Some(parts) = t.exact else { input.push(openai_turn(t)); return }
+priv fn responses_tool(t: Offer) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", hosted_str("function"))
+    o.push("name", hosted_str(t.name))
+    o.push("description", hosted_str(t.description))
+    o.push("parameters", t.schema)
+    // Left out, the API would turn it on where it can, and make every argument required.
+    o.push("strict", .Bool { value: false })
+    o.finish()
+}
+
+/// Adds a turn to `input`. Reasoning goes back only together with the complete message or call that
+/// followed it, because the API refuses it alone.
+priv fn responses_add(mut input: Vec<std.json.Value>, t: Turn, api: protocol.ApiType) {
+    let role: str = if t.role is .User { "user" } else { "assistant" }
     let reasoning: Vec<std.json.Value> = []
-    let plain = ""
-    for part in parts {
-        match part.body {
-            .Reasoning { .. } => if hosted_extra(part) is .Some(item) { reasoning.push(item) }
-            .ToolCall { .. } | .ToolResult { .. } => ()
-            .Text { text } => {
-                if hosted_extra(part) is .Some(item) {
-                    if !plain.is_empty() { input.push(openai_message("assistant", plain)); plain = "" }
-                    input.append_move(move std.mem.take(mut reasoning))
-                    input.push(responses_message(item, text))
-                } else { reasoning = []; plain.push(text) }
+    for item in t.items {
+        match item {
+            .Reasoning { extra, .. } => reasoning.push(extra.clone())
+            .Text { text, extra } => {
+                let held = move std.mem.take(mut reasoning)
+                if extra is .Some(kept) {
+                    input.append_move(move held)
+                    input.push(responses_message(kept, text))
+                } else { input.push(openai_message(role, text)) }
+            }
+            .Call { id, tool, arguments, extra } => {
+                let held = move std.mem.take(mut reasoning)
+                if extra.is_some() { input.append_move(move held) }
+                let call = if extra is .Some(kept) { hosted_without(kept, ["call_id", "name", "arguments"]) } else { let new = std.json.object(); new.push("type", hosted_str("function_call")); new }
+                call.push("call_id", hosted_str(id))
+                call.push("name", hosted_str(tool))
+                call.push("arguments", openai_arguments(api, arguments))
+                input.push(call.finish())
+            }
+            .Result { id, output, .. } => {
+                let o = std.json.object()
+                o.push("type", hosted_str("function_call_output"))
+                o.push("call_id", hosted_str(id))
+                o.push("output", hosted_str(output))
+                input.push(o.finish())
             }
         }
     }
-    if !plain.is_empty() { input.push(openai_message("assistant", plain)) }
 }
 
 /// An output message as it came. See [[responses_message_extra]].
@@ -57,6 +83,11 @@ priv fn responses_message_extra(item: std.json.Value) -> str {
     if only_text { hosted_without(item, ["content"]).finish().encode() } else { item.encode() }
 }
 
+/// Results are matched by `call_id`. The item's own `id` goes back too.
+priv fn responses_call(item: std.json.Value) -> protocol.Part {
+    made_call(hosted_text(item, "name"), openai_given_arguments(item), hosted_without(item, ["name", "arguments"]).finish())
+}
+
 priv fn responses_reasoning(item: std.json.Value) -> protocol.Part {
     let said: Vec<str> = []
     if item.get_view("summary") is .Some(summary) {
@@ -73,26 +104,29 @@ pub fn openai_responses_step(mut reader: Reader, event: http.SseEvent) -> Step f
     match kind {
         // A refusal is the model's own words, so it is shown like any other text.
         "response.output_text.delta" | "response.refusal.delta" => {
-            let text = hosted_text(data, "delta")
-            if reader.held.is_empty() { return text_step(text) }
-            let step = Step {}
-            reader.release(mut step, true)
-            if text != "" { step.pieces.push(.Text { text }) }
-            step
+            released_text(mut reader, hosted_text(data, "delta"))
         }
         "response.output_item.added" => {
             let step = Step {}
             let what = hosted_text_in(data, "item", "type")
-            if what != "reasoning" { reader.release(mut step, what == "message") }
+            // More reasoning or calls only join what is held.
+            if what != "reasoning" && what != "function_call" { reader.release(mut step, what == "message") }
             step
         }
         // Only this event is sure to have the whole item.
         "response.output_item.done" => {
             let .Some(item) = data.get_view("item") else { return Step {} }
+            let index = hosted_count(data, "output_index")
             match hosted_text(item, "type") {
                 "reasoning" => {
                     reader.gather(event.data.len())?
-                    reader.held.push(responses_reasoning(item))
+                    reader.hold(index, responses_reasoning(item))
+                    Step {}
+                }
+                "function_call" => {
+                    reader.gather(event.data.len())?
+                    let status = hosted_text(item, "status")
+                    if status != "incomplete" && status != "in_progress" { reader.hold(index, responses_call(item)) }
                     Step {}
                 }
                 "message" => {
@@ -114,9 +148,10 @@ pub fn openai_responses_step(mut reader: Reader, event: http.SseEvent) -> Step f
     }
 }
 
-priv fn responses_end(mut reader: Reader, data: std.json.Value, finish: protocol.Finish) -> Step {
+priv fn responses_end(mut reader: Reader, data: std.json.Value, move finish: protocol.Finish) -> Step {
     let step = Step {}
-    reader.release(mut step, false)
+    reader.finish(mut step, finish is .Complete)
+    if finish is .Complete && reader.called { finish = .ToolCalls }
     let usage: Option<protocol.Usage> = if data.get_view("response") is .Some(r) && r.get_view("usage") is .Some(u) && u.is_object() { .Some(protocol.Usage { input_tokens: hosted_count(u, "input_tokens"), output_tokens: hosted_count(u, "output_tokens") }) } else { .None }
     step.ending = .Some(protocol.Ending { finish, usage })
     step

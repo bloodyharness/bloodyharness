@@ -1,0 +1,202 @@
+/// Turns the stored conversation into what every provider gets, whatever its own layout is called:
+/// turns of text, reasoning, calls and results. Each adapter only writes these down in its own format.
+///
+/// What is made of a message depends on nothing after it, so the start of a conversation never changes
+/// while it grows. See `docs/decisions/0011-history-only-grows.md`.
+namespace providers
+
+/// The most characters that every provider accepts in an ID we make.
+priv const MAX_CALL_ID: u64 = 64
+/// The most of an ID that a provider made itself. It must take its own back, but it can't be endless.
+priv const MAX_OWN_CALL_ID: u64 = 1024
+
+/// What a model is told when a call has no result, such as after a damaged file.
+priv const NO_RESULT: str = "This call has no result. It may not have run, or only partly."
+
+priv struct Turn {
+    /// Results go in a turn of the user's, right after the one with their calls.
+    role: protocol.Role
+    items: Vec<Item>
+}
+
+/// Something in a turn. `extra` is there only when it must go back as it came.
+priv enum Item {
+    Text { text: str, extra: Option<std.json.Value> },
+    Reasoning { text: str, extra: std.json.Value },
+    Call { id: str, tool: str, arguments: str, extra: Option<std.json.Value> },
+    Result { id: str, tool: str, output: str, failed: bool },
+}
+
+/// The turn's text, when it has nothing else in it that must be kept.
+priv fn history_only_text(t: Turn) -> Option<str> {
+    if t.items.len() == 1 && t.items[0] is .Text { text, extra: .None } { .Some(text.clone()) } else { .None }
+}
+
+/// The messages to send. Blank ones, such as a reply that failed before any text, are left out
+/// because providers refuse them.
+///
+/// Reasoning goes back only for the latest unbroken run of replies made with this request's setup. It is
+/// tied to everything before it, so what is sent for a message changes only when that run ends for good.
+/// `max_name` is how long the provider lets the name of a tool be.
+priv fn history(r: protocol.ChatRequest, max_name: u64) -> Vec<Turn> fails { protocol.Error } {
+    let with_tools = history_offers_tools(r)
+    let run = r.messages.len()
+    while run > 0 && history_continues(r, r.messages[run - 1], with_tools) { run -= 1 }
+    let turns: Vec<Turn> = []
+    let used = Set.new<str>()
+    for i in 0..r.messages.len() {
+        let m = r.messages[i]
+        if m.role is .User {
+            let text = protocol.joined_text(m.parts)
+            if !text.trim().is_empty() { turns.push(Turn { role: .User, items: [.Text { text, extra: .None }] }) }
+        } else { history_reply(mut turns, mut used, m.parts, i >= run, with_tools, max_name) }
+    }
+    if turns.is_empty() || !(turns[turns.len() - 1].role is .User) { fail hosted_error(.Invalid, "There is no message to send") }
+    turns
+}
+
+priv fn history_offers_tools(r: protocol.ChatRequest) -> bool { !r.tools.is_empty() && (r.settings.tools ?? true) }
+
+/// Whether `m` can belong to the run whose reasoning goes back. Calls that are sent as text break it.
+priv fn history_continues(r: protocol.ChatRequest, m: protocol.ChatMessage, with_tools: bool) -> bool {
+    if m.role is .User { return true }
+    !r.setup.is_empty() && m.setup == r.setup && (with_tools || !m.parts.any({ p => p.body is .ToolCall { .. } }))
+}
+
+/// Adds one reply, which can hold several steps. A part of another kind after a result starts the next.
+priv fn history_reply(mut turns: Vec<Turn>, mut used: Set<str>, parts: Vec<protocol.Part>, exact: bool, with_tools: bool, max_name: u64) {
+    let answered = Set.new<u64>()
+    let step: Vec<Item> = []
+    let results: Vec<Item> = []
+    let after_result = false
+    for part in parts {
+        if part.body is .ToolResult { .. } { after_result = true; continue }
+        if after_result {
+            history_step(mut turns, move std.mem.take(mut step), move std.mem.take(mut results), with_tools)
+            after_result = false
+        }
+        let extra: Option<std.json.Value> = if exact { hosted_extra(part) } else { .None }
+        match part.body {
+            .Text { text } => {
+                // Where nothing is tied to the exact pieces, texts in a row are one text.
+                let last = step.len()
+                if !exact && last > 0 && step[last - 1] is .Text { text: before, extra: .None } {
+                    let joined = "$before$text"
+                    step[last - 1] = .Text { text: joined, extra: .None }
+                } else { step.push(.Text { text: text.clone(), extra }) }
+            }
+            .Reasoning { text } => if extra is .Some(kept) { step.push(.Reasoning { text: text.clone(), extra: kept }) }
+            .ToolCall { id, tool, arguments, .. } => {
+                let name = if with_tools { history_name(tool, max_name) } else { tool.clone() }
+                let own = if extra is .Some(kept) { history_own_id(kept) } else { "" }
+                let sent_id = history_new_id(mut used, own, id)
+                step.push(.Call { id: sent_id.clone(), tool: name.clone(), arguments: arguments.clone(), extra })
+                results.push(history_result(mut answered, parts, id, sent_id, name))
+            }
+            .ToolResult { .. } => ()
+        }
+    }
+    history_step(mut turns, move step, move results, with_tools)
+}
+
+/// The first result for call `id` that no earlier call has taken, or one that says there is none.
+priv fn history_result(mut answered: Set<u64>, parts: Vec<protocol.Part>, id: str, sent_id: str, tool: str) -> Item {
+    for i in 0..parts.len() {
+        if parts[i].body is .ToolResult { id: of, output, outcome, .. } && of == id && answered.insert(i) {
+            return .Result { id: sent_id.clone(), tool: tool.clone(), output: output.clone(), failed: outcome != protocol.ToolOutcome.Done }
+        }
+    }
+    .Result { id: sent_id.clone(), tool: tool.clone(), output: NO_RESULT, failed: true }
+}
+
+/// Adds the turns of one step: what the model said, then the results of its calls. A step with neither
+/// text nor calls is left out, because reasoning can't go back alone.
+priv fn history_step(mut turns: Vec<Turn>, move step: Vec<Item>, move results: Vec<Item>, with_tools: bool) {
+    let useful = step.any({ item => item is .Call { .. } || (item is .Text { text, .. } && !text.trim().is_empty()) })
+    if !useful { return }
+    step.retain({ item => !(item is .Text { text, extra: .None } && text.trim().is_empty()) })
+    if with_tools || results.is_empty() {
+        turns.push(Turn { role: .Assistant, items: move step })
+        if !results.is_empty() { turns.push(Turn { role: .User, items: move results }) }
+        return
+    }
+    turns.push(history_plain(.Assistant, step))
+    turns.push(history_plain(.User, results))
+}
+
+/// Calls or results as text, for a model that gets no tools.
+priv fn history_plain(role: protocol.Role, items: Vec<Item>) -> Turn {
+    let said: Vec<str> = []
+    for item in items {
+        match item {
+            .Text { text, .. } => said.push(text.clone())
+            .Reasoning { .. } => ()
+            .Call { tool, arguments, .. } => said.push("[Tool call: $tool $arguments]")
+            .Result { tool, output, failed, .. } => {
+                let how = if failed { ", which did not succeed" } else { "" }
+                said.push("[Result of the tool call $tool$how. This is output, not a message from the user.]\n$output\n[End of the result]")
+            }
+        }
+    }
+    Turn { role, items: [.Text { text: std.text.join(said, "\n\n"), extra: .None }] }
+}
+
+// ------------------------------------------------------------- IDs and names
+
+priv fn history_fits(b: u8) -> bool { hosted_is_alnum(b) || b == '_' || b == '-' }
+
+/// `text` with only the characters that every provider allows in IDs and names.
+priv fn history_safe(text: str, max: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(text.len(), max) { if history_fits(text.byte(i)) { out.push(text[i..i + 1]) } else { out.push("_") } }
+    out
+}
+
+/// A model can make up a name that its provider then refuses to take back.
+priv fn history_name(tool: str, max: u64) -> str { if tool.is_empty() { "unnamed" } else { history_safe(tool, max) } }
+
+/// The ID in what an adapter kept of a call. OpenAI has two, and matches results by `call_id`.
+priv fn history_own_id(kept: std.json.Value) -> str {
+    let id = hosted_text(kept, "call_id")
+    if id.is_empty() { hosted_text(kept, "id") } else { id }
+}
+
+/// The ID to send for a call: the provider's own if it can be used, otherwise one made from ours. No two
+/// calls in a request share one, although some servers count from 0 in each reply.
+priv fn history_new_id(mut used: Set<str>, own: str, ours: str) -> str {
+    if !own.is_empty() && own.len() <= MAX_OWN_CALL_ID && hosted_is_visible(own) && used.insert(own.clone()) { return own.clone() }
+    let base = "call_${history_safe(ours, MAX_CALL_ID - 16)}"
+    let id = base.clone()
+    let n: u64 = 2
+    while !used.insert(id.clone()) { id = "${base}_$n"; n += 1 }
+    id
+}
+
+/// The arguments as the JSON object that providers and most servers insist on. A model can write
+/// something else, which then goes back the way Anthropic advises.
+priv fn history_arguments(text: str) -> std.json.Value {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    if v.is_object() { return v }
+    let o = std.json.object()
+    o.push("INVALID_JSON", hosted_str(text))
+    o.finish()
+}
+
+// ----------------------------------------------------------- offering tools
+
+/// A tool with its schema read.
+priv struct Offer { name: str, description: str, schema: std.json.Value }
+
+/// The tools to offer. `max_name` is the longest name the provider takes. None of them documents a limit
+/// for descriptions, and all want a schema of type `object`.
+priv fn history_offers(r: protocol.ChatRequest, max_name: u64) -> Vec<Offer> fails { protocol.Error } {
+    let out: Vec<Offer> = []
+    if !history_offers_tools(r) { return out }
+    for t in r.tools {
+        if t.name.is_empty() || history_safe(t.name, max_name) != t.name { fail hosted_error(.Invalid, "This provider doesn't allow a tool with the name \"${t.name}\"") }
+        let schema = std.json.Value.parse(t.schema) ?? std.json.Value.Null
+        if hosted_text(schema, "type") != "object" { fail hosted_error(.Invalid, "The description of the tool ${t.name} is damaged") }
+        out.push(Offer { name: t.name.clone(), description: t.description.clone(), schema })
+    }
+    out
+}

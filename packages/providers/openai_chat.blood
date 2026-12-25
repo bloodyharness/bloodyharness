@@ -18,19 +18,74 @@ priv fn chat_call(r: protocol.ChatRequest, c: Credential, limit_name: str) -> Ca
     let s = r.settings
     let messages: Vec<std.json.Value> = []
     if s.system_prompt is .Some(v) && !v.trim().is_empty() { messages.push(openai_message("system", v)) }
-    for t in hosted_history(r)? { messages.push(openai_turn(t)) }
+    for t in history(r, CHAT_MAX_NAME)? { chat_add(mut messages, t, r.account.api) }
+    let tools = [chat_tool(t) for t in history_offers(r, CHAT_MAX_NAME)?]
     let body = std.json.object()
     body.push("model", .Str { value: r.model.clone() })
     body.push("messages", hosted_list(messages))
+    if !tools.is_empty() { body.push("tools", hosted_list(tools)) }
     if s.temperature is .Some(v) { body.push("temperature", std.json.Value.from_f64(v)) }
     if s.max_output_tokens is .Some(v) { body.push(limit_name, std.json.Value.from_u64(v)) }
     body.push("stream", .Bool { value: true })
     openai_call(r, c, "chat/completions", body.finish())?
 }
 
-/// One chunk can hold both the last text and the reason for stopping.
+priv fn chat_tool(t: Offer) -> std.json.Value {
+    let function = std.json.object()
+    function.push("name", hosted_str(t.name))
+    function.push("description", hosted_str(t.description))
+    function.push("parameters", t.schema)
+    let o = std.json.object()
+    o.push("type", hosted_str("function"))
+    o.push("function", function.finish())
+    o.finish()
+}
+
+/// Adds a turn: one message with its text and calls, or one for each result.
+priv fn chat_add(mut messages: Vec<std.json.Value>, t: Turn, api: protocol.ApiType) {
+    let said = ""
+    let calls: Vec<std.json.Value> = []
+    for item in t.items {
+        match item {
+            .Reasoning { .. } => ()
+            .Text { text, .. } => said.push(text)
+            .Call { id, tool, arguments, extra } => {
+                let function = std.json.object()
+                function.push("name", hosted_str(tool))
+                function.push("arguments", openai_arguments(api, arguments))
+                let call = if extra is .Some(kept) { hosted_without(kept, ["id", "type", "function"]) } else { std.json.object() }
+                call.push("id", hosted_str(id))
+                call.push("type", hosted_str("function"))
+                call.push("function", function.finish())
+                calls.push(call.finish())
+            }
+            .Result { id, output, .. } => {
+                let o = std.json.object()
+                o.push("role", hosted_str("tool"))
+                o.push("tool_call_id", hosted_str(id))
+                o.push("content", hosted_str(output))
+                messages.push(o.finish())
+            }
+        }
+    }
+    if calls.is_empty() {
+        if !said.is_empty() { messages.push(openai_message(if t.role is .User { "user" } else { "assistant" }, said)) }
+        return
+    }
+    let o = std.json.object()
+    o.push("role", hosted_str("assistant"))
+    o.push("content", if said.is_empty() { .Null } else { hosted_str(said) })
+    o.push("tool_calls", hosted_list(calls))
+    messages.push(o.finish())
+}
+
+/// One chunk can hold both the last text and the reason for stopping. Calls are complete only then.
 pub fn openai_chat_step(mut reader: Reader, event: http.SseEvent) -> Step fails { protocol.Error } {
-    if event.data.trim() == "[DONE]" { return ending_step(if reader.refused { .Refused } else { .Complete }) }
+    if event.data.trim() == "[DONE]" {
+        let step = Step {}
+        step.ending = .Some(protocol.Ending { finish: chat_finish(mut reader, mut step, "") })
+        return step
+    }
     let .Some(data) = openai_event(event)? else { return Step {} }
     if data.get_view("error") is .Some(e) && !e.is_null() { fail failure_in_stream(data) }
     let .Some(choice) = chat_choice(data) else { return Step {} }
@@ -41,16 +96,59 @@ pub fn openai_chat_step(mut reader: Reader, event: http.SseEvent) -> Step fails 
         if text != "" { reader.refused = true }
     }
     let step = text_step(text)
-    let finish: protocol.Finish = match hosted_text(choice, "finish_reason") {
-        "" => return step
-        "length" => .MaxTokens
-        "content_filter" => .Refused
-        _ => if reader.refused { .Refused } else { .Complete }
+    if choice.get_view("delta") is .Some(delta) && delta.get_view("tool_calls") is .Some(calls) {
+        for i in 0..calls.len() { if calls.at_view(i) is .Some(piece) { chat_call_piece(mut reader, piece)? } }
     }
+    let reason = hosted_text(choice, "finish_reason")
+    if reason == "" { return step }
+    let finish = chat_finish(mut reader, mut step, reason)
     // The usual servers send usage in a later chunk and only when asked, and not all accept being asked.
     let usage: Option<protocol.Usage> = if data.get_view("usage") is .Some(u) && u.is_object() { .Some(protocol.Usage { input_tokens: hosted_count(u, "prompt_tokens"), output_tokens: hosted_count(u, "completion_tokens") }) } else { .None }
     step.ending = .Some(protocol.Ending { finish, usage })
     step
+}
+
+/// Adds a piece of a call. `index` says which one. Some servers leave it out or always send 0, so a new ID
+/// also starts a new call.
+priv fn chat_call_piece(mut reader: Reader, piece: std.json.Value) fails { protocol.Error } {
+    if !piece.is_object() { return }
+    let id = hosted_text(piece, "id")
+    let named: Option<u64> = if piece.get_view("index") is .Some(n) { n.as_u64() } else { .None }
+    // The latest with this number is the one still being written.
+    let at = reader.open.len()
+    while at > 0 && named is .Some(n) && hosted_count(reader.open[at - 1].start, "index") != n { at -= 1 }
+    let is_new = at == 0 || (id != "" && hosted_text(reader.open[at - 1].start, "id") != "" && hosted_text(reader.open[at - 1].start, "id") != id)
+    let function: std.json.Value = if piece.get_view("function") is .Some(f) { f.to_owned() } else { .Null }
+    if is_new {
+        reader.gather(piece.encode().len())?
+        reader.open.push(Block { index: reader.open.len(), is_call: true, start: piece.clone(), text: openai_given_arguments(function), name: hosted_text(function, "name") })
+        return
+    }
+    let text = openai_given_arguments(function)
+    reader.gather(text.len())?
+    for b in mut reader.open {
+        if b.index != at - 1 { continue }
+        b.text.push(text)
+        // Some servers repeat the name in every piece.
+        if b.name.is_empty() { b.name = hosted_text(function, "name") }
+        if hosted_text(b.start, "id") == "" && id != "" { b.start = hosted_merge(b.start, piece, ["function"]) }
+    }
+}
+
+/// Passes on the calls if the reply ended as it should, and says how it did.
+priv fn chat_finish(mut reader: Reader, mut step: Step, reason: str) -> protocol.Finish {
+    let finish: protocol.Finish = match reason {
+        "length" => .MaxTokens
+        "content_filter" => .Refused
+        _ => if reader.refused { .Refused } else { .Complete }
+    }
+    if !(finish is .Complete) { return finish }
+    for b in move std.mem.take(mut reader.open) {
+        let kept = hosted_without(b.start, ["index", "function"]).finish()
+        reader.hold(b.index, made_call(b.name, b.text, kept))
+    }
+    reader.finish(mut step, true)
+    if reader.called { .ToolCalls } else { .Complete }
 }
 
 priv fn chat_choice(data: std.json.Value) -> Option<view std.json.Value> {
