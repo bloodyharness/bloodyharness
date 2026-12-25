@@ -9,7 +9,7 @@ if [ "$(git branch --show-current)" != main ] || [ -n "$(git status --porcelain)
 fi
 log=build/latest-check.log
 mkdir -p build
-echo "Running every check. This takes about a minute."
+echo "Running every check. This takes about a minute, and a few more after a change to the server."
 if ! scripts/check.sh >"$log" 2>&1; then
     tail -5 "$log"
     echo "build/latest/ was not changed. Details: $log"
@@ -17,9 +17,22 @@ if ! scripts/check.sh >"$log" 2>&1; then
 fi
 blood build packages/mock_openai --release -o build/mock-openai >/dev/null
 
+# The server programs that the app puts on other machines. They are only built again when something in
+# them has changed.
+sources=$(git ls-files -s packages scripts/build-servers.sh | grep -v -E 'packages/(app|client|desktop|e2e|system|mock_openai|testkit)/' | shasum -a 256 | cut -d' ' -f1)
+if [ "$(cat build/servers.built-from 2>/dev/null)" != "$sources" ] || [ ! -f build/servers/programs.json ]; then
+    if ! scripts/build-servers.sh >"$log" 2>&1; then
+        tail -5 "$log"
+        echo "build/latest/ was not changed. Details: $log"
+        exit 1
+    fi
+    echo "$sources" >build/servers.built-from
+fi
+
 rm -rf build/latest.new
 mkdir build/latest.new
 cp build/bloodyharness build/bloodyharness-server build/mock-openai scripts/latest/*.command build/latest.new/
+cp -R build/servers build/latest.new/servers
 git log -1 --format='%h  %cd  %s' --date=format:'%Y-%m-%d %H:%M' >build/latest.new/VERSION
 # Programs that are open keep running: only their names go.
 rm -rf build/latest.old
