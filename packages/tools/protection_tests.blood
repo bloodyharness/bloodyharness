@@ -316,6 +316,7 @@ test "the model can read all output of an earlier command" {
 }
 
 /// A process in a pretend machine.
+@derive(Eq, Show)
 priv struct Pretend {
     id: i32
     parent: i32 = 1
@@ -325,14 +326,37 @@ priv struct Pretend {
     started: str = "a"
     /// It is there from this look at all processes on.
     from: u64 = 1
+    own: i32 = 0
+    maker: i32 = 0
+    /// It ends when it is asked to, and before that starts `last`, if that isn't 0.
+    heeds: bool = false
+    last: i32 = 0
+    /// It belongs to someone else, so no signal reaches it.
+    foreign: bool = false
 }
 
-priv struct World { all: Vec<Pretend>, looks: u64 = 0, signals: Vec<(i32, i32)> = [] }
+priv struct World {
+    all: Vec<Pretend>, looks: u64 = 0, signals: Vec<(i32, i32)> = []
+    /// Those that are held still, and what they were asked to do meanwhile.
+    held: Set<i32> = Set.new()
+    asked: Set<i32> = Set.new()
+    /// The system says nothing from this look on. 0 is never.
+    silent_from: u64 = 0
+}
+
+priv fn World.end_politely(mut w: World, id: i32) {
+    let .Some(i) = w.all.find_index({ p => p.id == id }) else { return }
+    if !w.all[i].heeds { return }
+    let p = w.all[i].clone()
+    let _ = w.all.try_remove(i)
+    if p.last != 0 { w.all.push(Pretend { id: p.last, group: p.group, sessions: p.sessions.clone(), started: "last", maker: p.own }) }
+}
 
 priv layer Pretended(world: std.sync.Shared<std.sync.Mutex<World>>): Processes {
     fn all() -> Vec<i32> fails { std.sys.IoError } {
         world.with_mutex { mut w =>
             w.looks = w.looks + 1
+            if w.silent_from != 0 && w.looks >= w.silent_from { fail std.sys.io(.Denied, "process list") }
             [p.id for p in w.all if p.from <= w.looks]
         }
     }
@@ -358,14 +382,20 @@ priv layer Pretended(world: std.sync.Shared<std.sync.Mutex<World>>): Processes {
     fn about(id: i32) -> Option<About> {
         world.with_mutex { mut w =>
             let found: Option<About> = .None
-            for p in w.all { if p.id == id { found = .Some(About { parent: p.parent, started: p.started.clone() }) } }
+            for p in w.all { if p.id == id { found = .Some(About { parent: p.parent, started: p.started.clone(), own: p.own, maker: p.maker }) } }
             found
         }
     }
     fn signal(id: i32, number: i32) {
         world.with_mutex { mut w =>
             w.signals.push((id, number))
-            if number == std.sys.SIGKILL { w.all.retain { p => p.id != id && p.group != 0 - id } }
+            for p in w.all.clone() {
+                if (p.id != id && p.group != 0 - id) || p.foreign { continue }
+                if number == std.sys.SIGKILL { w.all.retain { x => x.id != p.id } }
+                if number == hold_signal() { let _ = w.held.insert(p.id) }
+                if number == SIGTERM { if w.held.contains(p.id) { let _ = w.asked.insert(p.id) } else { w.end_politely(p.id) } }
+                if number == go_signal() { let _ = w.held.remove(p.id); if w.asked.remove(p.id) { w.end_politely(p.id) } }
+            }
         }
     }
 }
@@ -413,10 +443,46 @@ test "a command from before a crash is ended only when it surely is the same" {
     }
 }
 
+/// Nobody may stay held, whatever happened.
+priv fn is_nobody_held(world: std.sync.Shared<std.sync.Mutex<World>>) -> bool { world.with_mutex { mut w => !w.all.any({ p => w.held.contains(p.id) }) } }
+
+test "a process that is being started while the others are ended is ended too" {
+    let record = protocol.CommandRecord { session: 10, started: "a" }
+    provide { std.sys.Host } {
+        // 11 appears only after 10 was stopped.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10], heeds: true }, Pretend { id: 11, group: 10, sessions: [10], started: "b", from: 3, heeds: true }], .Ended, true)
+        // They don't end when asked, and one more appears while they are killed.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10] }, Pretend { id: 11, group: 10, sessions: [10], started: "b" }, Pretend { id: 12, group: 12, sessions: [10], started: "c", from: 12 }], .Ended, true)
+        // It starts another one when it is asked to end. macOS says who did that.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10], own: 7, heeds: true, last: 12 }], .Ended, true)
+        // Linux doesn't, so that one is left alone. But if another one that we know is still there, it is ours.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10], heeds: true, last: 12 }], .Left { processes: [12] }, true)
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10], heeds: true, last: 12 }, Pretend { id: 11, group: 11, sessions: [10], started: "b" }], .Ended, true)
+    }
+}
+
+test "a stranger is never signalled, and nobody stays held" {
+    let record = protocol.CommandRecord { session: 10, started: "a" }
+    provide { std.sys.Host } {
+        // 12 is all that is left when it comes, and could be anyone's.
+        let world = std.sync.Shared.new_mutex(World { all: [Pretend { id: 10, group: 10, sessions: [10], heeds: true, last: 12 }] })
+        provide { Pretended(world) } { assert end_leftover(record, 1000000) == .Left { processes: [12] } }
+        assert world.with_mutex { mut w => !w.signals.any({ s => s.0 == 12 || s.0 < 0 }) } && is_nobody_held(world)
+        std.sync.Shared.release_mutex(move world)
+        // One of someone else that we may not end, and a system that suddenly says nothing.
+        for (silent_from, expected) in [(0u64, protocol.Leftover.Left { processes: [11] }), (3u64, protocol.Leftover.Unknown)] {
+            let world = std.sync.Shared.new_mutex(World { all: [Pretend { id: 10, group: 10, sessions: [10] }, Pretend { id: 11, group: 11, sessions: [10], started: "b", foreign: true }], silent_from })
+            provide { Pretended(world) } { assert end_leftover(record, 1000000) == expected }
+            assert is_nobody_held(world)
+            std.sync.Shared.release_mutex(move world)
+        }
+    }
+}
+
 priv fn check_leftover(record: protocol.CommandRecord, move all: Vec<Pretend>, expected: protocol.Leftover, signalled: bool) needs { std.sys.Clock } {
     let world = std.sync.Shared.new_mutex(World { all: move all })
     provide { Pretended(world) } {
-        assert end_leftover(record, 1000000) == expected
+        assert end_leftover(record, 1000000) == expected && is_nobody_held(world)
         assert world.with_mutex { mut w => !w.signals.is_empty() } == signalled
     }
     std.sync.Shared.release_mutex(move world)
@@ -441,8 +507,10 @@ test "what a killed server left running is ended by the next one" {
             // Another process had that number once.
             assert protocol.Tools.end_leftover(protocol.CommandRecord { session: record.session, started: "1.2.3" }) == .Gone
             assert in_session(ids[0]).len() >= 4
-            assert protocol.Tools.end_leftover(record) == .Ended
-            assert in_session(ids[0]).is_empty()
+            let got = protocol.Tools.end_leftover(record)
+            let left = in_session(ids[0])
+            if got != .Ended { std.sys.Stdio.eprintln("$got for $record, and now there are ${[(id, about_now(id)) for id in left]}") }
+            assert got == .Ended && left.is_empty()
             assert protocol.Tools.end_leftover(record) == .Gone
         }?
     }
@@ -481,6 +549,92 @@ test "the model hears what still runs" {
             let ids = numbers("$d/id")
             assert ids.len() == 1 && r.ended.escaped == ids && running(ids[0])
             let _ = SystemCalls.kill(ids[0], std.sys.SIGKILL)
+        }?
+    }
+}
+
+/// Commands that start others all the time, so that one is nearly always being started when we come.
+priv const BUSY: [str; 4] = [
+    "sleep 100 & sleep 100 & (sleep 100; true)"
+    "while :; do /usr/bin/true; done & while :; do /usr/bin/true; done & while :; do /usr/bin/true; done"
+    "(while :; do sleep 0.001 & done) & (while :; do sleep 0.001; done) & sleep 100"
+    "trap 'sleep 100 & exit' TERM; while :; do /usr/bin/true; done",
+]
+
+/// Runs `script` with a dead server, as good as: we only use its record. `body` gets it, and the number.
+priv fn with_leftover(script: str, folder: str, body: |protocol.CommandRecord, i32| -> ()) needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.Command { program: "/bin/sh", args: ["-c", script.clone()], cwd: folder.clone(), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 },
+        std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+    let id = child.pid().to_i32()
+    body(record_of(id), id)
+    // The number is still ours, because the shell wasn't collected.
+    let _ = provide { System } { try end_session(id, .None, 0, 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) }) }
+    std.sys.IoChild.abort(move child)
+}
+
+test "a leftover that starts others all the time is ended whole" {
+    provide { Real, Live(some_variables()) } {
+        with_folder { d =>
+            // More of them, with a number in this variable, show how often it goes wrong.
+            let rounds = std.num.parse_u64(std.sys.Env.var("ROUNDS") ?? "10") ?? 10
+            for script in BUSY {
+                // Without the numbers of macOS, the last one can leave a stranger behind.
+                if script.starts_with("trap") && !(std.os.target() is .MacOs) { continue }
+                let (wrong, behind) = (0u64, 0u64)
+                for round in 0u64..rounds {
+                    with_leftover(script, d) { record, id =>
+                        std.sys.Clock.sleep(std.time.nanos(round % 200 * 100000))
+                        let got = protocol.Tools.end_leftover(record)
+                        let left = in_session(id)
+                        if got != .Ended { wrong += 1; std.sys.Stdio.eprintln("$got, and now $left") }
+                        if !left.is_empty() { behind += 1 }
+                    }?
+                }
+                std.sys.Stdio.eprintln("RESULT $wrong wrong answers, $behind times something left, of $rounds: $script")
+                assert wrong == 0 && behind == 0
+            }
+        }?
+    }
+}
+
+priv fn about_now(id: i32) -> str needs { SystemCalls, std.sys.Fs } {
+    let about = provide { System } { Processes.about(id) }
+    if about is .Some(a) { "started ${a.started}, parent ${a.parent}" } else { "ended" }
+}
+
+test "macOS says who started a process also after that one has ended" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { Real, Live(some_variables()) } {
+        with_folder { d =>
+            with_leftover("sleep 100 & while [ ! -e end ]; do sleep 0.01; done", d) { _record, id =>
+                for _ in 0u64..5000 { if in_session(id).len() >= 3 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                let own = numbers_of(id).0
+                let children = [i for i in in_session(id) if i != id && numbers_of(i).1 == own]
+                assert own != 0 && !children.is_empty()
+                std.sys.write_text("$d/end", "") ?? ()
+                for _ in 0u64..5000 { if in_session(id).len() == 1 { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                let last = in_session(id)
+                assert last.len() == 1 && last[0] != id && numbers_of(last[0]).1 == own
+            }?
+        }?
+    }
+}
+
+priv fn numbers_of(id: i32) -> (i32, i32) needs { SystemCalls, std.sys.Fs } {
+    let about = provide { System } { Processes.about(id) }
+    if about is .Some(a) { (a.own, a.maker) } else { (0, 0) }
+}
+
+test "a leftover that was held still when its server died is ended, and politely" {
+    provide { Real, Live(some_variables()) } {
+        with_folder { d =>
+            with_leftover("trap 'echo bye >polite; exit' TERM; echo >ready; while :; do sleep 0.01; done", d) { record, id =>
+                for _ in 0u64..5000 { if std.sys.Fs.exists("$d/ready") ?? false { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                // As a server leaves it that is killed in between.
+                for i in in_session(id) { let _ = SystemCalls.kill(i, hold_signal()) }
+                assert protocol.Tools.end_leftover(record) == .Ended && in_session(id).is_empty()
+                assert std.sys.Fs.exists("$d/polite") ?? false
+            }?
         }?
     }
 }
