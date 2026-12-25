@@ -27,6 +27,8 @@ Architecture topics: [overview](architecture/overview.md), [client and server](a
 
 Writing code: [Blood patterns that worked](reference/blood-patterns.md).
 
+Trying the app without a real key: [the mock OpenAI server](reference/mock-openai.md).
+
 Facts we checked: [what Blood offers](reference/blood-capabilities.md), [tool calls in each provider's API](reference/provider-tool-calls.md), [experiments for phases 2 and 3](reference/experiments.md).
 
 ## Keeping it useful
