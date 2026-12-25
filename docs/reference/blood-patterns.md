@@ -10,6 +10,11 @@ Lessons from the prototypes, for anyone writing code here. Tested on macOS with 
 - A closure that takes ownership is written `{ move e => ... }`.
 - A `layer` can hold `let state = std.sync.Shared.new_mutex(...)`, but `defer` in a layer accepts only simple, non-generic calls.
 - Callbacks passed to a service can't be stored, only called. A closure can't name the errors it fails with, so return a `Result` from it.
+- A closure can't be stored in a `let`. Write a `priv fn`.
+- A name bound by a pattern can't be `mut`. To change what an enum holds, take it out with `std.mem.replace` and put it back, as `Part.add_text` in `packages/protocol/types.blood` does. That copies nothing.
+- `if` and `match` that give `.None` or another short variant need a written type: `let x: Option<str> = ...`.
+- `view.clone()` is still a view. Use `.to_owned()`.
+- `impl std.Show for T` by hand hides secrets from logs, and works beside a derived `std.Json`. See `Secret` in `packages/protocol/types.blood`.
 - Every package needs at least one `.blood` source file.
 
 ## JSON
@@ -59,6 +64,7 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
+- Test a package by its path: `blood test packages/protocol`. `blood test protocol` ran for over four minutes without a result.
 - Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.
 - To test two real processes, a test can start itself again with `std.sys.Process.self_path()`, the same arguments and a marker environment variable. See `packages/store/store_tests.blood`.
 

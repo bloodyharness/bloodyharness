@@ -35,9 +35,15 @@ Socket paths have a length limit of about 100 characters. If the path is too lon
 
 The exact messages are in `packages/protocol`.
 
-**Commands:** list, create, open, rename and delete threads; send, stop and retry; list, save, delete, test and sync providers; edit models; server status and shutdown.
+**Commands:** list, create, open, rename and delete threads; send, stop and retry; list, save, delete, test and sync providers; edit models; restore a damaged file; server status and shutdown.
 
-**Events:** reply started, text added, reply finished, reply failed, thread changed, providers changed.
+**Events:** reply started, text added, part set, reply finished, thread changed or deleted, accounts changed, server stopping, reload.
+
+- A message is a list of **parts**: text or reasoning. Text arrives in pieces. Any other part arrives whole.
+- A message carries why it ended: complete, output limit or refusal. The app shows a note under the last two. A failure carries its kind and, if the provider says so, how many seconds to wait.
+- Sending or retrying is answered with the IDs of the message and the reply. The reply-started event carries both messages, and the ID of a reply it replaces, so a second window shows the same.
+- What an adapter keeps for itself in a part (`extra`) never leaves the server.
+- Before it stops, the server says why: asked to, idle, or a signal from the system. After "asked to", no client starts it again by itself.
 
 A malformed or oversized message gets an error reply. It never ends the server.
 
@@ -83,15 +89,15 @@ See [decision 0007](../decisions/0007-server-lifecycle.md).
 | `immediately` | Exit as soon as the last client leaves and active replies finish |
 | `never` | Keep running |
 
-**Stop server now** in Settings stops everything, saving partial replies.
+**Stop server now** in Settings stops everything, saving partial replies. `Shutdown` can also wait: with `WhenQuiet` active replies finish first, and new ones are refused. The button is still to be built.
 
 Also needed:
 
 - **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits with status 3 and both apps connect to the winner.
 - **Left-over socket file after a crash:** whoever holds the lock removes it.
-- **Version mismatch after an upgrade:** the app compares protocol versions on connect. It then says which one to update, and keeps trying. Still to be built: a button that stops the old server, so the new one can start. The only command a server accepts before versions match is `Shutdown`. For now that stops active replies, saving their text. Letting them finish first is still to be built.
+- **Version mismatch after an upgrade:** the server always answers the greeting with its own version, even to an app of another one. The app then says which one to update, and keeps trying. Until versions match, the server accepts only `Shutdown` and sends no events. Still to be built: a button that stops the old server, so the new one can start.
 - **Server crash:** the app shows it, starts the server again and reloads. See [concurrency](concurrency.md).
-- **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit, within about 0.3 seconds even if a provider doesn't let go. If saving itself hangs, the server gives up after 5 seconds.
+- **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit, within about 0.3 seconds even if a provider doesn't let go. Connection tests and model syncs are cancelled. If saving itself hangs, the server gives up after 5 seconds.
 
 Starting at login through launchd or systemd is for later. It matters most on remote machines.
 
@@ -112,7 +118,7 @@ The server ships in SDKs and runs on remote machines, so small and instant are r
 
 | | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Program size | 5 MB | 2.6 MB |
+| Program size | 5 MB | 2.7 MB |
 | Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
 | Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
@@ -125,7 +131,7 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 1. The server creates all IDs.
 2. API keys go in but never come back out. Clients only learn whether a key is set.
 3. Any path in a command means a path on the server's machine.
-4. The protocol has a version. Within a version, only add commands and optional fields. A new event, reply or enum value that the server sends raises the version, because an older client can't read the message at all.
+4. The protocol has a version. Within a version, only add commands, optional fields and kinds of events that older clients can do without: a client skips an event whose name it doesn't know. Everything else that the server sends raises the version, such as a new reply or a new value inside an event, because an older client can't read that message at all. `hello`, `server.status` and `server.shutdown` never change, so any two versions can talk about upgrading.
 5. Clients must cope with slow, failed and dropped connections.
 
 ## Later: remote machines

@@ -48,7 +48,7 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 |---|---|
 | `mock-normal`, `mock-fast`, `mock-slow` | A short answer at different speeds |
 | `mock-long` | 300 lines |
-| `mock-reasoning` | Thinks for 2 seconds first. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
+| `mock-reasoning` | Thinks for 2 seconds first, without `encrypted_content`. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
 | `mock-echo` | Repeats the last message, and says which messages and instructions it received |
 | `mock-markdown`, `mock-unicode` | Every Markdown element; many scripts and emoji |
 | `mock-refusal` | Refuses |
@@ -129,14 +129,19 @@ Nobody has compared these with the real service. Don't rely on them in code.
 
 ## What it showed about our providers
 
-`packages/mock_openai/providers_tests.blood` runs the real provider layer against every key and model. "Known gaps in providers" there records the first two gaps, so it fails once they are fixed.
+`packages/mock_openai/providers_tests.blood` runs the real provider layer against every key and model. It found six gaps. Four are closed:
+
+| Gap | Now |
+|---|---|
+| Chat Completions sent `max_tokens`, which reasoning models refuse | A second request says `max_completion_tokens` |
+| `max_output_tokens` below 16 was sent as it is | The server refuses to save it |
+| Out of credit and rate limited were the same error kind | `OutOfCredit` is its own kind |
+| `Retry-After` was ignored | The error carries the seconds to wait |
+
+Two remain:
 
 | Gap | Effect |
 |---|---|
-| Chat Completions sends `max_tokens` | Reasoning models refuse it and want `max_completion_tokens`, so an output limit makes every request fail |
-| `max_output_tokens` below 16 is sent as it is | OpenAI refuses the request. The settings give no warning |
-| Out of credit and rate limited are the same error kind | Only the message tells them apart. Waiting helps with one and not the other |
-| `Retry-After` is ignored | We can't say when to try again |
 | The connection test only lists models | An account without credit passes it |
 | Only the first page of models is read | No effect below 10,000 models |
 

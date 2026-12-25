@@ -1,6 +1,6 @@
 # Storage
 
-Status: built in `packages/store`, tested on macOS only. Still to do: a **Restore last good copy** action.
+Status: built in `packages/store`, tested on macOS only. Still to do: a button for **Restore last good copy**. The command is there.
 
 Plain files only: no database and no cache server. See [decision 0001](../decisions/0001-files-only-storage.md).
 
@@ -49,7 +49,7 @@ Keys sit outside `data/`, so you can put that folder in a backup or synced drive
 - **One writer per thread file.** Several replies can be saving at once, each to its own file.
 - **Whole-file, atomic writes** with `std.sys.AtomicFile`, so a crash leaves the old or new version and never half of one.
 - **Save when it matters:** when the user sends, about once a second during a reply, and when it ends. A reply found unfinished at startup is marked stopped.
-- **Every file has a `version` number** for later upgrades.
+- **Every file has a `version` number** for later upgrades, separate from the protocol's. It is 2 now. See [old files](#old-files).
 - **Bad files never crash anything.** See below.
 - **IDs are safe file names**, created by the server: 1–64 of `a-z`, `0-9`, `-` and `_`. No upper case, because a Mac treats `A` and `a` as the same file.
 - **Private:** files are `0600`, and folders we create are `0700`. A data folder you already had keeps its permissions.
@@ -66,6 +66,7 @@ We use JSON for everything. Other formats can also have syntax errors, so what m
 | One bad value, such as text where a number belongs | Use the default for that value and show a warning |
 | Unknown field | Ignore it, but keep it when saving |
 
+- **Restoring** (`RestoreFile`) puts the last good copy in the damaged file's place and keeps the damaged one as `<name>.broken-<n>`. Only a file that the store has listed as a problem, and that has a good copy, can be named. Any other path is refused.
 - **Never lose a broken file.** Loading never changes it. If the user saves over it, it is first copied to `<name>.broken-<n>`, which is listed as a problem until deleted.
 - **Deleting a key** removes it from `secrets.json` and its `.bak`. If `secrets.json` is damaged with no good copy, deleting fails and says so, because the key may still be in there. Any `secrets.json.broken-*` copy is reported, since it may still hold keys.
 - **An account whose type, hosting, sign-in or address can't be read is loaded disabled.** Guessing could send a key to the wrong company.
@@ -77,6 +78,12 @@ We use JSON for everything. Other formats can also have syntax errors, so what m
 - Tests cover each row, plus empty, cut-off and non-text files.
 
 A prototype confirmed that Blood's JSON decoder reports bad input as an ordinary error, not a crash.
+
+## Old files
+
+Version 1 kept a message's words in `text`, and an error as a plain text. Both still open: the words become one text part, and the error one of the kind "provider". The next save writes `parts` and drops `text`, while all other unknown fields stay. An old file isn't changed until something in it is saved.
+
+In a damaged list of parts, each good part is kept, and the file is reported. A part whose data for its adapter (`extra`) is damaged keeps its text.
 
 ## Thread list
 

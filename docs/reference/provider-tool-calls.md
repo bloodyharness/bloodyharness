@@ -41,6 +41,8 @@ We send `store: false`, so nothing is remembered for us. Each provider hands us 
 
 Sources: OpenAI [reasoning](https://developers.openai.com/api/docs/guides/reasoning) and [conversation state](https://developers.openai.com/api/docs/guides/conversation-state). Anthropic [thinking blocks](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks) and [thinking with tools](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/tool-use). Google [thinking](https://aistudio.google.com/docs/thinking) and [function calling](https://aistudio.google.com/docs/function-calling).
 
+Built, without tools: see [reasoning](../architecture/providers.md#reasoning).
+
 ## Changing earlier history breaks it
 
 This shapes our storage, so it matters more than the formats.

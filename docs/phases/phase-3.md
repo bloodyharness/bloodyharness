@@ -1,6 +1,6 @@
 # Phase 3: projects and tools
 
-Status: next, after phase 1. The order and the permissions are decided. The [shared changes](#change-now) come first and are being built.
+Status: next, after phase 1. The order and the permissions are decided. The [shared changes](#change-now) that come first are built.
 
 ## Goal
 
@@ -38,68 +38,23 @@ Open a folder as a project. The model can read and search it, edit files and run
 
 ## Change now
 
-These touch types that five packages share. There are no users yet, so change them in one go, before the settings and end-to-end work grows on top. See decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md).
+Built. Messages are lists of parts, and several smaller protocol gaps were closed in the same change, so the version went up only once, to 2. See decisions [0010](../decisions/0010-messages-as-parts.md) and [0011](../decisions/0011-history-only-grows.md). The types are in `packages/protocol`, with comments.
 
-**Yes, `Message.text` should become a list of parts.**
-
-```blood
-/// One piece of a message. The order is the order the provider sent or received it in.
-@derive(std.Json, Eq, Show)
-pub struct Part {
-    pub body: PartBody
-    /// A JSON object that only the adapter that made it reads: sealed reasoning, item IDs, `phase`.
-    /// Stored exactly. Never sent to clients.
-    pub extra: Option<str> = .None
-}
-
-@derive(std.Json, Eq, Show)
-pub enum PartBody {
-    Text { text: str },
-    /// The summary the provider gives us, often empty.
-    Reasoning { text: str },
-}
-
-pub struct Message {
-    // `text` goes. The rest stays, plus:
-    pub parts: Vec<Part> = []
-    /// A hash of the account, model, system prompt, tools and extra request fields used for this
-    /// reply. Empty for user messages.
-    pub setup: str = ""
-}
-```
-
-| Where | Change |
+| What | Where it is described |
 |---|---|
-| `Event.TextAdded` | Add `part: u64`, the part's index. `at` then counts bytes within that part |
-| `Event` | Add `PartSet { thread_id, message_id, part: u64, value: Part }`: a new part, or a replacement |
-| `ChatMessage` | `parts: Vec<Part>` instead of `text`, plus `setup: str` |
-| `ChatRequest` | Add `setup: str`, for this request |
-| `Provider.stream` | The callback receives a `Piece`. It returns `Ending { finish: Finish, usage: Option<Usage> }` |
-| `Hello` | Always answered with `Welcome`, even when versions differ. Until they match, only `Shutdown` works. Now the server's version is only inside an error sentence |
-| `Shutdown` | Add `when: ShutdownWhen = .Now`, with `Now` and `WhenQuiet` (let replies finish, start no new ones) |
-| `store` | Its own `FILE_VERSION`. Files now use `protocol.VERSION`, so a new command would make every file look newer |
+| `Part`, `PartBody`, `Piece`, `Ending` and the reasoning sent back | [Providers](../architecture/providers.md#reasoning) |
+| Events for parts, IDs for both windows, why a reply or the server ended | [Client and server](../architecture/client-server.md#the-connection) |
+| `Hello` between versions, `Shutdown { when }` | [Client and server](../architecture/client-server.md#running-in-the-background) |
+| Files with their own version, and reading old ones | [Storage](../architecture/storage.md#old-files) |
 
-```blood
-pub enum Piece {
-    /// More of the text part being written. Starts one if there is none.
-    Text { text: str },
-    /// The text part is complete.
-    EndText { extra: Option<str> },
-    /// Any other part, once it is complete.
-    Whole { part: Part },
-}
-pub struct Usage { pub input_tokens: u64 = 0, pub output_tokens: u64 = 0 }
-```
+Two things differ from the plan:
 
-- **Old files:** `store` reads `text` as one text part. It must also drop the old field when saving. Otherwise the rule "keep unknown fields" writes it back beside `parts` forever.
-- **The adapters** may return only text at first. Storing reasoning already in phase 1 would help Google and Anthropic chats, and is the first thing to add.
-- **A rule for the docs:** `hello`, `server.status` and `server.shutdown` never change, so any two versions can talk about upgrading. A new optional field doesn't raise the version. A new variant that the server sends does, because older clients [can't read the message at all](../reference/experiments.md#json-for-message-parts).
-
-**Not now:** tool parts, projects and permissions. They only add to the above.
+- `Message.error` is an `Error`, not a text, so the app can tell missing credit from a rate limit in a reply it loads later.
+- `setup` doesn't cover tools yet, because there are none. Add them to `Setup` in `packages/server/replies.blood` with the first tool.
 
 ## Protocol for tools
 
-Raises the protocol version to 2.
+Raises the protocol version again, because the server sends new kinds of parts.
 
 ```blood
 // More PartBody variants
@@ -162,7 +117,7 @@ pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: 
 | 50 steps | Pause and ask whether to go on. This also limits cost. The number can be changed or turned off |
 | Retry | Replaces the reply but not the files. The button says so |
 
-Reasoning goes back to the provider for the latest unbroken run of replies with the same `setup`. That rule keeps the chain intact in the way [Anthropic requires](../reference/provider-tool-calls.md#changing-earlier-history-breaks-it), also after switching models twice. If Anthropic still answers that a block is "bound to a different conversation", try once more without reasoning.
+Reasoning goes back to the provider for the latest unbroken run of replies with the same `setup`. That rule is built, and keeps the chain intact in the way [Anthropic requires](../reference/provider-tool-calls.md#changing-earlier-history-breaks-it), also after switching models twice. If Anthropic still answers that a block is "bound to a different conversation", try once more without reasoning.
 
 The system prompt has no date or other changing text. It tells the model to read `AGENTS.md` first if there is one. The file then arrives as a tool result, which is where Anthropic says text by others belongs.
 
