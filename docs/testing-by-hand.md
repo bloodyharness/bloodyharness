@@ -233,7 +233,7 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Quit the app while something runs, and start it again. The terminal is there with what it printed. The height is as you left it.
 - [ ] Stop the server in **Settings > General** while something runs. The question names it. After a restart the tab says why it ended.
 - [ ] Print a lot, such as `seq 20000`, then scroll up to the top.
-- [ ] Type a wrong command, then `exit`: the tab stays and shows the code. After a good one, `exit` closes the tab.
+- [ ] `exit` and Ctrl+D close the tab. Run `sleep 5; exit 3` and wait: the tab stays and shows the code.
 - [ ] **Settings > General > Terminals**: another shell, fewer lines, and what happens to waiting ones. **Settings > Appearance**: the size of the text.
 - [ ] Look at it in light and dark.
 

@@ -171,7 +171,7 @@ Built on 2026-12-25 in `packages/terminals`, `packages/server/terminals.blood` a
 
 | Question | Answer |
 |---|---|
-| Size of the server | 5.34 MB to 6.59 MB on Apple Silicon. Intel Mac 7.73 MB, Linux 7.66 MB (Intel) and 6.46 MB (ARM). The limit is 10 MB |
+| Size of the server | 5.34 MB to 6.59 MB on Apple Silicon, and 7.28 MB together with other harnesses and files. Intel Mac 7.73 MB, Linux 7.66 MB (Intel) and 6.46 MB (ARM). The limit is 10 MB |
 | Memory without a terminal | 1,073 KB, the same as before |
 | Memory with terminals | about 0.4 MB for each. 2.3 MB for the whole server with one full past of 5,000 long lines, and 1.9 MB after closing it |
 | The watcher | nothing while there is no terminal, because it doesn't run then. Otherwise one process of about 0.95 MB for all of them, which sleeps |
@@ -200,17 +200,19 @@ Built on 2026-12-26 in `packages/app/terminals`.
 - **⌘C** copies a selection. Ctrl+C always reaches the program.
 - **Pasting several lines** asks first, because each could run at once. A setting turns that off.
 - **Closing** asks only if a program runs, and names it. So do removing the project, stopping the server and updating it. For another computer the question names that one too. Quitting the app needs no question, because a running program keeps the server running.
-- **A shell that ends without an error** while you look at it takes its tab with it. Every other end stays to be read, with the reason.
+- **A shell that you leave**, with `exit` or Ctrl+D, takes its tab with it. So does one that ends without an error while you look at it. Every other end stays to be read, with the reason.
 - **Nothing that a server sends is carried out.** The app only draws. Text goes to the clipboard, and keys to the program, only after the user's own action. The app itself starts no program for this and opens no connection.
 - **The panel** never makes the message box disappear. Its height is remembered, and so is whether it is open. An app that starts shows what is there and opens nothing new.
+- **What it costs.** The app grows from 8.20 to 9.79 MB. In five starts each on this Mac, the time to start and end stayed near a tenth of a second (108 ms before, 133 ms after, within the noise), and memory with the example data was 116 MB both times.
 - **Colours** are those of our two themes. Two greys of `ui.terminal` were too close to our backgrounds and are changed.
 
 ### What isn't solved
 
-- **`ui.terminal` brings more than we need:** `http`, `pty`, C code, and permission in the manifest for network, files and processes. We use only its drawing and input. The app's size with it wasn't measured.
+- **`ui.terminal` brings more than we need:** `http`, `pty`, C code, and permission in the manifest for network, files and processes. We use only its drawing and input.
 - **Links that a program hides behind other text** aren't passed on. Neither are pictures, a line above text, and colours that a program redefines.
 - **Copying a long line** that goes over several rows can give a line break in between, since the app's copy doesn't always know that they belong together.
 - **Nepali is drawn right but with gaps**, because each cell has a fixed width. While you type, `zsh` itself shows vowel signs as `<0947>`.
+- **Option as Alt** on a Mac isn't offered. Option types the characters of your keyboard, as in Terminal.
 - **Not tried:** a real window with a real keyboard and input method, the mouse in programs, Linux, Intel Macs, and a slow or lossy network.
 
 ## Order
