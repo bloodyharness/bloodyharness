@@ -1,0 +1,141 @@
+/// The server's main loop. One task looks after every socket and timer. Each command runs in a
+/// task of its own and wakes the loop when it has something to send.
+namespace server
+
+/// How long stopping may take before the program ends anyway.
+priv const STOP_NS: u64 = 5000000000u64
+/// How long clients then get to read their last messages.
+priv const GOODBYE_NS: u64 = 1000000000u64
+/// With `WhenIdle.Immediately`, how long to wait for a first client.
+priv const FIRST_CLIENT_NS: u64 = 10000000000u64
+
+struct Running {
+    number: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// Serves clients at `path` until told to stop or left idle for long enough. Every partial reply is
+/// saved and the socket file removed before this returns. Fails `Exists` when another server
+/// already answers there.
+///
+/// The caller must hold the data folder's lock. That is what makes it safe to remove a socket file
+/// left behind by a crash.
+pub fn serve(path: str) needs { protocol.Store, protocol.Provider, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    // First, so that on Linux every later thread leaves these signals to the loop.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, SIGNAL, std.sys.Interest.of(.Readable))? }
+    let core = Core.new(poller.waker(WAKE)?)
+    defer core.release()
+    let listener = open_listener(path)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+
+    let connections = Connections {}
+    defer connections.close(core)
+    let events: Vec<std.sys.PollEvent> = []
+    let finished: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move finished) }
+    let next_task = 0u64
+    let served = false
+    let idle_since = std.sys.Clock.now()
+    let stopping_since: Option<u64> = .None
+    let quiet_since: Option<u64> = .None
+    scope {
+        let tasks = Vec.new_linear<Running>()
+        let running = true
+        while running {
+            let busy = !connections.all.is_empty() || !tasks.is_empty()
+            let stop_at: Option<u64> = if quiet_since is .Some(t) { .Some(t + GOODBYE_NS) } else if stopping_since is .Some(t) { .Some(t + STOP_NS) } else if busy { .None } else { idle_deadline(core.settings(), idle_since, served) }
+            wait(mut poller, mut events, earliest(stop_at, core.flush_at()))
+            let now = std.sys.Clock.now()
+            if std.tasks.scope_cancelled() { core.stop() }
+            let overdue = stop_at is .Some(t) && now >= t
+
+            for e in events {
+                if e.token == SIGNAL && (std.sys.Signals.try_recv(signals) ?? .None).is_some() { core.stop() }
+                if e.readable { connections.receive(e.token) }
+            }
+            if stopping_since.is_none() {
+                connections.accept(listener, core)
+                if !connections.all.is_empty() { served = true } else if overdue { core.stop() }
+                if core.is_stopping() {
+                    stopping_since = .Some(now)
+                    std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
+                    std.sys.Fs.remove(path) ?? ()
+                }
+            }
+            core.flush(now)
+            for _i in 0..connections.turn(core, mut poller, stopping_since.is_some()) {
+                let number = next_task
+                next_task += 1
+                tasks.push_linear(Running { number, task: fork { run_task(core, number, finished) } })
+            }
+            for number in finished.with({ mut f => std.mem.take(mut f) }) {
+                if tasks.find_index({ r => r.number == number }) is .Some(i) { if tasks.try_remove(i) is .Some(r) { r.join() } }
+            }
+
+            if !connections.all.is_empty() || !tasks.is_empty() { idle_since = now }
+            if stopping_since.is_some() {
+                if tasks.is_empty() {
+                    if quiet_since.is_none() { quiet_since = .Some(now) }
+                    running = !connections.are_settled(core) && !(quiet_since is .Some(t) && now >= t + GOODBYE_NS)
+                } else if overdue {
+                    // A provider or disk isn't answering. Partial replies were saved along the way.
+                    std.sys.Process.exit(0)
+                }
+            }
+        }
+        for r in move tasks { r.join() }
+    }
+}
+
+/// Runs one command to its end, then tells the loop which task to join.
+priv fn run_task(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    core.run_next()
+    finished.with({ mut f => f.push(number) })
+    core.waker.wake()
+}
+
+fn Running.join(move r: Running) needs { std.tasks.Tasks } {
+    let Running { task, .. } = move r
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Listens at `path`, first removing a socket file that nothing answers on.
+priv fn open_listener(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    make_socket_dir(path)?
+    let existing = try std.sys.Unix.connect(path)
+    match move existing {
+        .Ok(fd) => { std.sys.Net.close(move fd) ?? (); fail std.sys.io(.Exists, path) }
+        .Err(e) => if e.kind != .NotFound { std.sys.Fs.remove(path)? }
+    }
+    let listener = std.sys.Unix.listen_with_mode(path, 64, 0o600)?
+    errdefer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+/// Waits for a socket, a signal, a wake or the deadline.
+priv fn wait(mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: Option<u64>) needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let timeout: Option<u64> = if deadline is .Some(at) { .Some(at.saturating_sub(std.sys.Clock.now())) } else { .None }
+    try { let _ = std.sys.Poll.wait(mut poller, mut events, timeout)? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+}
+
+priv fn earliest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    if a is .Some(x) && b is .Some(y) { return .Some(std.num.min(x, y)) }
+    if a.is_some() { a } else { b }
+}
+
+/// When a server with no clients and no work should stop, if ever.
+fn idle_deadline(settings: protocol.Settings, idle_since: u64, served: bool) -> Option<u64> {
+    match settings.when_idle {
+        .Never => .None
+        .Immediately => .Some(if served { idle_since } else { idle_since + FIRST_CLIENT_NS })
+        // At most a year, so that no setting can overflow the sum.
+        .AfterIdle => .Some(idle_since + std.num.min(settings.idle_minutes, 525600) * 60000000000)
+    }
+}
