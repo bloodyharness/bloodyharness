@@ -14,7 +14,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Open problems
 
-- **After a crash of the server during a command**, a process of that command can run on for good. This happens when it starts another one just while we end it. The normal Stop and the time limit aren't affected. Being fixed.
+- **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
 - **A test is slow:** "whatever the text size, a long command can be allowed only once its last line was on screen" once took longer than its 30 seconds on a busy computer.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
