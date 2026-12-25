@@ -1,0 +1,36 @@
+# Blood capabilities
+
+What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. Check again after upgrading.
+
+"In source" means we read it in the package or its docs but haven't run it.
+
+| Need | Use | Evidence |
+|---|---|---|
+| Window and widgets | `ui`, `ui.app.Runner` | In source: scroll, text field, multi-line editor, virtual list |
+| Repeating UI timer | `Shell.every` in `ui.app` | In source |
+| HTTPS | `http.Client.Host` | **Tested** on macOS: unauthenticated requests got 401 from OpenAI and Anthropic, 403 from Google, 200 from OpenRouter |
+| Streaming replies | `http.HttpStream`, `http.SseParser` | **Tested** on macOS over plain HTTP. Cancelling with `next_sse_with_cancel` is in source |
+| Many streams at once | `scope` + `fork`, one `http.HttpStream` each | **Tested** on macOS: 40 at once, all events received. `par_map` allows only one per core |
+| HTTP server | `http.serve`, `@derive(http.Api)` | **Tested** on macOS: 0.7 MB program, about 2 MB of memory |
+| Unix socket server and client | `std.sys.Unix`, `std.sys.Net.recv` and `send` | **Tested** on macOS: 0.5 MB program, under 2 MB of memory |
+| Detached process | `std.sys.spawn_io`, `IoChild.detach`, `SPAWN_SETSID` | In source |
+| JSON | `std.json`, `@derive(std.Json)` | **Tested**: malformed input is an ordinary error, not a crash |
+| Atomic file writes | `std.sys.AtomicFile` | In source |
+| File locks | `std.sys.Fs.with_lock`, `std.os.flock` | In source |
+| Home folder | `std.sys.home_dir` | In source |
+| Credentials | `ui.desktop.CredentialHost` | In source: macOS Keychain only, `Unsupported` on Linux |
+| Markdown | `md.EventStream` | In source |
+| Test doubles | `http.Client.Stub`, `std.sys.MemFs`, `ui.FakeShell` | In source. The stub covers `http.Client`, not `HttpStream` |
+
+## Limits
+
+- Building Linux programs on a Mac fails without Linux system files to link against. We tried `aarch64-unknown-linux-gnu` and `-musl`.
+- A runtime trap ends the whole process, including every request a server is handling.
+- `http.Tls` can't be shared between tasks. Provide it inside each one.
+- TLS is version 1.3 only, pre-alpha and unaudited.
+- Building the UI on Linux needs Clang 19+, a Vulkan driver, `wgpu-native` v29, and dev packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. macOS needs Xcode Command Line Tools 16.3+.
+- On Linux the UI has no input method under Wayland and no screen reader support.
+
+## Look things up
+
+`blood guide list` shows all topics. `blood guide packages` lists the packages, and `blood guide ui` covers the UI.

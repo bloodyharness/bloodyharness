@@ -1,0 +1,16 @@
+# Decisions
+
+One short file per choice: what we decided, why, and what it costs. To reverse one, add a new file and mark the old one replaced.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-files-only-storage.md) | Store everything in plain files | Accepted |
+| [0002](0002-client-server-split.md) | Split client and server from phase 1 | Replaced by 0006 |
+| [0003](0003-api-keys-in-a-file.md) | Keep API keys in a private file | Accepted |
+| [0004](0004-blood-tls-for-development.md) | Use Blood's TLS for development | Accepted |
+| [0005](0005-openai-chat-completions.md) | Use OpenAI's Chat Completions API | Rejected, see 0009 |
+| [0006](0006-separate-server-program.md) | Make the server a separate headless program | Accepted |
+| [0007](0007-server-lifecycle.md) | Start the server on demand, stop it when idle | Accepted |
+| [0008](0008-json-lines-over-any-stream.md) | Exchange lines of JSON over any byte stream | Proposed |
+| [0009](0009-current-provider-apis.md) | Use each provider's current API | Accepted |
+| [0010](0010-mac-first-testing.md) | Build and test on the Mac first | Proposed |

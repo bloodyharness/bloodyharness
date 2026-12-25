@@ -1,0 +1,144 @@
+# Client and server
+
+Status: planned for phase 1. Remote machines and SDKs come later but use the same server.
+
+## Who owns what
+
+| Server | App |
+|---|---|
+| Threads and messages | Window and view state, including which thread is open |
+| Provider settings and API keys | Which servers it knows about |
+| Calls to LLM providers | Unsent draft text |
+| Later: projects, file tools, commands | |
+
+So work continues when you switch threads, close the window or lose the connection.
+
+## The connection
+
+The client and server exchange **JSON messages, one per line, over any two-way byte stream**. The messages follow JSON-RPC 2.0: commands get a response, and events are notifications. One stream carries everything, for all threads.
+
+Because it needs only a byte stream, the same protocol works everywhere:
+
+| Where the server is | How the client reaches it |
+|---|---|
+| This Mac | Unix socket at `.bloodyharness/run/server.sock` |
+| LAN machine or cloud VM | `ssh host bloodyharness-server connect` |
+| Behind other machines | SSH through each one (below) |
+| Inside an SDK | Socket, or `bloodyharness-server connect` as a child process |
+
+A **Unix socket** is a file that two programs on the same machine use to talk, like a private phone line. It opens no network port. Only your user can use it (`0600`).
+
+**`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
+
+Socket paths have a length limit of about 100 characters. If the path is too long, use a short one in a private per-user temporary folder.
+
+**Commands:** list, create, open, rename and delete threads; send, stop and retry; list, save, delete, test and sync providers; edit models; server status and shutdown.
+
+**Events:** reply started, text added, reply finished, reply failed, thread changed, providers changed.
+
+A malformed or oversized message gets an error reply. It never ends the server.
+
+## Reaching machine-3 through machine-1 and machine-2
+
+Two ways, both using the normal `ssh` program and your `~/.ssh/config`:
+
+```sh
+# Your Mac holds the login for every machine. Preferred.
+ssh -J machine-1,machine-2 machine-3 bloodyharness-server connect
+
+# Each machine holds the login for the next one.
+ssh machine-1 ssh machine-2 ssh machine-3 bloodyharness-server connect
+```
+
+With the first, the machines in the middle only pass along encrypted traffic. With the second, they could read it, so use it only with machines you trust. In both cases only machine-3 needs our server.
+
+A saved server is a name plus how to reach it: this machine, an SSH host with optional hops, or a custom command for anything else (containers, cloud tools). The custom command runs on your machine, so it can only come from your own settings.
+
+The bridge has been tested through three nested shells on a Mac: 18 ms to connect and get a reply, then 0.02 ms per message. It hasn't been tested over real SSH yet, where network delay will dominate.
+
+We don't open a network port. Without SSH that would need our own login and encryption, and [Blood's TLS isn't audited](../decisions/0004-blood-tls-for-development.md).
+
+### Staying in sync
+
+- Events carry a server-wide sequence number.
+- Opening a thread returns its content so far, including any unfinished reply, and the sequence number it is current to. The client then applies only later events.
+- If a client sees a gap or reconnects, it fetches the open thread and thread list again. The server doesn't keep an event history.
+
+The server keeps a limited queue per client. If a client falls too far behind, the server drops its queue and tells it to reload, so one slow connection can't use up memory or delay others.
+
+## Running in the background
+
+See [decision 0007](../decisions/0007-server-lifecycle.md).
+
+1. The client tries the socket. If nothing answers, it starts the server as a detached process and connects.
+2. Closing the app doesn't stop active replies. They finish and are saved.
+3. What happens once no client is connected and no work is active is a setting:
+
+| Setting | Effect |
+|---|---|
+| `after_idle` (default) | Exit after `idle_minutes`, 10 by default |
+| `immediately` | Exit as soon as the last client leaves and active replies finish |
+| `never` | Keep running |
+
+**Stop server now** in Settings stops everything, saving partial replies.
+
+Also needed:
+
+- **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits and both apps connect to the winner.
+- **Left-over socket file after a crash:** whoever holds the lock removes it.
+- **Version mismatch after an upgrade:** the app compares protocol versions on connect. It asks an old server to finish its work and exit, then starts the new one.
+- **Server crash:** the app shows it, starts the server again and reloads. See [concurrency](concurrency.md).
+- **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit.
+
+Starting at login through launchd or systemd is for later. It matters most on remote machines.
+
+## Size and speed
+
+The server ships in SDKs and runs on remote machines, so small and instant are requirements.
+
+| Measured on an Apple Silicon Mac | Program size | Memory |
+|---|---|---|
+| Socket server and bridge prototype | 0.5 MB | under 2 MB |
+| Bare HTTP server | 0.7 MB | about 2 MB |
+| HTTPS client | 1.8 MB | |
+
+The HTTP server prototype answered its first request 5 to 19 ms after launch. The very first run of a newly built program is slower.
+
+**Budgets for phase 1**, checked by an automated test at each milestone:
+
+| | Limit |
+|---|---|
+| Program size | 5 MB |
+| Memory when idle | 20 MB |
+| Launch to first reply, with 1,000 saved threads | 100 ms |
+
+To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
+
+## Rules to follow from the start
+
+1. The server creates all IDs.
+2. API keys go in but never come back out. Clients only learn whether a key is set.
+3. Any path in a command means a path on the server's machine.
+4. The protocol has a version. Within a version, only add to it.
+5. Clients must cope with slow, failed and dropped connections.
+
+## Later: remote machines
+
+The protocol and bridge come in phase 1, so this phase adds:
+
+- A screen to add servers and switch between them.
+- Copying the right server program to a machine and keeping it up to date.
+- Reconnecting after sleep or a network change, with clear status.
+- Clear errors for SSH problems. Login prompts can't be answered inside the bridge, so rely on SSH keys and an agent.
+
+## Later: SDKs
+
+An SDK bundles or finds the server program, starts it with its own data folder, and exchanges lines of JSON. No HTTP library is needed in any language. Nothing to build now beyond keeping the protocol clean and documented.
+
+## Later: projects and tools
+
+- A project is a folder on a server. A thread may belong to one.
+- Tools run on the server, so local and remote projects work the same way.
+- Tools need permission rules and must be kept inside the project folder. That needs its own design first.
+- Two threads working in the same project can overwrite each other's files. That design has to cover it.
+- Settings found inside an opened project are untrusted. They must not redirect the data folder, change providers or grant permissions.
