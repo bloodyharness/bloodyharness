@@ -1,5 +1,143 @@
 /// Turns an account's sign-in setting into a [[Credential]].
 namespace providers
 
+/// How long a sign-in command may run.
+priv const SIGN_IN_COMMAND_NS: u64 = 30000000000u64
+/// The most a sign-in command may print, and so the longest token.
+priv const SIGN_IN_OUTPUT_MAX: u64 = 16384u64
+/// How long to remember a token that doesn't say when it expires.
+priv const SIGN_IN_REMEMBER_SECONDS: u64 = 300u64
+/// How long before its expiry a token is no longer used.
+priv const SIGN_IN_MARGIN_SECONDS: u64 = 60u64
+
+/// What sign-in keeps in memory, and never on disk: the server's environment as it was at start, and
+/// the tokens that commands printed. Safe to use from many tasks at once, which `std.sys.Env` is not.
+pub shareable service SignInMemory {
+    fn variable(name: str) -> Option<str>
+    /// The token last remembered for this account, if the same command made it and it is still
+    /// good at `now` (Unix seconds).
+    fn token(account: protocol.Account, now: u64) -> Option<str>
+    fn remember(account: protocol.Account, token: str, until: u64, now: u64)
+    fn forget(account_id: str)
+}
+
+priv struct RememberedToken { account_id: str, sign_in: protocol.SignIn, token: str, until: u64 }
+
+/// Provide it once, for the life of the server: `LiveSignInMemory(std.sys.Env.snapshot())`.
+pub layer LiveSignInMemory(env: std.sys.EnvMap): SignInMemory {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<RememberedToken>>> = std.sync.Shared.new_mutex<Vec<RememberedToken>>([])
+
+    fn variable(name: str) -> Option<str> { env.get(name) }
+    fn token(account: protocol.Account, now: u64) -> Option<str> {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            let found: Option<str> = .None
+            for t in all { if t.account_id == account.id && t.sign_in == account.sign_in && t.until > now { found = .Some(t.token.clone()) } }
+            found
+        })
+    }
+    fn remember(account: protocol.Account, token: str, until: u64, now: u64) {
+        std.sync.Shared.with_mutex(kept, { mut all =>
+            // Dropping expired tokens here keeps deleted accounts from piling up.
+            all.retain({ t => t.account_id != account.id && t.until > now })
+            all.push(RememberedToken { account_id: account.id.clone(), sign_in: account.sign_in.clone(), token: token.clone(), until })
+        })
+    }
+    fn forget(account_id: str) { std.sync.Shared.with_mutex(kept, { mut all => all.retain({ t => t.account_id != account_id }) }) }
+}
+
 /// `refresh` skips any remembered token, after a provider refused it.
-pub fn resolve_sign_in(_account: protocol.Account, _key: Option<str>, _refresh: bool) -> Credential needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { protocol.Error } { fail not_built("Sign-in") }
+pub fn resolve_sign_in(account: protocol.Account, key: Option<str>, refresh: bool) -> Credential needs { std.sys.Process, std.sys.Clock, SignInMemory } fails { protocol.Error } {
+    match account.sign_in {
+        .None => .None,
+        .StoredKey => {
+            let .Some(value) = key else { fail hosted_error(.BadKey, "This account has no key yet") }
+            .Key { value: sign_in_secret(value, "The stored key")? }
+        },
+        .Env { name } => {
+            // Wrapped in letters because a name may start or end with an underscore.
+            if name.is_empty() || !hosted_is_name("x${name}x", 200, "_") { fail hosted_error(.Invalid, "The environment variable name is missing or has characters that are not allowed") }
+            let .Some(value) = SignInMemory.variable(name) else { fail hosted_error(.BadKey, "The environment variable $name is not set on the server") }
+            .Key { value: sign_in_secret(value, "The environment variable $name")? }
+        },
+        .Command { program, args } => {
+            let now = sign_in_now()
+            if refresh { SignInMemory.forget(account.id) } else if SignInMemory.token(account, now) is .Some(token) { return .Token { value: token } }
+            let token = sign_in_secret(sign_in_run(program, args, SIGN_IN_COMMAND_NS)?, "The sign-in command's output")?
+            let until = sign_in_until(token, now)
+            if until > now { SignInMemory.remember(account, token, until, now) }
+            .Token { value: token }
+        },
+    }
+}
+
+/// Unix seconds.
+priv fn sign_in_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000000 }
+
+/// `raw` without surrounding white space, if it is one line that is safe in a header. The error
+/// names `what` and never shows the value.
+priv fn sign_in_secret(raw: str, what: str) -> str fails { protocol.Error } {
+    let value = raw.trim()
+    if value.is_empty() { fail hosted_error(.BadKey, "$what is empty") }
+    if value.len() > SIGN_IN_OUTPUT_MAX || !hosted_is_visible(value) { fail hosted_error(.BadKey, "$what is not a single key or token on one line") }
+    value
+}
+
+/// Runs the program directly, without a shell, and returns what it printed. Its error output is
+/// dropped, because it could contain a secret.
+priv fn sign_in_run(program: str, args: Vec<str>, limit_ns: u64) -> str needs { std.sys.Process } fails { protocol.Error } {
+    if program.trim().is_empty() { fail hosted_error(.Invalid, "The sign-in command is empty") }
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    std.sys.timeout(mut command, limit_ns)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch { e => fail sign_in_io_error(e) }
+    let out = std.bytes.Bytes.new()
+    let problem: Option<protocol.Error> = try {
+        while std.sys.IoChild.read_stdout_some(mut child, mut out)? > 0 { if out.len() > SIGN_IN_OUTPUT_MAX { break } }
+        .None
+    } catch { e => .Some(sign_in_io_error(e)) }
+    if problem is .Some(error) {
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+    if out.len() > SIGN_IN_OUTPUT_MAX {
+        std.sys.IoChild.abort(move child)
+        fail hosted_error(.BadKey, "The sign-in command printed too much. It should print only a token")
+    }
+    let exit = try { std.sys.IoChild.wait(move child)? } catch { e => fail sign_in_io_error(e) }
+    match exit {
+        .Code { code } => if code != 0 { fail hosted_error(.BadKey, "The sign-in command failed with exit code $code. Run it in a terminal on the server to see why") },
+        .Signal { .. } | .Unknown => fail hosted_error(.BadKey, "The sign-in command was stopped before it finished"),
+    }
+    out.to_str() ?? fail hosted_error(.BadKey, "The sign-in command's output is not text")
+}
+
+priv fn sign_in_io_error(e: std.sys.IoError) -> protocol.Error {
+    match e.kind {
+        .TimedOut => hosted_error(.TimedOut, "The sign-in command took too long"),
+        .NotFound => hosted_error(.BadKey, "The sign-in command was not found on the server"),
+        .Denied => hosted_error(.BadKey, "The server is not allowed to run the sign-in command"),
+        _ => hosted_error(.BadKey, "The sign-in command could not be run"),
+    }
+}
+
+/// When to stop using `token`, in Unix seconds: shortly before it expires if it is a JWT that says
+/// so, as Azure's are, and otherwise after a short fixed time.
+priv fn sign_in_until(token: str, now: u64) -> u64 {
+    let parts = token.split(".")
+    let expiry: Option<u64> = if parts.len() == 3 { sign_in_jwt_expiry(parts[1]) } else { .None }
+    let .Some(at) = expiry else { return now + SIGN_IN_REMEMBER_SECONDS }
+    if at > SIGN_IN_MARGIN_SECONDS { at - SIGN_IN_MARGIN_SECONDS } else { 0 }
+}
+
+/// The `exp` claim. The signature is not checked: this only decides when to run the command again.
+priv fn sign_in_jwt_expiry(claims: str) -> Option<u64> {
+    try {
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(claims), .UrlNoPad, .Lenient)?
+        let v = std.json.Value.parse(std.text.from_utf8(bytes)?)?
+        hosted_limit(v, "exp")
+    } catch {
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}

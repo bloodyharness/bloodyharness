@@ -1,7 +1,134 @@
 /// Google Interactions, direct or hosted on Google Cloud.
 namespace providers
 
-pub fn google_interactions_chat(_r: protocol.ChatRequest, _c: Credential) -> Call fails { protocol.Error } { fail not_built("google_interactions") }
-pub fn google_interactions_step(_event: http.SseEvent) -> Step fails { protocol.Error } { fail not_built("google_interactions") }
-pub fn google_interactions_models(_a: protocol.Account, _c: Credential, _page: Option<str>) -> Call fails { protocol.Error } { fail not_built("google_interactions") }
-pub fn google_interactions_read_models(_body: str) -> ModelPage fails { protocol.Error } { fail not_built("google_interactions") }
+pub fn google_interactions_chat(r: protocol.ChatRequest, c: Credential) -> Call fails { protocol.Error } {
+    let steps = [google_interactions_message(m) for m in hosted_history(r)?]
+    let config = std.json.object()
+    if r.settings.max_output_tokens is .Some(n) { config.push("max_output_tokens", std.json.Value.from_u64(n)) }
+    if r.settings.temperature is .Some(t) { config.push("temperature", std.json.Value.from_f64(t)) }
+    let generation = config.finish()
+    let body = std.json.object()
+    body.push("model", .Str { value: r.model.clone() })
+    if r.settings.system_prompt is .Some(system) { if !system.trim().is_empty() { body.push("system_instruction", .Str { value: system.clone() }) } }
+    if generation.len() > 0 { body.push("generation_config", generation) }
+    body.push("input", hosted_list(steps))
+    body.push("store", .Bool { value: false })
+    body.push("stream", .Bool { value: true })
+    let full = hosted_with_extra(body.finish(), r.settings, ["model", "input", "store", "stream"])?
+
+    let on_cloud = r.account.hosting is .GoogleCloud { .. }
+    let headers = hosted_auth(c, if on_cloud { .None } else { .Some("x-goog-api-key") })?
+    headers.push(Header { name: "content-type", value: "application/json" })
+    Call { post: true, url: "${google_interactions_base(r.account)?}/interactions", headers, body: full.encode() }
+}
+
+priv fn google_interactions_base(a: protocol.Account) -> str fails { protocol.Error } {
+    match a.hosting {
+        .GoogleCloud { project, location } => hosted_cloud_url(a, project, location)?,
+        .Direct => hosted_base_url(a)? ?? "https://generativelanguage.googleapis.com/v1beta",
+        .Azure { .. } => fail hosted_error(.Invalid, "Google models are not hosted on Azure"),
+    }
+}
+
+/// One turn as a `user_input` or `model_output` step.
+priv fn google_interactions_message(m: protocol.ChatMessage) -> std.json.Value {
+    let part = std.json.object()
+    part.push("type", .Str { value: "text" })
+    part.push("text", .Str { value: m.text.clone() })
+    let step = std.json.object()
+    step.push("type", .Str { value: if m.role == protocol.Role.User { "user_input" } else { "model_output" } })
+    step.push("content", hosted_list([part.finish()]))
+    step.finish()
+}
+
+pub fn google_interactions_step(event: http.SseEvent) -> Step fails { protocol.Error } {
+    let data = event.data.trim()
+    // `[DONE]` follows `interaction.completed`, which has already ended the reply.
+    if data.is_empty() || data == "[DONE]" { return .Ignore }
+    let v = hosted_parse(data, "Google")?
+    let kind = hosted_text(v, "event_type")
+    if kind == "step.delta" {
+        // Thoughts have delta types of their own, so `text` is always part of the answer.
+        if hosted_text_in(v, "delta", "type") != "text" { return .Ignore }
+        return hosted_text_step(hosted_text_in(v, "delta", "text"))
+    }
+    if kind == "interaction.completed" {
+        if v.get_view("interaction") is .Some(interaction) { return google_interactions_end(interaction)? }
+        return .Done { finish: .Complete }
+    }
+    if kind == "error" {
+        if v.get_view("error") is .Some(error) { return google_interactions_failure(error)? }
+        fail hosted_error(.Provider, "Google: the reply failed")
+    }
+    .Ignore
+}
+
+/// How a completed interaction ended. A status added later counts as complete.
+priv fn google_interactions_end(interaction: std.json.Value) -> Step fails { protocol.Error } {
+    let status = hosted_text(interaction, "status")
+    if status == "incomplete" { return .Done { finish: .MaxTokens } }
+    if status == "failed" {
+        if interaction.get_view("errors") is .Some(errors) { if errors.at_view(0) is .Some(first) { return google_interactions_failure(first)? } }
+        fail hosted_error(.Provider, "Google: the reply failed")
+    }
+    if status == "cancelled" || status == "requires_action" || status == "requires_continuation" {
+        fail hosted_error(.Provider, "Google stopped before the reply was finished ($status)")
+    }
+    .Done { finish: .Complete }
+}
+
+/// Reads `{code, message}`. The codes for blocked content mean a refusal, not a failure.
+priv fn google_interactions_failure(error: std.json.Value) -> Step fails { protocol.Error } {
+    let code = hosted_text(error, "code")
+    for blocked in ["safety", "recitation", "language", "prohibited_content", "spii", "blocklist", "content_blocked"] {
+        if code == blocked { return .Done { finish: .Refused } }
+    }
+    fail hosted_error(google_interactions_error_kind(code), hosted_message(hosted_text(error, "message"), "Google", "the reply failed"))
+}
+
+priv fn google_interactions_error_kind(code: str) -> protocol.ErrorKind {
+    if code == "authentication" || code == "permission_denied" { return .BadKey }
+    if code == "model_not_found" || code == "not_found" { return .UnknownModel }
+    if code == "rate_limit_exceeded" || code == "quota_exceeded" || code == "too_many_requests" { return .RateLimited }
+    if code == "deadline_exceeded" || code == "gateway_timeout" { return .TimedOut }
+    .Provider
+}
+
+pub fn google_interactions_models(a: protocol.Account, c: Credential, page: Option<str>) -> Call fails { protocol.Error } {
+    if a.hosting is .GoogleCloud { .. } { fail hosted_error(.Invalid, "Listing models is not supported on Google Cloud. Type the model names instead") }
+    let url = "${google_interactions_base(a)?}/models?pageSize=1000"
+    if page is .Some(token) {
+        url.push("&pageToken=")
+        std.enc.push_percent(mut url, token, .Component)
+    }
+    Call { post: false, url, headers: hosted_auth(c, .Some("x-goog-api-key"))? }
+}
+
+pub fn google_interactions_read_models(body: str) -> ModelPage fails { protocol.Error } {
+    let v = hosted_parse(body, "Google")?
+    let models: Vec<protocol.ModelInfo> = []
+    // Google leaves out empty lists, so a missing one is not an error.
+    if v.get_view("models") is .Some(list) {
+        if !list.is_array() { fail hosted_error(.Provider, "Google sent a model list that could not be read") }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(m) {
+                let id = hosted_text(m, "name")
+                if id.starts_with("models/") { id = id[7..id.len()].clone() }
+                if !id.is_empty() {
+                    models.push(protocol.ModelInfo { id, name: hosted_text(m, "displayName"), context_tokens: hosted_limit(m, "inputTokenLimit"), max_output_tokens: hosted_limit(m, "outputTokenLimit"), can_chat: google_interactions_can_chat(m) })
+                }
+            }
+        }
+    }
+    let next = hosted_text(v, "nextPageToken")
+    ModelPage { models, next: if next.is_empty() { .None } else { .Some(next) } }
+}
+
+/// Whether the model writes text on request; embedding models and the like don't.
+priv fn google_interactions_can_chat(m: std.json.Value) -> Option<bool> {
+    let .Some(methods) = m.get_view("supportedGenerationMethods") else { return .None }
+    for i in 0..methods.len() {
+        if methods.at_view(i) is .Some(method) { if method.as_str() == Option.Some("generateContent") { return .Some(true) } }
+    }
+    .Some(false)
+}
