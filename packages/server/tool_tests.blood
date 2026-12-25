@@ -146,10 +146,11 @@ test "a reply reads, asks, runs and goes on as one message, answered from a seco
             assert is_done(other.reply_with(b, id, call, .Allow))
             assert refused_with(t.reply_with(b, id, call, .Refuse { note: "" })) == .Some(.NotFound)
             assert t.wait_finished(b, id) && other.wait_finished(b, id)
+            let seen = follow_parts(t.log, id)
             let (thread, _) = t.open(b, id)
             assert thread.messages.len() == 2 && outline(thread.messages[1]) == "Let me look. read Done And run. run Done done"
             assert results(thread.messages[1]) == ["text of a.txt", "ls\n"]
-            assert follow_parts(t.log, id) == thread.messages[1].parts && follow_parts(other.log, id) == thread.messages[1].parts
+            assert seen == thread.messages[1].parts && follow_parts(other.log, id) == thread.messages[1].parts
             assert testkit.lines_of(log) == ["prepare read a.txt", "run read a.txt", "prepare run ls", "run run ls"]
             // What clients don't get is kept: the provider's own ID and the files seen.
             let kept = protocol.Store.thread(id)?
@@ -300,12 +301,13 @@ test "Stop is quick while asking and while running, and every call gets a result
             assert is_started(t.say(b, id, "go"))
             let call = t.question(b, id)
             assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+            let seen = follow_parts(t.log, id)
             let reply = t.last(b, id)
             assert outline(reply) == "read run edit Done Stopped Stopped" && reply.status == .Stopped
             assert results(reply)[1] == "Nothing was done, because the user stopped the reply before the user answered whether this may run."
             assert results(reply)[2] == "Nothing was done, because the user stopped the reply before this call's turn."
             assert refused_with(t.reply_with(b, id, call, .Allow)) == .Some(.NotFound)
-            assert follow_parts(t.log, id) == reply.parts
+            assert seen == reply.parts
 
             // `deaf` takes a second to stop, but nobody waits for that.
             for model in ["wait", "deaf"] {
@@ -653,4 +655,65 @@ test "what is too long for one message is shortened in the details" {
     let long = std.text.repeat("é\n", 4000000)
     let d = fitting(protocol.ToolDetail { question: "make", output: long, diff: "+x" })
     assert json_size(d) <= 8388608 && d.question == "make" && d.diff == "+x" && d.output.contains("bytes are not shown") && d.output.starts_with("é\n") && d.output.ends_with("é\n")
+}
+
+/// Thinks aloud, a little every 50 ms, before each step.
+layer ThinksAloud: protocol.Provider needs { std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, _cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        on_piece(.Reasoning { text: "" })
+        for text in ["I ", "th", "ink", ""] { on_piece(.Reasoning { text: text.clone() }); std.tasks.sleep(std.time.millis(50)) catch { _ => () } }
+        if request.model == "breaks" { fail error(.Unreachable, "gone") }
+        let whole: protocol.Piece = .Whole { part: protocol.Part { body: .Reasoning { text: "I think." }, extra: .Some("signed") } }
+        // Some say what comes next before the thinking is complete.
+        if request.model == "late" { on_piece(.Text { text: "So" }); on_piece(whole); on_piece(.Text { text: " it is" }); return protocol.Ending { finish: .Complete } }
+        on_piece(whole)
+        if testkit.steps_done(request) == 0 { on_piece(testkit.a_call("run", "ls")); return protocol.Ending { finish: .ToolCalls, usage: .Some(protocol.Usage { input_tokens: 10, output_tokens: 3 }) } }
+        on_piece(.Reasoning { text: "more" })
+        on_piece(.Text { text: "Done." })
+        protocol.Ending { finish: .Complete, usage: .Some(protocol.Usage { input_tokens: 20, output_tokens: 4 }) }
+    }
+    fn list_models(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> fails { protocol.Error } { [] }
+    fn probe(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> protocol.ChatApi fails { protocol.Error } { .Auto }
+}
+
+priv fn parts_text(parts: Vec<protocol.Part>) -> str { std.text.join([match p.body { .Reasoning { text } => "($text)", .Text { text } => text.clone(), .ToolCall { .. } => "call", .ToolResult { .. } => "result" } for p in parts], " ") }
+
+test "thinking is shown while it goes on, and a reply says where its time went" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), ThinksAloud } {
+        with_tools { b, mut t, account, project =>
+            for (model, expected) in [("late", "(I think.) So it is"), ("breaks", "(I think)")] {
+                let id = t.thread(b, account, model)
+                t.log.clear()
+                assert is_started(t.say(b, id, "go")) && t.wait_finished(b, id)
+                let seen = follow_parts(t.log, id)
+                assert parts_text(seen) == expected && seen == t.last(b, id).parts
+            }
+            let id = t.project_thread(b, account, project, "m")
+            t.log.clear()
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            std.tasks.sleep(std.time.millis(150))?
+            assert is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+            let seen = follow_parts(t.log, id)
+            let reply = t.last(b, id)
+            assert parts_text(reply.parts) == "(I think.) call result (I think.) (more) Done." && seen == reply.parts
+            assert protocol.Store.thread(id)?.messages[1].parts[0].extra == Option.Some("signed")
+            // It was seen to grow: started by a `PartSet`, then text, then replaced.
+            let steps: Vec<str> = []
+            for o in t.log {
+                let .Event { notice } = o else { continue }
+                match notice.event {
+                    .PartSet { part: 0, value, .. } => steps.push(parts_text([value.clone()]))
+                    .TextAdded { part: 0, at, text, .. } => steps.push("$at:$text")
+                    _ => ()
+                }
+            }
+            assert steps[0] == "(I )" && steps[1].starts_with("2:th") && steps[steps.len() - 1] == "(I think.)"
+            let .Some(s) = reply.stats else { assert false; return }
+            assert s.steps == 2 && s.usage == .Some(protocol.Usage { input_tokens: 30, output_tokens: 7 })
+            assert (s.first_ms ?? 0) + s.waiting_ms < s.total_ms && s.thinking_ms >= 400 && s.waiting_ms >= 150 && s.total_ms >= s.thinking_ms + s.waiting_ms + s.tools_ms
+        }?
+    }
 }

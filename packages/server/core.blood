@@ -62,12 +62,14 @@ enum Stage {
 struct Active {
     /// The newest copy, ending with the reply. The one on disk may be a second older.
     thread: protocol.Thread
-    /// The reply's newest text part, and how many bytes of it clients have been sent. They have all of
+    /// The reply's newest part of text or thinking, and how many bytes of it clients have been sent. They have all of
     /// every other part.
     text_part: Option<u64> = .None
     sent: u64 = 0
-    /// More text goes into that part. Otherwise it starts a new one.
-    writing: bool = false
+    /// What goes on being added to that part. Anything else starts a new one.
+    writing: Writing = .Nothing
+    /// Thinking whose complete part is still to come in this step, and what it counts in `size`.
+    thinking: Option<(u64, u64)> = .None
     /// What the reply's parts take up in a message or a file.
     size: u64 = 0
     cancel: std.tasks.CancelSource
@@ -85,6 +87,57 @@ struct Active {
     running: Option<str> = .None
     /// The thread changed since a save began.
     unsaved: bool = false
+    clock: ReplyClock
+}
+
+@derive(Copy, Eq)
+enum Writing { Nothing, Text, Thinking }
+
+/// Where the time of a reply went, in nanoseconds of the monotonic clock. See [[protocol.Stats]].
+@derive(Copy)
+struct ReplyClock {
+    /// What the message had before, when it goes on after a pause.
+    before: protocol.Stats = protocol.Stats {}
+    began: u64
+    /// When the step began or its last piece came. What passes before a piece of thinking was thinking.
+    piece_at: u64 = 0
+    first: Option<u64> = .None
+    thinking: u64 = 0
+    waiting: u64 = 0
+    tools: u64 = 0
+    /// Since when it has been waiting for the user, or running a tool.
+    waits_since: Option<u64> = .None
+    runs_since: Option<u64> = .None
+    usage: Option<protocol.Usage> = .None
+}
+
+/// Ends the time of a question or a tool, if there is one.
+fn ReplyClock.close(mut c: ReplyClock, now: u64) {
+    if c.waits_since is .Some(from) { c.waiting += now.saturating_sub(from) }
+    if c.runs_since is .Some(from) { c.tools += now.saturating_sub(from) }
+    c.waits_since = .None
+    c.runs_since = .None
+}
+
+fn ReplyClock.piece(mut c: ReplyClock, is_thinking: bool, is_shown: bool, now: u64) {
+    if is_shown && c.first.is_none() { c.first = .Some(now.saturating_sub(c.began)) }
+    if is_thinking { c.thinking += now.saturating_sub(c.piece_at) }
+    c.piece_at = now
+}
+
+fn ReplyClock.add_usage(mut c: ReplyClock, more: Option<protocol.Usage>) {
+    let .Some(m) = more else { return }
+    let sum = c.usage ?? protocol.Usage {}
+    c.usage = .Some(protocol.Usage { input_tokens: sum.input_tokens.saturating_add(m.input_tokens), output_tokens: sum.output_tokens.saturating_add(m.output_tokens) })
+}
+
+fn ReplyClock.stats(c: ReplyClock, steps: u64, now: u64) -> protocol.Stats {
+    let b = c.before
+    let first: Option<u64> = if b.first_ms.is_some() { b.first_ms } else if c.first is .Some(ns) { .Some(ns / 1000000) } else { .None }
+    protocol.Stats {
+        first_ms: first, total_ms: b.total_ms + now.saturating_sub(c.began) / 1000000, thinking_ms: b.thinking_ms + c.thinking / 1000000
+        waiting_ms: b.waiting_ms + c.waiting / 1000000, tools_ms: b.tools_ms + c.tools / 1000000, steps: b.steps + steps, usage: c.usage
+    }
 }
 
 struct State {
@@ -296,6 +349,8 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .SetProjectPermissions { project_id, permissions } => core.set_project_permissions(work, project_id, permissions)?
             .ForgetProject { project_id } => core.forget_project(work, project_id)?
             .ListFolders { path } => core.list_folders(work, path)?
+            .EditMessage { .. } | .Regenerate { .. } | .SelectBranch { .. } | .ForkThread { .. } | .RateMessage { .. } | .SetThreadView { .. } | .QueueMessage { .. } | .EditQueued { .. } | .RemoveQueued { .. } | .MoveQueued { .. } | .SendQueued { .. } | .SendNow { .. } =>
+                fail error(.UnknownMethod, "The server can't do this yet")
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
             .SaveAccount { account } => core.save_account(work, account)?
             .DuplicateAccount { account_id } => core.duplicate_account(work, account_id)?
@@ -435,10 +490,12 @@ fn State.send_text(mut s: State, i: u64) {
     let a = s.active[i]
     let .Some(part) = a.text_part else { return }
     let reply = a.thread.messages[a.reply()]
-    let .Text { text } = reply.parts[part].body else { return }
-    let len = text.len()
-    if len <= a.sent { return }
-    let event: protocol.Event = .TextAdded { thread_id: a.thread.id.clone(), message_id: reply.id.clone(), part, at: a.sent, text: text[a.sent..len].clone() }
+    // Only the new end is copied. The text can be long, and this happens many times a second.
+    let (more, len) = match reply.parts[part].body {
+        .Text { text } | .Reasoning { text } => if text.len() > a.sent { (text[a.sent..text.len()].clone(), text.len()) } else { return }
+        _ => return
+    }
+    let event: protocol.Event = .TextAdded { thread_id: a.thread.id.clone(), message_id: reply.id.clone(), part, at: a.sent, text: more }
     s.active[i].sent = len
     s.emit(event)
 }

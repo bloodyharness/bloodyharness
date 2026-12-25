@@ -48,6 +48,7 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str n
     if thread.model.is_empty() { fail error(.Invalid, "Choose a model") }
 
     let now = wall_ms()
+    let began = std.sys.Clock.now()
     let replaces: Option<str> = .None
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: thread.model.clone(), created_at: now }
     match start {
@@ -86,7 +87,7 @@ priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str n
     protocol.Store.save_thread(thread)?
 
     core.state.with({ mut s =>
-        s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: base.clone(), size })
+        s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: base.clone(), size, clock: ReplyClock { began, before: reply.stats ?? protocol.Stats {}, usage: if reply.stats is .Some(old) { old.usage } else { .None } } })
         s.answer(work, .Started { message_id: question.id.clone(), reply_id: reply.id.clone() })
         s.emit(.ReplyStarted { thread_id: id.clone(), question: question.clone(), reply: reply.clone(), replaces: replaces.clone() })
         s.emit(.ThreadChanged { thread: s.active[s.active.len() - 1].summary() })
@@ -192,7 +193,8 @@ fn State.start_ready(mut s: State) {
     }
 }
 
-priv fn Core.next(core: Core, reply_id: str) -> Next {
+priv fn Core.next(core: Core, reply_id: str) -> Next needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
     core.state.with({ mut s =>
         let most = s.settings.tools.max_steps
         let .Some(i) = s.find_reply(reply_id) else { return .Nothing }
@@ -200,7 +202,9 @@ priv fn Core.next(core: Core, reply_id: str) -> Next {
         if first_open_call(s.active[i].thread.messages[s.active[i].reply()].parts) is .Some(call) { return .Call { call } }
         if most > 0 && s.active[i].steps >= most { return .Pause }
         s.active[i].steps += 1
-        s.active[i].writing = false
+        s.active[i].writing = .Nothing
+        s.active[i].thinking = .None
+        s.active[i].clock.piece_at = now
         let messages = [protocol.ChatMessage { role: m.role, parts: m.parts.clone(), setup: m.setup.clone() } for m in s.active[i].thread.messages if !m.parts.is_empty()]
         .Step { request: protocol.ChatRequest { messages, ..s.active[i].base.clone() } }
     })
@@ -221,6 +225,7 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
                 save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
             }
         })?
+        core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].clock.add_usage(ending.usage) } })
         match ending.finish {
             .Cancelled => (.Stopped, .None, .None)
             .ToolCalls => {
@@ -260,7 +265,7 @@ fn part_size(p: protocol.Part) -> u64 { json_size(p) + PART_BYTES + (if p.body i
 
 priv fn piece_size(piece: protocol.Piece) -> u64 {
     match piece {
-        .Text { text } => json_size(text) - 2 // Without the quotes around it.
+        .Text { text } | .Reasoning { text } => json_size(text) - 2 // Without the quotes around it.
         .EndText { extra } => if extra is .Some(e) { json_size(e) } else { 0 }
         .Whole { part } => json_size(part)
     }
@@ -269,7 +274,7 @@ priv fn piece_size(piece: protocol.Piece) -> u64 {
 /// Adds a piece from the provider. The connection loop sends text on in groups. Answers with the problem,
 /// adding nothing, when the reply would get too long.
 priv fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) -> Option<protocol.Error> needs { std.sys.Random } {
-    if given is .Text { text } && text.is_empty() { return .None }
+    if piece_size(given) == 0 && !(given is .EndText { .. }) { return .None }
     let piece = given.clone()
     if given is .Whole { part } {
         // Results are ours to give.
@@ -279,39 +284,63 @@ priv fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u6
             piece = .Whole { part: protocol.Part { body: .ToolCall { id, tool: tool.clone(), arguments: arguments.clone(), state: .Running }, extra: part.extra.clone() } }
         }
     }
-    let size = if piece is .Whole { part } { part_size(part) - PART_BYTES } else { piece_size(piece) }
+    let size = if piece is .Whole { part } { part_size(part) } else { piece_size(piece) }
+    let is_thinking = piece is .Reasoning { .. } || (piece is .Whole { part } && part.body is .Reasoning { .. })
     let (fits, wake) = core.state.with({ mut s =>
         // It has ended, and what the provider still says is ignored.
         let .Some(i) = s.find_reply(reply_id) else { return (true, false) }
-        let starts = piece is .Whole { .. } || (piece is .Text { .. } && !s.active[i].writing)
-        let more = if starts { size + PART_BYTES } else { size }
-        if s.active[i].size + more > MAX_REPLY_BYTES { return (false, false) }
-        s.active[i].size += more
+        if !(piece is .EndText { .. }) { s.active[i].clock.piece(is_thinking, is_thinking || piece is .Text { .. }, now) }
+        // The complete part takes the place of what was shown of it until now.
+        let shown: Option<(u64, u64)> = if piece is .Whole { .. } && is_thinking { s.active[i].thinking } else { .None }
+        let starts = match piece { .Whole { .. } => true, .Text { .. } => s.active[i].writing != .Text, .Reasoning { .. } => s.active[i].writing != .Thinking, .EndText { .. } => false }
+        let more = if starts && !(piece is .Whole { .. }) { size + PART_BYTES } else { size }
+        let freed = if shown is .Some(old) { old.1 } else { 0 }
+        if s.active[i].size - freed + more > MAX_REPLY_BYTES { return (false, false) }
+        s.active[i].size = s.active[i].size - freed + more
         s.active[i].unsaved = true
         let last = s.active[i].reply()
         if starts {
-            // Clients get a part only after everything before it.
-            s.send_text(i)
-            let place = s.active[i].thread.messages[last].parts.len()
-            if piece is .Whole { part } {
-                s.active[i].writing = false
-                s.active[i].thread.messages[last].parts.push(part.clone())
-                let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: reply_id.clone(), part: place, value: part.clone() }
+            let place = if shown is .Some(old) { old.0 } else { s.active[i].thread.messages[last].parts.len() }
+            // Clients get a part only after everything before it. What the complete part replaces they
+            // needn't get any more.
+            if s.active[i].text_part != .Some(place) { s.send_text(i) }
+            let part = match piece { .Whole { part } => part.clone(), .Text { .. } => protocol.text_part(""), .Reasoning { text } => protocol.Part { body: .Reasoning { text: text.clone() } }, .EndText { .. } => return (true, false) }
+            if shown.is_some() { s.active[i].thread.messages[last].parts[place] = part.clone() } else { s.active[i].thread.messages[last].parts.push(part.clone()) }
+            if piece is .Text { .. } {
+                s.active[i].text_part = .Some(place)
+                s.active[i].sent = 0
+                s.active[i].writing = .Text
+            } else {
+                if piece is .Reasoning { text } {
+                    s.active[i].text_part = .Some(place)
+                    s.active[i].sent = text.len()
+                    s.active[i].writing = .Thinking
+                    s.active[i].thinking = .Some((place, more))
+                } else {
+                    if shown.is_none() || s.active[i].text_part == .Some(place) { s.active[i].text_part = .None; s.active[i].writing = .Nothing }
+                    if is_thinking { s.active[i].thinking = .None }
+                }
+                let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: reply_id.clone(), part: place, value: part }
                 s.emit(event)
                 return (true, true)
             }
-            s.active[i].thread.messages[last].parts.push(protocol.text_part(""))
-            s.active[i].text_part = .Some(place)
-            s.active[i].sent = 0
-            s.active[i].writing = true
         }
         let .Some(place) = s.active[i].text_part else { return (true, false) }
-        if piece is .EndText { extra } {
-            if s.active[i].writing { s.active[i].thread.messages[last].parts[place].extra = extra.clone() }
-            s.active[i].writing = false
-            return (true, false)
+        match piece {
+            .EndText { extra } => {
+                if s.active[i].writing == .Text {
+                    s.active[i].thread.messages[last].parts[place].extra = extra.clone()
+                    s.active[i].writing = .Nothing
+                }
+                return (true, false)
+            }
+            .Text { text } => s.active[i].thread.messages[last].parts[place].add_text(text)
+            .Reasoning { text } => {
+                s.active[i].thread.messages[last].parts[place].add_text(text)
+                if s.active[i].thinking is .Some(old) { s.active[i].thinking = .Some((old.0, old.1 + more)) }
+            }
+            .Whole { .. } => ()
         }
-        if piece is .Text { text } { s.active[i].thread.messages[last].parts[place].add_text(text) }
         if s.flush_at.is_some() { return (true, false) }
         s.flush_at = .Some(now + TEXT_GROUP_NS)
         (true, true)
@@ -361,6 +390,7 @@ fn Core.finish_reply(core: Core, reply_id: str, status: protocol.MessageStatus, 
 /// says why. The caller holds `editing`.
 priv fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>) needs { protocol.Store, std.sys.Clock } {
     let now = wall_ms()
+    let ended_at = std.sys.Clock.now()
     let ending = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return Option.None }
         s.send_text(i)
@@ -370,6 +400,9 @@ priv fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus
         s.active[i].thread.messages[last].status = status
         s.active[i].thread.messages[last].error = problem.clone()
         s.active[i].thread.messages[last].finish = finish
+        s.active[i].clock.close(ended_at)
+        let stats = s.active[i].clock.stats(s.active[i].steps, ended_at)
+        s.active[i].thread.messages[last].stats = .Some(stats)
         s.active[i].thread.updated_at = now
         s.active[i].ended = true
         s.active[i].cancel.cancel()

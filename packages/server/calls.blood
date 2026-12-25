@@ -131,15 +131,17 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
 
 /// Shows the question and lets the reply wait. The caller holds `editing`, so that no answer or change of
 /// permissions comes between deciding and waiting.
-priv fn Core.ask(core: Core, reply_id: str, thread_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail) -> Judgement needs { protocol.Store } {
+priv fn Core.ask(core: Core, reply_id: str, thread_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail) -> Judgement needs { protocol.Store, std.sys.Clock } {
     // Before anyone can see that it waits, so that they find what to answer.
     try { protocol.Store.save_tool_record(thread_id, call.id, protocol.ToolRecord { detail: detail.clone() })? } catch {
         e => return .Tell { output: "Nothing was done, because the question for the user couldn't be stored: ${e.message}", outcome: .Failed }
     }
+    let now = std.sys.Clock.now()
     core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return }
         s.active[i].asking = .Some(Asking { call: call.id.clone(), plan: plan.clone(), detail: detail.clone() })
         s.active[i].stage = .Waiting
+        s.active[i].clock.waits_since = .Some(now)
         s.set_call(i, call.id, .Waiting)
         let thread = s.active[i].summary()
         s.emit(.ThreadChanged { thread })
@@ -231,7 +233,7 @@ priv fn never_text(name: protocol.RuleName) -> str {
 ///
 /// Then the calls of other threads in the project that are allowed now go on as well. They are judged
 /// again from the start.
-fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) needs { protocol.Store } fails { protocol.Error } {
+fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
     core.editing.acquire(1)
     defer core.editing.release(1)
     let found = core.state.with({ mut s =>
@@ -266,13 +268,14 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             }
         }
     }
+    let now = std.sys.Clock.now()
     let settings = core.settings().tools.permissions
     let projects: Vec<protocol.Project> = if answer is .AllowInProject { protocol.Store.projects() ?? [] } else { [] }
     core.state.with({ mut s =>
         if s.find(thread_id) is .Some(i) {
             if std.mem.replace(mut s.active[i].asking, .None) is .Some(a) { s.active[i].asking = .Some(Asking { answer: .Some(verdict.clone()), ..a }) }
             s.answer(work, .Done)
-            s.go_on(i, call_id)
+            s.go_on(i, call_id, now)
         }
         for i in 0..s.active.len() {
             if s.active[i].stage != .Waiting || s.active[i].thread.project_id != thread.project_id { continue }
@@ -280,7 +283,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             let .Some(p) = projects.find({ p => thread.project_id == .Some(p.id.clone()) }) else { continue }
             if protocol.decide(s.active[i].thread.permissions, p.permissions, settings, a.plan.action, a.plan.outside).rule != .Allow { continue }
             s.active[i].asking = .None
-            s.go_on(i, a.call)
+            s.go_on(i, a.call, now)
         }
         s.start_ready()
     })
@@ -288,7 +291,8 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
 }
 
 /// Lets a waiting reply go on as soon as there is room.
-priv fn State.go_on(mut s: State, i: u64, call_id: str) {
+priv fn State.go_on(mut s: State, i: u64, call_id: str, now: u64) {
+    s.active[i].clock.close(now)
     s.active[i].stage = .Ready
     s.set_call(i, call_id, .Running)
     let thread = s.active[i].summary()
@@ -362,9 +366,11 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
         core.finish_reply(reply_id, .Failed, .None, .Some(error(.Storage, "The reply can't go on, because it can't be saved: ${e.message}")))
         return false
     } }
+    let now = std.sys.Clock.now()
     let is_on = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return false }
         s.active[i].running = .Some(call.id.clone())
+        s.active[i].clock.runs_since = .Some(now)
         s.tools_at_work += 1
         true
     })
@@ -406,9 +412,11 @@ fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.too
 priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, std.sys.Clock } {
     let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
     let size = part_size(part)
+    let now = std.sys.Clock.now()
     let (is_on, fits) = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return (false, true) }
         s.active[i].running = .None
+        s.active[i].clock.close(now)
         for file in seen {
             s.active[i].thread.seen.retain({ f => f.path != file.path })
             s.active[i].thread.seen.push(file.clone())
@@ -433,7 +441,7 @@ priv fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outco
     let last = s.active[i].reply()
     let place = s.active[i].thread.messages[last].parts.len()
     let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
-    s.active[i].writing = false
+    s.active[i].writing = .Nothing
     s.active[i].thread.messages[last].parts.push(value.clone())
     let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: s.active[i].thread.messages[last].id.clone(), part: place, value }
     s.emit(event)
