@@ -8,6 +8,10 @@
 /// - `cut-N`       half of N pieces, then the connection closes
 /// - `refuse`      an error that repeats the caller's key
 /// - `silent`      nothing at all
+/// - `tools`       calls tools as the user's message says, one step for each line, then says "Done."
+///
+/// A line for `tools` is a tool's name, a space and its arguments, and more calls after tabs.
+/// Nothing after an empty line counts.
 namespace e2e
 
 /// One chat request as it arrived.
@@ -17,6 +21,10 @@ pub struct Call {
     /// `role: text`, oldest first.
     pub messages: Vec<str>
     pub body: str
+    /// When it had arrived, on the monotonic clock.
+    pub at: u64 = 0
+    /// When the answer had been sent.
+    pub done: u64 = 0
 }
 
 priv struct Seen { calls: Vec<Call> = [], let_go: bool = false }
@@ -29,7 +37,9 @@ pub struct Provider {
 
 pub bundle Network = { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
 
-@derive(std.Json) priv struct ChatMessage { role: str, content: str }
+@derive(std.Json) priv struct Function { name: str, arguments: str }
+@derive(std.Json) priv struct ToolCall { index: u64 = 0, id: str, r#type: str = "function", function: Function }
+@derive(std.Json) priv struct ChatMessage { role: str, content: Option<str> = .None, tool_calls: Option<Vec<ToolCall>> = .None }
 @derive(std.Json) priv struct ChatBody { model: str, messages: Vec<ChatMessage>, stream: bool = false }
 
 /// The whole reply to `text` in `count` pieces.
@@ -119,7 +129,11 @@ priv fn Provider.answer(p: Provider, move fd: std.os.Fd) needs { Network } {
     let chat = std.json.decode<ChatBody>(body) ?? ChatBody { model: "", messages: [] }
     if chat.messages.is_empty() || !chat.stream { send_json(fd, "400 Bad Request", r#"{"error":{"message":"Not a chat"}}"#); return }
     let key = header(head, "authorization").replace("Bearer ", "")
-    p.seen.with({ mut s => s.calls.push(Call { key: key.clone(), model: chat.model.clone(), messages: ["${m.role}: ${m.content}" for m in chat.messages], body: body.clone() }) })
+    let at = std.sys.Clock.now()
+    let number = p.seen.with({ mut s =>
+        s.calls.push(Call { key: key.clone(), model: chat.model.clone(), messages: ["${m.role}: ${m.content ?? ""}" for m in chat.messages], body: body.clone(), at })
+        s.calls.len() - 1
+    })
 
     let how = chat.model.split("-")
     let count = std.num.parse_u64(how.get(1) ?? "") ?? 0
@@ -127,7 +141,13 @@ priv fn Provider.answer(p: Provider, move fd: std.os.Fd) needs { Network } {
     if how[0] == "refuse" { send_json(fd, "401 Unauthorized", "{\"error\":{\"message\":\"Wrong key: $key\"}}"); return }
     if how[0] == "silent" { p.wait_to_let_go(); return }
     send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
-    let text = chat.messages[chat.messages.len() - 1].content.clone()
+    if how[0] == "tools" {
+        send(fd, next_step(chat.messages))
+        let done = std.sys.Clock.now()
+        p.seen.with({ mut s => s.calls[number].done = done })
+        return
+    }
+    let text = chat.messages[chat.messages.len() - 1].content ?? ""
     let begun = std.sys.Clock.now()
     for i in 0..count {
         if i == count / 2 {
@@ -146,4 +166,23 @@ priv fn Provider.answer(p: Provider, move fd: std.os.Fd) needs { Network } {
 
 priv fn Provider.wait_to_let_go(p: Provider) needs { std.tasks.Tasks } {
     while !p.seen.with({ mut s => s.let_go }) && !std.tasks.scope_cancelled() { std.tasks.sleep(std.time.millis(2)) ?? () }
+}
+
+priv fn next_step(messages: Vec<ChatMessage>) -> str {
+    let script = ""
+    let steps = 0u64
+    for m in messages {
+        if m.role == "user" { script = m.content ?? ""; steps = 0 }
+        if m.tool_calls.is_some() { steps += 1 }
+    }
+    let end = "data: [DONE]\n\n"
+    let lines = [line.clone() for line in (script.split("\n\n").get(0) ?? "").split("\n")]
+    if steps >= lines.len() { return "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\n$end" }
+    let calls: Vec<ToolCall> = []
+    for text in lines[steps].split("\t") {
+        let space = text.find(" ") ?? text.len()
+        // The same IDs in every reply, as some providers do.
+        calls.push(ToolCall { index: calls.len(), id: "call_${calls.len()}_$steps", function: Function { name: text[0..space].clone(), arguments: text[std.num.min(space + 1, text.len())..text.len()].clone() } })
+    }
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":${std.json.encode(calls)}},\"finish_reason\":\"tool_calls\"}]}\n\n$end"
 }

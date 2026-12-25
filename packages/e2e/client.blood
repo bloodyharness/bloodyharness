@@ -12,21 +12,40 @@ pub linear struct Client {
     pub log: Vec<protocol.ServerMessage>
     /// Every byte received.
     pub traffic: std.bytes.Bytes
+    /// The file with what the server printed, if this client knows it.
+    priv output: str
+    /// Why the last read gave nothing.
+    priv trouble: str
 }
 
-pub bundle Wire = { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+pub bundle Wire = { std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks }
 
 priv fn problem(message: str) -> protocol.Error { protocol.Error { kind: .Internal, message: message.clone() } }
 
+/// Prints an error before a test fails with it, because the test's own output doesn't show what it says.
+/// Errors that a test expects are printed too.
+priv fn Client.failing(c: Client, e: protocol.Error) -> protocol.Error needs { std.sys.Stdio, std.sys.Fs } {
+    let printed = if c.output.is_empty() { "" } else { std.sys.Fs.read_text(c.output) ?? "" }
+    let trouble = if c.trouble.is_empty() { "" } else { " (${c.trouble})" }
+    std.sys.Stdio.eprintln("${e.kind}: ${e.message}$trouble${if printed.is_empty() { "" } else { "\nThe server printed:\n$printed" }}")
+    e.clone()
+}
+
 priv fn Client.new() -> Client {
-    Client { sockets: Vec.new_linear<std.os.Fd>(), bridges: Vec.new_linear<std.sys.IoChild>(), input: std.bytes.Bytes.new(), next_id: 1, log: [], traffic: std.bytes.Bytes.new() }
+    Client { sockets: Vec.new_linear<std.os.Fd>(), bridges: Vec.new_linear<std.sys.IoChild>(), input: std.bytes.Bytes.new(), next_id: 1, log: [], traffic: std.bytes.Bytes.new(), output: "", trouble: "" }
 }
 
 /// Connects to this folder's server without saying hello.
 pub fn Home.dial(h: Home) -> Client needs { Wire } fails { protocol.Error } { dial_at(h.file("run/server.sock"))? }
 
 /// Connects to this folder's server.
-pub fn Home.join(h: Home) -> Client needs { Wire } fails { protocol.Error } { join_at(h.file("run/server.sock"))? }
+pub fn Home.join(h: Home) -> Client needs { Wire } fails { protocol.Error } {
+    let c = dial_at(h.file("run/server.sock"))?
+    errdefer c.close()
+    c.output = "${h.path}/output"
+    c.hello()?
+    c
+}
 
 /// Connects to a server's socket, waiting for the server to start.
 priv fn dial_at(path: str) -> Client needs { Wire } fails { protocol.Error } {
@@ -107,11 +126,11 @@ pub fn Client.read(mut c: Client) -> Option<protocol.ServerMessage> needs { Wire
         if end < c.input.len() {
             let line = c.input.to_str_range(0, end) ?? ""
             c.input.consume(end + 1)
-            let message = protocol.decode_server_message(line) ?? break .None
+            let message = protocol.decode_server_message(line) ?? { c.trouble = "not a message: ${line[0..line.floor_char_boundary(200)]}"; break .None }
             c.log.push(message.clone())
             break .Some(message)
         }
-        if !c.fill() { break .None }
+        if !c.fill() { if c.trouble.is_empty() { c.trouble = "the connection was closed, or nothing came for ${PATIENCE / SECOND} s" }; break .None }
     }
 }
 
@@ -126,9 +145,9 @@ pub fn Client.send(mut c: Client, command: protocol.Command) -> u64 needs { Wire
 /// Reads until the answer to command `id`.
 pub fn Client.answer(mut c: Client, id: u64) -> protocol.Reply needs { Wire } fails { protocol.Error } {
     loop {
-        match c.read() ?? fail problem("No answer to command $id") {
+        match c.read() ?? fail c.failing(problem("No answer to command $id")) {
             .Reply { id: i, reply } => if i == id { break reply }
-            .Failed { id: i, error } => if i == .Some(id) { fail error }
+            .Failed { id: i, error } => if i == .Some(id) { fail c.failing(error) }
             .Event { .. } | .UnknownEvent { .. } => ()
         }
     }
@@ -194,7 +213,7 @@ pub fn said(m: protocol.Message) -> str { protocol.joined_text(m.parts) }
 /// Reads until `done` accepts an event.
 pub fn Client.wait(mut c: Client, done: |protocol.Event| -> bool) needs { Wire } fails { protocol.Error } {
     loop {
-        let message = c.read() ?? fail problem("The expected event never came")
+        let message = c.read() ?? fail c.failing(problem("The expected event never came"))
         if message is .Event { notice } && done(notice.event) { break }
     }
 }
@@ -234,6 +253,10 @@ pub fn rebuild(log: Vec<protocol.ServerMessage>, thread_id: str) -> str {
         if m is .Event { notice } && notice.seq > known {
             match notice.event {
                 .ReplyStarted { thread_id: id, reply: fresh, .. } => if id == thread_id { reply = fresh.clone() }
+                .PartSet { thread_id: id, message_id, part, value } => if id == thread_id && !reply.id.is_empty() {
+                    if message_id != reply.id || part > reply.parts.len() { return "[part $part doesn't fit]" }
+                    if part == reply.parts.len() { reply.parts.push(value.clone()) } else { reply.parts[part] = value.clone() }
+                }
                 // Before its first copy, a client that joined midway can't use any text.
                 .TextAdded { thread_id: id, message_id, part, at, text } => if id == thread_id && !reply.id.is_empty() {
                     if message_id != reply.id { return "[text for a reply that never started]" }
@@ -258,3 +281,71 @@ pub fn is_unbroken(log: Vec<protocol.ServerMessage>) -> bool {
     for i in 1..numbers.len() { if numbers[i] != numbers[i - 1] + 1 { return false } }
     true
 }
+
+// --------------------------------------------------------------------- tools
+
+/// Opens a folder of this home folder as a project, in this mode.
+pub fn Client.add_project(mut c: Client, path: str, mode: Option<protocol.Mode>) -> str needs { Wire } fails { protocol.Error } {
+    let .Project { project } = c.ask(.OpenProject { path: path.clone() })? else { fail problem("Not a project") }
+    let _ = c.ask(.SetProjectPermissions { project_id: project.id.clone(), permissions: protocol.Permissions { mode } })?
+    project.id.clone()
+}
+
+pub fn Client.add_tool_thread(mut c: Client, account_id: str, project_id: str) -> str needs { Wire } fails { protocol.Error } {
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: account_id.clone(), model: "tools", project_id: .Some(project_id.clone()) })? else { fail problem("Not a thread") }
+    thread.id.clone()
+}
+
+/// Reads until this thread asks about a call. Answers the call's ID.
+pub fn Client.question(mut c: Client, thread_id: str) -> str needs { Wire } fails { protocol.Error } {
+    let call = ""
+    c.wait({ e =>
+        if e is .PartSet { thread_id: id, value, .. } && id == thread_id && value.body is .ToolCall { id: i, state: .Waiting, .. } { call = i.clone(); true } else { false }
+    })?
+    call
+}
+
+pub fn Client.answer_tool(mut c: Client, thread_id: str, call_id: str, answer: protocol.Answer) needs { Wire } fails { protocol.Error } {
+    let _ = c.ask(.AnswerTool { thread_id: thread_id.clone(), call_id: call_id.clone(), answer: answer.clone() })?
+}
+
+pub fn Client.detail(mut c: Client, thread_id: str, call_id: str) -> protocol.ToolDetail needs { Wire } fails { protocol.Error } {
+    let .ToolDetail { detail } = c.ask(.GetToolDetail { thread_id: thread_id.clone(), call_id: call_id.clone() })? else { fail problem("Not a detail") }
+    detail
+}
+
+/// Waits until the thread's newest reply has ended, also when that was read already.
+pub fn Client.wait_ended(mut c: Client, id: str) needs { Wire } fails { protocol.Error } {
+    let ended = false
+    for m in c.log {
+        if m is .Event { notice } {
+            if notice.event is .ReplyStarted { thread_id, .. } && thread_id == id { ended = false }
+            if notice.event is .ReplyFinished { thread_id, .. } && thread_id == id { ended = true }
+        }
+    }
+    if !ended { c.wait_finished(id)? }
+}
+
+/// Sends a message, answers every question the same way, and waits for the reply to end. Answers the reply and
+/// how many questions there were.
+pub fn Client.work(mut c: Client, thread_id: str, text: str, answer: protocol.Answer) -> (protocol.Message, u64) needs { Wire } fails { protocol.Error } {
+    c.say(thread_id, text)?
+    let questions = 0u64
+    let going = true
+    while going {
+        let call: Option<str> = .None
+        c.wait({ e =>
+            match e {
+                .PartSet { thread_id: id, value, .. } => if id == thread_id && value.body is .ToolCall { id: i, state: .Waiting, .. } { call = .Some(i.clone()); true } else { false }
+                .ReplyFinished { thread_id: id, .. } => id == thread_id
+                _ => false
+            }
+        })?
+        if call is .Some(i) { questions += 1; c.answer_tool(thread_id, i, answer)? } else { going = false }
+    }
+    (last_message(c.open_thread(thread_id)?), questions)
+}
+
+pub fn calls_of(m: protocol.Message) -> Vec<str> { [id.clone() for p in m.parts if p.body is .ToolCall { id, .. }] }
+pub fn results_of(m: protocol.Message) -> Vec<str> { [output.clone() for p in m.parts if p.body is .ToolResult { output, .. }] }
+pub fn outcomes_of(m: protocol.Message) -> Vec<protocol.ToolOutcome> { [outcome for p in m.parts if p.body is .ToolResult { outcome, .. }] }
