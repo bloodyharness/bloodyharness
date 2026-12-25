@@ -1,0 +1,147 @@
+/// What requests cost, and adding up records of them. No I/O.
+namespace protocol
+
+// -------------------------------------------------------------------- costs
+
+/// The user's own price, or else the one from the list.
+pub fn price_in_use(settings: ModelSettings, info: Option<ModelInfo>) -> Option<Price> {
+    if settings.price is .Some(own) { return .Some(own.clone()) }
+    if info is .Some(m) { m.price.clone() } else { .None }
+}
+
+/// What a request cost in US dollars, or `.None` when we can't know. A free model costs 0 even when its
+/// tokens weren't counted. An estimate: tools that the provider charges for, faster or slower service,
+/// discounts and taxes aren't in it.
+pub fn request_cost(price: Option<Price>, usage: Option<Usage>) -> Option<f64> {
+    let .Some(p) = price else { return .None }
+    if is_free(p.rates) && p.long.all({ l => is_free(l.rates) }) { return .Some(0.0) }
+    let .Some(u) = usage else { return .None }
+    let cost = usage_cost(p, u)
+    if cost >= 0.0 && cost <= 1000000000.0 { .Some(cost) } else { .None }
+}
+
+priv fn is_free(r: Rates) -> bool { r.input == 0.0 && r.output == 0.0 && (r.cached ?? 0.0) == 0.0 && (r.cache_write ?? 0.0) == 0.0 }
+
+priv fn usage_cost(p: Price, u: Usage) -> f64 {
+    let rates = p.rates
+    let reached: u64 = 0
+    for l in p.long { if u.input_tokens > l.above_tokens && l.above_tokens >= reached { rates = l.rates; reached = l.above_tokens } }
+    // Both are part of the input, but have prices of their own.
+    let ordinary = u.input_tokens.saturating_sub(u.cached_tokens).saturating_sub(u.cache_write_tokens)
+    let sum = ordinary.to_f64() * rates.input + u.cached_tokens.to_f64() * (rates.cached ?? rates.input) + u.cache_write_tokens.to_f64() * (rates.cache_write ?? rates.input) + u.output_tokens.to_f64() * rates.output
+    sum / 1000000.0
+}
+
+// --------------------------------------------------------------------- days
+
+priv const DAY_MS: i64 = 86400000
+/// The end of 2199. Times outside of it are mistakes.
+pub const LAST_USAGE_TIME: i64 = 7258118399999
+
+pub fn is_usage_time(at: i64) -> bool { at >= 0 && at <= LAST_USAGE_TIME }
+
+/// The first millisecond of the range, and the first one after it, both within the times that a record can
+/// have. Any numbers are safe.
+pub fn UsageRange.times(r: UsageRange) -> (i64, i64) {
+    let last_day = LAST_USAGE_TIME / DAY_MS + 2
+    let offset = r.offset()
+    let from = std.num.clamp(r.from_day, -2, last_day) * DAY_MS - offset
+    let to = (std.num.clamp(r.to_day, -3, last_day) + 1) * DAY_MS - offset
+    (std.num.clamp(from, 0, LAST_USAGE_TIME + 1), std.num.clamp(to, 0, LAST_USAGE_TIME + 1))
+}
+
+/// In milliseconds. No time zone is a day away.
+priv fn UsageRange.offset(r: UsageRange) -> i64 { std.num.clamp(r.offset_minutes, -1439, 1439) * 60000 }
+
+pub fn UsageRange.contains(r: UsageRange, at: i64) -> bool {
+    let (from, to) = r.times()
+    at >= from && at < to
+}
+
+// -------------------------------------------------------------------- tables
+
+/// Adds up records by day, account, model and project.
+pub struct UsageTable {
+    priv range: UsageRange
+    priv rows: Vec<UsageRow> = []
+    /// Where each row is.
+    priv places: Map<str, u64> = Map.new()
+}
+
+pub fn UsageTable.new(range: UsageRange) -> UsageTable { UsageTable { range } }
+
+/// Ignores a record outside of the range.
+pub fn UsageTable.add(mut t: UsageTable, r: UsageRecord) {
+    if !t.range.contains(r.at) { return }
+    let local = r.at + t.range.offset()
+    // Rounds down also before 1970.
+    let day = (local + DAY_MS) / DAY_MS - 1
+    let key = "$day\n${r.account_id}\n${r.project_id ?? ""}\n${r.model}"
+    if !t.places.contains(key) {
+        t.places.insert(key.clone(), t.rows.len())
+        t.rows.push(UsageRow { day, account_id: r.account_id.clone(), model: r.model.clone(), project_id: r.project_id.clone() })
+    }
+    let place = t.places.lookup(key) ?? return
+    t.rows[place].add(r)
+}
+
+priv fn UsageRow.add(mut row: UsageRow, r: UsageRecord) {
+    // The latest name counts.
+    row.account_label = r.account_label.clone()
+    row.api = r.api
+    row.requests = row.requests.saturating_add(1)
+    if r.failed { row.failed = row.failed.saturating_add(1) }
+    if r.usage is .Some(u) {
+        row.usage = Usage {
+            input_tokens: row.usage.input_tokens.saturating_add(u.input_tokens),
+            output_tokens: row.usage.output_tokens.saturating_add(u.output_tokens),
+            cached_tokens: row.usage.cached_tokens.saturating_add(u.cached_tokens),
+            cache_write_tokens: row.usage.cache_write_tokens.saturating_add(u.cache_write_tokens),
+            reasoning_tokens: row.usage.reasoning_tokens.saturating_add(u.reasoning_tokens),
+        }
+    }
+    if r.cost is .Some(c) && c >= 0.0 && c <= 1000000000.0 { row.cost += c } else { row.without_cost = row.without_cost.saturating_add(1) }
+    row.total_ms = row.total_ms.saturating_add(r.total_ms)
+    row.writing_ms = row.writing_ms.saturating_add(r.writing_ms)
+}
+
+pub fn UsageTable.finish(t: UsageTable) -> Vec<UsageRow> {
+    let rows = t.rows.clone()
+    rows.sort_by({ a, b => std.Ord.cmp(row_order(a), row_order(b)) })
+    rows
+}
+
+priv fn row_order(r: UsageRow) -> ((i64, str), (str, str, str)) {
+    ((r.day, r.account_label.clone()), (r.account_id.clone(), r.model.clone(), if r.project_id is .Some(p) { p.clone() } else { "" }))
+}
+
+// ---------------------------------------------------------------------- csv
+
+pub const USAGE_CSV_HEAD: str = "Time,Account,API,Model,Failed,Input tokens,Cached tokens,Cache write tokens,Output tokens,Reasoning tokens,Cost in USD,Total ms,Writing ms,Project ID,Thread ID,Message ID\r\n"
+
+/// One line of the table under [[USAGE_CSV_HEAD]], with the time in the time zone of `range`. What isn't
+/// known stays empty.
+pub fn usage_csv_line(r: UsageRecord, range: UsageRange) -> str {
+    let local = std.num.clamp(r.at, 0, LAST_USAGE_TIME) + range.offset()
+    let time = std.time.at_offset(std.time.Timestamp { ns: local / 1000 * 1000000000 }, 0)
+    let counts = if r.usage is .Some(u) { "${u.input_tokens},${u.cached_tokens},${u.cache_write_tokens},${u.output_tokens},${u.reasoning_tokens}" } else { ",,,," }
+    let cells: Vec<str> = [
+        "${time.date} ${time.time}", csv_text(r.account_label), csv_text(std.text.strip_prefix("${r.api}", "ApiType.") ?? ""), csv_text(r.model), if r.failed { "yes" } else { "no" },
+        counts, if r.cost is .Some(c) { "$c" } else { "" }, "${r.total_ms}", "${r.writing_ms}", csv_text(r.project_id ?? ""), csv_text(r.thread_id), csv_text(r.message_id),
+    ]
+    "${std.text.join(cells, ",")}\r\n"
+}
+
+/// A cell that a spreadsheet takes as text. One that starts like a formula would be run, so it gets an
+/// apostrophe in front. Semicolons and control characters start another cell in some programs, and that one
+/// could be a formula, so they become spaces.
+priv fn csv_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 3)
+    for b in std.bytes.of_str(text) { out.push_byte(if b < 32 || b == 127 || b == ';' { ' ' } else { b }) }
+    let clean = out.to_str() ?? ""
+    let start = clean.trim()
+    let risky = false
+    for sign in ["=", "+", "-", "@", "\u{FF1D}", "\u{FF0B}", "\u{FF0D}", "\u{FF20}"] { risky = risky || start.starts_with(sign) }
+    let mark = if risky { "'" } else { "" }
+    "\"$mark${clean.replace("\"", "\"\"")}\""
+}

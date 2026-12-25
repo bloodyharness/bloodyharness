@@ -15,14 +15,31 @@ priv const SHORT_TIMEOUT: http.ClientTimeout = http.ClientTimeout { connect_ms: 
 pub layer Live: protocol.Provider needs {
     std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks, SignInMemory,
 } {
+    let refusals: std.sync.Shared<std.sync.Mutex<ThinkingRefusals>> = std.sync.Shared.new_mutex(ThinkingRefusals {})
+
     fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
-        provide { http.tls.Live, http.DnsLookup } { live_stream(request, cancel, on_piece)? }
+        let key = thinking_key(request)
+        let known = std.sync.Shared.with_mutex(refusals, { mut all => all.keys.contains(key) })
+        let refused = false
+        let ending = try { provide { http.tls.Live, http.DnsLookup } {
+            if known { live_stream(thinking_unasked(request), cancel, on_piece, mut refused)? } else { live_stream(request, cancel, on_piece, mut refused)? }
+        } }
+        if refused {
+            std.sync.Shared.with_mutex(refusals, { mut all =>
+                if all.keys.len() >= MAX_THINKING_REFUSALS { all.keys = Set.new() }
+                let _ = all.keys.insert(key.clone())
+            })
+        }
+        ending?
     }
     fn list_models(account: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
         provide { http.tls.Live, http.DnsLookup } { live_list_models(account, key, cancel)? }
     }
     fn probe(account: protocol.Account, key: Option<str>, cancel: std.tasks.CancelToken) -> protocol.ChatApi fails { protocol.Error } {
         provide { http.tls.Live, http.DnsLookup } { live_probe(account, key, cancel)? }
+    }
+    fn price_list(url: str, accounts: Vec<protocol.Account>, old: protocol.PriceList, cancel: std.tasks.CancelToken) -> Option<protocol.PriceList> fails { protocol.Error } {
+        provide { http.tls.Live, http.DnsLookup } { live_price_list(url, price_hosts(accounts), old, cancel)? }
     }
 }
 
@@ -91,7 +108,8 @@ priv fn live_read_models(adapter: Adapter, body: str) -> ModelPage fails { proto
 
 // --------------------------------------------------------------- streaming
 
-priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending
+/// `refused` is set when the model works, but not when asked to show its thinking.
+priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> (), mut refused: bool) -> protocol.Ending
     needs { Wire, SigningIn } fails { protocol.Error } {
     let sent = false
     let key: Option<str> = if r.key is .Some(k) { .Some(k.value.clone()) } else { .None }
@@ -101,7 +119,7 @@ priv fn live_stream(r: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_p
         if live_is_cancelled(cancel) { break cancelled }
         let credential = signed_in?
         try {
-            break live_stream_once(r, credential, cancel, { piece => sent = true; on_piece(piece) })?
+            break live_stream_once(r, credential, cancel, { piece => sent = true; on_piece(piece) }, mut refused)?
         } catch {
             e => {
                 if live_is_cancelled(cancel) { break cancelled }
@@ -129,10 +147,10 @@ priv fn live_sign_in(a: protocol.Account, key: Option<str>, refresh: bool, cance
     }
 }
 
-priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending
+priv fn live_stream_once(r: protocol.ChatRequest, credential: Credential, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> (), mut refused: bool) -> protocol.Ending
     needs { Wire } fails { protocol.Error } {
     let adapter = live_adapter(r.account) ?? live_find_api(r.account, credential, cancel)?
-    let reply = live_open_chat(adapter, r, credential, cancel)?
+    let reply = live_open_chat(adapter, r, credential, cancel, mut refused)?
     defer http.HttpStream.close(move reply)
     // Some servers report an error, or ignore `stream`, in an ordinary successful reply.
     if std.text.lower(reply.header("Content-Type") ?? "").starts_with("application/json") { fail live_refusal(mut reply, cancel) }
@@ -171,9 +189,10 @@ priv fn live_read(adapter: Adapter, mut reply: http.HttpStream, mut reader: Read
 
 /// Asks for a reply. If the first request is refused for something we can do differently, asks once more.
 /// Nothing of a reply has arrived at that point, so nothing can be repeated.
-priv fn live_open_chat(adapter: Adapter, r: protocol.ChatRequest, c: Credential, cancel: std.tasks.CancelToken) -> http.HttpStream
+priv fn live_open_chat(adapter: Adapter, r: protocol.ChatRequest, c: Credential, cancel: std.tasks.CancelToken, mut refused: bool) -> http.HttpStream
     needs { Wire } fails { protocol.Error } {
-    let first = live_send(r.account, live_chat_call(adapter, r, c)?, STREAM_TIMEOUT, cancel)?
+    let asked = live_chat_call(adapter, r, c)?
+    let first = live_send(r.account, asked, STREAM_TIMEOUT, cancel)?
     if first.is_ok() { return first }
     let status = first.status().to_u64()
     let refusal = live_read_refusal(mut first, cancel)
@@ -181,8 +200,17 @@ priv fn live_open_chat(adapter: Adapter, r: protocol.ChatRequest, c: Credential,
     let second: Option<Call> = if status != 400 && status != 422 { .None } else {
         match adapter { .Chat => openai_chat_second(r, c, refusal.reply)?, .Anthropic => anthropic_second(r, c, refusal.reply)?, _ => .None }
     }
-    let .Some(call) = second else { fail refusal.error }
-    live_open(r.account, call, STREAM_TIMEOUT, cancel)?
+    if second is .Some(call) { return live_open(r.account, call, STREAM_TIMEOUT, cancel)? }
+    if (status == 400 || status == 422) && thinking_refused(refusal.reply) {
+        let plain = live_chat_call(adapter, thinking_unasked(r), c)?
+        if plain != asked {
+            let reply = live_open(r.account, plain, STREAM_TIMEOUT, cancel)?
+            // Only now it is sure that this was the reason.
+            refused = true
+            return reply
+        }
+    }
+    fail refusal.error
 }
 
 // ----------------------------------------------------------- model lists
@@ -211,6 +239,36 @@ priv fn live_model_page(adapter: Adapter, a: protocol.Account, c: Credential, pa
     defer http.HttpStream.close(move reply)
     let body = try { reply.read_all_text_with_cancel(cancel)? } catch { e => fail live_network_error(e) }
     live_read_models(adapter, body)?
+}
+
+// ------------------------------------------------------------------ prices
+
+/// The most of a list of prices that is read. The one of models.dev has 7.5 million bytes.
+priv const MAX_PRICE_LIST: u64 = 33554432
+
+/// Downloads the list, unless `old` is its current version and has these hosts. The request says nothing
+/// about the user, not even that it comes from this program.
+priv fn live_price_list(url: str, hosts: Vec<str>, old: protocol.PriceList, cancel: std.tasks.CancelToken) -> Option<protocol.PriceList> needs { Wire } fails { protocol.Error } {
+    let local = price_is_local(price_host(url))
+    if !url.trim().starts_with("https://") && !local { fail protocol.Error { kind: .Invalid, message: "The address of the list must start with https://" } }
+    let request = http.ClientRequest.new(.Get, url.trim()).with_timeout(SHORT_TIMEOUT)
+    let headers: Vec<Header> = [Header { name: "User-Agent", value: "http-client/1.0" }, Header { name: "Accept", value: "application/json" }]
+    if !old.etag.is_empty() && old.url == url && hosts.all({ h => old.hosts.contains(h) }) { headers.push(Header { name: "If-None-Match", value: old.etag.clone() }) }
+    for h in headers { request = request.with_header(h.name, h.value) ?? fail price_damaged() }
+    let reply = try { http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: local, allow_private_ips: local, max_body_bytes: .Some(MAX_PRICE_LIST) }, cancel)? } catch { e => fail live_network_error(e) }
+    defer http.HttpStream.close(move reply)
+    let status = reply.status().to_u64()
+    if status == 304 { return .None }
+    if status != 200 { fail protocol.Error { kind: .Provider, message: "${price_host(url)} answered with status $status" } }
+    let reader = PriceReader { hosts: hosts.clone() }
+    loop {
+        let next = try { reply.next_chunk_with_cancel(cancel)? } catch { e => fail live_network_error(e) }
+        let .Some(chunk) = next else { break }
+        reader.take_in(chunk)?
+    }
+    let etag = reply.header("ETag") ?? ""
+    if etag.len() > 200 || !hosted_is_visible(etag) { etag = "" }
+    .Some(protocol.PriceList { url: url.clone(), etag, hosts: hosts.clone(), providers: (move reader).finish()? })
 }
 
 // ------------------------------------------------------- testing an account
