@@ -14,10 +14,37 @@ priv struct Busy {
 /// A program that waits for the next turn of its thread.
 priv linear struct Idle {
     thread_id: str
-    agent: Agent
+    agent: Kept
     since: u64
     noted_at: u64 = 0
 }
+
+/// A program of any kind.
+priv linear enum Kept { Acp { agent: Agent }, Claude { run: Claude } }
+
+priv fn Kept.start(k: Kept) -> protocol.HarnessStart { match k { .Acp { agent } => agent.start.clone(), .Claude { run } => run.start.clone() } }
+
+/// Answers what is left of it, if the system didn't let us end all.
+priv fn Kept.end(move k: Kept, grace_ns: u64) -> Option<protocol.CommandRecord> needs { LiveNeeds } { match move k { .Acp { agent } => agent.end(grace_ns), .Claude { run } => run.end(grace_ns) } }
+
+/// Takes in what it says, and answers whether it works, and whether that keeps it from being idle. What Claude Code
+/// has in the background may run for ever, so only what it says counts there. With `notes`, what it started is noted.
+priv fn Kept.tend(move k: Kept, notes: bool, note: |protocol.HarnessProgram| -> bool) -> (Kept, Result<(bool, bool), Trouble>) needs { LiveNeeds } {
+    match move k {
+        .Acp { agent } => {
+            let a = move agent
+            let got: Result<(bool, bool), Trouble> = try { let works = a.tend()?; if notes { a.note_others(note) }; (works, works) }
+            (.Acp { agent: move a }, got)
+        }
+        .Claude { run } => {
+            let c = move run
+            let got: Result<(bool, bool), Trouble> = try { let spoke = c.tend()?; if notes { c.note_others(note) }; (true, spoke) }
+            (.Claude { run: move c }, got)
+        }
+    }
+}
+
+bundle LiveNeeds = { AgentNeeds, ClaudeNeeds }
 
 priv struct Pool {
     busy: Vec<Busy> = []
@@ -27,11 +54,11 @@ priv struct Pool {
 }
 
 /// Provide it once per process. `variables` is the server's own environment, from `std.sys.Env.vars_bytes()`.
-pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses needs { AgentNeeds, std.sys.Random } {
+pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses needs { LiveNeeds } {
     let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool {})
     defer empty_pool(move pool)
 
-    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible] }
+    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible, .ClaudeCode] }
     fn check(start: protocol.HarnessStart, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound { check_harness(variables, start, cancel, note) }
     fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
         run_turn(pool, variables, turn, cancel, note, on_event)?
@@ -50,7 +77,7 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses n
     }
     fn close_entry(harness_id: str, gone: |str, Option<protocol.CommandRecord>| -> ()) {
         pool.with({ mut p => for b in mut p.busy { if b.harness_id == harness_id { b.closing = true } } })
-        close_where(pool, { i => i.agent.start.entry.id == harness_id }, gone)
+        close_where(pool, { i => i.agent.start().entry.id == harness_id }, gone)
     }
     fn close_all(gone: |str, Option<protocol.CommandRecord>| -> ()) {
         for (id, left) in end_all(pool) { gone(id, left) }
@@ -58,14 +85,14 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses n
 }
 
 /// When it has waited long enough. At most a year, so that no setting can overflow the sum.
-priv fn Idle.until(i: Idle) -> u64 { i.since + std.num.min(i.agent.start.entry.idle_minutes, 525600) * 60 * SECOND }
+priv fn Idle.until(i: Idle) -> u64 { i.since + std.num.min(i.agent.start().entry.idle_minutes, 525600) * 60 * SECOND }
 
 /// So many programs are ended at once when the server ends.
 priv const MOST_AT_ONCE: u64 = 32
 
 /// Lets no new program start, and ends those without a turn. The others end after it. Side by side, because each may
 /// take a moment, and all of them have only a few seconds.
-priv fn end_all(pool: std.sync.Mutex<Pool>) -> Vec<(str, Option<protocol.CommandRecord>)> needs { AgentNeeds } {
+priv fn end_all(pool: std.sync.Mutex<Pool>) -> Vec<(str, Option<protocol.CommandRecord>)> needs { LiveNeeds } {
     let count = pool.with({ mut p => p.closed = true; for b in mut p.busy { b.closing = true }; p.idle.len() })
     let ended: std.sync.Mutex<Vec<(str, Option<protocol.CommandRecord>)>> = std.sync.Mutex.new([])
     scope {
@@ -77,7 +104,7 @@ priv fn end_all(pool: std.sync.Mutex<Pool>) -> Vec<(str, Option<protocol.Command
 }
 
 /// Ends idle programs until there are none.
-priv fn close_all_into(pool: std.sync.Mutex<Pool>, ended: std.sync.Mutex<Vec<(str, Option<protocol.CommandRecord>)>>) needs { AgentNeeds } {
+priv fn close_all_into(pool: std.sync.Mutex<Pool>, ended: std.sync.Mutex<Vec<(str, Option<protocol.CommandRecord>)>>) needs { LiveNeeds } {
     loop {
         let .Some(idle) = take_idle(pool, { _i => true }) else { return }
         let Idle { thread_id, agent, .. } = move idle
@@ -91,37 +118,36 @@ priv fn close_all_into(pool: std.sync.Mutex<Pool>, ended: std.sync.Mutex<Vec<(st
 priv const TEND_NS: u64 = 1 * SECOND
 priv const NOTE_NS: u64 = 5 * SECOND
 
-priv fn program_after(left: Option<protocol.CommandRecord>) -> protocol.HarnessProgram { if left is .Some(record) { .Left { record: record.clone() } } else { .Gone } }
+fn program_after(left: Option<protocol.CommandRecord>) -> protocol.HarnessProgram { if left is .Some(record) { .Left { record: record.clone() } } else { .Gone } }
 
 /// Hears what an idle program says. The thread counts as busy meanwhile, so a turn that begins now waits for this.
-priv fn tend_one(pool: std.sync.Mutex<Pool>, thread_id: str, now: u64, note: |str, protocol.HarnessProgram| -> (), works: |str, bool| -> ()) needs { AgentNeeds } {
+priv fn tend_one(pool: std.sync.Mutex<Pool>, thread_id: str, now: u64, note: |str, protocol.HarnessProgram| -> (), works: |str, bool| -> ()) needs { LiveNeeds } {
     let taken = pool.with({ mut p =>
         if p.busy.any({ b => b.thread_id == thread_id }) { return Option.None }
         let .Some(at) = p.idle.find_index({ i => i.thread_id == thread_id }) else { return Option.None }
         let found = p.idle.try_remove(at)
-        if found is .Some(i) { p.busy.push(Busy { thread_id: thread_id.clone(), harness_id: i.agent.start.entry.id.clone() }) }
+        if found is .Some(i) { p.busy.push(Busy { thread_id: thread_id.clone(), harness_id: i.agent.start().entry.id.clone() }) }
         move found
     })
     let .Some(idle) = move taken else { return }
     let Idle { agent, since, noted_at, .. } = move idle
-    let a = move agent
-    let working = try a.tend()
-    if working is .Err(_) {
+    let notes = now > noted_at + NOTE_NS
+    let (a, working) = agent.tend(notes, { program => note(thread_id, program); true })
+    let .Ok((is_working, is_busy)) = working else {
         // It ended by itself, or is of no use any more.
         let left = a.end(END_NS)
         note(thread_id, program_after(left))
         free_thread(pool, thread_id, { left => note(thread_id, program_after(left)) })
         return
     }
-    let is_working = working is .Ok(w) && w
-    if now > noted_at + NOTE_NS { noted_at = now; a.note_others({ program => note(thread_id, program); true }) }
-    let back = Idle { thread_id: thread_id.clone(), agent: move a, since: if is_working { now } else { since }, noted_at }
+    if notes { noted_at = now }
+    let back = Idle { thread_id: thread_id.clone(), agent: move a, since: if is_busy { now } else { since }, noted_at }
     pool.with({ mut p => p.idle.push_linear(move back) })
     works(thread_id, is_working)
     free_thread(pool, thread_id, { left => note(thread_id, program_after(left)) })
 }
 
-priv fn empty_pool(move pool: std.sync.Mutex<Pool>) needs { AgentNeeds } {
+priv fn empty_pool(move pool: std.sync.Mutex<Pool>) needs { LiveNeeds } {
     let Pool { idle, .. } = std.sync.Mutex.into_inner(move pool)
     idle.drain_with({ move i => let Idle { agent, .. } = move i; let _ = agent.end(0) })
 }
@@ -144,7 +170,7 @@ priv fn take_thread(pool: std.sync.Mutex<Pool>, thread_id: str, harness_id: str,
 }
 
 /// Lets the thread go. If its program has to end, that comes first, so that no new one is taken for it.
-priv fn free_thread(pool: std.sync.Mutex<Pool>, thread_id: str, gone: |Option<protocol.CommandRecord>| -> ()) needs { AgentNeeds } {
+priv fn free_thread(pool: std.sync.Mutex<Pool>, thread_id: str, gone: |Option<protocol.CommandRecord>| -> ()) needs { LiveNeeds } {
     let last = pool.with({ mut p =>
         let ends = p.closed || p.busy.any({ b => b.thread_id == thread_id && b.closing })
         let place = p.idle.find_index({ i => i.thread_id == thread_id })
@@ -158,7 +184,7 @@ priv fn free_thread(pool: std.sync.Mutex<Pool>, thread_id: str, gone: |Option<pr
     pool.with({ mut p => p.busy.retain({ b => b.thread_id != thread_id }) })
 }
 
-priv fn take_agent(pool: std.sync.Mutex<Pool>, thread_id: str) -> Option<Agent> {
+priv fn take_kept(pool: std.sync.Mutex<Pool>, thread_id: str) -> Option<Kept> {
     let found = pool.with({ mut p => if p.idle.find_index({ i => i.thread_id == thread_id }) is .Some(i) { p.idle.try_remove(i) } else { Option.None } })
     let .Some(idle) = move found else { return .None }
     let Idle { agent, .. } = move idle
@@ -167,7 +193,7 @@ priv fn take_agent(pool: std.sync.Mutex<Pool>, thread_id: str) -> Option<Agent> 
 
 /// Ends the idle programs for which `which` says so, each while its thread counts as busy, so that no new one of
 /// the same thread is taken for it. One whose thread is busy is left to that: see [[free_thread]].
-priv fn close_where(pool: std.sync.Mutex<Pool>, which: |Idle| -> bool, gone: |str, Option<protocol.CommandRecord>| -> ()) needs { AgentNeeds } {
+priv fn close_where(pool: std.sync.Mutex<Pool>, which: |Idle| -> bool, gone: |str, Option<protocol.CommandRecord>| -> ()) needs { LiveNeeds } {
     loop {
         let .Some(idle) = take_idle(pool, which) else { return }
         let Idle { thread_id, agent, .. } = move idle
@@ -182,17 +208,17 @@ priv fn take_idle(pool: std.sync.Mutex<Pool>, which: |Idle| -> bool) -> Option<I
         let busy = [b.thread_id.clone() for b in p.busy]
         let .Some(at) = p.idle.find_index({ i => which(i) && !busy.contains(i.thread_id) }) else { return Option.None }
         let taken = p.idle.try_remove(at)
-        if taken is .Some(i) { p.busy.push(Busy { thread_id: i.thread_id.clone(), harness_id: i.agent.start.entry.id.clone() }) }
+        if taken is .Some(i) { p.busy.push(Busy { thread_id: i.thread_id.clone(), harness_id: i.agent.start().entry.id.clone() }) }
         move taken
     })
 }
 
 // ------------------------------------------------------------------- a turn
 
-priv fn problem(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
+fn problem(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
 
 /// What a user should read about it.
-priv fn told(name: str, secrets: Vec<str>, what: Trouble, hint: str) -> protocol.Error {
+fn told(name: str, secrets: Vec<str>, what: Trouble, hint: str) -> protocol.Error {
     let error = match what {
         .Stopped => problem(.Busy, "It was stopped")
         .Refused { code, message } => if code == NOT_LOGGED_IN {
@@ -280,7 +306,7 @@ priv fn without_word(text: str, word: str) -> str {
 priv fn is_word_byte(b: u8) -> bool { b >= 128 || std.text.is_ascii_alnum(b) }
 
 priv fn run_turn(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
-    needs { AgentNeeds } fails { protocol.Error } {
+    needs { LiveNeeds } fails { protocol.Error } {
     if !take_thread(pool, turn.thread_id, turn.start.entry.id, cancel)? { return protocol.HarnessEnding { finish: .Cancelled } }
     let result = try run_taken(pool, variables, turn, cancel, note, on_event)
     free_thread(pool, turn.thread_id, { left => let _ = note(program_after(left)) })
@@ -289,23 +315,47 @@ priv fn run_turn(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryByte
 
 /// The turn, while its thread is ours.
 priv fn run_taken(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
-    needs { AgentNeeds } fails { protocol.Error } {
-    let kept = take_agent(pool, turn.thread_id)
-    if move kept is .Some(old) {
-        // One that ended meanwhile, or was started in another way, makes room for a new one.
-        let is_fit = is_same_start(old.start, turn.start) && old.session == turn.session_id && old.program.outcome().is_none()
-        if is_fit { return use_agent(pool, move old, turn, cancel, note, on_event)? }
-        let _ = note(program_after(old.end(END_NS)))
+    needs { LiveNeeds } fails { protocol.Error } {
+    if turn.start.entry.kind == .ClaudeCode { return run_claude(pool, variables, turn, cancel, note, on_event)? }
+    let kept = take_kept(pool, turn.thread_id)
+    if move kept is .Some(k) {
+        match move k {
+            .Acp { agent } => {
+                // One that ended meanwhile, or was started in another way, makes room for a new one.
+                let is_fit = is_same_start(agent.start, turn.start) && agent.session == turn.session_id && agent.program.outcome().is_none()
+                if is_fit { return use_agent(pool, move agent, turn, cancel, note, on_event)? }
+                let _ = note(program_after(agent.end(END_NS)))
+            }
+            .Claude { run } => { let _ = note(program_after(run.end(END_NS))) }
+        }
     }
     let agent = start_agent(variables, turn.start, note)?
     use_agent(pool, move agent, turn, cancel, note, on_event)?
+}
+
+/// A thread keeps its harness, so it never is another one.
+priv fn as_claude(move k: Kept, note: |protocol.HarnessProgram| -> bool) -> Option<Claude> needs { LiveNeeds } {
+    match move k { .Claude { run } => .Some(move run), .Acp { agent } => { let _ = note(program_after(agent.end(END_NS))); .None } }
+}
+
+/// The same for Claude Code, whose programs only stay when they work on.
+priv fn run_claude(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
+    needs { LiveNeeds } fails { protocol.Error } {
+    let taken = take_kept(pool, turn.thread_id)
+    let old = match move taken { .Some(k) => as_claude(move k, note), .None => Option<Claude>.None }
+    let (run, result) = claude_turn(variables, move old, turn, cancel, { _now => take_answers(pool, turn.thread_id) }, note, on_event)
+    if move run is .Some(r) {
+        let idle = Idle { thread_id: turn.thread_id.clone(), agent: .Claude { run: move r }, since: std.sys.Clock.now() }
+        pool.with({ mut p => p.idle.push_linear(move idle) })
+    }
+    result?
 }
 
 /// Whether a program started with `a` serves for `b` too.
 priv fn is_same_start(a: protocol.HarnessStart, b: protocol.HarnessStart) -> bool {
     let x = a.entry
     let y = b.entry
-    a.folder == b.folder && a.secret_variables == b.secret_variables && x.id == y.id && x.kind == y.kind && x.program == y.program && x.args == y.args && x.variables == y.variables && x.config_dir == y.config_dir
+    a.folder == b.folder && a.secret_variables == b.secret_variables && x.id == y.id && x.kind == y.kind && x.program == y.program && x.args == y.args && x.variables == y.variables && x.config_dir == y.config_dir && x.loads == y.loads
 }
 
 priv fn take_answers(pool: std.sync.Mutex<Pool>, thread_id: str) -> Vec<(str, Option<str>)> {
@@ -317,7 +367,7 @@ priv fn take_answers(pool: std.sync.Mutex<Pool>, thread_id: str) -> Vec<(str, Op
 
 /// Runs the turn, and afterwards keeps the program for the next one if it can go on.
 priv fn use_agent(pool: std.sync.Mutex<Pool>, move agent: Agent, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
-    needs { AgentNeeds } fails { protocol.Error } {
+    needs { LiveNeeds } fails { protocol.Error } {
     let a = move agent
     // How long it may stay idle can have changed.
     a.start = turn.start.clone()
@@ -334,7 +384,7 @@ priv fn use_agent(pool: std.sync.Mutex<Pool>, move agent: Agent, turn: protocol.
     let hint = a.login_hint()
     let secrets = a.secrets.clone()
     if is_fit {
-        let idle = Idle { thread_id: thread_id.clone(), agent: move a, since: std.sys.Clock.now() }
+        let idle = Idle { thread_id: thread_id.clone(), agent: .Acp { agent: move a }, since: std.sys.Clock.now() }
         pool.with({ mut p => p.idle.push_linear(move idle) })
     } else {
         let _ = note(program_after(a.end(if is_stopped_by(result) { 0 } else { END_NS })))
@@ -354,7 +404,7 @@ priv fn start_agent(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Harne
     if !(std.sys.Fs.exists(start.folder) ?? false) { fail problem(.NotFound, "There is no folder ${tools.visible_name(start.folder)}") }
     let started = try { tools.start_program(path, start.entry.args, start.folder, environment, { record => note(.Runs { record: record.clone() }) })? } catch { e => fail problem(.Unreachable, "${start.entry.name} can't be started: ${e.kind.message()}") }
     let .Some(program) = move started else { let _ = note(.Gone); fail problem(.Storage, "${start.entry.name} didn't start, because the server couldn't note it") }
-    Agent { start: start.clone(), program: move program, input: std.bytes.Bytes.new(), unsent: std.bytes.Bytes.new(), secrets: secrets_of(start.entry, environment) }
+    Agent { start: start.clone(), program: move program, unsent: std.bytes.Bytes.new(), secrets: secrets_of(start.entry, environment) }
 }
 
 // ------------------------------------------------------------ where and with what
@@ -373,7 +423,7 @@ fn environment_for(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Harnes
     kept
 }
 
-priv fn value_in(environment: Vec<str>, name: str) -> str {
+fn value_in(environment: Vec<str>, name: str) -> str {
     for e in environment { if e.starts_with("$name=") { return e[name.len() + 1..e.len()].clone() } }
     ""
 }
@@ -400,21 +450,23 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
 
 // ------------------------------------------------------------------ checking
 
-priv fn check_harness(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound needs { AgentNeeds, std.sys.Random } {
+priv fn check_harness(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound needs { LiveNeeds } {
     let found = protocol.HarnessFound { checks: [] }
     let environment = environment_for(variables, start)
-    let path = try find_program(start.entry.program, environment)
-    match path { .Ok(p) => found.checks.push(protocol.HarnessCheck { step: .Found, state: .Passed, text: tools.visible_name(p) }), .Err(e) => { found.fails(.Found, e.message, ""); return found.whole() } }
+    let path = try find_program(if start.entry.program.is_empty() && start.entry.kind == .ClaudeCode { "claude" } else { start.entry.program }, environment)
+    match path { .Ok(p) => found.checks.push(protocol.HarnessCheck { step: .Found, state: .Passed, text: tools.visible_name(p) }), .Err(e) => { add_failed(mut found, .Found, e.message, ""); return found.whole() } }
     // An empty folder, because it needs one and may read what is there.
     let temporary = value_in(environment, "TMPDIR")
     let name = std.bytes.Bytes.new()
     for b in std.sys.Random.bytes(8) ?? [] { name.push_hex(b.to_u64(), 2, .Lower) }
     let folder = "${if temporary.starts_with("/") { temporary } else { "/tmp" }}/bloodyharness-test-${name.to_str() ?? ""}"
-    if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(e) { found.fails(.Answers, "No folder to test it in: ${e.kind.message()}", ""); return found.whole() }
+    if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(e) { add_failed(mut found, .Answers, "No folder to test it in: ${e.kind.message()}", ""); return found.whole() }
     defer { std.sys.Fs.remove_tree(folder) ?? () }
-    let started = try start_agent(variables, protocol.HarnessStart { folder: folder.clone(), ..start.clone() }, note)
+    let there = protocol.HarnessStart { folder: folder.clone(), ..start.clone() }
+    if start.entry.kind == .ClaudeCode { check_claude(variables, there, cancel, note, mut found); return found.whole() }
+    let started = try start_agent(variables, there, note)
     match move started {
-        .Err(e) => found.fails(.Answers, e.message, "")
+        .Err(e) => add_failed(mut found, .Answers, e.message, "")
         .Ok(a) => {
             a.check(cancel, mut found)
             let _ = note(program_after(a.end(END_NS)))
@@ -423,7 +475,7 @@ priv fn check_harness(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Har
     found.whole()
 }
 
-priv fn protocol.HarnessFound.fails(mut f: protocol.HarnessFound, step: protocol.HarnessStep, text: str, fix: str) { f.checks.push(protocol.HarnessCheck { step, state: .Failed, text: text.clone(), fix: fix.clone() }) }
+fn add_failed(mut f: protocol.HarnessFound, step: protocol.HarnessStep, text: str, fix: str) { f.checks.push(protocol.HarnessCheck { step, state: .Failed, text: text.clone(), fix: fix.clone() }) }
 
 /// In their order, with those that weren't tried.
 priv fn protocol.HarnessFound.whole(move f: protocol.HarnessFound) -> protocol.HarnessFound {
@@ -437,7 +489,7 @@ priv fn protocol.HarnessFound.whole(move f: protocol.HarnessFound) -> protocol.H
 
 priv fn Agent.check(mut a: Agent, cancel: std.tasks.CancelToken, mut found: protocol.HarnessFound) needs { AgentNeeds } {
     let greeted = try a.greet(cancel)
-    if greeted is .Err(t) { found.fails(.Answers, told(a.start.entry.name, a.secrets, t, "").message, ""); return }
+    if greeted is .Err(t) { add_failed(mut found, .Answers, told(a.start.entry.name, a.secrets, t, "").message, ""); return }
     found.about.name = a.info.name.clone()
     found.about.program_version = a.info.program_version.clone()
     found.checks.push(protocol.HarnessCheck { step: .Version, state: if a.info.program_version.is_empty() { .Unknown } else { .Passed }, text: a.info.program_version.clone() })
@@ -449,7 +501,7 @@ priv fn Agent.check(mut a: Agent, cancel: std.tasks.CancelToken, mut found: prot
         a.open("", .None, cancel)?
     }
     if result is .Err(t) {
-        if t is .Refused { code, .. } && code == NOT_LOGGED_IN { found.about.login = .LoggedOut; found.fails(.LoggedIn, "Not logged in", fix) } else { found.fails(.Models, told(a.start.entry.name, a.secrets, t, "").message, "") }
+        if t is .Refused { code, .. } && code == NOT_LOGGED_IN { found.about.login = .LoggedOut; add_failed(mut found, .LoggedIn, "Not logged in", fix) } else { add_failed(mut found, .Models, told(a.start.entry.name, a.secrets, t, "").message, "") }
         return
     }
     found.checks.push(protocol.HarnessCheck { step: .LoggedIn, state: if found.about.login == .LoggedIn { .Passed } else { .Unknown } })

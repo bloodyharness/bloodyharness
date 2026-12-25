@@ -1,0 +1,151 @@
+/// What a project brings that makes Claude Code run programs of its own: hooks, MCP servers, helpers, and skills
+/// that allow themselves something. In a terminal it asks whether the folder is trusted. With `-p` it doesn't
+/// (`permissions`, "What runs before you trust a folder", read on 2026-12-25), so we ask.
+namespace harnesses
+
+/// A file longer than this can't be shown, so nobody can allow it.
+priv const MAX_FILE: u64 = 65536
+/// The most skills and commands of a project that we look at. With more, nobody can allow them.
+priv const MAX_SKILLS: u64 = 500
+
+@derive(Eq, Show)
+struct Brought {
+    file: protocol.ProjectFile
+    /// For people, below the project where it is.
+    name: str
+    /// All of it that matters, line by line.
+    text: str
+    /// All of that is in `text`.
+    is_whole: bool
+}
+
+/// What the project at `folder` brings. `own` are folders whose settings are the user's in any case. A file that
+/// can't be read counts, because Claude Code may see it otherwise. `secret` are names of values not to show.
+fn brought_by(folder: str, own: Vec<str>, secret: Vec<str>) -> Vec<Brought> needs { std.sys.Fs } {
+    let found: Vec<Brought> = []
+    let places: Vec<str> = [folder.clone()]
+    // The user's own settings for the project are at the top of a repository (`settings`). Guess: so may the rest be.
+    let at = folder.clone()
+    while at.len() > 1 {
+        if (try std.sys.Fs.lstat("$at/.git")) is .Ok(_) { if !places.contains(at) { places.push(at.clone()) }; break }
+        at = std.path.parent(at) ?? ""
+    }
+    let seen: Set<str> = Set.new()
+    for place in places {
+        if !own.contains(place) {
+            for name in [".claude/settings.json", ".claude/settings.local.json"] { add_settings(mut found, mut seen, "$place/$name", folder, secret) }
+        }
+        add_settings(mut found, mut seen, "$place/.mcp.json", folder, secret)
+        if own.contains(place) { continue }
+        let count = 0u64
+        add_skills(mut found, mut seen, "$place/.claude/skills", folder, 0, mut count)
+        add_skills(mut found, mut seen, "$place/.claude/commands", folder, 0, mut count)
+    }
+    found
+}
+
+/// Whether the user allowed all of this as it is now.
+fn are_allowed(files: Vec<Brought>, answer: protocol.ProjectFiles) -> bool { files.all({ f => answer.seen.contains(f.file) }) }
+
+/// The question about those that weren't allowed yet, and whether it shows all that they do.
+fn files_question(files: Vec<Brought>, before: Option<protocol.ProjectFiles>) -> (str, bool) {
+    let known: Vec<protocol.ProjectFile> = if before is .Some(b) { b.seen.clone() } else { [] }
+    let parts: Vec<str> = ["In a terminal, Claude Code would ask whether you trust this folder. These files of the project start programs, or allow Claude Code more:"]
+    let is_whole = true
+    for f in files {
+        if known.contains(f.file) { continue }
+        is_whole = is_whole && f.is_whole
+        parts.push("${f.name}${if known.any({ k => k.path == f.file.path }) { ", which has changed since you allowed it" } else { "" }}:\n${f.text}")
+    }
+    parts.push("If you refuse, Claude Code leaves out what the project brings, and uses only your own settings. You can change that in the settings of the project.")
+    let text = tools.visible(std.text.join(parts, "\n\n"))
+    if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_whole) }
+}
+
+priv fn hash_of(text: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str(text))
+    let out = std.bytes.Bytes.new()
+    for b in h.finish() { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+/// `.Err` when something is there that we can't read.
+priv fn read_file(path: str) -> Result<Option<str>, ()> needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { e => return if e.kind == .NotFound && (try std.sys.Fs.lstat(path)) is .Err(_) { .Ok(.None) } else { .Err(()) } }
+    // Reading a pipe could wait for ever.
+    if !(stat.kind is .File) || stat.len > MAX_FILE { return .Err(()) }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    if text.is_some() { .Ok(text) } else { .Err(()) }
+}
+
+priv fn shown_name(path: str, folder: str) -> str { tools.visible_name(if path.starts_with("$folder/") { path[folder.len() + 1..path.len()].clone() } else { path.clone() }) }
+
+priv fn add_unread(mut found: Vec<Brought>, path: str, folder: str) { found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: "" }, name: shown_name(path, folder), text: "  It can't be shown, because it is too long or can't be read.", is_whole: false }) }
+
+priv fn add_settings(mut found: Vec<Brought>, mut seen: Set<str>, path: str, folder: str, patterns: Vec<str>) needs { std.sys.Fs } {
+    if !seen.insert(path.clone()) { return }
+    let text = match read_file(path) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => return, .Err(_) => { add_unread(mut found, path, folder); return } }
+    let lines: Vec<str> = []
+    let doc = try std.json.Doc.parse(text)
+    let is_whole = true
+    match move doc {
+        .Ok(d) => { if d.root().is_object() && d.root().len() == 0 { return }; is_whole = add_lines(mut lines, "", d.root(), false, patterns, 0) }
+        // Claude Code may read it more kindly than we do.
+        .Err(_) => for l in text.lines() { lines.push(l.clone()) }
+    }
+    found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: hash_of(text) }, name: shown_name(path, folder), text: std.text.join(["  $l" for l in lines], "\n"), is_whole })
+}
+
+/// One line for each value, such as `hooks.Stop[0].hooks[0].command: ./x.sh`. Values that look like secrets by their
+/// name are left out, and say so. False when it is nested too deep.
+priv fn add_lines(mut lines: Vec<str>, name: str, n: std.json.DocNode, secret: bool, patterns: Vec<str>, depth: u64) -> bool {
+    if depth > 30 { lines.push("$name: …"); return false }
+    let is_whole = true
+    if n.is_object() && n.len() > 0 {
+        let all = n.fields()
+        while all.next(n) is .Some(f) {
+            let key = f.key_str()
+            let hides = secret || std.text.lower(name).ends_with("headers") || tools.is_secret_name(key, patterns)
+            is_whole = add_lines(mut lines, if name.is_empty() { key } else { "$name.$key" }, f.value, hides, patterns, depth + 1) && is_whole
+        }
+        return is_whole
+    }
+    if n.is_array() && n.len() > 0 {
+        let all = n.elems()
+        let i = 0u64
+        while all.next(n) is .Some(e) { is_whole = add_lines(mut lines, "$name[$i]", e, secret, patterns, depth + 1) && is_whole; i += 1 }
+        return is_whole
+    }
+    lines.push("$name: ${if secret && n.is_str() && (n.as_str() ?? "").len() > 0 { "[a value that is not shown here]" } else { raw_text(n, MAX_FILE) }}")
+    true
+}
+
+/// Skills and commands whose head allows them something, or that start a command by themselves (`hooks`, "Hooks in
+/// skills and agents").
+priv fn add_skills(mut found: Vec<Brought>, mut seen: Set<str>, folder: str, project: str, depth: u64, mut count: u64) needs { std.sys.Fs } {
+    if depth > 4 || !seen.insert(folder.clone()) { return }
+    let entries = try { std.sys.Fs.list(folder)? } catch { _ => return }
+    for e in entries {
+        let path = "$folder/${e.name}"
+        let is_folder = if (try std.sys.Fs.stat(path)) is .Ok(s) { s.kind is .Dir } else { false }
+        if is_folder { add_skills(mut found, mut seen, path, project, depth + 1, mut count); continue }
+        if !std.text.lower(e.name).ends_with(".md") { continue }
+        count += 1
+        if count > MAX_SKILLS { add_unread(mut found, folder, project); return }
+        let text = match read_file(path) { .Ok(.Some(t)) => t.clone(), .Ok(.None) => continue, .Err(_) => { add_unread(mut found, path, project); continue } }
+        let head = head_of(text)
+        // Commands that run while it is loaded.
+        let runs = text.contains("!`") || text.contains("```!")
+        if !(head.contains("hooks") || head.contains("allowed-tools")) && !runs { continue }
+        let shown = if runs { text } else { head }
+        found.push(Brought { file: protocol.ProjectFile { path: path.clone(), hash: hash_of(text) }, name: shown_name(path, project), text: std.text.join(["  $l" for l in shown.lines()], "\n"), is_whole: true })
+    }
+}
+
+/// What stands between the two lines of dashes at the start.
+priv fn head_of(text: str) -> str {
+    if !text.starts_with("---") { return "" }
+    let end = std.text.find(text[3..text.len()], "\n---") ?? return text.clone()
+    text[3..3 + end].trim()
+}

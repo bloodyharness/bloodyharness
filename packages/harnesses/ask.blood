@@ -1,0 +1,148 @@
+/// How a question of Claude Code reaches us and the answer goes back. For each run there is a socket of its own, in
+/// a folder that only this user can open. Claude Code starts our server program with `ask` for each question, which
+/// passes it on and waits.
+///
+/// An answer only goes back over the connection that the question came from. So whoever else finds the socket, such
+/// as a program that a model started, can ask but never answer.
+namespace harnesses
+
+/// The most questions at once, also of those that can't be shown.
+priv const MAX_CALLERS: u64 = 64
+priv const ASK_BYTES: u64 = 65536
+
+// ------------------------------------------------------------- the program
+
+/// `bloodyharness-server ask <socket>`: passes the question on its input on, and prints the answer. Whatever goes
+/// wrong is a no, also when we are gone.
+pub fn ask(path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let got = try { pass_on(path)? }
+    let answer = match got { .Ok(text) => text.clone(), .Err(_) => decision_text(.None, [], "BloodyHarness can't be reached, so nobody can allow this.", false) }
+    std.sys.Stdio.write_out(std.bytes.of_str("$answer\n")) ?? ()
+}
+
+priv fn pass_on(path: str) -> str needs { std.sys.Net, std.sys.Unix, std.sys.Stdio } fails { std.sys.IoError } {
+    let question = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut question)? > 0 { if question.len() > MAX_MESSAGE { fail std.sys.io(.Invalid, "the question") } }
+    let line = std.text.from_utf8_lossy(question.view_of())
+    // Outside of texts, JSON has line ends only between its parts.
+    let whole = "${line.replace("\r", " ").replace("\n", " ")}\n"
+    let fd = std.sys.Unix.connect(path)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.send(fd, std.bytes.of_str(whole))?
+    let answer = Lines {}
+    loop {
+        // Half an answer is none.
+        if answer.next() is .Some((from, end)) { return std.text.from_utf8_lossy(answer.bytes.view_range(from, end)) }
+        if std.sys.Net.recv_upto(fd, mut answer.bytes, ASK_BYTES)? == 0 { fail std.sys.io(.BrokenPipe, path) }
+    }
+}
+
+// ---------------------------------------------------------------- our side
+
+/// Someone who asks.
+linear struct Caller {
+    fd: std.os.Fd
+    number: u64
+    input: Lines = Lines {}
+    /// All that it said, once that is whole.
+    asked: Option<str> = .None
+    asked_at: u64 = 0
+    unsent: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// It has an answer, and only has to read it.
+    answered: bool = false
+    gone: bool = false
+}
+
+linear struct Desk {
+    listener: std.os.Fd
+    folder: str
+    callers: Vec<Caller>
+    next: u64 = 1
+}
+
+bundle DeskNeeds = { std.sys.Net, std.sys.Fs, std.sys.Clock }
+
+/// A folder that only this user can open, for the time of a run.
+fn private_folder(temporary: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let name = std.bytes.Bytes.new()
+    let numbers = try { std.sys.Random.bytes(8)? } catch { _ => fail std.sys.io(.Denied, "random numbers") }
+    for b in numbers { name.push_hex(b.to_u64(), 2, .Lower) }
+    // The path of a socket can have about 100 bytes, and std adds some while it makes one.
+    let base = if temporary.starts_with("/") && temporary.len() < 60 { if temporary.ends_with("/") { temporary[0..temporary.len() - 1].clone() } else { temporary.clone() } } else { "/tmp" }
+    let folder = "$base/bh-${name.to_str() ?? ""}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    folder
+}
+
+fn open_desk(folder: str) -> Desk needs { std.sys.Net } fails { std.sys.IoError } {
+    // Provided here, because a service whose calls come from several tasks, as ours, may not hold it.
+    let listener = provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode("$folder/s", 16, 0o600)? }
+    let ready = try std.sys.Net.set_nonblocking(listener, true)
+    if ready is .Err(e) { std.sys.Net.close(move listener) ?? (); fail e.clone() }
+    Desk { listener: move listener, folder: folder.clone(), callers: Vec.new_linear<Caller>() }
+}
+
+fn Desk.socket(d: Desk) -> str { "${d.folder}/s" }
+
+/// Whoever still waits sees the connection end, and that is a no.
+fn Desk.close(move d: Desk) needs { DeskNeeds } {
+    let Desk { listener, folder, callers, .. } = move d
+    for c in move callers { c.close() }
+    std.sys.Net.close(move listener) ?? ()
+    std.sys.Fs.remove_tree(folder) ?? ()
+}
+
+fn Caller.close(move c: Caller) needs { std.sys.Net } {
+    let Caller { fd, .. } = move c
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Takes in and sends what is there now, without waiting.
+fn Desk.look(mut d: Desk) needs { DeskNeeds } {
+    while d.callers.len() < MAX_CALLERS {
+        let next = try std.sys.Net.accept_nonblocking(d.listener)
+        match move next {
+            .Ok(fd) => { d.callers.push_linear(Caller { fd: move fd, number: d.next }); d.next += 1 }
+            .Err(_) => break
+        }
+    }
+    let i = 0u64
+    while i < d.callers.len() {
+        d.callers[i].look()
+        if d.callers[i].gone { if d.callers.try_remove(i) is .Some(c) { c.close() } } else { i += 1 }
+    }
+}
+
+priv fn Caller.look(mut c: Caller) needs { DeskNeeds } {
+    while !c.gone && !c.unsent.is_empty() {
+        let sent = try std.sys.Net.send_from(c.fd, c.unsent, 0)
+        match sent { .Ok(n) => c.unsent.consume(n), .Err(e) => { if e.kind != .WouldBlock { c.gone = true }; break } }
+    }
+    if c.answered && c.unsent.is_empty() { c.gone = true }
+    while !c.gone {
+        let got = try std.sys.Net.recv_upto(c.fd, mut c.input.bytes, ASK_BYTES)
+        match got {
+            .Ok(0) => c.gone = true
+            .Ok(_) => {
+                // Only one question for each connection.
+                if c.asked.is_some() || c.input.bytes.len() > MAX_MESSAGE { c.gone = true; return }
+                if c.input.next() is .Some((from, end)) { c.asked = .Some(std.text.from_utf8_lossy(c.input.bytes.view_range(from, end))); c.asked_at = std.sys.Clock.now() }
+            }
+            .Err(e) => { if e.kind != .WouldBlock { c.gone = true }; return }
+        }
+    }
+}
+
+/// Gives caller `number` its answer. Nothing happens if it is gone.
+fn Desk.answer(mut d: Desk, number: u64, decision: str) needs { DeskNeeds } {
+    let .Some(i) = d.callers.find_index({ c => c.number == number && !c.answered }) else { return }
+    d.callers[i].answered = true
+    d.callers[i].unsent.push_str("$decision\n")
+    d.callers[i].look()
+}
+
+/// Refuses everyone who asks.
+fn Desk.refuse_all(mut d: Desk, why: str, ends: bool) needs { DeskNeeds } {
+    for number in [c.number for c in d.callers if c.asked.is_some() && !c.answered] { d.answer(number, decision_text(.None, [], why, ends)) }
+}
