@@ -1,4 +1,243 @@
 /// Connects to a server, behind [[protocol.Harness]].
+///
+/// ```blood
+/// let link = client.Link.new(client.local(".")?)
+/// defer link.close()
+/// scope {
+///     let work = fork { link.run() }
+///     defer { link.stop(); std.tasks.Task.join_ok(move work) }
+///     provide { client.Connected(link) } { show_window() }
+/// }
+/// ```
 namespace client
 
-priv const PLACEHOLDER: bool = true
+const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+const SERVER: std.sys.Token = std.sys.Token { raw: 1 }
+const CLOSING: str = "the app is closing"
+/// How long a server gets to answer the greeting. Generous, since SSH may still be connecting.
+priv const HELLO_NS: u64 = 30000000000u64
+/// How long commands already sent may still take once the app wants to close.
+priv const LINGER_NS: u64 = 500000000u64
+priv const FIRST_DELAY_NS: u64 = 250000000u64
+priv const LONGEST_DELAY_NS: u64 = 5000000000u64
+/// A connection that lasted this long was a good one, so the next delay is short again.
+priv const STEADY_NS: u64 = 10000000000u64
+
+/// One app's connection to one server, kept up by [[Link.run]].
+pub struct Link {
+    priv target: Target
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
+}
+
+/// Prepares a connection without making it.
+pub fn Link.new(move target: Target) -> Link { Link { target: move target, inbox: std.sync.Shared.new_mutex(Inbox {}) } }
+
+pub fn Link.close(move link: Link) {
+    let Link { inbox, .. } = move link
+    std.sync.Shared.release_mutex_with(move inbox, { move b => b.close() })
+}
+
+/// Asks [[Link.run]] to end. It does so at once, or within about half a second if commands are
+/// still unanswered. The server and its replies carry on.
+pub fn Link.stop(link: Link) {
+    std.sync.Shared.with_mutex(link.inbox, { mut b =>
+        b.stopping = true
+        b.wake()
+    })
+}
+
+/// The real layer for [[protocol.Harness]]. Works while [[Link.run]] runs in another task.
+///
+/// - A command sent while not connected waits for the attempt to connect that is under way, or the
+///   next one. If that fails, so does the command, saying that it was not sent.
+/// - Every command gets one `Reply` or `Failed`. Nothing is ever sent twice.
+/// - After `Shutdown` is answered, the server is started again only when another command is sent.
+/// - `Failed` for a lost connection comes just before the `Lost` it belongs to.
+/// - Everything between `Connected` and `Lost` came from that connection.
+pub layer Connected(link: Link): protocol.Harness {
+    fn send(command: protocol.Command) -> u64 { std.sync.Shared.with_mutex(link.inbox, { mut b => b.send(command) }) }
+    fn poll() -> Vec<protocol.Incoming> { std.sync.Shared.with_mutex(link.inbox, { mut b => b.take() }) }
+}
+
+/// What the connection's task keeps for itself.
+struct Worker {
+    poller: std.sys.Poller
+    events: Vec<std.sys.PollEvent> = []
+    /// The server we started, if any, until it ends or we do.
+    servers: Vec<std.sys.IoChild> = Vec.new_linear<std.sys.IoChild>()
+    /// When to stop waiting for answers, once the app wants to close.
+    quit_at: Option<u64> = .None
+}
+
+/// Sleeps until `until`, the server sends something, or the app does.
+fn Worker.wait(mut w: Worker, until: Option<u64>) needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let time = w.time_left(until)
+    try { let _ = std.sys.Poll.wait(mut w.poller, mut w.events, time)? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+}
+
+/// How long until `until` or the time to quit, whichever is first.
+fn Worker.time_left(w: Worker, until: Option<u64>) -> Option<u64> needs { std.sys.Clock } {
+    let first = if until is .Some(a) && w.quit_at is .Some(b) { Option.Some(std.num.min(a, b)) } else if until.is_some() { until } else { w.quit_at }
+    if first is .Some(at) { .Some(at.saturating_sub(std.sys.Clock.now())) } else { .None }
+}
+
+/// True once the app wants to close and has nothing left to wait for.
+fn Worker.should_quit(mut w: Worker, link: Link) -> bool needs { std.sys.Clock, std.tasks.Tasks } {
+    if std.tasks.scope_cancelled() { return true }
+    let (stopping, owed) = std.sync.Shared.with_mutex(link.inbox, { mut b => (b.stopping, !b.waiting.is_empty() || !b.unanswered.is_empty()) })
+    if !stopping { return false }
+    if !owed { return true }
+    let now = std.sys.Clock.now()
+    if w.quit_at.is_none() { w.quit_at = .Some(now + LINGER_NS) }
+    w.quit_at is .Some(at) && now >= at
+}
+
+/// Connects, and reconnects whenever the connection is lost, until [[Link.stop]]. Run it in a task
+/// of its own, once.
+pub fn Link.run(link: Link) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let prepared = try prepare(link)
+    let poller = match move prepared {
+        .Ok(p) => p
+        .Err(e) => {
+            std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose("Can't wait for the server: ${e.kind.message()}"); b.finish() })
+            return
+        }
+    }
+    let w = Worker { poller: move poller }
+    let delay = FIRST_DELAY_NS
+    while !w.should_quit(link) {
+        std.sync.Shared.with_mutex(link.inbox, { mut b => b.connection(.Connecting) })
+        let dialled = w.dial(link)
+        let begun = std.sys.Clock.now()
+        let reason = match move dialled {
+            .Ok(wire) => link.talk(move wire, mut w)
+            .Err(why) => why
+        }
+        if w.should_quit(link) { break }
+        std.sync.Shared.with_mutex(link.inbox, { mut b => b.lose(reason) })
+        let now = std.sys.Clock.now()
+        if now.saturating_sub(begun) > STEADY_NS { delay = FIRST_DELAY_NS }
+        let resume = now + delay
+        while std.sys.Clock.now() < resume && !w.should_quit(link) { w.wait(.Some(resume)) }
+        while link.is_unneeded() && !w.should_quit(link) { w.wait(.None) }
+        delay = std.num.min(delay * 2, LONGEST_DELAY_NS)
+    }
+    std.sync.Shared.with_mutex(link.inbox, { mut b => b.finish() })
+    w.let_server_go()
+    let Worker { poller, servers, .. } = move w
+    servers.drain_with({ move child => std.sys.IoChild.abort(move child) })
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Opens the poller that the app's thread can wake.
+priv fn prepare(link: Link) -> std.sys.Poller needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { std.sys.Poll.close(mut poller) ?? () }
+    let waker = poller.waker(WAKE)?
+    std.sync.Shared.with_mutex(link.inbox, { mut b => b.set_waker(.Some(waker.share())) })
+    waker.release()
+    poller
+}
+
+/// True after the user stopped the server, until there is a command for it.
+priv fn Link.is_unneeded(link: Link) -> bool {
+    std.sync.Shared.with_mutex(link.inbox, { mut b =>
+        if !b.waiting.is_empty() { b.server_stopped = false }
+        b.server_stopped
+    })
+}
+
+/// Uses a new connection until it ends, and answers why it did.
+priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let input = LineBuffer {}
+    let output = std.bytes.Bytes.new()
+    push_request(mut output, protocol.Request { id: 0, command: .Hello { version: protocol.VERSION, client: "bloodyharness" } })
+    let greeted = false
+    let hello_by = std.sys.Clock.now() + HELLO_NS
+    let ending: Option<str> = .None
+    while ending.is_none() {
+        let written = wire.write(mut output)
+        while written == .Some && greeted && link.next_request(mut output) { written = wire.write(mut output) }
+        // Even when nothing more can be written, answers may still be waiting to be read.
+        let until: Option<u64> = if written == .Closed { .Some(0) } else if greeted { .None } else { .Some(hello_by) }
+        let got = wire.read(mut input.bytes, mut w, until, written == .Nothing)
+        while ending.is_none() && input.next() is .Some(line) { ending = link.receive(line, mut greeted) }
+        if ending.is_some() { break }
+        if got == .Closed || (written == .Closed && got == .Nothing) { ending = .Some("The server closed the connection") }
+        else if w.should_quit(link) { ending = .Some(CLOSING.clone()) }
+        else if !greeted && std.sys.Clock.now() >= hello_by { ending = .Some("The server didn't answer in time") }
+    }
+    wire.close(ending ?? "")
+}
+
+priv fn push_request(mut output: std.bytes.Bytes, request: protocol.Request) {
+    output.push_str(protocol.encode_request(request))
+    output.push_byte(10u8)
+}
+
+/// Adds the next waiting command to `output`. False when there is none.
+priv fn Link.next_request(link: Link, mut output: std.bytes.Bytes) -> bool {
+    let next = std.sync.Shared.with_mutex(link.inbox, { mut b => b.next_request() })
+    let .Some(request) = next else { return false }
+    push_request(mut output, request)
+    if output.len() > protocol.MAX_MESSAGE_BYTES {
+        output.clear()
+        // The server would refuse it without being able to say which command it was.
+        std.sync.Shared.with_mutex(link.inbox, { mut b => b.fail_command(request.id, protocol.Error { kind: .Invalid, message: "This is too long to send" }) })
+    }
+    true
+}
+
+/// Takes in one line. Answers why the connection must end, if it must.
+priv fn Link.receive(link: Link, line: Line, mut greeted: bool) -> Option<str> {
+    match line {
+        .Text { text } => {
+            if text.trim().is_empty() { return .None }
+            let message = try { protocol.decode_server_message(text)? } catch { e => return link.receive_broken(text, e.message, greeted) }
+            if !greeted { return check_welcome(message, mut greeted, link) }
+            // A closure can't take ownership, but it can empty this.
+            let arrived: Option<protocol.ServerMessage> = .Some(move message)
+            std.sync.Shared.with_mutex(link.inbox, { mut b =>
+                let .Some(m) = std.mem.replace(mut arrived, .None) else { return .None }
+                match move m {
+                    .Reply { id, reply } => { b.reply(id, reply); .None }
+                    .Failed { id: .Some(id), error } => { b.fail_command(id, error); .None }
+                    // One of our commands will never be answered, and we can't tell which.
+                    .Failed { id: .None, error } => .Some("The server couldn't read a command: ${error.message}")
+                    .Event { notice } => { b.event(notice, text.len()); .None }
+                }
+            })
+        }
+        .Broken { start, why } => link.receive_broken(start, why, greeted)
+    }
+}
+
+/// An unreadable answer fails its command. Anything else unreadable may have been an event, so the
+/// app is told to fetch everything again.
+priv fn Link.receive_broken(link: Link, start: str, why: str, greeted: bool) -> Option<str> {
+    let id = find_id(start)
+    // Before the greeting it may be a login message from a remote machine.
+    if !greeted { return if id == .Some(0) { .Some("The server's greeting can't be read: $why") } else { .None } }
+    std.sync.Shared.with_mutex(link.inbox, { mut b =>
+        if id is .Some(i) { b.fail_command(i, protocol.Error { kind: .BadMessage, message: "The server's answer can't be read: $why" }) } else { b.reload() }
+    })
+    .None
+}
+
+/// Looks for the answer to our greeting.
+priv fn check_welcome(message: protocol.ServerMessage, mut greeted: bool, link: Link) -> Option<str> {
+    match message {
+        .Reply { id: 0, reply: .Welcome { version, server } } => {
+            if version != protocol.VERSION { return .Some(mismatch("$server speaks version $version")) }
+            greeted = true
+            std.sync.Shared.with_mutex(link.inbox, { mut b => b.connection(.Connected) })
+            .None
+        }
+        .Failed { id: .Some(0), error } => .Some(if error.kind == .VersionMismatch { mismatch(error.message) } else { "The server refused the connection: ${error.message}" })
+        _ => .None
+    }
+}
+
+priv fn mismatch(detail: str) -> str {
+    "The app and the server are different versions. Update the older one, then restart it. The app speaks version ${protocol.VERSION} of the protocol. The server says: $detail"
+}

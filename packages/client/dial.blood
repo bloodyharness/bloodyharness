@@ -1,0 +1,148 @@
+/// Reaching a server, starting one if needed.
+namespace client
+
+/// For development: the server program to start instead of the one beside the app.
+pub const SERVER_VARIABLE: str = "BLOODYHARNESS_SERVER"
+
+priv const SERVER_PROGRAM: str = "bloodyharness-server"
+/// How long to keep trying to reach a local server.
+priv const DIAL_NS: u64 = 10000000000u64
+/// The least time between two attempts to start one.
+priv const RESTART_NS: u64 = 500000000u64
+/// The server's exit status when another one already has the folders. Then that one will answer.
+priv const ALREADY_RUNNING: u8 = 3u8
+/// The longest name std adds beside a socket while creating it: `/.bsXXXXXXXX/s`.
+priv const STAGING_BYTES: u64 = 14u64
+
+/// How to reach a server. Get one from [[local]] or [[through]].
+pub enum Target {
+    /// The server at `socket`. If nothing answers, `server` is started in the background.
+    Local { socket: str, server: std.sys.Command },
+    /// A program whose input and output lead to a server.
+    Through { command: std.sys.Command },
+}
+
+/// This user's server for the current folders. `project` is used only when `BLOODYHARNESS_DEV=1`,
+/// and may be `.`.
+pub fn local(project: str) -> Target needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { protocol.Error } {
+    let base = store.locate(project)?.base
+    let socket = socket_path(base, std.os.current_euid() ?? 0)
+    // The server finds its folders the same way, so it must start in the project.
+    let cwd = std.path.parent(base) ?? "/"
+    .Local { socket, server: command(server_program()?, ["serve"], cwd) }
+}
+
+/// Runs `program` directly, without a shell. For example `ssh` with `["host",
+/// "bloodyharness-server", "connect"]`. The command runs on this machine, so it must only ever come
+/// from the user's own settings.
+pub fn through(program: str, args: Vec<str>) -> Target { .Through { command: command(program, args, "") } }
+
+priv fn command(program: str, args: Vec<str>, cwd: str) -> std.sys.Command {
+    std.sys.Command { program: program.clone(), args: args.clone(), cwd: cwd.clone(), stdout: .Null, stderr: .Null, timeout_ns: 0 }
+}
+
+/// The override, then the program beside this one, then whatever `PATH` has.
+priv fn server_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { protocol.Error } {
+    let wanted = std.sys.Env.var(SERVER_VARIABLE) ?? ""
+    if !wanted.is_empty() {
+        if !(std.sys.Fs.exists(wanted) ?? false) { fail unreachable("$SERVER_VARIABLE is set to $wanted, which doesn't exist") }
+        return std.sys.Fs.resolve(wanted) ?? wanted
+    }
+    let own = std.sys.Process.self_path() ?? ""
+    let beside = std.path.join(std.path.parent(own) ?? "", SERVER_PROGRAM)
+    if !own.is_empty() && (std.sys.Fs.exists(beside) ?? false) { beside } else { SERVER_PROGRAM.clone() }
+}
+
+/// Must match `socket_path` in the `server` package.
+fn socket_path(base: str, uid: u32) -> str {
+    let dir = std.path.join(base, "run")
+    if dir.len() + STAGING_BYTES <= std.os.UNIX_PATH_MAX { return std.path.join(dir, "server.sock") }
+    let hash = std.hash.Xxh64.new(0)
+    hash.update(std.bytes.of_str(base))
+    let name = std.bytes.Bytes.new()
+    name.push_hex(hash.finish(), 16, .Lower)
+    "/tmp/bloodyharness-$uid/${name.to_str() ?? "server"}.sock"
+}
+
+/// Opens a connection, or says why it can't.
+fn Worker.dial(mut w: Worker, link: Link) -> Result<Wire, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    match link.target {
+        .Local { socket, server } => w.dial_socket(link, socket, server)
+        .Through { command } => {
+            let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+            let started = try std.sys.spawn_io(command, options)
+            match move started {
+                .Ok(child) => .Ok(Wire.of_program(move child, command.program))
+                .Err(e) => .Err("Can't run ${command.program}: ${e.kind.message()}")
+            }
+        }
+    }
+}
+
+/// Two apps may do this at once: the server's own lock lets one server win, and both apps reach
+/// that one.
+priv fn Worker.dial_socket(mut w: Worker, link: Link, path: str, server: std.sys.Command) -> Result<Wire, str>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let give_up = std.sys.Clock.now() + DIAL_NS
+    let start_at = 0u64
+    let pause = 1000000u64
+    while std.sys.Clock.now() < give_up {
+        // Asked before connecting, so that a server which failed has had its last chance.
+        let ended = w.server_exit()
+        let attempt = try std.sys.Unix.connect(path)
+        if move attempt is .Ok(fd) { return w.use_socket(move fd) }
+        if ended is .Some(exit) && !(exit is .Code { code } && (code == 0 || code == ALREADY_RUNNING)) {
+            let how = match exit { .Code { code } => "status $code", .Signal { number } => "signal $number", .Unknown => "no status" }
+            return .Err("The server stopped while starting ($how). Run \"${server.program} serve\" in a terminal to see why")
+        }
+        let now = std.sys.Clock.now()
+        if w.servers.is_empty() && now >= start_at {
+            let started = try w.start_server(server)
+            if started is .Err(e) { return .Err("Can't start the server ${server.program}: ${e.kind.message()}") }
+            start_at = now + RESTART_NS
+            pause = 1000000
+        }
+        if w.should_quit(link) { return .Err(CLOSING.clone()) }
+        w.wait(.Some(now + pause))
+        pause = std.num.min(pause * 2, 50000000)
+    }
+    .Err("The server didn't start in time")
+}
+
+priv fn Worker.use_socket(mut w: Worker, move fd: std.os.Fd) -> Result<Wire, str> needs { std.sys.Net, std.sys.Unix, std.sys.Poll } {
+    let ready = try {
+        // Someone else's program could be listening there.
+        if std.os.current_euid() != .Some(std.sys.Unix.peer(fd)?.uid()) { fail std.sys.io(.Denied, "") }
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut w.poller, fd.borrow(), SERVER, std.sys.Interest.of(.Readable))?
+    }
+    if ready is .Err(e) {
+        std.sys.Net.close(move fd) ?? ()
+        return .Err("Can't use the server's socket: ${e.kind.message()}")
+    }
+    .Ok(Wire.of_socket(move fd))
+}
+
+/// Starts a server that outlives this program and holds none of its streams.
+priv fn Worker.start_server(mut w: Worker, server: std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    w.servers.push_linear(std.sys.spawn_io(server, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true })?)
+}
+
+/// How the server we started ended, if it has. Also lets the system forget it.
+priv fn Worker.server_exit(mut w: Worker) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    if w.servers.is_empty() { return .None }
+    let exit = w.servers[0].try_wait() ?? .Some(.Unknown)
+    if exit.is_some() { w.let_server_go() }
+    exit
+}
+
+/// Stops looking after the server we started, without stopping it.
+fn Worker.let_server_go(mut w: Worker) needs { std.sys.Process } {
+    for child in move std.mem.replace(mut w.servers, Vec.new_linear<std.sys.IoChild>()) {
+        let detached = std.sys.IoChild.detach(move child)
+        if move detached is .Err(e) {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
