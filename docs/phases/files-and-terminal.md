@@ -178,7 +178,7 @@ Built on 2026-12-25 in `packages/terminals`, `packages/server/terminals.blood` a
 
 Commands and harness programs have a record on disk instead, and the next server ends what is left of them. Both use the same rules for ending, in `packages/tools/processes.blood`.
 
-**The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals. If someone ends the watcher itself, the server starts another one the next time a terminal opens or closes. Until then a crash would leave programs behind.
+**The watcher** is our server program, started again with the argument `watch`. It gets only the numbers and start times of the shells, no variables and no folder. When the server is gone, it ends what is left in their sessions, then itself. It leaves a session alone if its number belongs to someone else by now. It isn't tied to terminals. If someone ends the watcher itself, the server starts another one the next time it does anything. Until then a crash would leave programs behind.
 
 **What a program of the same user can do:** read and write the server's socket, and write to the terminal's device. That is so for every terminal program. A model's commands run as this user too, so the promise that a model can't use your terminal holds for its tools, but not against a command that you allow. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
 
