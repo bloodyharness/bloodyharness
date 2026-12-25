@@ -1,0 +1,146 @@
+/// Going through the files of a project, without what its ignore files exclude.
+///
+/// Blood's `walk` can't do this safely here: it follows an ignore file that is a link, reads
+/// `.gitignore`'s relatives in every folder above, and goes through a large ignore file without a
+/// chance to stop. So we use only its rules, and go through the folders ourselves.
+namespace tools
+
+/// A larger ignore file isn't used. Every name is compared with every rule in it.
+priv const MAX_IGNORE_FILE: u64 = 65536
+/// The most ignore files at once, in all the folders around a file, in bytes.
+priv const MAX_IGNORE: u64 = 262144
+
+priv struct Entry {
+    path: str
+    /// Relative to where the walk started.
+    rel: str
+    name: str
+    kind: std.sys.FileKind
+    /// 1 for what is directly in the first folder.
+    depth: u64
+}
+
+/// A folder that isn't finished yet.
+priv struct Folder {
+    path: str
+    rel: str
+    /// Relative to where the rules start.
+    ruled: str
+    entries: Vec<std.sys.DirEntry>
+    at: u64
+    /// What to go back to when it is finished.
+    mark: (u64, u64)
+    floor: u64
+    loaded: u64
+}
+
+priv struct FolderWalk {
+    rules: walk.Ignore
+    /// Someone asked for an ignored folder by its name, so nothing in it is skipped.
+    ignore_nothing: bool
+    folders: Vec<Folder>
+    /// Bytes of ignore files in `rules`.
+    loaded: u64
+    /// Ignore files that weren't used because of their size.
+    unused: Vec<str>
+    /// Folders that couldn't be read.
+    unreadable: u64
+}
+
+/// A walk through nothing.
+priv fn no_walk() -> FolderWalk { FolderWalk { rules: walk.Ignore.empty(), ignore_nothing: false, folders: [], loaded: 0, unused: [], unreadable: 0 } }
+
+/// Starts in folder `path`. Rules come from the folders between `root` and `path` and from those in
+/// `path`, never from outside `root`.
+priv fn start_walk(root: str, path: str) -> FolderWalk needs { std.sys.Fs } {
+    let w = no_walk()
+    let at = if is_inside(root, path) { root.clone() } else { path.clone() }
+    let ruled = ""
+    for part in std.text.split(below(at, path), "/") {
+        if part.is_empty() { continue }
+        w.load(at, ruled, std.sys.Fs.list(at) ?? [])
+        ruled = joined(ruled, part)
+        at = std.path.join(at, part)
+        if is_git(part) || w.rules.ignored(ruled, .Dir) { w.ignore_nothing = true; break }
+    }
+    w.open(path, "", if is_inside(root, path) { below(root, path) } else { "" })
+    w
+}
+
+priv fn joined(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else { "$folder/$name" } }
+
+priv fn is_git(name: str) -> bool { std.text.eq_ignore_ascii_case(name, ".git") }
+
+priv fn FolderWalk.open(mut w: FolderWalk, path: str, rel: str, ruled: str) needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(path)
+    let .Ok(entries) = move listed else { w.unreadable = w.unreadable + 1; return }
+    let folder = Folder { path: path.clone(), rel: rel.clone(), ruled: ruled.clone(), entries: [], at: 0, mark: w.rules.mark(), floor: w.rules.peek_repo(), loaded: w.loaded }
+    if !w.ignore_nothing { w.load(path, ruled, entries) }
+    folder.entries = move entries
+    w.folders.push(move folder)
+}
+
+/// Adds the rules of one folder. An ignore file that is a link isn't used, because what is missing from
+/// a list would then show what is in some other file.
+priv fn FolderWalk.load(mut w: FolderWalk, path: str, ruled: str, entries: Vec<std.sys.DirEntry>) needs { std.sys.Fs } {
+    for e in entries {
+        if !is_git(e.name) { continue }
+        // Another repository doesn't follow the rules of the one around it.
+        if !ruled.is_empty() { let _ = w.rules.enter_repo() }
+        let own = std.path.join(path, "${e.name}/info/exclude")
+        if e.kind is .Dir && is_unmoved(own) { w.add(own, ruled, .Exclude) }
+    }
+    for (name, tier) in [(".gitignore", walk.Tier.Gitignore), (".ignore", walk.Tier.Ignore), (".rgignore", walk.Tier.Rgignore)] {
+        for e in entries { if e.name == name && e.kind is .File { w.add(std.path.join(path, name), ruled, tier) } }
+    }
+}
+
+priv fn FolderWalk.add(mut w: FolderWalk, path: str, ruled: str, tier: walk.Tier) needs { std.sys.Fs } {
+    let room = std.num.min(MAX_IGNORE_FILE, MAX_IGNORE - std.num.min(MAX_IGNORE, w.loaded))
+    let read = try snapshot(path, "", room)
+    match move read {
+        .Ok(.Some(s)) => {
+            w.loaded = w.loaded + s.bytes.len()
+            w.rules.add_bytes_tiered(ruled, .UnderRoot, s.bytes, tier)
+        }
+        .Ok(.None) => ()
+        .Err(_) => w.unused.push(joined(ruled, std.path.file_name(path) ?? ""))
+    }
+}
+
+/// The next file or folder, in the order of their names. Goes into a folder only after [[enter_folder]].
+priv fn next_entry(mut w: FolderWalk) -> Option<Entry> {
+    loop {
+        if w.folders.is_empty() { break .None }
+        let top = w.folders.len() - 1
+        let at = w.folders[top].at
+        if at >= w.folders[top].entries.len() { leave_folder(mut w); continue }
+        w.folders[top].at = at + 1
+        let e = w.folders[top].entries[at].clone()
+        if is_git(e.name) { continue }
+        if !w.ignore_nothing && w.rules.ignored(joined(w.folders[top].ruled, e.name), if e.kind is .Dir { .Dir } else { .File }) { continue }
+        break .Some(Entry { path: std.path.join(w.folders[top].path, e.name), rel: joined(w.folders[top].rel, e.name), name: e.name.clone(), kind: e.kind, depth: top + 1 })
+    }
+}
+
+/// Goes into the folder that [[next_entry]] just returned.
+priv fn enter_folder(mut w: FolderWalk, e: Entry) needs { std.sys.Fs } {
+    let ruled = joined(w.folders[w.folders.len() - 1].ruled, e.name)
+    w.open(e.path, e.rel, ruled)
+}
+
+/// Skips the rest of the folder that the last entry was in.
+priv fn leave_folder(mut w: FolderWalk) {
+    let .Some(done) = (try w.folders.pop()).ok() else { return }
+    w.rules.rewind(done.mark)
+    w.rules.restore_repo(done.floor)
+    w.loaded = done.loaded
+}
+
+/// What the model should know about files that this walk treated differently.
+priv fn walk_notes(w: FolderWalk) -> Vec<str> {
+    let notes: Vec<str> = []
+    if !w.unused.is_empty() { notes.push("Not used, because too large or not readable: ${visible_name(shortened(w.unused[0], 200))}${if w.unused.len() > 1 { " and ${w.unused.len() - 1} more ignore files" } else { "" }}") }
+    if w.unreadable > 0 { notes.push("Not readable: ${plural(w.unreadable, "folder")}") }
+    notes
+}

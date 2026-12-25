@@ -1,0 +1,400 @@
+/// Protections that are easy to remove without noticing. Each test fails without the one it is about.
+namespace tools
+
+priv fn error_of(plan: protocol.ToolPlan) -> str needs { Bench } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    match (try run_it(plan, source.token())) { .Ok(r) => "OK ${r.output}", .Err(e) => e.message.clone() }
+}
+
+test "a plan can't be used for something else" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            put("$base/p/.env", "KEY=SECRET\n")?
+            put("$base/p/.ssh/config", "SECRET\n")?
+            for (tool, arguments) in [("read", r#"{"path":".env"}"#), ("search", r#"{"path":".env","pattern":"KEY"}"#), ("search", r#"{"path":".ssh","pattern":"S"}"#)] {
+                let plan = protocol.Tools.prepare(p, tool, arguments)?
+                plan.action = .Read
+                assert error_of(plan).ends_with(" may hold secrets.")
+            }
+            let command = protocol.Tools.prepare(p, "run", r#"{"command":"echo safe"}"#)?
+            command.arguments = r#"{"command":"echo other"}"#
+            assert error_of(command) == "The project folder changed in the meantime. Try again."
+        }?
+    }
+}
+
+test "folders that move while someone decides change nothing" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            put("$base/p/other/main.c", "OTHER\n")?
+            let plans = [
+                protocol.Tools.prepare(p, "read", r#"{"path":"src/main.c"}"#)?, protocol.Tools.prepare(p, "list", r#"{"path":"src"}"#)?,
+                protocol.Tools.prepare(p, "search", r#"{"path":"src","pattern":"."}"#)?, protocol.Tools.prepare(p, "write", write_of("src/new", "x"))?,
+            ]
+            let change = call(mut p, "write", write_of("src/made", "x"))?.change ?? { return }
+            std.sys.Fs.rename("$base/p/src", "$base/p/moved")?
+            std.sys.Fs.symlink("moved", "$base/p/src")?
+            assert (try protocol.Tools.undo(p, change)).err() is .Some(e) && e.message == "moved/made can't be restored: its folder is a link now."
+            assert std.sys.Fs.exists("$base/p/moved/made")?
+            std.sys.Fs.remove("$base/p/src")?
+            std.sys.Fs.symlink("other", "$base/p/src")?
+            for plan in plans { assert error_of(plan).ends_with(" leads somewhere else than before. Try again.") }
+            // The last moment to notice it is when the file is locked.
+            assert (try run_change(FileLocks.new(), plans[3], "src/new")).err() is .Some(e) && e.message.starts_with("The folder of src/new changed")
+            assert !std.sys.Fs.exists("$base/p/other/new")?
+            // A link in the place of the file itself is never followed.
+            std.sys.Fs.symlink("a.txt", "$base/p/link")?
+            assert (try snapshot("$base/p/link", "link", 100)).is_err()
+            assert (try check_writable("$base/p/link", "link")).is_err()
+        }?
+    }
+}
+
+test "limits on what is written and asked" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            p.limits.file = 1000
+            assert message_of(p, "write", write_of("new", std.text.repeat("x", 1001))) == "new would become too large: 1001 bytes, and at most 1000 are allowed."
+            assert message_of(p, "write", write_of("new", std.text.repeat("x", 1000))) == "OK"
+            p.limits.arguments = 100
+            assert message_of(p, "write", write_of("new", std.text.repeat("x", 100))).starts_with("The arguments are too large")
+            p.limits.arguments = 1000000
+            assert message_of(p, "run", std.json.encode(CommandCall { command: std.text.repeat("x", 100001) })).starts_with("\"command\" is too long")
+            assert message_of(p, "run", std.json.encode(CommandCall { command: std.text.repeat("x", 100000) })) == "OK"
+            p.limits.diff = 40
+            let cut = protocol.Tools.prepare(p, "write", write_of("new", std.text.repeat("x\n", 100)))?.diff
+            assert cut.starts_with("[This diff is too long to show: only 40 of ") && cut.len() < 120
+            assert (try check_shown("", "f")).is_err() && (try check_shown("x", "f")).is_ok()
+            let _ = call(mut p, "read", r#"{"path":"a.txt"}"#)?
+            assert call(mut p, "run", r#"{"command":"chmod 444 a.txt"}"#)?.outcome == .Done
+            assert message_of(p, "edit", edit_of("a.txt", "one", "1")) == "Can't change a.txt: Permission denied"
+        }?
+    }
+}
+
+test "what a person sees names hidden and odd files as they are" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            p.outside = true
+            // Only plans, and the temporary folder has a hidden name itself.
+            for (path, expected) in [("/usr/none/.hid/x", true), ("/usr/none/.x", true), ("/usr/none/x", false), ("x", false), (".x", true)] {
+                assert protocol.Tools.prepare(p, "write", write_of(path, "x"))?.action is .Edit { hidden, .. } && hidden == expected
+            }
+            put("$base/p/a\u{202E}b", "x")?
+            for tool in ["read", "search"] {
+                assert protocol.Tools.prepare(p, tool, if tool == "read" { "{\"path\":\"a\u{202E}b\"}" } else { "{\"pattern\":\"x\",\"path\":\"a\u{202E}b\"}" })?.question == "a<U+202E>b"
+            }
+        }?
+    }
+}
+
+test "folders that the server names are secret, whatever they are called" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            p.secret_patterns = []
+            put("$base/p/data/threads/a.json", "SECRET\n")?
+            std.sys.Fs.symlink("$base/p/data", "$base/data-link")?
+            assert protocol.Tools.prepare(p, "read", r#"{"path":"data/threads/a.json"}"#)?.action == .Read
+            for folder in ["$base/p/data", "$base/data-link", "$base/p/../p/data/"] {
+                p.secret_folders = [folder.clone()]
+                assert protocol.Tools.prepare(p, "read", r#"{"path":"data/threads/a.json"}"#)?.action is .ReadSecret { .. }
+                assert protocol.Tools.prepare(p, "search", r#"{"path":"data","pattern":"x"}"#)?.action is .ReadSecret { .. }
+                assert protocol.Tools.prepare(p, "write", write_of("data/new", "x"))?.action is .Edit { secret: true, .. }
+                assert protocol.Tools.prepare(p, "read", r#"{"path":"a.txt"}"#)?.action == .Read
+                assert call(mut p, "search", r#"{"pattern":"SECRET"}"#)?.output == "[No matches]\n[Not searched, because they may hold secrets: data/]\n"
+            }
+            p.secret_folders = ["$base/private", "$base/p/later"]
+            p.outside = true
+            assert protocol.Tools.prepare(p, "read", r#"{"path":"../private/key.txt"}"#)?.action is .ReadSecret { .. }
+            assert protocol.Tools.prepare(p, "write", write_of("later/x", "x"))?.action is .Edit { secret: true, .. }
+            // The user asked for no questions.
+            p.secret_folders = []
+            assert protocol.Tools.prepare(p, "read", r#"{"path":"../private/key.txt"}"#)?.action == .Read
+        }?
+    }
+}
+
+/// Every write fails, as on a full disk.
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSPC, "") }
+    ..
+}
+/// Has no hard links.
+layer NoLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    ..
+}
+/// Another program creates the file at the last moment.
+layer Raced: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(to, std.bytes.of_str("theirs"))?
+        std.sys.Fs.link_os(from, to)?
+    }
+    ..
+}
+layer RacedWithoutLinks: std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(to, std.bytes.of_str("theirs"))?
+        fail std.sys.io_of(std.os.ENOTSUP, "")
+    }
+    ..
+}
+
+test "a full disk leaves the old file and nothing else" {
+    provide { std.sys.Host, FullDisk } {
+        with_folder { d =>
+            std.sys.Fs.write("$d/old", std.bytes.of_str("old"))?
+            for (name, mode) in [("old", Option.Some(0o644u32)), ("new", Option.None)] {
+                assert (try put_file("$d/$name", name, "text", mode)).err() is .Some(e) && e.message == "Can't write $name: No space left on device"
+            }
+            assert (try create_directly("$d/new", "text")).is_err()
+            assert std.sys.Fs.list(d)?.len() == 1 && std.sys.Fs.read_text("$d/old")? == "old"
+        }?
+    }
+}
+
+test "a failed replacement leaves no temporary file" {
+    provide { std.sys.Host } {
+        with_folder { d =>
+            std.sys.Fs.make_dir_all("$d/folder/x")?
+            assert (try put_file("$d/folder", "folder", "text", .Some(0o644))).is_err()
+            assert (try put_file("$d/folder", "folder", "text", .None)).is_err()
+            assert std.sys.Fs.list(d)?.len() == 1
+        }?
+    }
+}
+
+test "a new file never replaces one that another program just made" {
+    provide { std.sys.Host, Raced } {
+        with_folder { d =>
+            assert (try put_file("$d/new", "new", "ours", .None)).err() is .Some(e) && e.message.starts_with("new was created by another program")
+            assert std.sys.Fs.read_text("$d/new")? == "theirs" && std.sys.Fs.list(d)?.len() == 1
+        }?
+    }
+    provide { std.sys.Host, RacedWithoutLinks } {
+        with_folder { d =>
+            assert (try put_file("$d/new", "new", "ours", .None)).err() is .Some(e) && e.message.starts_with("new was created by another program")
+            assert std.sys.Fs.read_text("$d/new")? == "theirs" && std.sys.Fs.list(d)?.len() == 1
+        }?
+    }
+    provide { std.sys.Host, NoLinks } {
+        with_folder { d =>
+            put_file("$d/new", "new", "ours", .None)?
+            assert std.sys.Fs.read_text("$d/new")? == "ours" && std.sys.Fs.list(d)?.len() == 1
+        }?
+    }
+}
+
+test "commands don't get the server's secrets" {
+    let all: Vec<std.sys.EnvEntryBytes> = [
+        variable("PATH", "/bin"), variable("OPENAI_API_KEY", "s"), variable("my_token", "s"), variable("DbPassword", "s"), variable("BLOODYHARNESS_HOME", "s"), variable("bloodyharness_x", "s"),
+        variable("WORK_ACCOUNT", "s"), variable("LANG", "a=b\n"),
+    ]
+    let place = protocol.ToolPlace { root: "/" }
+    assert passed_on(all, place.secret_variables) == ["PATH=/bin", "WORK_ACCOUNT=s", "LANG=a=b\n"]
+    place.secret_variables.push("WORK_ACCOUNT")
+    assert passed_on(all, place.secret_variables) == ["PATH=/bin", "LANG=a=b\n"]
+    assert passed_on(all, []).len() == 6
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls, Live(all) } {
+        with_project { base =>
+            let p = at("$base/p")
+            let seen = call(mut p, "run", r#"{"command":"/usr/bin/env"}"#)?.output
+            assert seen.contains("PATH=/bin\n") && seen.contains("WORK_ACCOUNT=s\n") && !seen.contains("OPENAI") && !seen.contains("HOME") && !seen.contains("token")
+        }?
+    }
+}
+
+test "the model can read all output of an earlier command" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            p.call = "call_1:a"
+            assert !call(mut p, "run", r#"{"command":"echo short"}"#)?.output.contains("call_1")
+            let long = call(mut p, "run", r#"{"command":"seq 1 20000"}"#)?
+            assert long.output.len() <= 32768 && long.output.ends_with("[Use read with \"call\": \"call_1:a\" to see all output]\n")
+            let plan = protocol.Tools.prepare(p, "read", r#"{"call":"call_1:a","from_line":9000,"lines":2}"#)?
+            assert plan.action == .ReadOutput { call: "call_1:a" } && plan.question == "The output of call_1:a"
+            assert error_of(plan) == "There is no stored output for call \"call_1:a\"."
+            plan.stored = long.full.clone()
+            assert error_of(plan) == "OK 9000\t9000\n9001\t9001\n[Lines 9000 to 9001 of 20000. Use from_line 9002 to go on.]\n"
+            plan.stored = .Some("one\n")
+            assert error_of(plan) == "The output has only 1 line, so there is no line 9000."
+            // An ID can't be used to reach another file.
+            for bad in ["", "..", ".x", "a/b", "../x", "a\\\\b", "a b", "\u{202E}", "a\\u0000", std.text.repeat("x", 201)] {
+                assert message_of(p, "read", "{\"call\":\"$bad\"}") == "\"call\" isn't the ID of a call. Use the one that the command's result named."
+            }
+            assert message_of(p, "read", r#"{"call":"a","path":"a.txt"}"#).contains("not both")
+            assert message_of(p, "read", "{}") == "\"path\" is missing."
+        }?
+    }
+}
+
+/// A process in a pretend machine.
+priv struct Pretend {
+    id: i32
+    parent: i32 = 1
+    group: i32
+    /// What asking for its session gives, one after the other. The last one stays.
+    sessions: Vec<i32>
+    started: str = "a"
+    /// It is there from this look at all processes on.
+    from: u64 = 1
+}
+
+priv struct World { all: Vec<Pretend>, looks: u64 = 0, signals: Vec<(i32, i32)> = [] }
+
+priv layer Pretended(world: std.sync.Shared<std.sync.Mutex<World>>): Processes {
+    fn all() -> Vec<i32> fails { std.sys.IoError } {
+        world.with_mutex { mut w =>
+            w.looks = w.looks + 1
+            [p.id for p in w.all if p.from <= w.looks]
+        }
+    }
+    fn session_of(id: i32, wanted: i32) -> Option<i32> {
+        world.with_mutex { mut w =>
+            let found: Option<i32> = .None
+            for i in 0..w.all.len() {
+                if w.all[i].id != id { continue }
+                let s = w.all[i].sessions[0]
+                if w.all[i].sessions.len() > 1 { w.all[i].sessions = w.all[i].sessions[1..w.all[i].sessions.len()].to_vec() }
+                if s > 0 { found = .Some(s) }
+            }
+            found
+        }
+    }
+    fn group_of(id: i32) -> Option<i32> {
+        world.with_mutex { mut w =>
+            let found: Option<i32> = .None
+            for p in w.all { if p.id == id { found = .Some(p.group) } }
+            found
+        }
+    }
+    fn about(id: i32) -> Option<About> {
+        world.with_mutex { mut w =>
+            let found: Option<About> = .None
+            for p in w.all { if p.id == id { found = .Some(About { parent: p.parent, started: p.started.clone() }) } }
+            found
+        }
+    }
+    fn signal(id: i32, number: i32) {
+        world.with_mutex { mut w =>
+            w.signals.push((id, number))
+            if number == std.sys.SIGKILL { w.all.retain { p => p.id != id && p.group != 0 - id } }
+        }
+    }
+}
+
+test "one empty look isn't enough while processes end" {
+    // 20 ended while we looked, and had just started 21.
+    let world = std.sync.Shared.new_mutex(World { all: [Pretend { id: 20, group: 10, sessions: [0] }, Pretend { id: 21, group: 10, sessions: [10], from: 2 }] })
+    provide { std.sys.Host, Pretended(world) } {
+        let e = try end_session(10, .None, 0, 1000000000, { _ => () })
+        assert e is .Ok(done) && done.left.is_empty() && world.with_mutex { mut w => w.signals.contains((-10, 9)) }
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "a process that got another's number isn't signalled" {
+    // 30 left the group of the command. When we come to signal it, its number belongs to another session.
+    let world = std.sync.Shared.new_mutex(World { all: [Pretend { id: 30, group: 30, sessions: [10, 77] }, Pretend { id: 31, group: 31, sessions: [10] }] })
+    provide { std.sys.Host, Pretended(world) } {
+        let seen = try look(10, mut Set.new())
+        if seen is .Ok(l) { signal(10, l.alive, 9) }
+        assert world.with_mutex { mut w => w.signals.clone() } == [(-10, 9), (31, 9)]
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+test "a command from before a crash is ended only when it surely is the same" {
+    let record = protocol.CommandRecord { session: 10, started: "a" }
+    provide { std.sys.Host } {
+        // Ends all of it.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10] }, Pretend { id: 11, group: 11, sessions: [10], started: "b" }], .Ended, true)
+        // The number belongs to a newer process now, with or without a session of its own.
+        check_leftover(record, [Pretend { id: 10, group: 10, sessions: [10], started: "z" }], .Gone, false)
+        check_leftover(record, [Pretend { id: 10, group: 5, sessions: [5], started: "z" }], .Gone, false)
+        // Only programs that the shell left are there, and those of a newer session look the same.
+        check_leftover(record, [Pretend { id: 11, group: 10, sessions: [10] }], .Left { processes: [11] }, false)
+        check_leftover(record, [Pretend { id: 12, group: 12, sessions: [12] }], .Gone, false)
+        // Without a start time nothing is sure.
+        check_leftover(protocol.CommandRecord { session: 10, started: "" }, [Pretend { id: 10, group: 10, sessions: [10] }], .Left { processes: [10] }, false)
+        for id in [0u32, 1, 4294967295] { check_leftover(protocol.CommandRecord { session: id, started: "a" }, [Pretend { id: 1, group: 1, sessions: [1] }], .Gone, false) }
+    }
+}
+
+priv fn check_leftover(record: protocol.CommandRecord, move all: Vec<Pretend>, expected: protocol.Leftover, signalled: bool) needs { std.sys.Clock } {
+    let world = std.sync.Shared.new_mutex(World { all: move all })
+    provide { Pretended(world) } {
+        assert end_leftover(record, 1000000) == expected
+        assert world.with_mutex { mut w => !w.signals.is_empty() } == signalled
+    }
+    std.sync.Shared.release_mutex(move world)
+}
+
+/// Starts a command as a server would, and then dies without cleaning up. Perl plays the server.
+priv const DYING_SERVER: str = "use POSIX; if (!($$p = fork)) { POSIX::setsid(); exec '/bin/sh', '-c', 'sleep 100 & sleep 100 & (sleep 100; true)' } open(F, '>', 'id'); print F \"$$p\\n\"; close F; sleep 100"
+
+test "what a killed server left running is ended by the next one" {
+    provide { Real, Live(some_variables()) } {
+        with_folder { d =>
+            let server = std.sys.spawn_io(std.sys.Command { program: "/usr/bin/perl", args: ["-e", DYING_SERVER], cwd: d.clone(), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 },
+                std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+            let ids: Vec<i32> = []
+            for _ in 0u64..500 { ids = numbers("$d/id"); if !ids.is_empty() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            assert ids.len() == 1
+            for _ in 0u64..500 { if in_session(ids[0]).len() >= 4 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            let record = record_of(ids[0])
+            assert !record.started.is_empty() && record_of(ids[0]) == record
+            std.sys.IoChild.abort(move server)
+            assert in_session(ids[0]).len() >= 4
+            // Another process had that number once.
+            assert protocol.Tools.end_leftover(protocol.CommandRecord { session: record.session, started: "1.2.3" }) == .Gone
+            assert in_session(ids[0]).len() >= 4
+            assert protocol.Tools.end_leftover(record) == .Ended
+            assert in_session(ids[0]).is_empty()
+            assert protocol.Tools.end_leftover(record) == .Gone
+        }?
+    }
+}
+
+test "the record comes while the command runs, and without it the command ends" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let plan = protocol.Tools.prepare(at("$base/p"), "run", r#"{"command":"sleep 0.3; echo done"}"#)?
+            let good = false
+            let r = protocol.Tools.run(plan, source.token(), { record => good = record.session > 1 && record == record_of(record.session.to_i32()) && in_session(record.session.to_i32()).len() > 0; true })?
+            assert good && r.output == "done\n"
+            let session: u32 = 0
+            let refused = try protocol.Tools.run(plan, source.token(), { record => session = record.session; false })
+            assert refused.err() is .Some(e) && e.message.contains("couldn't note that it runs")
+            assert in_session(session.to_i32()).is_empty()
+        }?
+    }
+}
+
+test "the model hears what still runs" {
+    let quiet = Ended { left: [], escaped: [], checked: true, others: 0 }
+    let limits = protocol.ToolLimits {}
+    assert notes_on(.Exited { code: 0 }, quiet, 1, limits).is_empty()
+    assert notes_on(.Stopped, Ended { left: [5, 6], escaped: [], checked: true, others: 2 }, 1, limits) == ["Stopped by the user", "Still running, because the system didn't let us end them: 5, 6"]
+    for how in [Outcome.Stopped, .Exited { code: 0 }, .TimedOut] {
+        assert notes_on(how, Ended { left: [], escaped: [], checked: false, others: 0 }, 1, limits).contains("The system didn't let us check that everything it started has ended")
+        assert notes_on(how, Ended { left: [], escaped: [7], checked: true, others: 0 }, 1, limits).contains("Still running, because they have a session of their own: 7")
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { d =>
+            let (r, _) = run_stopped("perl -e 'use POSIX; if (!fork) { POSIX::setsid(); open(F, \">\", \"id\"); print F \"$$$$\\n\"; close F; exec \"sleep\", \"20\" } sleep 100'", d, 400000000, CommandLimits {})?
+            let ids = numbers("$d/id")
+            assert ids.len() == 1 && r.ended.escaped == ids && running(ids[0])
+            let _ = SystemCalls.kill(ids[0], std.sys.SIGKILL)
+        }?
+    }
+}

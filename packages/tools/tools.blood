@@ -4,7 +4,7 @@
 /// fails with a message, and never stops the process.
 namespace tools
 
-priv const READ_NAMES: [str; 3] = ["path", "from_line", "lines"]
+priv const READ_NAMES: [str; 4] = ["path", "call", "from_line", "lines"]
 priv const LIST_NAMES: [str; 1] = ["path"]
 priv const SEARCH_NAMES: [str; 3] = ["pattern", "path", "files"]
 priv const EDIT_NAMES: [str; 3] = ["path", "old", "new"]
@@ -15,13 +15,19 @@ priv const RUN_NAMES: [str; 2] = ["command", "seconds"]
 priv const MAX_COMMAND: u64 = 100000
 
 /// Provide it once per process, because its locks keep threads from overwriting each other's edits.
-/// The program must also provide [[SystemCalls]].
-pub layer Live: protocol.Tools needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+/// The program must also provide [[SystemCalls]], and pass its own environment, from
+/// `std.sys.Env.vars_bytes()`.
+pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.Tools needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let locks: FileLocks = FileLocks.new()
 
     fn specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> { all_specs(limits) }
     fn prepare(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan fails { protocol.Error } { prepare_call(place, tool, arguments)? }
-    fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken) -> protocol.ToolRun fails { protocol.Error } { run_plan(locks, plan, cancel)? }
+    fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun fails { protocol.Error } {
+        run_plan(locks, variables, plan, cancel, started)?
+    }
+    fn end_leftover(record: protocol.CommandRecord) -> protocol.Leftover {
+        provide { System } { end_leftover(record, protocol.ToolLimits {}.grace_ms * 1000000) }
+    }
     fn undo(place: protocol.ToolPlace, change: protocol.FileChange) fails { protocol.Error } { undo_change(locks, place, change)? }
 }
 
@@ -37,8 +43,8 @@ priv fn all_specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> {
     let file = property("path", "string", "The file, relative to the project folder")
     let folder = property("path", "string", "The folder, relative to the project folder. The whole project if left out")
     [
-        spec("read", "Read a text file. Each line comes with its number and a tab, which aren't part of the file. At most ${limits.read_lines} lines at a time.",
-            "$file,${property("from_line", "integer", "The first line to read, counting from 1")},${property("lines", "integer", "How many lines to read")}", "\"path\"")
+        spec("read", "Read a text file, or the whole output of an earlier command. Each line comes with its number and a tab, which aren't part of the text. At most ${limits.read_lines} lines at a time.",
+            "$file,${property("call", "string", "Instead of path: the call whose output to read, as its result named it")},${property("from_line", "integer", "The first line to read, counting from 1")},${property("lines", "integer", "How many lines to read")}", "")
         spec("list", "List the files in a folder and the folders in it, as deep as fits in ${limits.list_entries} entries. Skips what .gitignore excludes.", folder, "")
         spec("search", "Search files line by line with a regular expression, without lookaround or backreferences. Gives file, line number and line, at most ${limits.search_matches}. Skips what .gitignore excludes, and files that usually hold secrets.",
             "${property("pattern", "string", "The regular expression")},${property("path", "string", "A file or folder to search in. The whole project if left out")},${property("files", "string", "Only search files whose name or path matches this, such as *.ts or src/**/*.go")}", "\"pattern\"")
@@ -58,10 +64,15 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
     match tool {
         "read" => {
             let a = read_arguments(tool, arguments, READ_NAMES.to_vec(), most)?
-            let _ = number_argument(a, "from_line")?
-            let _ = number_argument(a, "lines")?
+            let _ = lines_of(a, place.limits)?
+            if text_argument(a, "call")? is .Some(call) {
+                if text_argument(a, "path")?.is_some() { fail wrong("Give either \"path\" or \"call\", not both.") }
+                if !is_call_id(call) { fail wrong("\"call\" isn't the ID of a call. Use the one that the command's result named.") }
+                return protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .ReadOutput { call: call.clone() }, question: "The output of $call" }
+            }
             let target = find_target(place, needed_text(a, "path")?)?
-            if snapshot(target.path, target.shown, place.limits.file)? is .None { fail missing_file(target.shown) }
+            // Its size and text are only looked at when it may be read.
+            if !check_file(target.path, target.shown)? { fail missing_file(target.shown) }
             look_plan(place, tool, arguments, target, target.secret)
         }
         "list" => {
@@ -73,7 +84,7 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
         "search" => {
             let a = read_arguments(tool, arguments, SEARCH_NAMES.to_vec(), most)?
             let _ = compile_pattern(needed_text(a, "pattern")?)?
-            let _ = text_argument(a, "files")?
+            let _ = filter_of(a)?
             let target = find_target(place, text_argument(a, "path")? ?? ".")?
             if !(std.sys.Fs.exists(target.path) ?? false) { fail missing_folder(target) }
             look_plan(place, tool, arguments, target, target.secret)
@@ -89,15 +100,22 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
             let root = real_root(place)?
             protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .Command { text: command.clone() }, path: root, question: visible(command) }
         }
-        _ => fail wrong("There is no tool \"${visible(shortened(tool, 60))}\". The tools are: read, list, search, edit, write and run.")
+        _ => fail wrong("There is no tool \"${visible_name(shortened(tool, 60))}\". The tools are: read, list, search, edit, write and run.")
     }
 }
 
 priv fn look_plan(place: protocol.ToolPlace, tool: str, arguments: str, target: Target, secret: bool) -> protocol.ToolPlan {
     protocol.ToolPlan {
-        tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), path: target.path.clone(), outside: target.outside, question: visible(target.shown),
+        tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), path: target.path.clone(), outside: target.outside, question: visible_name(target.shown),
         action: if secret { .ReadSecret { path: target.shown.clone() } } else { .Read },
     }
+}
+
+/// Whether `call` can be a call's ID. It can't be a path, because a server may use it in a file name.
+priv fn is_call_id(call: str) -> bool {
+    if call.is_empty() || call.len() > 200 || call.starts_with(".") { return false }
+    for b in std.bytes.of_str(call) { if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == ':') { return false } }
+    true
 }
 
 /// The command and its time limit in seconds.
@@ -114,47 +132,41 @@ priv fn command_of(arguments: str, limits: protocol.ToolLimits) -> (str, u64) fa
 
 // -------------------------------------------------------------------- running
 
-priv fn run_plan(locks: FileLocks, plan: protocol.ToolPlan, cancel: std.tasks.CancelToken) -> protocol.ToolRun
+priv fn run_plan(locks: FileLocks, variables: Vec<std.sys.EnvEntryBytes>, plan: protocol.ToolPlan, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun
     needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
     if stopping(cancel) { return protocol.ToolRun { output: "[Stopped before it started]", outcome: .Stopped } }
+    if plan.action is .ReadOutput { call } { return run_read_output(plan, call)? }
     let root = real_root(plan.place)?
-    if plan.tool == "run" { return run_shell(plan, root, cancel)? }
+    if plan.tool == "run" { return run_shell(plan, root, variables, cancel, started)? }
     // The same checks again, in case a folder became a link while someone was deciding.
     let target = find_target(plan.place, plan.path)?
-    if target.path != plan.path || target.outside != plan.outside { fail wrong("${visible(target.shown)} leads somewhere else than before. Try again.") }
-    // A plan for an ordinary file never reads a secret one.
-    let allowed = plan.action is .ReadSecret { .. }
+    if target.path != plan.path || target.outside != plan.outside { fail wrong("${visible_name(target.shown)} leads somewhere else than before. Try again.") }
+    // A plan for an ordinary file never reads a secret one. Edits and lists don't show what is in it.
+    let reads = plan.tool == "read" || plan.tool == "search"
+    if reads && target.secret && !(plan.action is .ReadSecret { .. }) { fail wrong("${visible_name(target.shown)} may hold secrets.") }
     match plan.tool {
-        "read" => { if target.secret && !allowed { fail wrong("${visible(target.shown)} may hold secrets.") }; run_read(plan, target.shown)? }
-        "list" => run_list(plan, target)?
-        "search" => { if !allowed { target.secret = false }; run_search(plan, target, cancel)? }
+        "read" => run_read(plan, target.shown)?
+        "list" => run_list(plan, target, cancel)?
+        "search" => run_search(plan, target, cancel)?
         "edit" | "write" => run_change(locks, plan, target.shown)?
-        _ => fail wrong("There is no tool \"${visible(shortened(plan.tool, 60))}\".")
+        _ => fail wrong("There is no tool \"${visible_name(shortened(plan.tool, 60))}\".")
     }
 }
 
-priv fn run_shell(plan: protocol.ToolPlan, root: str, cancel: std.tasks.CancelToken) -> protocol.ToolRun
+priv fn run_shell(plan: protocol.ToolPlan, root: str, variables: Vec<std.sys.EnvEntryBytes>, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun
     needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
     let limits = plan.place.limits
     let (command, seconds) = command_of(plan.arguments, limits)?
     if root != plan.path || !(plan.action is .Command { text } && text == command) { fail wrong("The project folder changed in the meantime. Try again.") }
     let times = CommandLimits { time_ns: std.num.min(seconds, 1000000000) * 1000000000, output: limits.full_output, grace_ns: std.num.min(limits.grace_ms, 60000) * 1000000 }
     times.kill_ns = times.grace_ns + 2000000000
-    let done = try { run_command(command, root, times, cancel)? } catch { e => fail problem("Can't run a command in", root, e.kind) }
+    let done = try { run_command(command, root, passed_on(variables, plan.place.secret_variables), times, cancel, started)? } catch { e => fail problem("Can't run a command in", root, e.kind) }
+    if !done.recorded { fail protocol.Error { kind: .Storage, message: "The command was ended at once, because the server couldn't note that it runs." } }
     let all = done.output.text()
-    let notes: Vec<str> = []
-    match done.outcome {
-        .Exited { code } => if code != 0 { notes.push("Exit status $code") }
-        .Killed { signal } => notes.push("Ended by signal $signal")
-        .Unknown => notes.push("Ended, but the system doesn't say how")
-        .TimedOut => notes.push("Ended after ${plural(seconds, "second")}, the time limit. Use \"seconds\" for more, up to ${limits.max_command_seconds}")
-        .Stopped => notes.push("Stopped by the user")
-    }
-    if done.ended.others > 0 && done.outcome is .Exited { .. } { notes.push("It left ${plural(done.ended.others, "program")} running, which ${if done.ended.others == 1 { "was" } else { "were" }} ended too") }
-    if !done.ended.left.is_empty() { notes.push("Still running, because the system didn't let us end them: ${std.text.join([std.text.show(id) for id in done.ended.left], ", ")}") }
-    if !done.ended.checked { notes.push("The system didn't let us check that everything it started has ended") }
+    let notes = notes_on(done.outcome, done.ended, seconds, limits)
+    if all.len() + note_of(notes).len() + 1 > limits.output && is_call_id(plan.place.call) { notes.push("Use read with \"call\": \"${plan.place.call}\" to see all output") }
     if all.is_empty() && notes.is_empty() { notes.push("Done, without output") }
-    let note = if notes.is_empty() { "" } else { "[${std.text.join(notes, ". ")}]\n" }
+    let note = note_of(notes)
     let part = start_and_end(all, limits.output - std.num.min(limits.output, note.len() + 1))
     let text = if part is .Some(p) { p.clone() } else { all.clone() }
     if !note.is_empty() && !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
@@ -164,4 +176,28 @@ priv fn run_shell(plan: protocol.ToolPlan, root: str, cancel: std.tasks.CancelTo
         full: if part.is_some() { .Some(all) } else { .None },
         outcome: match done.outcome { .Exited { code } => if code == 0 { .Done } else { .Failed }, .Stopped => .Stopped, _ => .Failed },
     }
+}
+
+priv fn note_of(notes: Vec<str>) -> str { if notes.is_empty() { "" } else { "[${std.text.join(notes, ". ")}]\n" } }
+
+/// What the model should know about how a command ended.
+priv fn notes_on(outcome: Outcome, ended: Ended, seconds: u64, limits: protocol.ToolLimits) -> Vec<str> {
+    let notes: Vec<str> = []
+    match outcome {
+        .Exited { code } => if code != 0 { notes.push("Exit status $code") }
+        .Killed { signal } => notes.push("Ended by signal $signal")
+        .Unknown => notes.push("Ended, but the system doesn't say how")
+        .TimedOut => notes.push("Ended after ${plural(seconds, "second")}, the time limit. Use \"seconds\" for more, up to ${limits.max_command_seconds}")
+        .Stopped => notes.push("Stopped by the user")
+    }
+    if ended.others > 0 && outcome is .Exited { .. } { notes.push("It left ${plural(ended.others, "program")} running, which ${if ended.others == 1 { "was" } else { "were" }} ended too") }
+    if !ended.left.is_empty() { notes.push("Still running, because the system didn't let us end them: ${ids_text(ended.left)}") }
+    if !ended.escaped.is_empty() { notes.push("Still running, because they have a session of their own: ${ids_text(ended.escaped)}") }
+    if !ended.checked { notes.push("The system didn't let us check that everything it started has ended") }
+    notes
+}
+
+priv fn ids_text(ids: Vec<i32>) -> str {
+    let some = [std.text.show(id) for id in ids[0..std.num.min(ids.len(), 20)]]
+    "${std.text.join(some, ", ")}${if ids.len() > 20 { " and ${ids.len() - 20} more" } else { "" }}"
 }

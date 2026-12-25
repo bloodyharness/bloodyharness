@@ -1,0 +1,224 @@
+/// Attacks that once worked, found by a review. Each test failed before its fix.
+namespace tools
+
+priv fn message_of(place: protocol.ToolPlace, tool: str, arguments: str) -> str needs { Bench } {
+    match (try protocol.Tools.prepare(place, tool, arguments)) { .Ok(_) => "OK", .Err(e) => e.message.clone() }
+}
+
+test "nothing shows what is in a file that wasn't read" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            assert call(mut p, "run", r#"{"command":"printf 'a\\0b' > binary; printf 'a\\377b\\n' > latin; truncate -s 20M huge; printf 'KEY=one' > .env; : > empty"}"#)?.outcome == .Done
+            for file in ["a.txt", ".env", "binary", "latin", "huge", "empty"] {
+                for (old, new) in [("KEY=", "x"), ("K", "y"), ("o", "z"), ("not there", "x"), ("\n", ""), ("one", "\u{0}")] {
+                    assert message_of(p, "edit", edit_of(file, old, new)) == "Read $file first: a file can only be changed after reading it."
+                }
+                for text in ["", "one\ntwo\nthree\n", "KEY=one", "x"] {
+                    assert message_of(p, "write", write_of(file, text)) == "Read $file first: a file can only be changed after reading it."
+                }
+            }
+            // The size of a secret file isn't told before someone agreed to reading it.
+            put("$base/p/big.key", std.text.repeat("x", 11000000))?
+            assert protocol.Tools.prepare(p, "read", r#"{"path":"big.key"}"#)?.action is .ReadSecret { .. }
+            // What it became since it was read is unknown too.
+            let _ = call(mut p, "read", r#"{"path":"a.txt"}"#)?
+            for now in ["four\n", "a\u{0}b", std.text.repeat("x", 11000000)] {
+                put("$base/p/a.txt", now)?
+                for old in ["f", "x", "none"] { assert message_of(p, "edit", edit_of("a.txt", old, "y")) == "a.txt changed since you last read it. Read it again, then make the change." }
+                assert message_of(p, "write", write_of("a.txt", "x")).starts_with("a.txt changed since")
+            }
+        }?
+    }
+}
+
+test "a long file filter is refused before it is used" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            let begun = std.sys.Clock.now()
+            assert message_of(p, "search", "{\"pattern\":\"x\",\"files\":\"${std.text.repeat("{a,", 40000)}\"}") == "\"files\" is too long: at most 1000 bytes are allowed."
+            assert std.sys.Clock.now() - begun < 500000000
+            // Within the limit, no nesting takes long, also with many files and long names.
+            let name = std.text.repeat("ab", 100)
+            assert call(mut p, "run", "{\"command\":\"mkdir -p $name/$name; cd $name/$name; for i in `seq 1 300`; do echo x > $name$$i; done\"}")?.outcome == .Done
+            for filter in [
+                std.text.repeat("{a,", 333), std.text.repeat("{a,b}", 200), std.text.repeat("{*a,*b}", 142), "${std.text.repeat("{", 499)}a${std.text.repeat("}", 499)}",
+                "{${std.text.repeat("*a*b/", 190)}c,d}", "${std.text.repeat("{a,{b,", 100)}${std.text.repeat("}", 200)}", "{${std.text.repeat("a*,", 330)}}z", "**/${std.text.repeat("{*,?}", 150)}/z",
+            ] {
+                let start = std.sys.Clock.now()
+                let _ = refusal(mut p, "search", "{\"pattern\":\"x\",\"files\":\"$filter\"}")
+                let took = (std.sys.Clock.now() - start) / 1000000
+                if took >= 1000 { std.sys.Stdio.eprintln("$took ms for ${shortened(filter, 20)}") }
+                assert took < 1000
+            }
+        }?
+    }
+}
+
+test "a change of line endings is shown" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            put("$base/p/mixed", "a\nb\r\nc\n")?
+            put("$base/p/plain", "a\nb\n")?
+            put("$base/p/win", "a\r\nb\r\n")?
+            for f in ["mixed", "plain", "win"] { let _ = call(mut p, "read", "{\"path\":\"$f\"}")? }
+            assert protocol.Tools.prepare(p, "edit", edit_of("mixed", "b\r\nc", "b\nc"))?.diff.contains("-b<U+000D>\n+b\n")
+            assert protocol.Tools.prepare(p, "write", write_of("plain", "a\r\nb\n"))?.diff.contains("-a\n+a<U+000D>\n")
+            assert protocol.Tools.prepare(p, "write", write_of("new", "a\r\n"))?.diff.contains("+a<U+000D>\n")
+            // Windows files stay so, and then it is only noise.
+            assert protocol.Tools.prepare(p, "edit", edit_of("win", "a", "c"))?.diff == "--- win\n+++ win\n@@ -1,2 +1,2 @@\n-a\n+c\n b\n"
+            // A code in the text and the character itself aren't the same.
+            put("$base/p/codes", "x <U+202E> y\n")?
+            let _ = call(mut p, "read", r#"{"path":"codes"}"#)?
+            assert protocol.Tools.prepare(p, "edit", edit_of("codes", "<U+202E>", "\u{202E}"))?.diff.contains("-x <U+003C>U+202E> y\n+x <U+202E> y\n")
+        }?
+    }
+}
+
+test "more files are known to hold secrets" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            for file in [
+                ".netrc", ".npmrc", ".pypirc", ".git-credentials", "credentials", "Credentials.json", "a.p12", "a.pfx", "a.keystore", "a.jks", ".ssh/config", ".aws/config", ".gnupg/x", ".kube/config", ".docker/config.json",
+                ".bloodyharness/x", "deep/.ssh/known_hosts",
+            ] {
+                put("$base/p/$file", "SECRET\n")?
+                assert protocol.Tools.prepare(p, "read", "{\"path\":\"$file\"}")?.action is .ReadSecret { .. }
+            }
+            let found = call(mut p, "search", r#"{"pattern":"SECRET"}"#)?.output
+            assert found.starts_with("[No matches]\n") && found.contains("may hold secrets: ") && found.contains(".aws/")
+        }?
+    }
+}
+
+test "ignore files can't show what is outside the project" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            // Which names disappear from the list would show the text of the file behind the link.
+            put("$base/private/names", "hidden-word\n")?
+            for link in [".gitignore", ".ignore", ".rgignore", "src/.gitignore"] {
+                std.sys.Fs.symlink("$base/private/names", "$base/p/$link")?
+                put("$base/p/hidden-word", "x\n")?
+                put("$base/p/src/hidden-word", "x\n")?
+                let p = at("$base/p")
+                let seen = call(mut p, "list", "{}")?.output
+                assert seen.contains("\nhidden-word\n") && seen.contains("\nsrc/hidden-word\n")
+                assert call(mut p, "search", r#"{"pattern":"x"}"#)?.output.contains("src/hidden-word:1: x\n")
+                std.sys.Fs.remove("$base/p/$link")?
+            }
+            // Neither do those above it, or a repository around it.
+            put("$base/.gitignore", "hidden-word\n")?
+            put("$base/.ignore", "hidden-word\n")?
+            put("$base/.git/info/exclude", "hidden-word\n")?
+            let p = at("$base/p")
+            assert call(mut p, "list", "{}")?.output.contains("\nhidden-word\n")
+            // Or the settings of a repository that says it is somewhere else.
+            put("$base/private/repo/info/exclude", "hidden-word\n")?
+            put("$base/p/.git", "gitdir: ../private/repo\n")?
+            assert call(mut p, "list", "{}")?.output.contains("\nhidden-word\n")
+        }?
+    }
+}
+
+test "listing has a time limit and can be stopped" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            p.limits.search_seconds = 1
+            let word = "*a*b*c*d*e*f*"
+            put("$base/p/.gitignore", std.text.repeat("$word\n", 220000))?
+            for i in 0u64..8 { put("$base/p/d$i/d/d/d/d/d/d/d/abcde${std.text.repeat("abcde", 30)}", "x")? }
+            let begun = std.sys.Clock.now()
+            let _ = call(mut p, "list", "{}")?
+            assert std.sys.Clock.now() - begun < 2000000000
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            // A list can be over before anyone stops it, so make it wait for that.
+            assert call(mut p, "run", r#"{"command":"rm .gitignore; mkdir many; cd many; seq 1 5000 | xargs mkdir"}"#)?.outcome == .Done
+            p.limits.list_entries = 1000000
+            p.limits.output = 100000000
+            let plan = protocol.Tools.prepare(p, "list", "{}")?
+            let r = scope {
+                let stopper = fork { std.sys.Clock.sleep(std.time.millis(5)); source.cancel() }
+                let r = try run_it(plan, source.token())
+                std.tasks.Task.join_ok(move stopper)
+                move r
+            }
+            assert (move r)?.outcome == .Stopped
+        }?
+    }
+}
+
+test "a command can print a lot while it cleans up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let script = "trap 'yes 0123456789 | head -c 1000000; echo done; echo x > cleaned; exit 0' TERM; echo ready; while :; do sleep 0.01; done"
+            let (r, took) = run_stopped(script, folder, 200000000, CommandLimits { grace_ns: 5000000000, kill_ns: 7000000000 })?
+            assert std.sys.Fs.exists(std.path.join(folder, "cleaned"))? && r.output.text().ends_with("done\n") && r.output.text().len() > 1000000
+            assert took < 3000000000
+        }?
+    }
+}
+
+/// A file system on which writing takes no data. It remembers nothing, and tells in the error who could
+/// have opened the file at that moment.
+layer Full: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let mode = std.sys.Fs.stat_fd(fd)?.mode.to_u64() & 0o777
+        fail if mode == 0o600 { std.sys.io_of(std.os.ENOSPC, "") } else { std.sys.io_of(std.os.EIO, "") }
+    }
+    ..
+}
+
+test "a file being written is never open to more people than the old one" {
+    provide { std.sys.Host, Full } {
+        with_folder { d =>
+            assert (try put_file("$d/x", "x", "hello", .Some(0o600))).err() is .Some(e) && e.message == "Can't write x: No space left on device"
+            assert std.sys.Fs.list(d)?.is_empty()
+        }?
+    }
+}
+
+test "a new file gets the permissions that the system gives new files" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            let _ = call(mut p, "write", write_of("new", "x"))?
+            assert call(mut p, "run", r#"{"command":"touch other; ls -l new other | cut -c1-10 | uniq | wc -l | tr -d ' '"}"#)?.output == "1\n"
+        }?
+    }
+}
+
+test "names can't imitate something else" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            // A link with a secret name, asked for by its whole path.
+            std.sys.Fs.symlink("a.txt", "$base/p/.env")?
+            assert protocol.Tools.prepare(p, "read", r#"{"path":".env"}"#)?.action is .ReadSecret { .. }
+            assert protocol.Tools.prepare(p, "read", "{\"path\":\"$base/p/.env\"}")?.action is .ReadSecret { .. }
+            let odd = protocol.Tools.prepare(p, "write", write_of("a\n+++ b\n@@ -1 +1 @@\tx", "x"))?
+            assert odd.question == "a<U+000A>+++ b<U+000A>@@ -1 +1 @@<U+0009>x" && odd.diff.starts_with("--- /dev/null\n+++ a<U+000A>+++ b<U+000A>@@")
+            for c in ["\u{1BCA0}", "\u{1BCA3}", "\u{1D159}", "\u{1D173}", "\u{1D17A}", "\u{13430}", "\u{1345F}", "\u{FFFE}", "\u{FDD0}", "\u{1FFFF}", "\u{10FFFE}", "\u{A0}", "\u{2000}", "\u{200A}", "\u{202F}", "\u{205F}", "\u{3000}", "\u{1680}"] {
+                assert has_deceptive(c) && visible(c).starts_with("<U+")
+            }
+            for c in ["\u{1D158}", "\u{1D172}", "\u{1342F}", "\u{2010}", "\u{3001}", "\u{FDCF}", "é", "😀"] { assert visible(c) == c }
+        }?
+    }
+}
+
+test "read says that a line was cut only when it was" {
+    provide { Real, Live(some_variables()) } {
+        with_project { base =>
+            let p = at("$base/p")
+            for length in 32000u64..32100 {
+                put("$base/p/line", std.text.repeat("x", length))?
+                let out = call(mut p, "read", r#"{"path":"line"}"#)?.output
+                assert out.len() <= 32768 && out.contains("left out") == !out.contains(std.text.repeat("x", length))
+            }
+        }?
+    }
+}
