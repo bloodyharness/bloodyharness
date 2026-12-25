@@ -1,0 +1,261 @@
+/// What the mock answers, without any network.
+namespace mock_openai
+
+/// Sends one request and returns the status and the body. A stream's events come one after another.
+priv fn send(mut w: World, account: str, address: str, body: str) -> (u64, str) {
+    let parts = address.split(" ")
+    let target = parts[1].split("?")
+    let r = Request { method: parts[0].clone(), path: target[0].clone(), query: target.get(1) ?? "", authorization: if account == "" { .None } else { .Some("Bearer $account") }, body: body.clone() }
+    let plan = answer(mut w, r, 1000)
+    let whole = plan.pieces[0].text.clone()
+    let start = (whole.find("\r\n\r\n") ?? 0) + 4
+    if plan.pieces.len() == 1 { return (plan.status, whole[start..whole.len()].clone()) }
+    let out = ""
+    for i in 1..plan.pieces.len() {
+        let text = plan.pieces[i].text
+        let from = (text.find("\r\n") ?? 0) + 2
+        out.push(text[from..text.len() - 2])
+    }
+    (plan.status, out)
+}
+
+priv fn ok(mut w: World, address: str, body: str) -> std.json.Value {
+    let got = send(mut w, "sk-mock-ok", address, body)
+    std.json.Value.parse(got.1) ?? .Null
+}
+
+/// Follows a path such as `output.0.content` and encodes what is there.
+priv fn dig(v: std.json.Value, path: str) -> str {
+    let here = v.clone()
+    for step in path.split(".") {
+        let next: Option<std.json.Value> = if here.is_array() { (try here.at(std.num.parse_u64(step) ?? 0)).ok() } else { (try here.get(step)).ok() }
+        let .Some(found) = next else { return "nothing" }
+        here = found
+    }
+    here.as_str() ?? here.encode()
+}
+
+/// The status, code and parameter of a refused request.
+priv fn refusal(mut w: World, address: str, body: str) -> str {
+    let got = send(mut w, "sk-mock-ok", address, body)
+    let v = std.json.Value.parse(got.1) ?? .Null
+    "${got.0} ${dig(v, "error.code")} ${dig(v, "error.param")}"
+}
+
+priv fn events_of(stream: str) -> Vec<http.SseEvent> fails { http.BadReply } {
+    let parser = http.SseParser.new()
+    let out: Vec<http.SseEvent> = []
+    let at: u64 = 0
+    while parser.step(stream, mut at)? is .Some(e) { out.push(e) }
+    out
+}
+
+test "responses stream has every event in order" {
+    let w = World {}
+    let got = send(mut w, "sk-mock-ok", "POST /v1/responses", r#"{"model":"mock-fast","input":"Hi","stream":true}"#)
+    let events = events_of(got.1)?
+    let kinds: Vec<str> = []
+    let text = ""
+    for i in 0..events.len() {
+        let v = std.json.Value.parse(events[i].data)?
+        assert dig(v, "sequence_number") == "$i"
+        assert dig(v, "type") == events[i].event
+        if events[i].event == "response.output_text.delta" { text.push(dig(v, "delta")); assert dig(v, "obfuscation") != "nothing" }
+        if kinds.is_empty() || kinds[kinds.len() - 1] != events[i].event { kinds.push(events[i].event.clone()) }
+    }
+    assert std.text.join(kinds, " ") == "response.created response.in_progress response.output_item.added response.content_part.added response.output_text.delta response.output_text.done response.content_part.done response.output_item.done response.completed"
+    let last = std.json.Value.parse(events[events.len() - 1].data)?
+    assert dig(last, "response.output.0.content.0.text") == text
+    assert text.starts_with("This is a mock reply to \"Hi\".")
+    assert dig(last, "response.usage.output_tokens") == "${events.len() - 8}"
+    // The same request gets the same words.
+    let again = events_of(send(mut w, "sk-mock-ok", "POST /v1/responses", r#"{"model":"mock-fast","input":"Hi","stream":true,"stream_options":{"include_obfuscation":false}}"#).1)?
+    assert again.len() == events.len()
+    assert dig(std.json.Value.parse(again[4].data)?, "obfuscation") == "nothing"
+}
+
+test "responses stream ends in each way" {
+    let w = World {}
+    let cases: Vec<(str, str)> = [
+        ("mock-refusal", "response.completed"), ("mock-cutoff", "response.incomplete"), ("mock-filtered", "response.incomplete"), ("mock-fail-first", "response.failed"),
+        ("mock-fail-midway", "response.failed"), ("mock-error-midway", "error"), ("mock-drop", "response.output_text.delta"), ("mock-silent", "response.output_text.delta"),
+    ]
+    for c in cases {
+        let events = events_of(send(mut w, "sk-mock-ok", "POST /v1/responses", "{\"model\":\"${c.0}\",\"input\":\"Hi\",\"stream\":true}").1)?
+        assert events[events.len() - 1].event == c.1
+    }
+    let cut = ok(mut w, "POST /v1/responses", r#"{"model":"mock-cutoff","input":"Hi"}"#)
+    assert dig(cut, "status") == "incomplete" && dig(cut, "incomplete_details.reason") == "max_output_tokens" && dig(cut, "usage.output_tokens") == "20"
+    let filtered = ok(mut w, "POST /v1/responses", r#"{"model":"mock-filtered","input":"Hi"}"#)
+    assert dig(filtered, "incomplete_details.reason") == "content_filter"
+}
+
+test "reasoning" {
+    let w = World {}
+    let r = ok(mut w, "POST /v1/responses", r#"{"model":"mock-reasoning","input":"Hi","reasoning":{"effort":"high","summary":"auto"}}"#)
+    assert dig(r, "output.0.type") == "reasoning" && dig(r, "output.0.summary.0.text") == SUMMARY && dig(r, "output.1.type") == "message"
+    assert dig(r, "reasoning.effort") == "high" && dig(r, "usage.output_tokens_details.reasoning_tokens") == "64"
+    // The limit can run out before there is any text.
+    let cut = ok(mut w, "POST /v1/responses", r#"{"model":"mock-reasoning","input":"Hi","max_output_tokens":16}"#)
+    assert dig(cut, "output.1") == "nothing" && dig(cut, "status") == "incomplete" && dig(cut, "usage.output_tokens") == "16"
+}
+
+priv const RESPONSES: str = "POST /v1/responses"
+priv const CHAT: str = "POST /v1/chat/completions"
+
+test "bad requests are refused as openai does" {
+    let w = World {}
+    let cases: Vec<(str, str, str)> = [
+        (RESPONSES, "{", "400 null null"), (RESPONSES, "[]", "400 invalid_type body"), (RESPONSES, "{}", "400 missing_required_parameter model"),
+        (RESPONSES, r#"{"model":"mock-fast"}"#, "400 missing_required_parameter input"), (RESPONSES, r#"{"model":"x","input":"Hi"}"#, "404 model_not_found model"),
+        (RESPONSES, r#"{"model":"mock-fast","input":"Hi","messages":[]}"#, "400 unknown_parameter messages"), (RESPONSES, r#"{"model":7,"input":"Hi"}"#, "400 invalid_type model"),
+        (RESPONSES, r#"{"model":"mock-fast","input":7}"#, "400 invalid_type input"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","temperature":3}"#, "400 decimal_above_max_value temperature"),
+        (RESPONSES, r#"{"model":"mock-fast","input":"Hi","temperature":"hot"}"#, "400 invalid_type temperature"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","max_output_tokens":5}"#, "400 integer_below_min_value max_output_tokens"),
+        (RESPONSES, r#"{"model":"mock-fast","input":"Hi","max_output_tokens":-1}"#, "400 integer_below_min_value max_output_tokens"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","max_output_tokens":20.5}"#, "400 invalid_type max_output_tokens"),
+        (RESPONSES, r#"{"model":"mock-reasoning","input":"Hi","temperature":1}"#, "400 unsupported_parameter temperature"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","reasoning":{"effort":"low"}}"#, "400 unsupported_parameter reasoning.effort"),
+        (RESPONSES, r#"{"model":"mock-reasoning","input":"Hi","reasoning":{"effort":"lots"}}"#, "400 invalid_value reasoning.effort"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","stream_options":{}}"#, "400 invalid_value stream_options"),
+        (RESPONSES, r#"{"model":"mock-fast","input":[{"role":"boss","content":"Hi"}]}"#, "400 invalid_value input[0].role"), (RESPONSES, r#"{"model":"mock-fast","input":[{"role":"user"}]}"#, "400 missing_required_parameter input[0].content"),
+        (RESPONSES, r#"{"model":"mock-fast","input":[{"role":"user","content":[{"type":"text","text":"Hi"}]}]}"#, "400 invalid_value input[0].content[0]"), (RESPONSES, r#"{"model":"mock-fast","input":"Hi","previous_response_id":"resp_x"}"#, "404 previous_response_not_found previous_response_id"),
+        (RESPONSES, r#"{"model":"mock-fast","input":"Hi","background":true}"#, "400 unsupported_parameter background"),
+        (CHAT, "{}", "400 null null"), (CHAT, r#"{"model":"mock-fast"}"#, "400 missing_required_parameter messages"), (CHAT, r#"{"model":"mock-fast","messages":[]}"#, "400 empty_array messages"),
+        (CHAT, r#"{"model":"mock-fast","messages":[{"role":"user","content":null}]}"#, "400 invalid_type messages[0].content"), (CHAT, r#"{"model":"mock-fast","input":"Hi"}"#, "400 unknown_parameter input"),
+        (CHAT, r#"{"model":"mock-reasoning","messages":[{"role":"user","content":"Hi"}],"max_tokens":9}"#, "400 unsupported_parameter max_tokens"), (CHAT, r#"{"model":"mock-reasoning","messages":[{"role":"user","content":"Hi"}],"temperature":0.2}"#, "400 unsupported_value temperature"),
+        ("GET /v1/nothing", "", "404 null null"), ("PUT /v1/responses", "", "405 null null"), ("GET /v1/models/x", "", "404 model_not_found model"), ("GET /v1/models?after=x", "", "400 null after"), ("GET /v1/models?limit=0", "", "400 integer_below_min_value limit"),
+    ]
+    for c in cases { assert refusal(mut w, c.0, c.1) == c.2 }
+    let long = std.text.repeat("word ", 100)
+    assert refusal(mut w, RESPONSES, "{\"model\":\"mock-tiny\",\"input\":\"$long\"}") == "400 context_length_exceeded input"
+    assert refusal(mut w, CHAT, "{\"model\":\"mock-tiny\",\"messages\":[{\"role\":\"user\",\"content\":\"$long\"}]}") == "400 context_length_exceeded messages"
+    // A deeply nested body must not end the program.
+    assert refusal(mut w, RESPONSES, std.text.repeat("[", 100000)) == "400 null null"
+}
+
+test "every accepted form of input" {
+    let w = World {}
+    assert echo(mut w, "\"Hi\"") == "You said: Hi\nMessages received: 1 (user)\nInstructions: none"
+    assert echo(mut w, r#"[{"type":"message","role":"user","content":"Hi"}]"#) == "You said: Hi\nMessages received: 1 (user)\nInstructions: none"
+    assert echo(mut w, r#"[{"role":"developer","content":"D"},{"role":"assistant","content":[{"type":"output_text","text":"A"}]},{"type":"reasoning","id":"rs_1","summary":[]},{"role":"user","content":[{"type":"input_text","text":"B"},{"type":"input_image","image_url":"x"},{"type":"input_text","text":"C"}]}]"#) == "You said: BC\nMessages received: 3 (developer, assistant, user)\nInstructions: none"
+}
+
+priv fn echo(mut w: World, input: str) -> str {
+    dig(ok(mut w, "POST /v1/responses", "{\"model\":\"mock-echo\",\"input\":$input,\"instructions\":null}"), "output.0.content.0.text")
+}
+
+test "stored responses" {
+    let w = World {}
+    let first = ok(mut w, "POST /v1/responses", r#"{"model":"mock-echo","input":"One"}"#)
+    let id = dig(first, "id")
+    assert ok(mut w, "GET /v1/responses/$id", "") == first
+    let second = ok(mut w, "POST /v1/responses", "{\"model\":\"mock-echo\",\"input\":\"Two\",\"previous_response_id\":\"$id\"}")
+    assert dig(second, "output.0.content.0.text") == "You said: Two\nMessages received: 3 (user, assistant, user)\nInstructions: none"
+    assert dig(second, "previous_response_id") == id
+    // Another account can't see it.
+    assert send(mut w, "sk-mock-credit", "GET /v1/responses/$id", "").0 == 404
+    assert dig(ok(mut w, "DELETE /v1/responses/$id", ""), "deleted") == "true"
+    assert refusal(mut w, "GET /v1/responses/$id", "").starts_with("404 ")
+    let unstored = dig(ok(mut w, "POST /v1/responses", r#"{"model":"mock-echo","input":"One","store":false}"#), "id")
+    assert refusal(mut w, "GET /v1/responses/$unstored", "").starts_with("404 ")
+    // Old ones are forgotten, not kept forever.
+    for _ in 0..150 { let _ = ok(mut w, "POST /v1/responses", r#"{"model":"mock-echo","input":"One"}"#) }
+    assert w.stored.len() == 100 && w.log.len() == 100
+}
+
+test "chat completions" {
+    let w = World {}
+    let got = send(mut w, "sk-mock-ok", "POST /v1/chat/completions", r#"{"model":"mock-fast","messages":[{"role":"user","content":[{"type":"text","text":"Hi"}]}],"stream":true,"stream_options":{"include_usage":true}}"#)
+    let events = events_of(got.1)?
+    let n = events.len()
+    assert events[n - 1].data == "[DONE]" && !got.1.contains("event:")
+    let first = std.json.Value.parse(events[0].data)?
+    assert dig(first, "choices.0.delta.role") == "assistant" && dig(first, "usage") == "null" && dig(first, "object") == "chat.completion.chunk"
+    let text = ""
+    for i in 1..n - 3 { text.push(dig(std.json.Value.parse(events[i].data)?, "choices.0.delta.content")) }
+    assert dig(std.json.Value.parse(events[n - 3].data)?, "choices.0.finish_reason") == "stop"
+    let usage = std.json.Value.parse(events[n - 2].data)?
+    assert dig(usage, "choices") == "[]" && dig(usage, "usage.completion_tokens") == "${n - 4}"
+    let whole = ok(mut w, "POST /v1/chat/completions", r#"{"model":"mock-fast","messages":[{"role":"user","content":"Hi"}]}"#)
+    assert dig(whole, "choices.0.message.content") == text && dig(whole, "usage") == dig(usage, "usage")
+    // Without asking for usage there is none.
+    let quiet = events_of(send(mut w, "sk-mock-ok", "POST /v1/chat/completions", r#"{"model":"mock-cutoff","messages":[{"role":"user","content":"Hi"}],"stream":true}"#).1)?
+    let last = std.json.Value.parse(quiet[quiet.len() - 2].data)?
+    assert dig(last, "usage") == "nothing" && dig(last, "choices.0.finish_reason") == "length"
+    let refused = ok(mut w, "POST /v1/chat/completions", r#"{"model":"mock-refusal","messages":[{"role":"user","content":"Hi"}]}"#)
+    assert dig(refused, "choices.0.message.content") == "null" && dig(refused, "choices.0.message.refusal").starts_with("I'm sorry")
+}
+
+test "model list pages" {
+    let w = World {}
+    let all = ok(mut w, "GET /v1/models", "")
+    let count = all_models().len()
+    assert dig(all, "has_more") == "false" && all.get("data")?.len() == count
+    assert dig(all, "data.0.id") == dig(all, "first_id") && dig(all, "data.${count - 1}.id") == dig(all, "last_id")
+    let page = ok(mut w, "GET /v1/models?limit=2&order=asc", "")
+    assert dig(page, "data.0.id") == "mock-normal" && dig(page, "last_id") == "mock-fast" && dig(page, "has_more") == "true"
+    assert dig(ok(mut w, "GET /v1/models?limit=1&order=asc&after=mock-fast", ""), "data.0.id") == "mock-slow"
+    assert dig(ok(mut w, "GET /v1/models?after=mock-normal", ""), "data") == "[]"
+    assert dig(ok(mut w, "GET /v1/models/mock-fast", ""), "object") == "model"
+}
+
+test "keys" {
+    let w = World {}
+    let body = r#"{"model":"mock-fast","input":"Hi"}"#
+    let cases: Vec<(str, u64, str)> = [
+        ("sk-mock-ok", 200, "nothing"), ("sk-mock-credit", 200, "nothing"), ("sk-mock-no-permission", 403, "missing_scope"), ("sk-mock-no-quota", 429, "credit_balance_exhausted"),
+        ("sk-mock-billing-limit", 429, "organization_spend_limit_exceeded"), ("sk-mock-limited", 429, "rate_limit_exceeded"), ("sk-mock-other", 401, "invalid_api_key"), ("sk-proj-abcdef", 401, "invalid_api_key"), ("", 401, "null"),
+    ]
+    for c in cases {
+        let got = send(mut w, c.0, "POST /v1/responses", body)
+        assert got.0 == c.1
+        assert dig(std.json.Value.parse(got.1)?, "error.code") == c.2
+    }
+    let quota = std.json.Value.parse(send(mut w, "sk-mock-no-quota", "POST /v1/responses", body).1)?
+    assert dig(quota, "error.type") == "insufficient_quota"
+    // The model list says why as plain text, which OpenAI's document allows.
+    assert dig(std.json.Value.parse(send(mut w, "sk-mock-no-permission", "GET /v1/models", "").1)?, "error").contains("api.model.read")
+    // A key that could be real is neither repeated nor kept.
+    let real = send(mut w, "sk-proj-abcdef", "GET /v1/models", "").1
+    assert !real.contains("abcdef") && !send(mut w, "", "GET /_mock/requests", "").1.contains("sk-")
+}
+
+test "rate limit headers" {
+    let w = World {}
+    let plan = answer(mut w, Request { method: "POST", path: "/v1/responses", authorization: .Some("Bearer sk-mock-limited"), body: r#"{"model":"mock-fast","input":"Hi"}"# }, 0)
+    for h in ["Retry-After: 20\r\n", "retry-after-ms: 20000\r\n", "x-ratelimit-remaining-requests: 0\r\n", "x-ratelimit-reset-requests: 20s\r\n", "x-request-id: req_"] { assert plan.pieces[0].text.contains(h) }
+}
+
+test "credit runs out and can be added" {
+    let w = World {}
+    let body = r#"{"model":"mock-fast","input":"Hi"}"#
+    let paid: u64 = 0
+    while paid < 100 && send(mut w, "sk-mock-credit", "POST /v1/responses", body).0 == 200 { paid += 1 }
+    assert paid > 1 && paid < 20
+    let used = w.accounts[1].used
+    assert w.accounts[1].credit == .Some(0u64) && used.requests == paid
+    assert used.cost == used.input_tokens * INPUT_PRICE + used.output_tokens * OUTPUT_PRICE && used.cost >= STARTING_CREDIT
+    // Listing models is still free.
+    assert send(mut w, "sk-mock-credit", "GET /v1/models", "").0 == 200
+    assert send(mut w, "", "POST /_mock/credit", r#"{"usd":0.5}"#).0 == 200
+    assert send(mut w, "sk-mock-credit", "POST /v1/responses", body).0 == 200
+    for bad in ["{}", "{", r#"{"usd":-1}"#, r#"{"usd":1e300}"#, r#"{"usd":"1"}"#] { assert send(mut w, "", "POST /_mock/credit", bad).0 == 400 }
+    assert send(mut w, "", "POST /_mock/credit", r#"{"usd":1,"account":"ok"}"#).0 == 404
+    assert send(mut w, "", "POST /_mock/reset", "").0 == 200
+    assert w.accounts == all_accounts() && w.stored.is_empty()
+}
+
+test "tokens join back into the text" {
+    for m in all_models() {
+        let ask = Ask { model: Model { context_tokens: 1000000, ..m.clone() }, turns: [Turn { role: "user", text: "é你😀 a  b\n\n c" }] }
+        let text = reply_text(ask)
+        assert std.text.join(split_tokens(text), "") == text
+    }
+    assert split_tokens("").is_empty()
+    assert split_tokens("one two\n\nthree") == ["one", " two", "\n\nthree"]
+}
+
+test "command line" {
+    assert parse_args([]) == Parsed.Run { port: 0, speed: .Times { factor: 1 } }
+    assert parse_args(["--port", "8080", "--speed", "10"]) == Parsed.Run { port: 8080, speed: .Times { factor: 10 } }
+    assert parse_args(["--speed", "instant"]) == Parsed.Run { port: 0, speed: .Instant }
+    assert parse_args(["--help"]) == Parsed.Help
+    for bad in ["--port", "--port 70000", "--port x", "--speed 0", "--speed 1001", "--nope"] { assert parse_args(bad.split(" ")) is .Wrong { .. } }
+}

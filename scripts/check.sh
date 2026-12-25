@@ -19,15 +19,17 @@ report() {
     [ "$2" -eq 0 ] || failed="$failed $1"
 }
 
+# First and alone: it takes in changed files. A test run that is under way when that happens gives up
+# with "superseded before execution".
+blood check >"$work/check.log" 2>&1
+report check $?
+
 # These don't affect each other. The end-to-end tests need the build.
-blood check >"$work/check.log" 2>&1 &
-check=$!
 blood test --skip-tag e2e >"$work/tests.log" 2>&1 &
 tests=$!
 scripts/build.sh >"$work/build.log" 2>&1
 built=$?
 
-wait $check; report check $?
 report build $built
 if [ $built -eq 0 ]; then
     cp build/bloodyharness-server "$work/"

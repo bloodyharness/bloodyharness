@@ -21,6 +21,8 @@ To try the interface with pretend accounts and replies, without a server:
 build/bloodyharness --demo
 ```
 
+To try the whole app, server included, without a real key or a bill, connect it to [the mock OpenAI server](docs/reference/mock-openai.md).
+
 API keys are stored unencrypted in `secrets.json`, in a file only you can read. See [why](docs/decisions/0003-api-keys-in-a-file.md).
 
 ## Use the server without the app

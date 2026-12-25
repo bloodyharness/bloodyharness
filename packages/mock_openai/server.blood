@@ -1,0 +1,83 @@
+/// Starting and stopping the server, in a program or inside a test.
+namespace mock_openai
+
+@derive(Copy)
+pub struct Options {
+    /// 0 picks a free one.
+    pub port: u16 = 0
+    pub speed: Speed = .Instant
+}
+
+/// A server that is listening, though it answers only while `run` runs. It can be lent to a `fork`.
+pub struct Server {
+    priv listener: std.os.Fd
+    pub port: u16
+    priv speed: Speed
+    priv stopping: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub bundle ServerNeeds = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+/// Starts listening on 127.0.0.1, which only this machine can reach.
+pub fn Server.open(o: Options) -> Server needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(o.port), std.sys.ListenOptions { backlog: 512 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    Server { listener: move listener, port, speed: o.speed, stopping: std.sync.Shared.new_atomic<bool>(false) }
+}
+
+/// Call after `run` has returned.
+pub fn Server.close(move s: Server) needs { std.sys.Net } {
+    let Server { listener, stopping, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_atomic(move stopping)
+}
+
+/// What an account needs as its base URL, such as `http://127.0.0.1:50123/v1`.
+pub fn Server.base_url(s: Server) -> str { "http://127.0.0.1:${s.port}/v1" }
+
+/// Answers requests until `stop` is called or the scope is cancelled. Open replies are then cut off.
+pub fn Server.run(s: Server) needs { ServerNeeds } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, s.listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
+    let connections = Connections {}
+    defer connections.close()
+    let world = World {}
+    let events: Vec<std.sys.PollEvent> = []
+    while !s.is_stopping() && !std.tasks.scope_cancelled() {
+        let due = connections.turn(mut world, mut poller, s.speed)
+        // Wakes now and then in any case, to notice a cancelled scope.
+        let timeout = std.num.min(if due is .Some(at) { at.saturating_sub(std.sys.Clock.now()) } else { LONGEST_WAIT_NS }, LONGEST_WAIT_NS)
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(timeout))? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+        for e in events {
+            if e.token == LISTENER { connections.accept(s.listener) } else if e.readable { connections.receive(e.token) }
+        }
+    }
+}
+
+priv const LONGEST_WAIT_NS: u64 = 200000000u64
+
+fn Server.is_stopping(s: Server) -> bool { std.sync.Shared.with(s.stopping, { a => a.load(.Acquire) }) }
+
+/// Makes `run` return, from any task.
+pub fn Server.stop(s: Server) needs { std.sys.Net } {
+    std.sync.Shared.with(s.stopping, { a => a.store(true, .Release) })
+    // A connection wakes the server at once.
+    let knock = try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)
+    if move knock is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Runs `body` with a server that is stopped afterwards. Inlined, so `body` can use `assert`
+/// and `?`.
+@inline
+pub fn with_server(options: Options, body: |Server| -> ()) needs { ServerNeeds } fails { std.sys.IoError } {
+    let server = Server.open(options)?
+    defer server.close()
+    scope {
+        let running = fork { server.run() ?? () }
+        defer { server.stop(); std.tasks.Task.join_ok(move running) }
+        body(server)
+    }
+}

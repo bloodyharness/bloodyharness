@@ -52,6 +52,7 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 
 ## Tests
 
+- In an `@inline` helper that takes a body, clean up in `defer`. Otherwise `?` in the body is refused with `linear_not_consumed`. See `with_server` in `packages/mock_openai/server.blood`.
 - A failed `assert` or a timeout ends the test's process at once, and `defer` doesn't run. To clean up for certain, use a separate process that waits for a pipe to close. See `packages/e2e/home.blood`.
 - `@tag("x")` with `--tag` and `--skip-tag`, and `@skip("reason")`, both work.
 - A program started with `env: .None` inherits the test's environment. Replace it, or the test may use the real `~/.bloodyharness`.
@@ -96,3 +97,6 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - Tab never scrolls and skips controls that are off screen. `packages/app/settings` scrolls to them itself.
 - Text fields can't hide what is typed. For keys, draw a field of dots instead. See `packages/app/settings/key_field.blood`.
 - `v.on_key` belongs to the last closed node, so call it right after the control.
+- `v.measure_text` gives a stand-in width until the real one is known. `packages/app/fonts.blood` recognises it by its value, so check that after upgrading Blood.
+- `text_box` ignores a background colour. Wrap it in a stack.
+- In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.

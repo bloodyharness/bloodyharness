@@ -94,6 +94,9 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [x] Thread list with status, conversation, composer, streaming, stop and retry.
 - [x] Switching threads while several are working (tested on the in-memory stand-in).
+- [x] Markdown in replies.
+- [x] Links open in the browser on macOS. On Linux, clicking one copies its address, because Blood's `ui.desktop` can't open links there.
+- [ ] Follow the system's dark or light setting. `ui.app` doesn't offer it, so the app starts dark.
 
 **5. Settings UI**
 

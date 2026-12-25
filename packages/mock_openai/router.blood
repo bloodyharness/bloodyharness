@@ -1,0 +1,112 @@
+/// Picks what answers a request.
+namespace mock_openai
+
+/// Works out the whole reply to `r`. `now` is in Unix seconds.
+fn answer(mut w: World, r: Request, now: u64) -> Plan {
+    let plan = if r.path == "/_mock" || r.path.starts_with("/_mock/") { mock_answer(mut w, r) } else {
+        let log_id = w.begin_log(r)
+        let made = api_answer(mut w, r, now)
+        made.log_id = log_id
+        w.note_status(log_id, made.status)
+        made
+    }
+    if !r.keep_alive && plan.ending is .Done { plan.ending = .Close }
+    plan
+}
+
+fn json_headers(move headers: Vec<Header>) -> Vec<Header> {
+    headers.push(Header { name: "Content-Type", value: "application/json" })
+    headers
+}
+
+/// A reply to something that isn't a usable request. Nothing after it can be read either.
+fn broken_request(status: u64) -> Plan {
+    let message = match status {
+        411 => "mock-openai needs a Content-Length and does not read chunked requests."
+        413 => "The request is larger than mock-openai accepts ($MAX_BODY bytes)."
+        431 => "The request headers are too long."
+        _ => "The request could not be read."
+    }
+    let plan = plain_plan(status, [Header { name: "Content-Type", value: "application/json" }, Header { name: "Connection", value: "close" }], ApiError { status, message }.body())
+    plan.ending = .Close
+    plan
+}
+
+priv fn api_answer(mut w: World, r: Request, now: u64) -> Plan {
+    let headers: Vec<Header> = [
+        Header { name: "x-request-id", value: w.new_id("req_") }, Header { name: "openai-version", value: "2020-10-01" }, Header { name: "openai-processing-ms", value: "1" },
+    ]
+    try { api_reply(mut w, r, now, headers.clone())? } catch { e => error_plan(e, move headers) }
+}
+
+fn error_plan(e: ApiError, move headers: Vec<Header>) -> Plan {
+    if e.status == 401 { headers.push(Header { name: "WWW-Authenticate", value: "Bearer realm=\"OpenAI API\"" }) }
+    if e.retry_after is .Some(seconds) {
+        headers.push(Header { name: "Retry-After", value: "$seconds" })
+        headers.push(Header { name: "retry-after-ms", value: "${seconds * 1000}" })
+    }
+    if e.kind == "rate_limit_error" { headers.append_move(move rate_headers(3, 0, 150000, 20)) }
+    // As it was seen: without a key, an unknown address gets an empty 404.
+    if e.message == "" { return plain_plan(e.status, move headers, "") }
+    plain_plan(e.status, json_headers(move headers), e.body())
+}
+
+/// OpenAI's rate limit headers. The limits never change, because no requests are counted.
+priv fn rate_headers(requests: u64, left: u64, tokens_left: u64, reset_s: u64) -> Vec<Header> {
+    [
+        Header { name: "x-ratelimit-limit-requests", value: "$requests" }, Header { name: "x-ratelimit-limit-tokens", value: "150000" },
+        Header { name: "x-ratelimit-remaining-requests", value: "$left" }, Header { name: "x-ratelimit-remaining-tokens", value: "$tokens_left" },
+        Header { name: "x-ratelimit-reset-requests", value: "${reset_s}s" }, Header { name: "x-ratelimit-reset-tokens", value: "1s" },
+    ]
+}
+
+/// What each address takes, for telling a wrong method from a wrong address.
+priv fn allowed_methods(path: str) -> Vec<str> {
+    if path == "/v1/responses" || path == "/v1/chat/completions" { return ["POST"] }
+    if path == "/v1/models" || is_under(path, "/v1/models/") { return ["GET"] }
+    if is_under(path, "/v1/responses/") { return ["GET", "DELETE"] }
+    []
+}
+
+/// `path` is `start` followed by one name.
+priv fn is_under(path: str, start: str) -> bool { path.starts_with(start) && path.len() > start.len() && !path[start.len()..path.len()].contains("/") }
+
+priv fn api_reply(mut w: World, r: Request, now: u64, move headers: Vec<Header>) -> Plan fails { ApiError } {
+    let methods = allowed_methods(r.path)
+    let shown = shorten(r.path, 200)
+    if methods.is_empty() && r.authorization.is_none() { fail ApiError { status: 404, message: "" } }
+    if !methods.is_empty() && !methods.contains(r.method) { fail ApiError { status: 405, message: "Invalid method for URL (${r.method} $shown)" } }
+    let account = authorize(w.accounts, r.authorization, r.path)?
+    let label = w.accounts[account].label.clone()
+    w.note(label, "", false)
+    headers.push(Header { name: "openai-organization", value: "org-mock" })
+    if methods.is_empty() { fail ApiError { status: 404, message: "Invalid URL (${r.method} $shown)" } }
+    let posts = r.method == "POST"
+    if w.accounts[account].state is .NoPermission { return no_permission(r, move headers) }
+
+    if posts {
+        let body = std.json.Value.parse(r.body) ?? fail not_json()
+        w.note("", member_text(body, "model") ?? "", member_bool(body, "stream") ?? false)
+        headers.append_move(move rate_headers(5000, 4999, 150000 - std.num.min(r.body.len() / 4, 150000), 0))
+        return if r.path == "/v1/responses" { create_response(mut w, account, body, now, move headers)? } else { create_chat(mut w, account, body, now, move headers)? }
+    }
+    let body = if r.path == "/v1/models" { model_page(r)? }
+        else if r.path.starts_with("/v1/models/") { one_model(r.path[11..r.path.len()].clone())? }
+        else {
+            let id = r.path[14..r.path.len()].clone()
+            if r.method == "DELETE" { delete_response(mut w, account, id)? } else {
+                if r.query_value("stream") == .Some("true") { fail not_mocked("stream") }
+                get_response(w, account, id)?
+            }
+        }
+    plain_plan(200, json_headers(move headers), body.encode())
+}
+
+/// Listing models answers with the reason as plain text in `error`, which OpenAI's document allows
+/// there. Everything else gives an ordinary error object.
+priv fn no_permission(r: Request, move headers: Vec<Header>) -> Plan {
+    let scope: str = if r.path.starts_with("/v1/models") { "api.model.read" } else if r.path == "/v1/chat/completions" { "model.request" } else if r.method == "GET" { "api.responses.read" } else { "api.responses.write" }
+    let message = "You have insufficient permissions for this operation. Missing scopes: $scope. Check that you have the correct role in your organization (Reader, Writer, Owner) and project (Member, Owner), and if you're using a restricted API key, that it has the necessary scopes."
+    if scope == "api.model.read" { return plain_plan(403, json_headers(move headers), object_value([("error", text_value(message))]).encode()) }
+    error_plan(ApiError { status: 403, message, code: .Some("missing_scope") }, move headers)
+}
