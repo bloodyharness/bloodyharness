@@ -1,0 +1,186 @@
+/// Pictures in messages: what arrives, what a model gets, what it weighs and what a summary gets.
+namespace server
+
+/// The start and the end of a PNG of this size. Nobody here looks at what is between.
+priv fn a_png(w: u64, h: u64, bytes: u64 = 60) -> Vec<u8> {
+    let out = std.bytes.of_str("\u{0}PNG\r\n\u{1A}\n....IHDR").clone()
+    out[0] = 0x89
+    for n in [w, h] { for shift in [24u64, 16, 8, 0] { out.push(((n >> shift) & 255).to_u8()) } }
+    while out.len() < bytes - 8 { out.push(7) }
+    out.append_cloned(std.bytes.of_str("IEND....").clone())
+    out
+}
+
+/// What a model got: its texts and pictures in their order, a picture as its size.
+priv struct Look { is_summary: bool, words: str, pictures: u64 }
+
+/// Refuses pictures if its name says `blind`, and all that it gets for a summary if it says `sumblind`.
+layer Looking(log: std.sync.Shared<std.sync.Mutex<Vec<Look>>>): protocol.Provider {
+    fn stream(request: protocol.ChatRequest, _cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let is_summary = (request.settings.system_prompt ?? "").starts_with("You write the summary")
+        let (words, pictures) = ("", 0u64)
+        for m in request.messages { for i in 0..m.parts.len() + 1 {
+            for p in m.pictures { if p.before == i { pictures += 1; words.push("<${p.media_type} ${p.data.len()}>") } }
+            if i < m.parts.len() && m.parts[i].body is .Text { text } { words.push(text) }
+        } }
+        std.sync.Shared.with_mutex(log, { mut all => all.push(Look { is_summary, words: words.clone(), pictures }) })
+        if pictures > 0 && (request.model.contains("no-eyes") || (is_summary && request.model.contains("sumblind"))) { fail protocol.Error { is_blind: true, ..error(.Provider, "This model does not support image inputs") } }
+        on_piece(.Text { text: if is_summary { "S" } else { "seen" } })
+        protocol.Ending { finish: .Complete, usage: .Some(protocol.Usage { input_tokens: 5000, output_tokens: 1 }) }
+    }
+    fn list_models(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> Vec<protocol.ModelInfo> { [] }
+    fn probe(_account: protocol.Account, _key: Option<str>, _cancel: std.tasks.CancelToken) -> protocol.ChatApi { .Responses }
+    fn price_list(_url: str, _accounts: Vec<protocol.Account>, _old: protocol.PriceList, _cancel: std.tasks.CancelToken) -> Option<protocol.PriceList> { .None }
+}
+
+priv fn last_look(log: std.sync.Shared<std.sync.Mutex<Vec<Look>>>) -> (str, u64) { std.sync.Shared.with_mutex(log, { mut all => (all[all.len() - 1].words.clone(), all[all.len() - 1].pictures) }) }
+
+priv fn Tester.attach_picture(mut t: Tester, b: Bench, name: str, kind: str, bytes: Vec<u8>, is_smaller: bool = false) -> protocol.Attachment needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let begun = t.ask(b, .StartAttachment { path: name.clone(), media_type: kind.clone(), is_smaller, bytes: bytes.len(), hash: protocol.attachment_hash(bytes), writer: "w" })
+    let id = if begun is .Reply { reply: .AttachmentStarted { attachment_id, .. }, .. } { attachment_id.clone() } else { return protocol.Attachment { id: "none", name: message_of(begun) } }
+    let _ = t.ask(b, .AttachmentPiece { attachment_id: id.clone(), at: 0, data: std.enc.base64_str(bytes, .Standard) })
+    let o = t.ask(b, .EndAttachment { attachment_id: id })
+    if o is .Reply { reply: .AttachmentReady { attachment }, .. } { attachment.clone() } else { protocol.Attachment { id: "none", name: message_of(o) } }
+}
+
+/// A client with an account of three models: `eyes` sees, `blind` doesn't, and of others nobody knows.
+@inline
+priv fn with_eyes(body: |Bench, mut Tester, str, std.sync.Shared<std.sync.Mutex<Vec<Look>>>| -> () fails E) needs { std.sys.Stdio, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error, E } {
+    let log = std.sync.Shared.new_mutex<Vec<Look>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { testkit.MemoryStore, testkit.NoTools, Looking(log) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.save_account(b, protocol.Account { label: "Work", api: .OpenAI })
+            protocol.Store.save_models(account, protocol.ModelList { models: [protocol.ModelInfo { id: "eyes", sees: .Some(true) }, protocol.ModelInfo { id: "eyes-sumblind", sees: .Some(true) }, protocol.ModelInfo { id: "blind", sees: .Some(false) }] })?
+            body(b, mut t, account, log)?
+        }
+    }
+}
+
+test "a picture arrives with its size, and what no provider takes is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, _account, _log =>
+            let a = t.attach_picture(b, "/a/login.png", protocol.PNG, a_png(2000, 1333), true)
+            assert a == protocol.Attachment { id: a.id.clone(), name: "login.png", media_type: protocol.PNG, bytes: 60, tokens: 3456, w: 2000, h: 1333, is_smaller: true }
+            assert t.attach_picture(b, "a.png", protocol.JPEG, a_png(9, 9)).name.starts_with("This picture is damaged")
+            assert t.attach_picture(b, "a.png", protocol.PNG, a_png(8001, 9)).name.contains("8001 × 9")
+            assert t.attach_picture(b, "a.png", protocol.PNG, std.bytes.of_str("only text").clone()).name.starts_with("This picture is damaged")
+            assert t.attach_picture(b, "a.gif", "image/gif", a_png(9, 9)).name.starts_with("Only text files and pictures")
+            // More than the limit for texts, and then more than the one for pictures.
+            assert t.attach_picture(b, "a.png", protocol.PNG, a_png(9, 9, 400000)).w == 9
+            assert t.ask(b, .StartAttachment { path: "a", media_type: protocol.PNG, bytes: protocol.MOST_PICTURE + 1, hash: "1", writer: "w" }) is .Failed { error, .. } && error.message.contains("7.1 MB. Providers take 7 MB")
+        }?
+    }
+}
+
+test "a model that sees gets the picture in its place, and another one a line instead" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, account, log =>
+            let id = t.thread(b, account, "eyes")
+            let png = t.attach_picture(b, "login.png", protocol.PNG, a_png(1200, 800))
+            let text = t.attach(b, "a.txt", "x")
+            let first = t.told(b, .SendMessage { thread_id: id.clone(), text: "look", attachments: [png.id.clone(), text.id.clone()] }, id)
+            let words = "[The user attached the picture \"login.png\", 1200 × 800 points. It follows.]<image/png 80>${file_words("a.txt", "x")}look"
+            assert last_look(log) == (words.clone(), 1)
+            // Pictures and text together say nothing about either.
+            assert first.fit is .None || first.fit is .Some(f) && f.rate == 1.0
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "more" }, id)
+            assert last_look(log).0.starts_with(words)
+
+            assert t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "blind" }) is .Reply { .. }
+            let kept = t.told(b, .SendMessage { thread_id: id.clone(), text: "still there?" }, id)
+            assert last_look(log).1 == 0 && last_look(log).0.contains("\"login.png\", 1200 × 800 points, but you can't see pictures") && kept.messages[0].attachments.len() == 2
+            // A new one is refused, wherever it comes from.
+            let other = t.attach_picture(b, "b.png", protocol.PNG, a_png(5, 5))
+            for command in [protocol.Command.SendMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }, .QueueMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }, .EditMessage { thread_id: id.clone(), message_id: kept.messages[4].id.clone(), text: "", attachments: [png.id.clone()] }] {
+                assert t.ask(b, command) is .Failed { error, .. } && error.kind == .Invalid && error.is_blind && error.message.starts_with("blind can't see pictures. Choose another model")
+            }
+            // The user knows better.
+            assert t.ask(b, .SaveAccount { account: protocol.Account { id: account.clone(), label: "Work", api: .OpenAI, overrides: [protocol.ModelOverride { model: "blind", settings: protocol.ModelSettings { sees: .Some(true) } }] } }) is .Reply { .. }
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }, id)
+            assert last_look(log).1 == 2
+        }?
+    }
+}
+
+test "a refusal because of a picture says so, and can be tried again without" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, account, log =>
+            let id = t.thread(b, account, "no-eyes")
+            let png = t.attach_picture(b, "a.png", protocol.PNG, a_png(12, 8))
+            let failed = t.told(b, .SendMessage { thread_id: id.clone(), text: "", attachments: [png.id] }, id)
+            assert failed.messages[1].error is .Some(e) && e.is_blind
+            assert t.ask(b, .SaveAccount { account: protocol.Account { id: account.clone(), label: "Work", api: .OpenAI, overrides: [protocol.ModelOverride { model: "no-eyes", settings: protocol.ModelSettings { sees: .Some(false) } }] } }) is .Reply { .. }
+            let done = t.told(b, .RetryReply { thread_id: id.clone() }, id)
+            assert said(done.messages[1]) == "seen" && last_look(log).1 == 0
+        }?
+    }
+}
+
+/// A question with `count` pictures of this size.
+priv fn seen_thread(count: u64, side: u64, bytes: u64) -> protocol.Thread {
+    protocol.Thread { id: "t", messages: [protocol.Message { id: "1", role: .User, parts: [protocol.text_part("look")], attachments: [protocol.Attachment { id: "f$i", name: "$i.png", media_type: protocol.PNG, bytes, tokens: 1000, w: side, h: 10 } for i in 0..count] }] }
+}
+
+priv fn request_problem(api: protocol.ApiType, sees: bool, t: protocol.Thread, most_mb: u64 = 100) -> str {
+    let r = protocol.ChatRequest { account: protocol.Account { label: "x", api }, key: .None, model: "m", messages: [], settings: protocol.ModelSettings { sees: .Some(sees) } }
+    try { check_request(r, t, protocol.Settings { attachments: .Some(protocol.AttachmentSettings { request_mb: most_mb }) })?; "" } catch { e => e.message }
+}
+
+test "what a provider takes at once is kept to" {
+    // As Base64, 23 MB of pictures are over Anthropic's 32 MB.
+    assert request_problem(.Anthropic, true, seen_thread(4, 100, 6000000)).contains("32 MB at once") && request_problem(.OpenAI, true, seen_thread(4, 100, 6000000)) == ""
+    assert request_problem(.Google, true, seen_thread(3, 100, 5000000)).contains("20 MB at once") && request_problem(.Google, false, seen_thread(3, 100, 5000000)) == ""
+    assert request_problem(.OpenAI, true, seen_thread(4, 100, 6000000), 20).contains("22.9 MB, and 20 MB is the most") && request_problem(.OpenAI, false, seen_thread(4, 100, 6000000), 20) == ""
+    assert request_problem(.Anthropic, true, seen_thread(20, 3500, 1000)) == "" && request_problem(.Anthropic, true, seen_thread(21, 3500, 1000)).contains("more than 20 pictures") && request_problem(.Anthropic, true, seen_thread(21, 3000, 1000)) == ""
+    assert request_problem(.Anthropic, true, seen_thread(101, 100, 1000)).contains("101 pictures") && request_problem(.OpenAI, true, seen_thread(101, 100, 1000)) == ""
+}
+
+test "a picture weighs what providers say, and what they count for it changes nothing for text" {
+    assert weight_of_picture(200, 200) == 64 && weight_of_picture(1000, 1000) == 1296 && weight_of_picture(8000, 8000) == 12000
+    let t = seen_thread(2, 100, 1000)
+    let r = protocol.ChatRequest { account: protocol.Account { id: "a", label: "x", api: .OpenAI }, key: .None, model: "m", messages: history_of(t) }
+    let blind = protocol.ChatRequest { settings: protocol.ModelSettings { sees: .Some(false) }, ..r.clone() }
+    assert weight_of_request(r) == weight_of_request(blind) + 2000 && weight_of_pictures(blind) == 0 && weight_of_message(t.messages[0], true) == weight_of_message(t.messages[0], false) + 2000
+    assert learned(r, .None, .Some(9000), .None).rate == 1.0
+    let long = r.clone()
+    long.messages[0].parts.push(protocol.text_part(std.text.repeat("word ", 20000)))
+    let text = weight_of_request(long) - 2000
+    let rate = learned(long, .None, .Some(text * 2 + 2000), .None).rate
+    assert rate > 1.99 && rate < 2.01
+}
+
+test "a summary gets the names of pictures, and the pictures only when the user wants that and the model sees" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (model, wants, pictures, requests) in [("eyes", false, 0u64, 1u64), ("eyes", true, 1u64, 1u64), ("other", true, 0u64, 1u64), ("eyes-sumblind", true, 0u64, 2u64)] {
+            with_eyes { b, mut t, account, log =>
+                assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { compact: .Some(protocol.CompactSettings { pictures: wants }) } }))
+                let id = t.thread(b, account, model)
+                let png = t.attach_picture(b, "login.png", protocol.PNG, a_png(1200, 800))
+                let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "look", attachments: [png.id] }, id)
+                let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: std.text.repeat("more ", 2000) }, id)
+                let _ = t.ask(b, .CompactNow { thread_id: id.clone(), hint: "" })
+                assert t.wait(b, { o => o is .Event { notice } && notice.event is .Compacted { .. } })
+                let all = std.sync.Shared.with_mutex(log, { mut all => [(l.words.clone(), l.pictures) for l in all if l.is_summary] })
+                let (words, count) = all[all.len() - 1].clone()
+                assert count == pictures && all.len() == requests && words.contains("{\"from\":\"user, attaching a picture\",\"text\":\"login.png, 1200 × 800 points\"}\n${if pictures > 0 { "<image/png 80>" } else { "" }}{\"from\":\"user\",\"text\":\"look\"}")
+            }?
+        }
+    }
+}
+
+test "an export names pictures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, account, _log =>
+            let id = t.thread(b, account, "eyes")
+            let png = t.attach_picture(b, "login.png", protocol.PNG, a_png(12, 8))
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "", attachments: [png.id] }, id)
+            assert t.ask(b, .ExportThread { thread_id: id.clone(), format: .Markdown, from: "" }) is .Reply { reply: .Exported { text, .. }, .. } && text.contains("- Picture: `login.png`\n")
+        }?
+    }
+}

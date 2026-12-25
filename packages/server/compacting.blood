@@ -25,6 +25,9 @@ priv const LEAST_SUMMARY: u64 = 300u64
 priv const AROUND_SUMMARY: u64 = 200u64
 /// The most of one tool result that goes into the request for a summary, in tokens. Its model saw all of it.
 priv const MOST_OF_RESULT: u64 = 4000u64
+/// Pictures in one request for a summary, and their bytes together.
+priv const MOST_SHOWN_AT_ONCE: u64 = 20u64
+priv const MOST_SHOWN_BYTES: u64 = 12582912u64
 /// The longest hint, in bytes.
 priv const MAX_HINT: u64 = 8000u64
 /// What Anthropic's adapter asks for when nobody says otherwise.
@@ -65,7 +68,7 @@ fn check_fits(base: protocol.ChatRequest, thread: protocol.Thread, s: protocol.C
     let .Some(limit) = m.limit else { return }
     let fixed = m.tokens(weight_of_base(base))
     if fixed > (if s.auto { m.full_at } else { most_of(limit) }) { fail error(.Invalid, too_much_fixed(fixed, limit)) }
-    let question = m.tokens(weight_of_message(thread.messages[thread.messages.len() - 1]))
+    let question = m.tokens(weight_of_message(thread.messages[thread.messages.len() - 1], can_see(base)))
     if fixed + question > most_of(limit) { fail error(.Invalid, "This message is too long for the model: about ${in_words(question)} tokens, with room for ${in_words(most_of(limit) - fixed)}. Shorten it, or choose a model that takes in more") }
 }
 
@@ -86,7 +89,7 @@ fn Core.fit(core: Core, reply_id: str, cancel: std.tasks.CancelSource) -> bool n
         let has_room = refused.is_none() && (match m.limit { .Some(l) => needed <= most_of(l), .None => true })
         let is_low = refused.is_none() && (m.limit.is_none() || needed <= m.full_at)
         let full = if refused is .Some(e) { explained(e) } else { error(.Provider, "This thread is full: the next step needs about ${in_words(needed)} of the ${in_words(m.limit ?? 0)} tokens that the model takes in") }
-        let cut: Option<Cut> = if is_low || rounds >= MOST_ROUNDS { .None } else { cut_for(thread.messages, m.weight(kept_tokens(thread, base, m, settings, needed, rounds, false)), m.weight(last_step_tokens(thread, base, m, settings, needed, rounds)), false) }
+        let cut: Option<Cut> = if is_low || rounds >= MOST_ROUNDS { .None } else { cut_for(thread.messages, m.weight(kept_tokens(thread, base, m, settings, needed, rounds, false)), m.weight(last_step_tokens(thread, base, m, settings, needed, rounds)), false, can_see(base)) }
         // The user may have raised Ollama's own limit since. Trying shows that, and does no harm: see [[cut_off]].
         let may_try = cut.is_none() && refused.is_none() && base.account.api is .Ollama && !(measure_known(base, thread.fit, settings).limit is .Some(l) && needed > most_of(l))
         if is_low || may_try || (has_room && (!settings.auto || cut.is_none())) {
@@ -163,7 +166,7 @@ priv fn summary_tokens(m: Measure, rounds: u64) -> u64 { std.num.clamp(match m.l
 
 /// What the newest messages could take, besides what is always there.
 priv fn free_tokens(t: protocol.Thread, base: protocol.ChatRequest, m: Measure, needed: u64, rounds: u64, idle: bool) -> u64 {
-    let question = if idle || t.messages.len() < 2 { 0 } else { weight_of_message(t.messages[t.messages.len() - 2]) }
+    let question = if idle || t.messages.len() < 2 { 0 } else { weight_of_message(t.messages[t.messages.len() - 2], can_see(base)) }
     room_for_all(m, needed).saturating_sub(m.tokens(weight_of_base(base) + question) + summary_tokens(m, rounds) + AROUND_SUMMARY)
 }
 
@@ -300,16 +303,18 @@ priv fn Core.summarise(core: Core, thread: protocol.Thread, base: protocol.ChatR
     let budget = match wm.limit { .Some(l) => most_of(l).saturating_sub((room ?? 0) + wm.tokens(weight_of(rules_for(target, settings.words, hint))) + AROUND_SUMMARY), .None => 1000000000 }
     if budget < 300 { fail error(.Invalid, "The model that writes the summary takes in too little") }
 
+    // Only a model that surely sees them, because a refusal would cost the summary.
+    let shows = settings.pictures && (writer.settings.sees ?? (if writer.info is .Some(i) { i.sees ?? false } else { false }))
     let result_most = std.num.min(MOST_OF_RESULT, budget / 8)
     let files = texts_before(thread, cut)
     let lines = said_before(thread, files, cut, wm, result_most, budget / 4)
     let total = 0u64
-    for line in lines { total += wm.tokens(weight_of(line)) }
+    for line in lines { total += wm.tokens(line.weight(shows)) }
     while total / budget >= MOST_PIECES / 2 && result_most > 50 {
         result_most = result_most / 4
         lines = said_before(thread, files, cut, wm, result_most, budget / 4)
         total = 0
-        for line in lines { total += wm.tokens(weight_of(line)) }
+        for line in lines { total += wm.tokens(line.weight(shows)) }
     }
 
     let about = Beside { purpose: .Compact, project_id: thread.project_id.clone(), thread_id: thread.id.clone(), message_id: thread.messages[cut.made.message].id.clone() }
@@ -321,20 +326,39 @@ priv fn Core.summarise(core: Core, thread: protocol.Thread, base: protocol.ChatR
         let text = if so_far.is_empty() { "" } else { "${std.json.encode(Said { from: "summary so far", text: so_far.clone() })}\n" }
         let left = budget.saturating_sub(wm.tokens(weight_of(text)))
         let next = at
+        let parts: Vec<protocol.Part> = []
+        let pictures: Vec<protocol.SentPicture> = []
+        let bytes = 0u64
         while next < lines.len() {
-            let size = wm.tokens(weight_of(lines[next]))
+            let line = lines[next]
+            let size = wm.tokens(line.weight(shows))
             // One line always goes. After a refusal it may be too long, and is then cut.
-            if size > left { if next == at { text.push("${cut_to(lines[next], wm.weight(std.num.max(left, 100)))}\n"); next += 1 }; break }
+            if size > left { if next == at { text.push("${cut_to(line.text, wm.weight(std.num.max(left, 100)))}\n"); next += 1 }; break }
+            if shows && line.picture is .Some(a) {
+                if !pictures.is_empty() && (pictures.len() >= MOST_SHOWN_AT_ONCE || bytes + a.bytes > MOST_SHOWN_BYTES) { break }
+                if attached_picture(thread.id, a) is .Some(data) {
+                    parts.push(protocol.text_part("$text${line.text}\n"))
+                    text = ""
+                    pictures.push(protocol.SentPicture { before: parts.len(), media_type: a.media_type.clone(), data })
+                    bytes += a.bytes
+                    left -= size
+                    next += 1
+                    continue
+                }
+            }
             left -= size
-            text.push("${lines[next]}\n")
+            text.push("${line.text}\n")
             next += 1
         }
         text.push(if next < lines.len() { "\nWrite the summary of this now. The rest of the conversation follows after it." } else { "\nWrite the summary of all this now." })
-        let request = protocol.ChatRequest { messages: [protocol.ChatMessage { role: .User, parts: [protocol.text_part(text)] }], ..writer.clone() }
+        parts.push(protocol.text_part(text))
+        let request = protocol.ChatRequest { messages: [protocol.ChatMessage { role: .User, parts, pictures: pictures.clone() }], ..writer.clone() }
         request.settings.system_prompt = .Some(rules_for(target / (bad + 1), settings.words, hint))
         let answer = try ask_beside(request, about, mut sums, cancel)
         match answer {
             .Err(e) => {
+                // Better a summary without them than none.
+                if shows && !pictures.is_empty() && e.kind == .Provider && !is_too_long(e) { shows = false; continue }
                 if !is_too_long(e) || halvings >= MOST_HALVINGS { fail e }
                 halvings += 1
                 budget = std.num.max(std.num.min(budget, wm.tokens(weight_of_request(request))) / 2, 300)
@@ -390,22 +414,36 @@ priv fn texts_before(t: protocol.Thread, cut: Cut) -> Map<str, str> needs { prot
     texts
 }
 
+/// A line of the conversation for whoever writes the summary.
+priv struct SaidLine {
+    text: str
+    /// It follows the line, if the writer gets pictures.
+    picture: Option<protocol.Attachment> = .None
+}
+
+priv fn SaidLine.weight(l: SaidLine, shows: bool) -> u64 { weight_of(l.text) + if shows && l.picture is .Some(a) { a.tokens } else { 0 } }
+
+priv fn said_line(from: str, text: str) -> SaidLine { SaidLine { text: std.json.encode(Said { from: from.clone(), text: text.clone() }) } }
+
 /// What the summary has to cover, as lines of JSON. Texts longer than `longest` tokens are split, and calls and
 /// results longer than `result_most` cut, and so are `files`, which are texts by ID.
-priv fn said_before(t: protocol.Thread, files: Map<str, str>, cut: Cut, m: Measure, result_most: u64, longest: u64) -> Vec<str> {
+priv fn said_before(t: protocol.Thread, files: Map<str, str>, cut: Cut, m: Measure, result_most: u64, longest: u64) -> Vec<SaidLine> {
     let old = if beginning_of(t.messages) is .Some(b) { b.from } else { Place { message: 0, part: 0 } }
-    let lines: Vec<str> = []
+    let lines: Vec<SaidLine> = []
     for i in old.message..std.num.min(cut.from.message + 1, t.messages.len()) {
         let parts = t.messages[i].parts
         let from = if i == old.message { old.part } else { 0 }
         let to = if i == cut.from.message { cut.from.part } else { parts.len() }
-        if from == 0 && to > 0 { for a in t.messages[i].attachments { lines.push(std.json.encode(Said { from: "the file ${a.name}, which the user attached", text: cut_to(files.lookup(a.id) ?? "", m.weight(result_most)) })) } }
+        if from == 0 && to > 0 { for a in t.messages[i].attachments {
+            if a.is_picture() { lines.push(SaidLine { text: std.json.encode(Said { from: "user, attaching a picture", text: "${a.name}, ${a.points()} points" }), picture: .Some(a.clone()) }); continue }
+            lines.push(said_line("the file ${a.name}, which the user attached", cut_to(files.lookup(a.id) ?? "", m.weight(result_most))))
+        } }
         for p in from..to {
             match parts[p].body {
-                .Text { text } => for piece in split_to(text, m.weight(longest)) { lines.push(std.json.encode(Said { from: if t.messages[i].role == .User { "user" } else { "assistant" }, text: piece.clone() })) }
+                .Text { text } => for piece in split_to(text, m.weight(longest)) { lines.push(said_line(if t.messages[i].role == .User { "user" } else { "assistant" }, piece)) }
                 .Reasoning { .. } | .Other { .. } => ()
-                .ToolCall { tool, arguments, .. } => lines.push(std.json.encode(Said { from: "assistant, calling the tool $tool", text: cut_to(arguments, m.weight(result_most)) }))
-                .ToolResult { output, outcome, .. } => lines.push(std.json.encode(Said { from: if outcome == .Done { "tool" } else { "tool, which did not succeed" }, text: cut_to(output, m.weight(result_most)) }))
+                .ToolCall { tool, arguments, .. } => lines.push(said_line("assistant, calling the tool $tool", cut_to(arguments, m.weight(result_most))))
+                .ToolResult { output, outcome, .. } => lines.push(said_line(if outcome == .Done { "tool" } else { "tool, which did not succeed" }, cut_to(output, m.weight(result_most))))
             }
         }
     }
@@ -455,7 +493,7 @@ priv fn Core.begin_idle(core: Core, work: Work, id: str) -> IdleJob needs { prot
     let m = measure(base, thread.fit, settings)
     let needed = needed_for(thread, base, m)
     let keep = std.num.min(kept_tokens(thread, base, m, settings, needed, 0, true), needed / 100 * settings.keep_percent)
-    let cut = cut_for(thread.messages, m.weight(keep), 0, true) ?? fail error(.Invalid, "There is nothing to compact yet")
+    let cut = cut_for(thread.messages, m.weight(keep), 0, true, can_see(base)) ?? fail error(.Invalid, "There is nothing to compact yet")
     let job = IdleJob { id: new_id("k")?, thread, base, measure: m, needed, cut, settings }
     core.state.with({ mut s =>
         s.idle.push_linear(Idle { id: job.id.clone(), thread_id: id.clone(), cancel: std.tasks.CancelSource.new() })

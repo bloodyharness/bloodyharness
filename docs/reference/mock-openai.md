@@ -51,7 +51,8 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 | `mock-long` | 300 lines |
 | `mock-reasoning` | Thinks for 2 seconds first. Streams a summary only with `{"reasoning": {"summary": "auto"}}`, as OpenAI does. Comes with sealed `encrypted_content` and a `phase` on its messages. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
 | `mock-thinking` | Thinks for 2 seconds and shows a summary in small pieces, without being asked. In Chat Completions it sends `reasoning_content`, as DeepSeek does. OpenAI's models do neither |
-| `mock-echo` | Repeats the last message, and says which messages and instructions it received |
+| `mock-echo` | Repeats the last message, and says which messages, instructions and pictures it received |
+| `mock-blind` | Can't see pictures, and refuses them |
 | `mock-markdown`, `mock-unicode` | Every Markdown element; many scripts and emoji |
 | `mock-refusal` | Refuses |
 | `mock-cutoff` | Always stops at the output limit, after at most 20 tokens |
@@ -137,6 +138,8 @@ The tool models and `mock-reasoning` were compared later that day in the same wa
 - Pages of models: `limit`, `order`, `after`.
 - Function calls: their items, events and chunks, `tool_choice`, `parallel_tool_calls`, and `strict`, which Responses turns on by itself where the schema allows it.
 - Names of functions: letters, digits, `_` and `-`, at most 128 characters in Responses and 64 in Chat Completions. A `call_id` has 1 to 64 characters.
+- Pictures: PNG, JPEG, WebP or GIF as a Base64 data URL, as `input_image` with the address itself in Responses and as `image_url` with an object in Chat Completions, and the values of `detail`. Only the start and the end of a PNG or JPEG are looked at. WebP and GIF, addresses on the web and `file_id` are refused as not mocked.
+- A picture counts as squares of 32 points.
 - Every call needs exactly one result. In Chat Completions the results must be the very next messages.
 
 **Reported by users of the real API**, in public forums and issues: the wordings for a call without a result, a result without a call, and a `tool` message in the wrong place.
@@ -156,14 +159,15 @@ Nobody has compared these with the real service. Don't rely on them in code.
 - The wording and codes for a bad schema, name, ID or `tool_choice`, for reasoning without the item that must follow it, and for `encrypted_content` that isn't the mock's own.
 - That a call cut off by the limit still gets its `done` events, with the status `incomplete`.
 - That a reply forced to call one named function ends with `stop` in Chat Completions.
+- The wordings for a picture that can't be read and for a model that sees none. Users of the real API report both.
 - HTTP 500 when a model that fails midway is asked for a whole reply.
 
 ## What is missing
 
 - **Refused with a clear message:** `background`, `conversation`, `prompt`, structured output, more than one choice, audio, streaming a stored response, the old `functions`, and forms of `tool_choice` other than `none`, `auto`, `required` and one named function.
-- **Accepted but ignored:** tools that OpenAI runs itself, such as web search, `stop`, `seed`, log probabilities, images and files.
+- **Accepted but ignored:** tools that OpenAI runs itself, such as web search, `stop`, `seed`, log probabilities, sounds and files.
 - **Simplified:** strict mode is checked only at the top level of a schema, a token is roughly a word, rate limit counts never change, and prompt caching doesn't exist.
-- **HTTP:** version 1.1 only, no TLS, and no request bodies in chunks. Requests may be up to 16 MiB.
+- **HTTP:** version 1.1 only, no TLS, and no request bodies in chunks. Requests may be up to 64 MiB. OpenAI takes 512 MB.
 
 ## What it showed about our providers
 
