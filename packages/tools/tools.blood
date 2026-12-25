@@ -1,0 +1,167 @@
+/// The real [[protocol.Tools]] layer: six tools for working in a project folder.
+///
+/// It assumes that the model is hostile. Whatever it passes, a call either does what its plan says or
+/// fails with a message, and never stops the process.
+namespace tools
+
+priv const READ_NAMES: [str; 3] = ["path", "from_line", "lines"]
+priv const LIST_NAMES: [str; 1] = ["path"]
+priv const SEARCH_NAMES: [str; 3] = ["pattern", "path", "files"]
+priv const EDIT_NAMES: [str; 3] = ["path", "old", "new"]
+priv const WRITE_NAMES: [str; 2] = ["path", "text"]
+priv const RUN_NAMES: [str; 2] = ["command", "seconds"]
+
+/// Linux allows 128 KB for one argument of a program.
+priv const MAX_COMMAND: u64 = 100000
+
+/// Provide it once per process, because its locks keep threads from overwriting each other's edits.
+/// The program must also provide [[SystemCalls]].
+pub layer Live: protocol.Tools needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let locks: FileLocks = FileLocks.new()
+
+    fn specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> { all_specs(limits) }
+    fn prepare(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan fails { protocol.Error } { prepare_call(place, tool, arguments)? }
+    fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken) -> protocol.ToolRun fails { protocol.Error } { run_plan(locks, plan, cancel)? }
+    fn undo(place: protocol.ToolPlace, change: protocol.FileChange) fails { protocol.Error } { undo_change(locks, place, change)? }
+}
+
+// ---------------------------------------------------------------- describing
+
+priv fn spec(name: str, description: str, properties: str, needed: str) -> protocol.ToolSpec {
+    protocol.ToolSpec { name: name.clone(), description: description.clone(), schema: "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$needed],\"additionalProperties\":false}" }
+}
+
+priv fn property(name: str, kind: str, description: str) -> str { "\"$name\":{\"type\":\"$kind\",\"description\":\"$description\"}" }
+
+priv fn all_specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> {
+    let file = property("path", "string", "The file, relative to the project folder")
+    let folder = property("path", "string", "The folder, relative to the project folder. The whole project if left out")
+    [
+        spec("read", "Read a text file. Each line comes with its number and a tab, which aren't part of the file. At most ${limits.read_lines} lines at a time.",
+            "$file,${property("from_line", "integer", "The first line to read, counting from 1")},${property("lines", "integer", "How many lines to read")}", "\"path\"")
+        spec("list", "List the files in a folder and the folders in it, as deep as fits in ${limits.list_entries} entries. Skips what .gitignore excludes.", folder, "")
+        spec("search", "Search files line by line with a regular expression, without lookaround or backreferences. Gives file, line number and line, at most ${limits.search_matches}. Skips what .gitignore excludes, and files that usually hold secrets.",
+            "${property("pattern", "string", "The regular expression")},${property("path", "string", "A file or folder to search in. The whole project if left out")},${property("files", "string", "Only search files whose name or path matches this, such as *.ts or src/**/*.go")}", "\"pattern\"")
+        spec("edit", "Replace one piece of text in a file that you have read. The old text must be in the file exactly once, so include enough of the lines around it.",
+            "$file,${property("old", "string", "The exact text to replace, without line numbers")},${property("new", "string", "The text to put there")}", "\"path\",\"old\",\"new\"")
+        spec("write", "Create a file, with the folders it needs, or replace all text of a file that you have read. Use edit for smaller changes.",
+            "$file,${property("text", "string", "The whole text of the file")}", "\"path\",\"text\"")
+        spec("run", "Run a command with /bin/sh in the project folder and wait for it. It gets no input. Programs it leaves in the background are ended with it.",
+            "${property("command", "string", "The command")},${property("seconds", "integer", "Stop it after this time. ${limits.command_seconds} if left out, and at most ${limits.max_command_seconds}")}", "\"command\"")
+    ]
+}
+
+// ------------------------------------------------------------------ preparing
+
+priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan needs { std.sys.Fs } fails { protocol.Error } {
+    let most = place.limits.arguments
+    match tool {
+        "read" => {
+            let a = read_arguments(tool, arguments, READ_NAMES.to_vec(), most)?
+            let _ = number_argument(a, "from_line")?
+            let _ = number_argument(a, "lines")?
+            let target = find_target(place, needed_text(a, "path")?)?
+            if snapshot(target.path, target.shown, place.limits.file)? is .None { fail missing_file(target.shown) }
+            look_plan(place, tool, arguments, target, target.secret)
+        }
+        "list" => {
+            let a = read_arguments(tool, arguments, LIST_NAMES.to_vec(), most)?
+            let target = find_target(place, text_argument(a, "path")? ?? ".")?
+            check_folder(target)?
+            look_plan(place, tool, arguments, target, false)
+        }
+        "search" => {
+            let a = read_arguments(tool, arguments, SEARCH_NAMES.to_vec(), most)?
+            let _ = compile_pattern(needed_text(a, "pattern")?)?
+            let _ = text_argument(a, "files")?
+            let target = find_target(place, text_argument(a, "path")? ?? ".")?
+            if !(std.sys.Fs.exists(target.path) ?? false) { fail missing_folder(target) }
+            look_plan(place, tool, arguments, target, target.secret)
+        }
+        "edit" | "write" => {
+            let a = read_arguments(tool, arguments, (if tool == "edit" { EDIT_NAMES.to_vec() } else { WRITE_NAMES.to_vec() }), most)?
+            let path = needed_text(a, "path")?
+            if path.ends_with("/") { fail wrong("\"path\" must be a file, not a folder.") }
+            prepare_change(place, tool, arguments, find_target(place, path)?)?
+        }
+        "run" => {
+            let (command, _) = command_of(arguments, place.limits)?
+            let root = real_root(place)?
+            protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .Command { text: command.clone() }, path: root, question: visible(command) }
+        }
+        _ => fail wrong("There is no tool \"${visible(shortened(tool, 60))}\". The tools are: read, list, search, edit, write and run.")
+    }
+}
+
+priv fn look_plan(place: protocol.ToolPlace, tool: str, arguments: str, target: Target, secret: bool) -> protocol.ToolPlan {
+    protocol.ToolPlan {
+        tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), path: target.path.clone(), outside: target.outside, question: visible(target.shown),
+        action: if secret { .ReadSecret { path: target.shown.clone() } } else { .Read },
+    }
+}
+
+/// The command and its time limit in seconds.
+priv fn command_of(arguments: str, limits: protocol.ToolLimits) -> (str, u64) fails { protocol.Error } {
+    let a = read_arguments("run", arguments, RUN_NAMES.to_vec(), limits.arguments)?
+    let command = needed_text(a, "command")?
+    if command.trim().is_empty() { fail wrong("\"command\" is empty.") }
+    if command.contains("\0") { fail wrong("\"command\" has a zero character in it.") }
+    if command.len() > MAX_COMMAND { fail wrong("\"command\" is too long: at most $MAX_COMMAND bytes are allowed. Write a script file and run that.") }
+    let seconds = number_argument(a, "seconds")? ?? std.num.min(limits.command_seconds, limits.max_command_seconds)
+    if seconds > limits.max_command_seconds { fail wrong("\"seconds\" can be at most ${limits.max_command_seconds}.") }
+    (command, seconds)
+}
+
+// -------------------------------------------------------------------- running
+
+priv fn run_plan(locks: FileLocks, plan: protocol.ToolPlan, cancel: std.tasks.CancelToken) -> protocol.ToolRun
+    needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    if stopping(cancel) { return protocol.ToolRun { output: "[Stopped before it started]", outcome: .Stopped } }
+    let root = real_root(plan.place)?
+    if plan.tool == "run" { return run_shell(plan, root, cancel)? }
+    // The same checks again, in case a folder became a link while someone was deciding.
+    let target = find_target(plan.place, plan.path)?
+    if target.path != plan.path || target.outside != plan.outside { fail wrong("${visible(target.shown)} leads somewhere else than before. Try again.") }
+    // A plan for an ordinary file never reads a secret one.
+    let allowed = plan.action is .ReadSecret { .. }
+    match plan.tool {
+        "read" => { if target.secret && !allowed { fail wrong("${visible(target.shown)} may hold secrets.") }; run_read(plan, target.shown)? }
+        "list" => run_list(plan, target)?
+        "search" => { if !allowed { target.secret = false }; run_search(plan, target, cancel)? }
+        "edit" | "write" => run_change(locks, plan, target.shown)?
+        _ => fail wrong("There is no tool \"${visible(shortened(plan.tool, 60))}\".")
+    }
+}
+
+priv fn run_shell(plan: protocol.ToolPlan, root: str, cancel: std.tasks.CancelToken) -> protocol.ToolRun
+    needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    let limits = plan.place.limits
+    let (command, seconds) = command_of(plan.arguments, limits)?
+    if root != plan.path || !(plan.action is .Command { text } && text == command) { fail wrong("The project folder changed in the meantime. Try again.") }
+    let times = CommandLimits { time_ns: std.num.min(seconds, 1000000000) * 1000000000, output: limits.full_output, grace_ns: std.num.min(limits.grace_ms, 60000) * 1000000 }
+    times.kill_ns = times.grace_ns + 2000000000
+    let done = try { run_command(command, root, times, cancel)? } catch { e => fail problem("Can't run a command in", root, e.kind) }
+    let all = done.output.text()
+    let notes: Vec<str> = []
+    match done.outcome {
+        .Exited { code } => if code != 0 { notes.push("Exit status $code") }
+        .Killed { signal } => notes.push("Ended by signal $signal")
+        .Unknown => notes.push("Ended, but the system doesn't say how")
+        .TimedOut => notes.push("Ended after ${plural(seconds, "second")}, the time limit. Use \"seconds\" for more, up to ${limits.max_command_seconds}")
+        .Stopped => notes.push("Stopped by the user")
+    }
+    if done.ended.others > 0 && done.outcome is .Exited { .. } { notes.push("It left ${plural(done.ended.others, "program")} running, which ${if done.ended.others == 1 { "was" } else { "were" }} ended too") }
+    if !done.ended.left.is_empty() { notes.push("Still running, because the system didn't let us end them: ${std.text.join([std.text.show(id) for id in done.ended.left], ", ")}") }
+    if !done.ended.checked { notes.push("The system didn't let us check that everything it started has ended") }
+    if all.is_empty() && notes.is_empty() { notes.push("Done, without output") }
+    let note = if notes.is_empty() { "" } else { "[${std.text.join(notes, ". ")}]\n" }
+    let part = start_and_end(all, limits.output - std.num.min(limits.output, note.len() + 1))
+    let text = if part is .Some(p) { p.clone() } else { all.clone() }
+    if !note.is_empty() && !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    text.push(note)
+    protocol.ToolRun {
+        output: text,
+        full: if part.is_some() { .Some(all) } else { .None },
+        outcome: match done.outcome { .Exited { code } => if code == 0 { .Done } else { .Failed }, .Stopped => .Stopped, _ => .Failed },
+    }
+}

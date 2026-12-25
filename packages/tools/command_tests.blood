@@ -1,0 +1,235 @@
+/// These start real processes, and signal only processes that they started themselves.
+namespace tools
+
+bundle Machine = { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+
+/// The living processes of a session, also after its leader is gone.
+priv fn in_session(leader: i32) -> Vec<i32> needs { std.sys.Fs, SystemCalls } {
+    let gone: Set<i32> = Set.new()
+    let seen = try look(leader, mut gone)
+    if seen is .Ok(l) { l.alive.clone() } else { [-1] }
+}
+
+priv fn running(id: i32) -> bool needs { std.sys.Fs, SystemCalls } { (SystemCalls.getsid(id) ?? 0) > 0 && !is_zombie(id) }
+
+/// The process numbers that a script wrote to `path`.
+priv fn numbers(path: str) -> Vec<i32> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    [n.to_i32() for n in [std.num.parse_u64(line.trim()) ?? 0 for line in text.lines()] if n > 1]
+}
+
+priv fn run_whole(script: str, folder: str, limits: CommandLimits) -> Finished needs { Machine } fails { std.sys.IoError } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    run_command(script, folder, limits, source.token())?
+}
+
+/// Runs `script` and cancels it after `after_ns`. Also returns how long stopping took.
+priv fn run_stopped(script: str, folder: str, after_ns: u64, limits: CommandLimits) -> (Finished, u64) needs { Machine } fails { std.sys.IoError } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let token = source.token()
+    let begun = std.sys.Clock.now()
+    let done = scope {
+        let stopper = fork { std.sys.Clock.sleep(std.time.nanos(after_ns)); token.cancel() }
+        let done = try run_command(script, folder, limits, token)
+        std.tasks.Task.join_ok(move stopper)
+        move done
+    }
+    let took = std.sys.Clock.now() - begun
+    ((move done)?, took - std.num.min(took, after_ns))
+}
+
+@inline
+priv fn with_folder(body: |str| -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    let d = std.r#test.TempDir.with_prefix("tools")?
+    defer std.r#test.TempDir.close(move d)?
+    let path = std.sys.Fs.resolve(d.path())?
+    body(path)?
+}
+
+test "a command gives its output, errors and status" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let r = run_whole("echo one; echo two >&2; pwd; exit 3", folder, CommandLimits {})?
+            assert r.outcome == .Exited { code: 3 }
+            assert r.ended.checked && r.ended.left.is_empty() && r.ended.others == 0
+            assert r.output.text() == "one\ntwo\n$folder\n"
+            assert run_whole("-x", folder, CommandLimits {})?.outcome == .Exited { code: 127 }
+            assert run_whole("kill -9 $$$$", folder, CommandLimits {})?.outcome == .Killed { signal: 9 }
+        }?
+    }
+}
+
+test "a command has no input and no terminal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let r = run_whole("cat; read x; echo \"[$$x]\"; (echo hi >/dev/tty) 2>/dev/null || echo none", folder, CommandLimits { time_ns: 5000000000 })?
+            assert r.outcome == .Exited { code: 0 }
+            assert r.output.text() == "[]\nnone\n"
+        }?
+    }
+}
+
+test "stopping ends the command and what it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let script = "sleep 100 & sh -c 'sleep 100 & sleep 100; true' & sleep 100"
+            for after in [0u64, 1000000, 300000000] {
+                let (r, took) = run_stopped(script, folder, after, CommandLimits {})?
+                assert r.outcome == .Stopped
+                assert r.ended.checked && r.ended.left.is_empty()
+                assert in_session(r.id).is_empty()
+                assert took < 500000000
+            }
+        }?
+    }
+}
+
+test "a command stops with the scope it runs in" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let done = scope {
+                let here = std.tasks.scope_token()
+                let stopper = fork { std.sys.Clock.sleep(std.time.millis(50)); here.cancel() }
+                let done = try run_whole("sleep 100 & sleep 100", folder, CommandLimits {})
+                std.tasks.Task.join_ok(move stopper)
+                move done
+            }
+            let r = (move done)?
+            assert r.outcome == .Stopped && in_session(r.id).is_empty()
+        }?
+    }
+}
+
+test "a command that takes too long is ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let begun = std.sys.Clock.now()
+            let r = run_whole("echo start; sleep 100 & sleep 100", folder, CommandLimits { time_ns: 200000000 })?
+            assert std.sys.Clock.now() - begun < 900000000
+            assert r.outcome == .TimedOut && r.output.text() == "start\n"
+            assert in_session(r.id).is_empty()
+        }?
+    }
+}
+
+test "a command may clean up, but can't refuse to stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let (kind, _) = run_stopped("trap 'echo bye; exit 0' TERM; while :; do sleep 0.01; done", folder, 200000000, CommandLimits {})?
+            assert kind.outcome == .Stopped && kind.output.text().ends_with("bye\n")
+            let (rude, took) = run_stopped("trap '' TERM INT HUP; sleep 100 & while :; do sleep 0.01; done", folder, 200000000, CommandLimits {})?
+            assert rude.outcome == .Stopped && in_session(rude.id).is_empty()
+            assert took < 700000000
+            let (asleep, _) = run_stopped("sleep 100 & kill -STOP $$!; kill -STOP $$$$", folder, 200000000, CommandLimits {})?
+            assert asleep.outcome == .Stopped && in_session(asleep.id).is_empty()
+        }?
+    }
+}
+
+test "background programs end with the shell, also in groups of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            // They hold the output open, which must not keep us waiting.
+            for script in ["sleep 100 & sleep 100 & echo done", "set -m; sleep 100 & sh -c 'sleep 100 & sleep 100' & echo done"] {
+                let begun = std.sys.Clock.now()
+                let r = run_whole(script, folder, CommandLimits {})?
+                assert std.sys.Clock.now() - begun < 900000000
+                assert r.outcome == .Exited { code: 0 } && r.output.text().contains("done\n")
+                assert r.ended.others >= 2 && r.ended.left.is_empty()
+                assert in_session(r.id).is_empty()
+            }
+        }?
+    }
+}
+
+test "a program with a session of its own escapes, but doesn't keep us waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let begun = std.sys.Clock.now()
+            let r = run_whole("perl -e 'use POSIX; POSIX::setsid(); open(F, \">\", \"id\"); print F \"$$$$\\n\"; close F; $$SIG{ALRM} = sub { exit }; alarm 20; $$SIG{PIPE} = \"IGNORE\"; $$| = 1; while (1) { print \"x\" x 1000 }' & while ! test -s id; do sleep 0.01; done; echo done", folder, CommandLimits { output: 1000000 })?
+            assert std.sys.Clock.now() - begun < 3000000000
+            assert r.outcome == .Exited { code: 0 }
+            let escaped = numbers(std.path.join(folder, "id"))
+            assert escaped.len() == 1
+            assert running(escaped[0])
+            let _ = SystemCalls.kill(escaped[0], std.sys.SIGKILL)
+        }?
+    }
+}
+
+test "huge output is cut in the middle and never blocks the command" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let r = run_whole("echo first; yes 0123456789 | head -c 50000000; echo last", folder, CommandLimits { output: 100000 })?
+            assert r.outcome == .Exited { code: 0 }
+            let text = r.output.text()
+            assert text.starts_with("first\n0123456789\n") && text.ends_with("last\n") && text.contains(" bytes left out]")
+            assert text.len() < 100100
+            let endless = run_whole("yes", folder, CommandLimits { output: 1000, time_ns: 300000000 })?
+            assert endless.outcome == .TimedOut
+            let odd = run_whole("printf 'a\\377b\\000c'", folder, CommandLimits {})?
+            assert odd.output.text() == "a\u{FFFD}b\u{0}c"
+        }?
+    }
+}
+
+test "commands run side by side, and get none of our open files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let secret = std.sys.Fs.open(std.path.join(folder, "open"), .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move secret)
+            let file = std.sys.Fs.stat_fd(secret)?.inode
+            let texts = std.tasks.par_map([1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10], { n =>
+                let r = try run_whole("ls -Li /dev/fd 2>/dev/null | grep -c $file; sleep 0.2 & echo $n", folder, CommandLimits {})
+                if r is .Ok(done) && in_session(done.id).is_empty() { done.output.text() } else { "" }
+            })
+            for i in 0..texts.len() { assert texts[i] == "0\n${i + 1}\n" }
+        }?
+    }
+}
+
+test "a folder that doesn't exist fails without leaving anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        assert (try run_whole("echo hi", "/nonexistent-folder", CommandLimits {})).is_err()
+    }
+}
+
+test "Linux's process state is read past any name" {
+    assert says_ended(b"12 (sleep) Z 1 12 12 0") && says_ended(b"12 (a) R (b) Z 1 12") && says_ended(b"12 (x) X 0")
+    assert !says_ended(b"12 (sleep) S 1 12") && !says_ended(b"12 (a) Z (b) R 1") && !says_ended(b"") && !says_ended(b"12 (x)")
+}
+
+/// The experiment in docs/reference/experiments.md: programs that keep starting others, stopped at
+/// many different moments. One signal to the group leaves some running on macOS. For a longer run, set
+/// `TOOLS_STOP_RUNS` to the number of runs per script.
+@tag("slow")
+test "nothing survives, whenever it is stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let scripts = [
+                "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 100 & done; wait",
+                "sh -c 'sleep 100 & sleep 100 & wait' & sh -c 'sleep 100 & wait'",
+                "set -m; for i in 1 2 3 4 5 6 7 8 9 10; do sh -c 'sleep 100 & sleep 100' & done; wait",
+                // Each process starts the next one and ends, so there is always one being started.
+                "f() { if [ $$1 -gt 0 ]; then f $$(($$1 - 1)) & fi; }; f 2000; sleep 100",
+            ]
+            let each = std.num.max(std.num.parse_u64(std.sys.Env.var("TOOLS_STOP_RUNS") ?? "") ?? 25, 1)
+            let slowest = 0u64
+            let runs = 0u64
+            for script in scripts {
+                for i in 0u64..each {
+                    let (r, took) = run_stopped(script, folder, i * 30000000 / each, CommandLimits { grace_ns: if i % 2 == 0 { 0u64 } else { 100000000u64 } })?
+                    assert r.outcome == .Stopped
+                    assert r.ended.checked && r.ended.left.is_empty()
+                    assert in_session(r.id).is_empty()
+                    slowest = std.num.max(slowest, took)
+                    runs = runs + 1
+                }
+            }
+            std.sys.Stdio.eprintln("$runs runs, slowest stop ${slowest / 1000000} ms")
+            assert slowest < 900000000
+        }?
+    }
+}
