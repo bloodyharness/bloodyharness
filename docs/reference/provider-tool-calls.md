@@ -15,7 +15,7 @@ What [phase 3](../phases/phase-3.md) needs from each API. Read in the official d
 | The reply ends for tools | `response.completed`. Look for `function_call` items | `stop_reason: "tool_use"` | `interaction.completed` with status `requires_action` | `finish_reason: "tool_calls"` |
 | Match a result by | `call_id` (not `id`) | `id` | The step's `id` | `id` |
 | Send a result as | Item `{type: "function_call_output", call_id, output}` | `{type: "tool_result", tool_use_id, content, is_error}` in a `user` message | Step `{type: "function_result", name, call_id, result: [{type: "text", text}]}` | Message `{role: "tool", tool_call_id, content}` |
-| Say that a tool failed | In the text | `is_error: true` | In the text. An error field: not confirmed | In the text |
+| Say that a tool failed | In the text | `is_error: true` | `is_error: true` | In the text |
 
 - One reply can hold several calls in all four APIs. Each needs its own result.
 - Arguments arrive as pieces of JSON text. They may not be valid JSON, so check them after the last piece.
@@ -23,6 +23,14 @@ What [phase 3](../phases/phase-3.md) needs from each API. Read in the official d
 - **Ollama:** its Responses API lists tools, streaming and reasoning summaries. Whether arguments arrive in pieces, and whether it returns encrypted reasoning: not confirmed.
 
 Sources: OpenAI [function calling](https://developers.openai.com/api/docs/guides/function-calling) and Chat Completions [chunks](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events) and [messages](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). Anthropic [streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) and [handling tool calls](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls). Google [function calling](https://aistudio.google.com/docs/function-calling) and [streaming](https://aistudio.google.com/docs/streaming). [Ollama](https://docs.ollama.com/api/openai-compatibility).
+
+## Found while building
+
+- **OpenAI Responses:** send `strict: false`. Left out, strict mode turns on where the schema allows it. Names may have 128 characters, and `call_id` 1 to 64.
+- **OpenAI Chat Completions:** names may have 64 characters. GPT-6 Astra and GPT-6.1 Sol don't support function calls there.
+- **OpenAI's `phase`** is documented for every message that had one. We send it back only within the latest run of replies with the same setup.
+- **Anthropic:** calls are safe to run only after the stop reason `tool_use`.
+- **Google:** `is_error` on results is documented. We don't know whether a call without its signature is accepted after switching models.
 
 ## Reasoning that must be sent back
 
