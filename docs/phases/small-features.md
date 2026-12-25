@@ -33,32 +33,32 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 ## 4. Writing
 
-- [ ] **Drafts stay** for each thread, also after quitting.
-- [ ] **↑ in an empty message box** edits your last message.
+- [x] **Drafts stay** for each thread, also after quitting.
+- [x] **↑ in an empty message box** edits your last message.
 - [ ] **Saved prompts**, inserted by typing `/`.
 - [ ] **Name a file** of the project by typing `@`, with a list to choose from.
 - [ ] **Attach files and images** by dropping or pasting, as planned under [later](later.md#attachments-and-images).
-- [ ] **Your own instructions** for everything, for a project and for a thread.
+- [x] **Your own instructions** for everything, for a project and for a thread.
 
 ## 5. While it works
 
-- [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off.
-- [ ] **The number of waiting questions** on the Dock icon.
-- [ ] **How full the context is**, before the model refuses a message.
+- [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off. Built, but never seen: macOS refused it for a test app, perhaps because of its ad hoc signature. It can work only in the real app, not from `start.command`.
+- [x] **The number of waiting questions** on the Dock icon.
+- [x] **How full the context is**, before the model refuses a message.
 
 ## 6. Taking things out
 
-- [ ] **Export a thread** as Markdown or JSON.
+- [x] **Export a thread** as Markdown or JSON.
 - [ ] **Show a file in Finder**, or open it in your editor, from a tool card.
 - [ ] **All changes of a thread** in one list.
 
 ## 7. The app itself
 
-- [ ] **A real macOS app** with an icon, started from Finder instead of a script. Signing comes later.
+- [x] **A real macOS app** with an icon, started from Finder instead of a script. `scripts/build-app.sh` makes `build/BloodyHarness.app`. Signing comes later.
 - [ ] **Size, place and open thread** are remembered.
 - [ ] **First start:** a short path from nothing to the first reply.
 - [ ] **About:** version, folder of the data, and a button to copy details for a problem report.
 
 ## What Blood offers
 
-Its desktop package has notifications, clicks on them, the Dock badge, showing a file, and dialogs for opening and saving. Whether they work in our window, and on Linux, has not been tried.
+Its desktop package has notifications, clicks on them, the Dock badge, showing a file, and dialogs for opening and saving. The Dock badge and showing a file work in a real window. Notifications were refused by macOS. Linux has neither notifications nor a badge in Blood.
