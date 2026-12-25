@@ -1,0 +1,98 @@
+/// The files panel without a window, over the real client and server.
+namespace e2e
+
+struct Panes { s: app.State }
+
+fn Panes.turn(mut w: Panes, move msg: app.Msg) needs { protocol.Harness } {
+    let next: Vec<app.Msg> = [move msg]
+    while !next.is_empty() {
+        let cmds = ui.Cmds.new<app.Msg>()
+        for m in move std.mem.take(mut next) { app.update(mut w.s, move m, mut cmds) }
+        cmds.drain({ move effect => match move effect { .Send { msg } => next.push(move msg), _ => () } })
+    }
+}
+
+fn Panes.wait(mut w: Panes, what: str, wanted: |app.State| -> bool) needs { protocol.Harness, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    while !wanted(w.s) {
+        if std.sys.Clock.now() - from > PATIENCE { fail problem("Waited too long for $what") }
+        std.tasks.sleep(std.time.millis(5)) catch { _ => () }
+        w.turn(.Tick)
+    }
+}
+
+/// How many entries of this folder the panel knows.
+priv fn listed(s: app.State, folder: str) -> u64 { if s.files_place() is .Some(p) && p.folder(folder) is .Some(f) && f.known { f.entries.len() } else { 0 } }
+priv fn has(s: app.State, folder: str, name: str) -> bool { s.files_place() is .Some(p) && p.folder(folder) is .Some(f) && f.entries.any({ e => e.name == name }) }
+priv fn file_text(s: app.State) -> str { if s.files_place() is .Some(p) && p.file is .Some(f) && !(f.shown.next is .Some(n) && n < f.limit) { f.shown.text.clone() } else { "" } }
+
+@tag("e2e")
+test "the app shows a project's folders and files, and what changes in them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let p = "${home.path}/p"
+        std.sys.Fs.make_dir_all("$p/many")?
+        std.sys.Fs.make_dir_all("$p/src")?
+        for i in 0..2500u64 { std.sys.write_text("$p/many/$i", "")? }
+        std.sys.write_text("$p/src/a.c", "int a;\r\nint b;\r\n")?
+        std.sys.write_text("$p/.env", "KEY=not-a-real-one\n")?
+        let long = "0123456789 abcdefghijklmnopqrstuvwxyz\n".repeat(150000)
+        std.sys.write_text("$p/long.txt", long)?
+        let link = client.Link.new(home.local()?)
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.Connected(link) } {
+                let w = Panes { s: app.State.new() }
+                w.turn(.Tick)
+                w.wait("the server", { s => s.connection is .Connected })?
+                let _ = protocol.Harness.send(.OpenProject { path: p.clone(), confirmed: true })
+                w.wait("the project", { s => !s.projects.all.is_empty() })?
+                let id = w.s.projects.all[0].id.clone()
+                w.turn(.Projects { msg: .NewIn { project_id: id } })
+                w.turn(.Panel { msg: .Show { panel: .Files, on: true } })
+                w.wait("the first folder", { s => listed(s, "") == 4 })?
+                assert listed(w.s, "src") == 0
+
+                // A page at a time.
+                w.turn(.Files { msg: .Toggle { path: "many" } })
+                w.wait("many", { s => listed(s, "many") > 0 })?
+                let first = listed(w.s, "many")
+                assert first < 2500
+                while listed(w.s, "many") < 2500 { let before = listed(w.s, "many"); w.turn(.Files { msg: .More { path: "many" } }); w.wait("more", { s => listed(s, "many") > before })? }
+
+                // Up to a limit by itself, the rest when asked.
+                w.turn(.Files { msg: .Open { path: "long.txt", line: .None } })
+                w.wait("long.txt", { s => !file_text(s).is_empty() })?
+                assert file_text(w.s).len() < long.len() && long.starts_with(file_text(w.s))
+                w.turn(.Files { msg: .View { msg: .LoadMore } })
+                w.wait("the rest", { s => file_text(s).len() == long.len() })?
+                assert file_text(w.s) == long
+
+                // Changes from outside.
+                w.turn(.Files { msg: .Toggle { path: "src" } })
+                w.turn(.Files { msg: .Open { path: "src/a.c", line: .None } })
+                w.wait("a.c", { s => file_text(s) == "int a;\nint b;\n" })?
+                std.sys.write_text("$p/src/a.c", "int c;\n")?
+                std.sys.write_text("$p/src/new.c", "")?
+                w.wait("the change", { s => file_text(s) == "int c;\n" && has(s, "src", "new.c") })?
+
+                // Opened by the user, but not in a message by itself.
+                w.turn(.Files { msg: .Open { path: ".env", line: .None } })
+                w.wait(".env", { s => file_text(s).contains("KEY") })?
+                w.turn(.Files { msg: .View { msg: .SelectAll } })
+                w.turn(.Files { msg: .AddLines })
+                assert w.s.composer.text.is_empty()
+                w.turn(.Files { msg: .AddAnyway })
+                assert w.s.composer.text.contains("KEY=not-a-real-one")
+
+                // The server's end is seen, and what comes after it is right.
+                for pid in home.servers()? { assert pid > 1; std.sys.Process.kill(pid, 9)? }
+                std.sys.write_text("$p/src/later.c", "")?
+                w.wait("later.c", { s => s.connection is .Connected && has(s, "src", "later.c") })?
+            }
+        }
+    }
+}
