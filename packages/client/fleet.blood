@@ -156,6 +156,9 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
                         let target = fleet.target(server_id)
                         match target {
                             .Ok(t) => {
+                                // Here, not in the task, which may begin only after the app was told `Done`,
+                                // sent a command, or asked to stop.
+                                fleet.with_inbox(server_id, { mut b => b.open_again() })
                                 fleet.hand_over(number, .Connect { server_id: server_id.clone(), target: t.to_copy() })
                                 links.push_linear(Running { id: server_id.clone(), target: t.to_copy(), task: fork { fleet.do_work(number) } })
                             }
@@ -167,11 +170,11 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
                 .Disconnect { server_id } => { fleet.disconnect(server_id, mut links); fleet.tell(.Done { request: number }) }
                 .TryNow { server_id } => { fleet.hurry(server_id); fleet.tell(.Done { request: number }) }
                 .Test { server } => match fleet.reach(server) {
-                    .Ok(t) => { fleet.hand_over(number, .Test { target: t.to_copy() }); others.push_linear(fork { fleet.do_work(number) }) }
+                    .Ok(t) => { fleet.begin_test(number); fleet.hand_over(number, .Test { target: t.to_copy() }); others.push_linear(fork { fleet.do_work(number) }) }
                     .Err(message) => fleet.refuse(number, message)
                 }
                 .PlanInstall { server_id } => match fleet.server(server_id) {
-                    .Ok(server) => { fleet.hand_over(number, .Plan { server: server.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
+                    .Ok(server) => { fleet.begin_plan(number); fleet.hand_over(number, .Plan { server: server.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
                     .Err(message) => fleet.refuse(number, message)
                 }
                 .Install { server_id, stop_replies } => match fleet.server(server_id) {
@@ -221,7 +224,10 @@ fn Fleet.do_work(fleet: Fleet, number: u64) needs { Machine, std.tasks.Tasks } {
     let .Some(work) = found else { return }
     match work.what {
         .Connect { server_id, target } => run_link(fleet.link(server_id, target))
-        .Test { target } => run_link(fleet.watched(number, target))
+        .Test { target } => {
+            let link = fleet.watched(number, target)
+            if move link is .Some(l) { run_link(move l) }
+        }
         .Plan { server } => fleet.plan(number, server)
         .Install { server, stop_replies } => fleet.install(number, server, stop_replies)
     }
@@ -311,11 +317,10 @@ fn Fleet.use(fleet: Fleet, number: u64, id: str) needs { std.sys.Fs } {
 
 // --------------------------------------------------------------- connections
 
-/// A new connection that goes on with the inbox the app already reads.
+/// A new connection that goes on with the inbox the app already reads, which must be open again.
 fn Fleet.link(fleet: Fleet, id: str, target: Target) -> Link {
     let inbox = std.sync.Shared.with_mutex(fleet.state, { mut s =>
         let i = s.place(id)
-        std.sync.Shared.with_mutex(s.boxes[i].inbox, { mut b => b.open_again() })
         std.sync.Shared.share(s.boxes[i].inbox)
     })
     Link { target: target.to_copy(), inbox: move inbox }
@@ -345,14 +350,21 @@ fn Fleet.stop_all(fleet: Fleet) {
 
 // --------------------------------------------------------------------- tests
 
-/// A connection only for a test. [[Fleet.poll]] follows it.
-fn Fleet.watched(fleet: Fleet, number: u64, target: Target) -> Link {
-    let link = Link.new(target.to_copy())
+/// Notes a test before its task begins, so that it can be stopped at any time.
+fn Fleet.begin_test(fleet: Fleet, number: u64) {
     std.sync.Shared.with_mutex(fleet.state, { mut s =>
-        s.tests.push_linear(Watch { number, state: protocol.TestState {}, inbox: std.sync.Shared.share(link.inbox) })
+        s.tests.push_linear(Watch { number, state: protocol.TestState {}, inbox: std.sync.Shared.new_mutex(Inbox {}) })
         s.tell(.Testing { request: number, state: protocol.TestState {} })
     })
-    link
+}
+
+/// A connection only for a test. [[Fleet.poll]] follows it. `.None` when the test is over already.
+fn Fleet.watched(fleet: Fleet, number: u64, target: Target) -> Option<Link> {
+    let inbox = std.sync.Shared.with_mutex(fleet.state, { mut s =>
+        let .Some(i) = s.tests.find_index({ t => t.number == number }) else { return Option.None }
+        Option.Some(std.sync.Shared.share(s.tests[i].inbox))
+    })
+    match move inbox { .Some(b) => .Some(Link { target: target.to_copy(), inbox: move b }), .None => .None }
 }
 
 priv fn FleetState.follow_tests(mut s: FleetState) {
@@ -442,10 +454,11 @@ fn Fleet.wishes(fleet: Fleet, number: u64) -> (bool, bool) {
 
 fn Fleet.has_stopped(fleet: Fleet, number: u64) -> bool { let (stopped, _) = fleet.wishes(number); stopped }
 
+/// Making a plan can be stopped like an installation.
+fn Fleet.begin_plan(fleet: Fleet, number: u64) { std.sync.Shared.with_mutex(fleet.state, { mut s => s.installs.push(Job { number, server_id: "" }) }) }
+
 fn Fleet.plan(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let .Ssh { host, jumps } = server.reach else { fleet.refuse(number, only_ssh(server)); return }
-    // It can be cancelled like an installation.
-    std.sync.Shared.with_mutex(fleet.state, { mut s => s.installs.push(Job { number, server_id: "" }) })
+    let .Ssh { host, jumps } = server.reach else { fleet.end_install(number, .Refused { request: number, message: only_ssh(server) }); return }
     let found = look_there(fleet.ssh, host, jumps, { => fleet.has_stopped(number) })
     let news: protocol.ServerNews = match found {
         .Ok(f) => match plan_there(fleet.programs, f) { .Ok(p) => .Plan { request: number, plan: p.plan.clone() }, .Err(t) => .NoPlan { request: number, trouble: t.clone() } }
