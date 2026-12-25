@@ -103,6 +103,15 @@ Use `mock-slow` to have time.
 
 Prices and effort in Settings, the reports page, search, pinning and archiving, notifications, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
+## On Linux
+
+This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
+
+1. On the Mac, make one file with the whole project and its history: `git bundle create bloodyharness.bundle main`. It doesn't contain `.bloodyharness/`, so none of your keys.
+2. Copy it to the Linux machine and run `git clone -b main bloodyharness.bundle bloodyharness`.
+3. Install Blood there, and `openssh-server`, `netcat-openbsd` and `procps`.
+4. Run `scripts/test-on-linux.sh` in the new folder. It takes a few minutes, and prints a few lines with PASS or FAIL. Send those back, and `/tmp/bloodyharness-linux.log` if something failed.
+
 ## Reporting a problem
 
 Say what you did, what you expected and what happened, with the first line of `build/latest/VERSION`. A screenshot helps.
