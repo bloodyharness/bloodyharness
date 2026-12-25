@@ -43,7 +43,7 @@ fn Core.save_account(core: Core, work: Work, given: protocol.Account) needs { pr
     protocol.Store.save_account(account)?
     core.answer_and_emit(work, .Account { account: view_account(account) }, .AccountsChanged)
     // Prices come with a model list, and these have none.
-    if !(account.hosting is .Direct) { core.state.with({ mut s => s.add_job(.FindPrices) }) }
+    if !(account.hosting is .Direct) { core.state.with({ mut s => s.want_prices(.None) }) }
 }
 
 /// OpenAI's Responses API refuses a smaller limit.
@@ -141,11 +141,11 @@ fn Core.test_account(core: Core, work: Work, id: str) needs { protocol.Store, pr
 }
 
 /// Fetches the provider's model list. If that fails the old list stays, with the error beside it.
-/// `Invalid` means there is no list to fetch, as with hosted models, so nothing went wrong.
+/// `Invalid` means there is no list to fetch, as with hosted models, so nothing went wrong. The prices are
+/// the last known ones, because the user shouldn't wait for another server: see [[Core.find_prices]].
 fn Core.sync_models(core: Core, work: Work, id: str) needs { protocol.Store, protocol.Provider, std.sys.Clock } fails { protocol.Error } {
     let (account, key) = core.usable_account(id)?
     let fetched = try { protocol.Provider.list_models(account, key, core.slow_cancel.token())? }
-    let (prices, price_note) = core.prices()
     // Being cancelled says nothing about the account, so it must not be stored as its error.
     core.check_not_stopping()?
     core.editing.acquire(1)
@@ -156,26 +156,69 @@ fn Core.sync_models(core: Core, work: Work, id: str) needs { protocol.Store, pro
     let list = match fetched {
         .Ok(models) => {
             let (merged, cut) = merge_models(old.models, models)
-            let notes: Vec<str> = []
-            if cut { notes.push("The list was cut. At most $MAX_MODELS models are kept, and none with an ID over $MAX_MODEL_BYTES bytes") }
-            if price_note is .Some(n) { notes.push(n.clone()) }
-            protocol.ModelList { models: providers.with_prices(now, prices, merged), synced_at: .Some(wall_ms()), note: if notes.is_empty() { .None } else { .Some(std.text.join(notes, ". ")) } }
+            let prices = if core.settings().prices.enabled { protocol.Store.price_list() } else { protocol.PriceList {} }
+            protocol.ModelList { models: providers.with_prices(now, prices, merged), synced_at: .Some(wall_ms()), note: if cut { .Some("The list was cut. At most $MAX_MODELS models are kept, and none with an ID over $MAX_MODEL_BYTES bytes") } else { .None } }
         }
         .Err(e) => protocol.ModelList { error: .Some(e.message.clone()), ..old }
     }
     protocol.Store.save_models(id, list)?
     core.state.with({ mut s => s.emit(.AccountsChanged) })
     if fetched is .Err(e) { fail e.clone() }
-    core.answer(work, .Account { account: view_account(now) })
+    let view = view_account(now)
+    core.state.with({ mut s =>
+        s.answer(work, .Account { account: view })
+        s.want_prices(.Some(id.clone()))
+    })
+    core.waker.wake()
 }
 
-/// The price list as it is now, and a sentence if it couldn't be updated. One at a time, so that several
-/// syncs together download it once.
-fn Core.prices(core: Core) -> (protocol.PriceList, Option<str>) needs { protocol.Store, protocol.Provider } {
-    core.pricing.acquire(1)
-    defer core.pricing.release(1)
-    let settings = protocol.Store.settings() ?? return (protocol.PriceList {}, .None)
-    providers.current_prices(settings.prices, protocol.Store.accounts() ?? [], core.slow_cancel.token())
+/// Has the price list updated soon, and then the models of this account, if one is given. All that is
+/// wanted while a download runs waits for the next one, so there is never more than one.
+priv fn State.want_prices(mut s: State, account_id: Option<str>) {
+    if s.stopping { return }
+    if account_id is .Some(id) && !s.unpriced.contains(id) { s.unpriced.push(id.clone()) }
+    s.prices_wanted = true
+    if s.is_pricing { return }
+    s.is_pricing = true
+    s.add_job(.FindPrices)
+}
+
+/// Updates the price list and the models that wait for it, for as long as somebody wants it. This can
+/// take as long as a slow or silent server likes, and nobody waits for it.
+fn Core.find_prices(core: Core) needs { protocol.Store, protocol.Provider } {
+    while true {
+        let taken = core.state.with({ mut s =>
+            if s.stopping || !s.prices_wanted { s.is_pricing = false; return Option<Vec<str>>.None }
+            s.prices_wanted = false
+            .Some(std.mem.take(mut s.unpriced))
+        })
+        let .Some(ids) = taken else { return }
+        let source = core.settings().prices
+        // Models that were synced while the prices are off have none already.
+        if !source.enabled { continue }
+        let (prices, note) = providers.current_prices(source, protocol.Store.accounts() ?? [], core.slow_cancel.token())
+        // Being cancelled says nothing about the prices.
+        if core.is_stopping() { continue }
+        let changed = false
+        for id in ids {
+            // An account that was deleted, or can't be saved, keeps what it has.
+            changed = (core.update_prices(id, prices, note) ?? false) || changed
+        }
+        if changed { core.state.with({ mut s => s.emit(.AccountsChanged) }); core.waker.wake() }
+    }
+}
+
+/// Whether anything changed.
+priv fn Core.update_prices(core: Core, id: str, prices: protocol.PriceList, note: Option<str>) -> bool needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let account = find_account(id)?
+    let old = protocol.Store.models(id)?
+    let new = protocol.ModelList { models: providers.with_prices(account, prices, old.models), ..old.clone() }
+    if note is .Some(n) { new.note = .Some(if old.note is .Some(o) { if o.contains(n) { o.clone() } else { "$o. $n" } } else { n.clone() }) }
+    if new == old { return false }
+    protocol.Store.save_models(id, new)?
+    true
 }
 
 /// The new list, followed by models the provider no longer lists. Threads may still use those. True
