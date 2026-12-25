@@ -54,9 +54,44 @@ linear struct Agent {
     cost: Option<f64> = .None
     /// What its entry marks as secret, with the forms that it can show up in. See [[masked]].
     secrets: Vec<str> = []
-    /// Without a turn: it said something since [[Agent.tend]] was called, and the calls that it has open.
+    loose: Loose = Loose {}
+}
+
+/// What it does without a turn.
+struct Loose {
+    /// It said something since [[Agent.tend]] was called.
     spoke: bool = false
-    loose: Set<str> = Set.new()
+    /// When it last did.
+    spoke_at: u64 = 0
+    /// The calls that it has open.
+    open: Set<str> = Set.new()
+    /// Those that have ended, also in its turns. What it says of them later is no work.
+    ended: Set<str> = Set.new()
+}
+
+/// Open calls without any news count as work for this long. Some never say how they ended.
+priv const LOOSE_NS: u64 = 300 * SECOND
+
+/// Remembers what a call has come to. True when it is news of one that hasn't ended.
+fn Loose.take_call(mut l: Loose, call: CallChange) -> bool {
+    match call.state {
+        .Some(.Done) | .Some(.Failed) => {
+            let _ = l.open.remove(call.id)
+            if l.ended.len() >= MAX_CALLS { l.ended = Set.new() }
+            let _ = l.ended.insert(call.id.clone())
+            false
+        }
+        // Some use a number again.
+        .Some(.Open) => { let _ = l.ended.remove(call.id); true }
+        .None => !l.ended.contains(call.id)
+    }
+}
+
+/// Whether it is at work, and forgets what it said until now.
+fn Loose.is_working(mut l: Loose, now: u64) -> bool {
+    if std.mem.replace(mut l.spoke, false) { l.spoke_at = now; return true }
+    if now > l.spoke_at + LOOSE_NS { l.open = Set.new() }
+    !l.open.is_empty()
 }
 
 /// Why something came to nothing.
@@ -176,10 +211,11 @@ priv fn Agent.take(mut a: Agent, line: Line) fails { Trouble } {
 /// Notices work that nobody asked for.
 priv fn Agent.overhear(mut a: Agent, news: News) {
     match news {
-        .Text { .. } | .Thinking { .. } | .Plan { .. } => a.spoke = true
+        .Text { .. } | .Thinking { .. } | .Plan { .. } => a.loose.spoke = true
         .Call { call } => {
-            a.spoke = true
-            if call.state is .Some(.Done) | .Some(.Failed) { let _ = a.loose.remove(call.id) } else if a.loose.len() < 1000 { let _ = a.loose.insert(call.id.clone()) }
+            let is_open = a.loose.take_call(call)
+            if is_open && a.loose.open.len() < 1000 { let _ = a.loose.open.insert(call.id.clone()) }
+            if is_open || call.state.is_some() { a.loose.spoke = true }
         }
         _ => ()
     }
@@ -188,9 +224,9 @@ priv fn Agent.overhear(mut a: Agent, news: News) {
 /// Takes in what it says without a turn, but no more than a part of it at once. Its questions are refused, because
 /// nobody could tell what they belong to. True when it is working.
 fn Agent.tend(mut a: Agent) -> bool needs { AgentNeeds } fails { Trouble } {
-    a.spoke = false
+    let now = std.sys.Clock.now()
     for _ in 0u64..500 { if a.next(0)? is .Line { line } { a.take(line)? } else { break } }
-    a.spoke || !a.loose.is_empty()
+    a.loose.is_working(now)
 }
 
 /// It may say something about a session before we know its ID.
@@ -322,6 +358,8 @@ priv struct KnownCall {
     raw: str = ""
     diff: str = ""
     cut: bool = false
+    /// Its content had something that can't be shown.
+    unshown: bool = false
     changed: bool = false
 }
 
@@ -360,7 +398,8 @@ fn Agent.run(mut a: Agent, turn: protocol.HarnessTurn, cancel: std.tasks.CancelT
         if is_stopped(cancel) { fail .Stopped }
         if std.sys.Clock.now() > until { fail .Broken { message: "It went on by itself after its last turn" } }
     }
-    a.loose = Set.new()
+    a.loose.open = Set.new()
+    a.loose.spoke = false
     a.set_up(turn, cancel)?
     if is_stopped(cancel) { fail .Stopped }
     on_event(a.offers())
@@ -401,7 +440,9 @@ fn Agent.run(mut a: Agent, turn: protocol.HarnessTurn, cancel: std.tasks.CancelT
                 t.calls[place].asked = true
                 t.calls[place].asking = true
                 t.calls[place].shown = t.calls[place].call.clone()
-                on_event(.Question { id: id.clone(), call_id: t.calls[place].id.clone(), choices: choices.clone(), cut: t.calls[place].partial || t.calls[place].cut })
+                let c = t.calls[place]
+                // All as it is now, also what is empty, so that nothing older is shown with it.
+                on_event(.Question { id: id.clone(), call_id: c.id.clone(), choices: choices.clone(), text: said_with(c.text, call.more), diff: c.diff.clone(), cut: c.partial || c.cut || c.unshown })
                 t.questions.push(OpenQuestion { id, request, call: place, choices })
             }
             .Unknown { id: request } => a.send(refusal_text(request))?
@@ -431,7 +472,7 @@ priv fn Agent.pass_on(mut a: Agent, mut t: Turning, news: News, now: u64, on_eve
             on_event(.Text { text: text.clone(), starts })
         }
         .Thinking { text } => { if text.is_empty() { return }; t.message = .None; on_event(.Thinking { text: text.clone() }) }
-        .Call { call } => { t.message = .None; t.change(call, on_event)?; if !t.changed.is_empty() { t.wait_until(now) } }
+        .Call { call } => { t.message = .None; let _ = a.loose.take_call(call); t.change(call, on_event)?; if !t.changed.is_empty() { t.wait_until(now) } }
         .Plan { steps } => { t.plan = .Some(steps.clone()); t.wait_until(now) }
         .Usage { .. } => { let _ = a.note(news); t.context = a.context; t.wait_until(now) }
         _ => if a.note(news) { t.offers = true; t.wait_until(now) }
@@ -454,6 +495,9 @@ priv fn Turning.tell_call(mut t: Turning, i: u64, on_event: |protocol.HarnessEve
     // The text is made for people, and the raw output for programs.
     on_event(.Call { id: c.id.clone(), call: c.call.clone(), state: c.state, output: if c.text.is_empty() && c.diff.is_empty() { c.raw.clone() } else { c.text.clone() }, diff: c.diff.clone(), cut: c.cut })
 }
+
+/// What a question says beside its title.
+priv fn said_with(text: str, more: str) -> str { std.text.join([tools.visible(start_and_end(x, MAX_ASKED)) for x in [text.trim(), more.clone()] if !x.is_empty()], "\n\n") }
 
 /// The place of the call that a question is shown with. Only a running one that has never asked can be it. Any
 /// other question gets a card of its own, which says only what this question says, or the user would agree to
@@ -506,7 +550,7 @@ priv fn Turning.apply(mut t: Turning, i: u64, c: CallChange, is_new: bool, on_ev
     if c.kind is .Some(x) { t.calls[i].call.kind = x }
     if c.paths is .Some(x) { t.calls[i].call.paths = x.clone() }
     if c.input is .Some(x) { t.calls[i].call.input = x.clone() }
-    if c.text is .Some(x) { t.calls[i].text = x.clone() }
+    if c.text is .Some(x) { t.calls[i].text = x.clone(); t.calls[i].unshown = c.unshown }
     if c.output is .Some(x) { t.calls[i].raw = x.clone() }
     // Some show a change only when they ask, and at the end say in words that it was made. Then it stays.
     if c.diff is .Some((diff, cut)) && !(diff.is_empty() && !cut && c.state is .Some(.Done) | .Some(.Failed)) { t.calls[i].diff = diff.clone(); t.calls[i].cut = cut }

@@ -16,6 +16,8 @@ const NO_SUCH_METHOD: i64 = -32601
 priv const MAX_ID: u64 = 2000
 const MAX_LINE: u64 = 500
 priv const MAX_INPUT: u64 = 65536
+/// The most of a text in a question. Longer ones can only be refused.
+const MAX_ASKED: u64 = MAX_INPUT
 const MAX_OUTPUT: u64 = 1048576
 priv const MAX_DIFF: u64 = 1048576
 /// Longer texts aren't compared.
@@ -23,6 +25,7 @@ priv const MAX_COMPARED: u64 = 4194304
 /// The most choices, commands, steps and the like in one list.
 priv const MAX_LIST: u64 = 500
 priv const MAX_PATHS: u64 = 50
+priv const MAX_ANSWERS: u64 = 20
 
 /// One line from the agent.
 @derive(Eq, Show)
@@ -70,6 +73,10 @@ struct CallChange {
     output: Option<str> = .None
     /// Something of what it would do was too long, so nobody can agree to it.
     partial: bool = false
+    /// Its content had something that a card can't show, such as an image, or that we don't know. Only with `text`.
+    unshown: bool = false
+    /// In a question: all that it carries and that has no place of its own, for people.
+    more: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -165,6 +172,9 @@ fn read_line(bytes: [u8]) -> Line {
         if method != "session/request_permission" { return .Unknown { id: raw } }
         let .Some(tool) = params.get("toolCall") else { return .Unknown { id: raw } }
         let .Some(call) = read_call(tool) else { return .Unknown { id: raw } }
+        let (more, is_whole) = rest_of_question(params, tool)
+        call.more = more
+        call.partial = call.partial || !is_whole
         return .MayI { id: raw, session, call, choices: read_choices(params) }
     }
     if method != "session/update" { return .Other }
@@ -226,6 +236,97 @@ priv fn read_call(n: std.json.DocNode) -> Option<CallChange> {
     .Some(call)
 }
 
+/// What a question carries beside what a card has a place for: fields and kinds of content that we don't know as
+/// JSON, and links and the like with all that they say. False when something of it can't be shown at all. Nobody may
+/// agree to something that said more than they saw.
+priv fn rest_of_question(params: std.json.DocNode, tool: std.json.DocNode) -> (str, bool) {
+    let r = Rest {}
+    r.fields(tool, ["toolCallId", "title", "name", "kind", "status", "rawInput", "locations", "content"])
+    // Known ones that aren't what they should be were left out.
+    for key in ["title", "name", "kind"] { if tool.get(key) is .Some(v) && !v.is_str() { r.field(key, v) } }
+    if tool.get("kind") is .Some(k) && k.is_str() && kind_of(k.as_str() ?? "") == .Other && k.as_str() != .Some("other") { r.field("kind", k) }
+    if tool.get("locations") is .Some(l) && !l.is_null() {
+        let is_plain = l.is_array()
+        let all = l.elems()
+        while l.is_array() && all.next(l) is .Some(place) { if !place.is_object() || !has_only(place, ["path"]) { is_plain = false } }
+        if !is_plain { r.field("locations", l) }
+    }
+    if tool.get("content") is .Some(c) && !c.is_null() {
+        if !c.is_array() { r.field("content", c); r.is_whole = false }
+        let all = c.elems()
+        while c.is_array() && all.next(c) is .Some(item) { r.content(item) }
+    }
+    r.fields(params, ["sessionId", "toolCall", "options"])
+    if params.get("options") is .Some(list) && list.is_array() {
+        let count = 0u64
+        let is_plain = true
+        let all = list.elems()
+        while all.next(list) is .Some(o) {
+            count += 1
+            let name = if o.get("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+            if count > MAX_ANSWERS || name.len() > MAX_LINE { r.is_whole = false }
+            if !has_only(o, ["optionId", "name", "kind"]) || !(text_at(o, "kind", 100) is "allow_once" | "allow_always" | "reject_once" | "reject_always") { is_plain = false }
+        }
+        if !is_plain { r.field("options", list) }
+    }
+    if r.text.len() > MAX_INPUT { return (start_and_end(r.text, MAX_INPUT), false) }
+    (r.text.clone(), r.is_whole)
+}
+
+priv struct Rest { text: str = "", is_whole: bool = true }
+
+priv fn Rest.field(mut r: Rest, key: str, v: std.json.DocNode) {
+    // Longer than can be shown in any case.
+    if r.text.len() > MAX_INPUT { return }
+    if v.raw_bytes().len() > MAX_INPUT { r.is_whole = false }
+    if !r.text.is_empty() { r.text.push("\n") }
+    r.text.push("${one_line(key)}: ${raw_text(v, MAX_INPUT)}")
+}
+
+/// All fields but the known ones. If one is there twice, we can't tell which the harness goes by.
+priv fn Rest.fields(mut r: Rest, n: std.json.DocNode, known: Vec<str>) {
+    let seen: Set<str> = Set.new()
+    let all = n.fields()
+    while n.is_object() && all.next(n) is .Some(f) {
+        let key = f.key_str()
+        if !seen.insert(key.clone()) { r.is_whole = false }
+        if !known.contains(key) && !f.value.is_null() { r.field(key, f.value) }
+    }
+}
+
+/// An item of the content, without the text that [[read_content]] takes from it.
+priv fn Rest.content(mut r: Rest, item: std.json.DocNode) {
+    match text_at(item, "type", 100) {
+        "content" => {
+            r.fields(item, ["type", "content"])
+            let .Some(block) = item.get("content") else { r.field("content", item); r.is_whole = false; return }
+            match text_at(block, "type", 100) {
+                "text" => { r.fields(block, ["type", "text"]); if !(block.get("text") is .Some(t) && t.is_str()) { r.field("content", block); r.is_whole = false } }
+                "resource_link" => r.fields(block, ["type"])
+                "resource" => {
+                    r.fields(block, ["type", "resource"])
+                    if block.get("resource") is .Some(x) && x.get("text") is .Some(t) && t.is_str() { r.fields(x, ["text"]) } else { r.field("content", block); r.is_whole = false }
+                }
+                "image" | "audio" => { r.fields(block, ["type", "data"]); r.is_whole = false }
+                _ => { r.field("content", block); r.is_whole = false }
+            }
+        }
+        "diff" => {
+            r.fields(item, ["type", "path", "oldText", "newText"])
+            let is_old_fit = if item.get("oldText") is .Some(t) { t.is_str() || t.is_null() } else { true }
+            if !is_old_fit || !(item.get("newText") is .Some(t) && t.is_str()) || !(item.get("path") is .Some(p) && p.is_str() && (p.as_str() ?? "").len() <= MAX_LINE) { r.field("content", item); r.is_whole = false }
+        }
+        // Such as a terminal, of which we have only the number.
+        _ => { r.field("content", item); r.is_whole = false }
+    }
+}
+
+priv fn has_only(n: std.json.DocNode, known: Vec<str>) -> bool {
+    let all = n.fields()
+    while n.is_object() && all.next(n) is .Some(f) { if !known.contains(f.key_str()) { return false } }
+    n.is_object()
+}
+
 /// All of it takes the place of what was there before.
 priv fn read_content(c: std.json.DocNode, mut call: CallChange) {
     let text = ""
@@ -234,7 +335,9 @@ priv fn read_content(c: std.json.DocNode, mut call: CallChange) {
     let all = c.elems()
     while all.next(c) is .Some(item) {
         match text_at(item, "type", 100) {
-            "content" => if item.get("content") is .Some(block) && text.len() < MAX_COMPARED { if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }; text.push(read_block(block)) }
+            "content" => if item.get("content") is .Some(block) && text.len() < MAX_COMPARED {
+                if !(text_at(block, "type", 100) is "text" | "resource_link" | "resource") { call.unshown = true }
+                if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }; text.push(read_block(block)) }
             "diff" => {
                 let new = if item.get("newText") is .Some(t) { t.as_str() ?? "" } else { "" }
                 let old: Option<str> = if item.get("oldText") is .Some(t) { t.as_str() } else { .None }
@@ -244,9 +347,10 @@ priv fn read_content(c: std.json.DocNode, mut call: CallChange) {
                 diff.push(one)
                 cut = cut || one_cut
             }
-            _ => ()
+            _ => call.unshown = true
         }
     }
+    if text.len() > MAX_INPUT { call.unshown = true }
     call.text = .Some(start_and_end(text, MAX_OUTPUT))
     call.diff = .Some((diff, cut))
 }
@@ -259,7 +363,7 @@ priv fn read_choices(n: std.json.DocNode) -> Vec<protocol.AnswerChoice> {
     let found: Vec<protocol.AnswerChoice> = []
     let .Some(list) = n.get("options") else { return found }
     let all = list.elems()
-    while found.len() < 20 && all.next(list) is .Some(o) {
+    while found.len() < MAX_ANSWERS && all.next(list) is .Some(o) {
         let id = text_at(o, "optionId", MAX_ID)
         // One of a kind that we don't know could do anything.
         let kind: protocol.ChoiceKind = match text_at(o, "kind", 100) { "allow_once" => .AllowOnce, "allow_always" => .AllowAlways, "reject_once" => .RefuseOnce, "reject_always" => .RefuseAlways, _ => continue }

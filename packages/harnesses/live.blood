@@ -53,13 +53,39 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses n
         close_where(pool, { i => i.agent.start.entry.id == harness_id }, gone)
     }
     fn close_all(gone: |str, Option<protocol.CommandRecord>| -> ()) {
-        pool.with({ mut p => p.closed = true; for b in mut p.busy { b.closing = true } })
-        close_where(pool, { _i => true }, gone)
+        for (id, left) in end_all(pool) { gone(id, left) }
     }
 }
 
 /// When it has waited long enough. At most a year, so that no setting can overflow the sum.
 priv fn Idle.until(i: Idle) -> u64 { i.since + std.num.min(i.agent.start.entry.idle_minutes, 525600) * 60 * SECOND }
+
+/// So many programs are ended at once when the server ends.
+priv const MOST_AT_ONCE: u64 = 32
+
+/// Lets no new program start, and ends those without a turn. The others end after it. Side by side, because each may
+/// take a moment, and all of them have only a few seconds.
+priv fn end_all(pool: std.sync.Mutex<Pool>) -> Vec<(str, Option<protocol.CommandRecord>)> needs { AgentNeeds } {
+    let count = pool.with({ mut p => p.closed = true; for b in mut p.busy { b.closing = true }; p.idle.len() })
+    let ended: std.sync.Mutex<Vec<(str, Option<protocol.CommandRecord>)>> = std.sync.Mutex.new([])
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min(count, MOST_AT_ONCE) { tasks.push_linear(fork { close_all_into(pool, ended) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Mutex.into_inner(move ended)
+}
+
+/// Ends idle programs until there are none.
+priv fn close_all_into(pool: std.sync.Mutex<Pool>, ended: std.sync.Mutex<Vec<(str, Option<protocol.CommandRecord>)>>) needs { AgentNeeds } {
+    loop {
+        let .Some(idle) = take_idle(pool, { _i => true }) else { return }
+        let Idle { thread_id, agent, .. } = move idle
+        let left = agent.end(END_NS)
+        ended.with({ mut e => e.push((thread_id.clone(), left.clone())) })
+        free_thread(pool, thread_id, { _left => () })
+    }
+}
 
 /// How often to look after programs without a turn, and to note what they started.
 priv const TEND_NS: u64 = 1 * SECOND
@@ -143,18 +169,22 @@ priv fn take_agent(pool: std.sync.Mutex<Pool>, thread_id: str) -> Option<Agent> 
 /// the same thread is taken for it. One whose thread is busy is left to that: see [[free_thread]].
 priv fn close_where(pool: std.sync.Mutex<Pool>, which: |Idle| -> bool, gone: |str, Option<protocol.CommandRecord>| -> ()) needs { AgentNeeds } {
     loop {
-        let found = pool.with({ mut p =>
-            let busy = [b.thread_id.clone() for b in p.busy]
-            let .Some(at) = p.idle.find_index({ i => which(i) && !busy.contains(i.thread_id) }) else { return Option.None }
-            let taken = p.idle.try_remove(at)
-            if taken is .Some(i) { p.busy.push(Busy { thread_id: i.thread_id.clone(), harness_id: i.agent.start.entry.id.clone() }) }
-            move taken
-        })
-        let .Some(idle) = move found else { return }
+        let .Some(idle) = take_idle(pool, which) else { return }
         let Idle { thread_id, agent, .. } = move idle
         gone(thread_id, agent.end(END_NS))
         free_thread(pool, thread_id, { _left => () })
     }
+}
+
+/// Takes an idle program, and makes its thread count as busy.
+priv fn take_idle(pool: std.sync.Mutex<Pool>, which: |Idle| -> bool) -> Option<Idle> {
+    pool.with({ mut p =>
+        let busy = [b.thread_id.clone() for b in p.busy]
+        let .Some(at) = p.idle.find_index({ i => which(i) && !busy.contains(i.thread_id) }) else { return Option.None }
+        let taken = p.idle.try_remove(at)
+        if taken is .Some(i) { p.busy.push(Busy { thread_id: i.thread_id.clone(), harness_id: i.agent.start.entry.id.clone() }) }
+        move taken
+    })
 }
 
 // ------------------------------------------------------------------- a turn
@@ -176,13 +206,22 @@ priv fn told(name: str, secrets: Vec<str>, what: Trouble, hint: str) -> protocol
 
 /// Shorter ones are left alone, or ordinary words would vanish.
 priv const LEAST_SECRET: u64 = 4
+/// Shorter ones are hidden only where they are a whole word, because they can be a part of ordinary ones.
+priv const LONG_SECRET: u64 = 12
+/// Variables that say where or how a program runs. From the server they are no secrets, and hiding them would take
+/// every path out of an error.
+priv const NO_SECRETS: Vec<str> = ["HOME", "PATH", "USER", "LOGNAME", "SHELL", "TMPDIR", "PWD", "LANG", "TERM", "TZ", "LANGUAGE"]
+
+priv fn is_secret(v: protocol.HarnessVariable) -> bool {
+    match v.value { .Plain { .. } => false, .Hidden { .. } => true, .FromServer => !v.name.starts_with("LC_") && !NO_SECRETS.contains(v.name) }
+}
 
 /// What an entry marks as secret, as it can show up in a text: whole, by its lines, and as JSON. Longer ones first,
 /// so that no part of one stays.
 fn secrets_of(entry: protocol.HarnessEntry, environment: Vec<str>) -> Vec<str> {
     let found: Vec<str> = []
     for v in entry.variables {
-        if v.value is .Plain { .. } { continue }
+        if !is_secret(v) { continue }
         let value = value_in(environment, v.name)
         let forms: Vec<str> = [value.clone(), value.trim()]
         for l in value.split("
@@ -199,10 +238,13 @@ fn secrets_of(entry: protocol.HarnessEntry, environment: Vec<str>) -> Vec<str> {
 /// its start or its end.
 fn masked(text: str, secrets: Vec<str>) -> str {
     let out = text.clone()
-    for s in secrets { out = out.replace(s, "[hidden]") }
+    for s in secrets { out = if s.len() < LONG_SECRET { without_word(out, s) } else { out.replace(s, "[hidden]") } }
     for s in secrets {
+        let is_short = s.len() < LONG_SECRET
+        // A part of a short one is hidden only where we know that the text was cut.
+        if is_short && !out.ends_with("…") { continue }
         let most = std.num.min(s.len() - 1, out.len())
-        for less in 0..(most + 1).saturating_sub(LEAST_SECRET) {
+        for less in 0..if is_short { 0 } else { (most + 1).saturating_sub(LEAST_SECRET) } {
             let n = most - less
             if s.is_char_boundary(s.len() - n) && out.starts_with(s[s.len() - n..s.len()]) { out = "[hidden]${out[n..out.len()]}"; break }
         }
@@ -210,11 +252,32 @@ fn masked(text: str, secrets: Vec<str>) -> str {
         let most = std.num.min(s.len() - 1, end)
         for less in 0..(most + 1).saturating_sub(LEAST_SECRET) {
             let n = most - less
-            if s.is_char_boundary(n) && out[0..end].ends_with(s[0..n]) { out = "${out[0..end - n]}[hidden]${out[end..out.len()]}"; break }
+            if s.is_char_boundary(n) && out[0..end].ends_with(s[0..n]) && !(is_short && n < end && is_word_byte(out.byte(end - n - 1))) { out = "${out[0..end - n]}[hidden]${out[end..out.len()]}"; break }
         }
     }
     out
 }
+
+/// `text` without `word` where it stands alone.
+priv fn without_word(text: str, word: str) -> str {
+    let out = ""
+    let from = 0u64
+    loop {
+        let .Ok(found) = try std.text.find(text[from..text.len()], word) else { break }
+        let at = from + found
+        let end = at + word.len()
+        let begins = at == 0 || !is_word_byte(word.byte(0)) || !is_word_byte(text.byte(at - 1))
+        let ends = end == text.len() || !is_word_byte(word.byte(word.len() - 1)) || !is_word_byte(text.byte(end))
+        out.push(text[from..at])
+        out.push(if begins && ends { "[hidden]" } else { word })
+        from = end
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// Letters of other scripts count too.
+priv fn is_word_byte(b: u8) -> bool { b >= 128 || std.text.is_ascii_alnum(b) }
 
 priv fn run_turn(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
     needs { AgentNeeds } fails { protocol.Error } {

@@ -34,6 +34,8 @@ struct HarnessQuestion {
     /// Our ID.
     call: str
     choices: Vec<protocol.AnswerChoice>
+    /// Not all of it can be shown, so it can only be refused.
+    cut: bool
 }
 
 // ---------------------------------------------------------------- starting
@@ -126,7 +128,8 @@ priv fn text_of(m: protocol.Message) -> str {
 /// Has the harness write the reply, to its end.
 fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) needs { Services } {
     let asked = try core.harness_turn(reply_id)
-    let .Ok(turn) = asked else { if asked is .Err(e) { core.finish_reply(reply_id, .Failed, .None, .Some(e)) }; return }
+    let .Ok(first_turn) = asked else { if asked is .Err(e) { core.finish_reply(reply_id, .Failed, .None, .Some(e)) }; return }
+    let turn = first_turn.clone()
     let began = std.sys.Clock.now()
     let first: Option<u64> = .None
     let save_at = began + SAVE_EVERY_NS
@@ -134,7 +137,15 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
     record.project_id = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].thread.project_id.clone() } else { Option.None } })
     // So that a server that ends waits for its program, and then kills it.
     core.state.with({ mut s => s.tools_at_work += 1 })
-    let result = try protocol.OtherHarnesses.turn(turn, cancel.token(), { program => core.note_program(turn.thread_id, program) }, { event =>
+    let tries = 0u64
+    let result: Result<protocol.HarnessEnding, protocol.Error> = loop {
+    let is_checked = false
+    let is_old = false
+    let got = try protocol.OtherHarnesses.turn(turn, cancel.token(), { program =>
+        // The entry can have changed since it was read. From here on, a change ends the program after its turn.
+        if program is .Runs { .. } && !is_checked { is_checked = true; if !core.is_current(turn.start) { is_old = true; return false } }
+        core.note_program(turn.thread_id, program)
+    }, { event =>
         let now = std.sys.Clock.now()
         if first.is_none() && event is .Text { .. } | .Thinking { .. } | .Call { .. } { first = .Some(now) }
         if core.is_on(reply_id) {
@@ -148,6 +159,12 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
             }
         }
     })
+    // It hasn't run, so nothing was said to it yet.
+    if !is_old || tries >= 5 { break got }
+    tries += 1
+    let again = try core.harness_turn(reply_id)
+    match again { .Ok(t) => turn = t.clone(), .Err(e) => break .Err(e.clone()) }
+    }
     let (status, finish, problem): (protocol.MessageStatus, Option<protocol.Finish>, Option<protocol.Error>) = match result {
         .Ok(ending) => {
             record.usage = ending.usage
@@ -191,7 +208,7 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
         }
         .Thinking { text } => return core.add_piece(reply_id, .Reasoning { text: text.clone() }, now)
         .Call { id, call, state, output, diff, cut } => return core.take_call(reply_id, thread_id, id, call, state, output, protocol.ToolDetail { question: call.title.clone(), diff: diff.clone(), cut }, now)
-        .Question { id, call_id, choices, cut } => core.take_question(reply_id, thread_id, id, call_id, choices, cut, now)
+        .Question { id, call_id, choices, text, diff, cut } => core.take_question(reply_id, thread_id, id, call_id, choices, protocol.ToolDetail { question: text.clone(), diff: diff.clone(), cut }, now)
         .Plan { steps } => core.set_plan(reply_id, steps)
         .Session { id } => core.change_harness(reply_id, { mut h, _chosen => h.session_id = id.clone() })
         .Context { context } => core.change_harness(reply_id, { mut h, _chosen => h.context = .Some(context) })
@@ -246,22 +263,25 @@ priv fn Core.take_call(core: Core, reply_id: str, thread_id: str, theirs: str, c
     let shown = core.state.with({ mut s => s.show_call(reply_id, theirs, fresh, arguments, now) })
     core.waker.wake()
     let id = match shown { .Shown { id } => id.clone(), .Gone => return .None, .TooLong => return .Some(too_long()) }
+    if state == .Running && detail.diff.is_empty() && !detail.cut { return .None }
+    let old = (try protocol.Store.tool_record(thread_id, id)).ok() ?? protocol.ToolRecord {}
+    // What the user saw when they answered stays, whatever the harness says of it later.
+    let was_asked = !old.detail.choices.is_empty()
     if state == .Running {
-        // For a question that may follow.
-        if !detail.diff.is_empty() || detail.cut { let _ = try protocol.Store.save_tool_record(thread_id, id, protocol.ToolRecord { detail: core.within_limit(reply_id, id, detail) }) }
+        // So that it can be looked at meanwhile.
+        if !was_asked { let _ = try protocol.Store.save_tool_record(thread_id, id, protocol.ToolRecord { detail: core.within_limit(reply_id, id, detail) }) }
         return .None
     }
     let short = start_and_end(output, SHORT_OUTPUT)
     let record = protocol.ToolRecord { detail: detail.clone() }
-    // What the user agreed to stays, whatever the harness calls it now.
-    let old = (try protocol.Store.tool_record(thread_id, id)).ok() ?? protocol.ToolRecord {}
-    if !old.detail.choices.is_empty() {
-        record.detail.question = old.detail.question
-        record.detail.reason = old.detail.reason
-        record.detail.choices = old.detail.choices
-    }
     if short != output { record.detail.output = output.clone() }
-    record.detail = core.within_limit(reply_id, id, record.detail)
+    if was_asked {
+        record.detail = protocol.ToolDetail { output: record.detail.output, ..old.detail.clone() }
+        if !detail.diff.is_empty() && detail.diff != old.detail.diff { record.detail.output = "${output.trim_end()}\n\nAt the end the harness showed another change than when it asked:\n${detail.diff}".trim_start() }
+        let limited = core.within_limit(reply_id, id, record.detail)
+        // The question has been counted before, so only the output can be too much.
+        if limited != record.detail { record.detail.output = "" }
+    } else { record.detail = core.within_limit(reply_id, id, record.detail) }
     // Without them the conversation is still complete.
     let _ = try protocol.Store.save_tool_record(thread_id, id, record)
     let fits = core.state.with({ mut s =>
@@ -283,7 +303,7 @@ priv fn Core.take_call(core: Core, reply_id: str, thread_id: str, theirs: str, c
 
 /// The detail without its output and diff if those of all calls of the reply would take up too much.
 priv fn Core.within_limit(core: Core, reply_id: str, call: str, detail: protocol.ToolDetail) -> protocol.ToolDetail {
-    let bytes = detail.output.len() + detail.diff.len()
+    let bytes = detail.output.len() + detail.diff.len() + detail.question.len()
     let fits = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return false }
         let others = 0u64
@@ -345,7 +365,7 @@ priv fn State.look_at_clock(mut s: State, i: u64, now: u64) {
 // ----------------------------------------------------------------- questions
 
 /// Shows a question of the harness, or answers it with yes in the mode that never asks.
-priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: str, theirs: str, choices: Vec<protocol.AnswerChoice>, cut: bool, now: u64) needs { protocol.Store, protocol.OtherHarnesses } {
+priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: str, theirs: str, choices: Vec<protocol.AnswerChoice>, shown: protocol.ToolDetail, now: u64) needs { protocol.Store, protocol.OtherHarnesses } {
     core.editing.acquire(1)
     defer core.editing.release(1)
     let asked = ""
@@ -362,19 +382,17 @@ priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: 
         protocol.OtherHarnesses.answer(thread_id, question, .Some(yes.id.clone()))
         return
     }
-    let stored = try protocol.Store.tool_record(thread_id, call)
-    // Without its diff, the user would agree to something that isn't there.
-    if stored is .Err(e) && e.kind != .NotFound { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
-    let record = stored.ok() ?? protocol.ToolRecord {}
-    record.detail.question = asked
-    record.detail.cut = record.detail.cut || cut
-    record.detail.reason = "The harness asks before it does this."
-    record.detail.choices = choices.clone()
+    // Only what this question says, in the place of all that was known of its call.
+    let words = if shown.question.is_empty() { asked } else { "$asked\n\n${shown.question}" }
+    let detail = core.within_limit(reply_id, call, protocol.ToolDetail { question: words, reason: "The harness asks before it does this.", choices: choices.clone(), ..shown.clone() })
+    // As it will look for whoever answers.
+    if fitting(detail).cut { detail.cut = true }
+    let record = protocol.ToolRecord { detail }
     // Before anyone can see that it waits, so that they find what to answer.
     if (try protocol.Store.save_tool_record(thread_id, call, record)) is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
     core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return }
-        s.active[i].harness.questions.push(HarnessQuestion { id: question.clone(), call: call.clone(), choices: choices.clone() })
+        s.active[i].harness.questions.push(HarnessQuestion { id: question.clone(), call: call.clone(), choices: choices.clone(), cut: record.detail.cut })
         s.active[i].stage = .Waiting
         s.look_at_clock(i, now)
         s.set_call(i, call, .Waiting)
@@ -425,6 +443,7 @@ fn Core.answer_harness(core: Core, work: Work, thread_id: str, call_id: str, ans
         .Refuse { .. } => choice_for(q.choices, false)
         .AllowInThread | .AllowInProject => fail error(.Invalid, "The harness has its own answers. Choose one of them")
     }
+    if q.cut && choice is .Some(c) && (c.kind == .AllowOnce || c.kind == .AllowAlways) { fail error(.Invalid, "Not all of this question can be shown, so it can only be refused") }
     let is_refused = if choice is .Some(c) { c.kind == .RefuseOnce || c.kind == .RefuseAlways } else { true }
     let now = std.sys.Clock.now()
     core.state.with({ mut s =>
