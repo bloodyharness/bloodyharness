@@ -1,0 +1,129 @@
+/// The two ways to exchange bytes with a server: its socket, or a program's input and output.
+namespace client
+
+priv const READ_BYTES: u64 = 65536u64
+/// How much of a program's error output is kept: the end of it.
+priv const ERROR_BYTES: u64 = 2048u64
+/// How long to wait for a program's last words, and for it to end by itself.
+priv const LAST_WORDS_NS: u64 = 200000000u64
+/// How often a waiting connection to a program looks for commands to send. std offers nothing that
+/// waits for a program's output and for us at once. While waiting for a program it wakes this
+/// often anyway.
+priv const PROGRAM_TURN_NS: u64 = 20000000u64
+
+/// Holds either a socket or a program.
+struct Wire {
+    socket: Option<std.os.Fd>
+    /// Whether the poller also watches the socket for room to write.
+    awaits_room: bool = false
+    /// At most one. It is a list because what an `Option` holds can't be changed in place.
+    program: Vec<std.sys.IoChild>
+    name: str = ""
+    /// The end of the program's error output.
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Wire.of_socket(move fd: std.os.Fd) -> Wire { Wire { socket: .Some(move fd), program: Vec.new_linear<std.sys.IoChild>() } }
+
+fn Wire.of_program(move child: std.sys.IoChild, name: str) -> Wire {
+    let program = Vec.new_linear<std.sys.IoChild>()
+    program.push_linear(move child)
+    Wire { socket: .None, program: move program, name: name.clone() }
+}
+
+@derive(Copy, Eq)
+enum Moved {
+    /// Everything was written, or something was read.
+    Some,
+    /// The other side isn't ready.
+    Nothing,
+    /// This direction is over.
+    Closed,
+}
+
+/// Writes what it can and removes it from `output`.
+fn Wire.write(mut w: Wire, mut output: std.bytes.Bytes) -> Moved needs { std.sys.Net } {
+    let done = 0u64
+    let result: Moved = try {
+        while done < output.len() {
+            done += if w.socket is .Some(fd) { std.sys.Net.send_from(fd, output, done)? } else { w.program[0].write_some(output.view_of()[done..output.len()])? }
+        }
+        .Some
+    } catch { e => if e.kind == .WouldBlock { .Nothing } else { .Closed } }
+    output.consume(done)
+    result
+}
+
+/// Reads what has arrived, waiting for it if there is none. The wait ends early when the link wants
+/// attention, `until` passes, or there is room to write again.
+fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes, mut worker: Worker, until: Option<u64>, awaits_room: bool) -> Moved
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    if w.socket is .Some(fd) {
+        let first = receive(fd, mut into)
+        if first != .Nothing { return first }
+        if w.awaits_room != awaits_room {
+            let interest = std.sys.Interest.of(.Readable)
+            if awaits_room { interest = interest.with(.Writable) }
+            std.sys.Poll.modify_fd(mut worker.poller, fd.borrow(), SERVER, interest) catch { _ => return .Closed }
+            w.awaits_room = awaits_room
+        }
+        worker.wait(until)
+        return receive(fd, mut into)
+    }
+    let time = std.num.min(worker.time_left(until) ?? PROGRAM_TURN_NS, PROGRAM_TURN_NS)
+    let result = moved(try w.program[0].read_stdout_within(mut into, time))
+    let _ = w.program[0].read_stderr_within(mut w.errors, 0) ?? 0
+    w.keep_end()
+    result
+}
+
+priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } { moved(try std.sys.Net.recv_upto(fd, mut into, READ_BYTES)) }
+
+priv fn moved(result: Result<u64, std.sys.IoError>) -> Moved {
+    match result {
+        .Ok(count) => if count == 0 { .Closed } else { .Some }
+        .Err(e) => if e.kind == .WouldBlock || e.kind == .TimedOut || e.kind == std.sys.io_of(std.os.EINTR, "").kind { .Nothing } else { .Closed }
+    }
+}
+
+priv fn Wire.keep_end(mut w: Wire) { w.errors.consume(w.errors.len().saturating_sub(ERROR_BYTES)) }
+
+/// Ends the connection and says why it ended, adding what a program had to say about it.
+fn Wire.close(move w: Wire, reason: str) -> str needs { std.sys.Net, std.sys.Process, std.sys.Clock } {
+    let exit: Option<std.sys.Exit> = .None
+    if !w.program.is_empty() {
+        // Lets the program pass on what it was given, and end by itself.
+        w.program[0].close_stdin()
+        let until = std.sys.Clock.now() + LAST_WORDS_NS
+        let more = true
+        while more {
+            let left = until.saturating_sub(std.sys.Clock.now())
+            more = left > 0 && (w.program[0].read_stderr_within(mut w.errors, left) ?? 0) > 0
+            w.keep_end()
+        }
+        exit = w.program[0].wait_within(until.saturating_sub(std.sys.Clock.now())) ?? .None
+    }
+    let Wire { socket, program, name, errors, .. } = move w
+    for child in move program { std.sys.IoChild.abort(move child) }
+    if move socket is .Some(fd) { std.sys.Net.close(move fd) ?? (); return reason.clone() }
+    let how = match exit {
+        .Some(.Code { code }) => "$name ended with status $code"
+        .Some(.Signal { number }) => "$name was stopped by signal $number"
+        _ => name.clone()
+    }
+    let said = one_line(readable(errors.view_of()))
+    if said.is_empty() { "$reason ($how)" } else { "$reason ($how): $said" }
+}
+
+/// A program's messages as plain text on one line, without control characters.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if c <= 32 || (c >= 127 && c < 160) { gap = true; continue }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        std.text.push_char(mut out, c)
+    }
+    out
+}

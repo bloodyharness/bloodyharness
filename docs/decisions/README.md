@@ -13,3 +13,7 @@ One short file per choice: what we decided, why, and what it costs. To reverse o
 | [0007](0007-server-lifecycle.md) | Start the server on demand, stop it when idle | Accepted |
 | [0008](0008-json-lines-over-any-stream.md) | One message format over several kinds of connection | Accepted |
 | [0009](0009-current-provider-apis.md) | Use each provider's current API | Accepted |
+| [0010](0010-messages-as-parts.md) | Store a message as a list of parts | Proposed |
+| [0011](0011-history-only-grows.md) | Only ever add to a conversation | Proposed |
+| [0012](0012-system-ssh.md) | Reach other machines only with the system's SSH | Proposed |
+| [0013](0013-tool-permissions.md) | Tool permissions are configurable, and ask by default | Accepted |

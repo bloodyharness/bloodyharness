@@ -1,0 +1,318 @@
+/// The connection loop over real sockets, with the stand-in store and provider.
+namespace server
+
+/// A real client. It never blocks for longer than five seconds.
+struct Wire {
+    fd: std.os.Fd
+    input: LineBuffer = LineBuffer {}
+    next_id: u64 = 1
+    log: Vec<Outgoing> = []
+}
+
+priv fn serve_quietly(path: str) needs { std.test.Asserts, protocol.Store, protocol.Provider, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    serve(path) catch { e => std.test.fail_msg("serve: ${e.kind.message()}") }
+}
+
+priv fn Wire.dial(path: str) -> Wire needs { std.sys.Unix, std.tasks.Tasks } fails { std.sys.IoError } {
+    for _i in 0..1000 {
+        let attempt = try std.sys.Unix.connect(path)
+        if move attempt is .Ok(fd) { return Wire { fd: move fd } }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    Wire { fd: std.sys.Unix.connect(path)? }
+}
+
+priv fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    std.sys.Net.close(move fd) ?? ()
+}
+
+priv fn Wire.write(w: Wire, text: str) needs { std.sys.Net } { std.sys.Net.send(w.fd, std.bytes.of_str(text)) ?? () }
+
+/// The next message, or `.None` after five seconds or when the server has closed the connection.
+priv fn Wire.read(mut w: Wire) -> Option<Outgoing> needs { std.sys.Net, std.tasks.Tasks } {
+    std.sys.Net.set_nonblocking(w.fd, true) ?? ()
+    defer { std.sys.Net.set_nonblocking(w.fd, false) ?? () }
+    for _i in 0..5000 {
+        while !w.input.ready() {
+            let n = try { std.sys.Net.recv_upto(w.fd, mut w.input.bytes, 65536)? } catch { e => { if e.kind != .WouldBlock { return .None }; break } }
+            if n == 0 { return .None }
+        }
+        if w.input.next() is .Some(.Text { text }) {
+            let message: Outgoing = match protocol.decode_server_message(text) catch { _ => return .None } {
+                .Reply { id, reply } => .Reply { id, reply: reply.clone() }
+                .Failed { id, error } => .Failed { id, error: error.clone() }
+                .Event { notice } => .Event { notice: notice.clone() }
+            }
+            w.log.push(message.clone())
+            return .Some(message)
+        }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => return .None }
+    }
+    .None
+}
+
+/// Reads until `done` accepts a new message. False when none came.
+priv fn Wire.wait(mut w: Wire, done: |Outgoing| -> bool) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    while w.read() is .Some(o) { if done(o) { return true } }
+    false
+}
+
+priv fn Wire.send(mut w: Wire, command: protocol.Command) -> u64 needs { std.sys.Net } {
+    let id = w.next_id
+    w.next_id += 1
+    w.write("${protocol.encode_request(protocol.Request { id, command: command.clone() })}\n")
+    id
+}
+
+priv fn Wire.ask(mut w: Wire, command: protocol.Command) -> Outgoing needs { std.sys.Net, std.tasks.Tasks } {
+    let id = w.send(command)
+    let found: Outgoing = .Failed { id: .None, error: error(.TimedOut, "no answer") }
+    let _ = w.wait({ o =>
+        let mine = match o { .Reply { id: i, .. } => i == id, .Failed { id: i, .. } => i == .Some(id), .Event { .. } => false }
+        if mine { found = o.clone() }
+        mine
+    })
+    found
+}
+
+priv fn Wire.hello(mut w: Wire) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    w.ask(.Hello { version: protocol.VERSION, client: "test" }) is .Reply { reply: .Welcome { .. }, .. }
+}
+
+/// Makes an account and a thread, and answers the thread's ID.
+priv fn Wire.thread(mut w: Wire) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let made = w.ask(.SaveAccount { account: protocol.Account { label: "Work", api: .Ollama } })
+    let account_id = if made is .Reply { reply: .Account { account }, .. } { account.account.id.clone() } else { "" }
+    let o = w.ask(.CreateThread { account_id, model: "ok" })
+    if o is .Reply { reply: .Thread { thread, .. }, .. } { thread.id.clone() } else { "" }
+}
+
+priv fn is_finished(o: Outgoing) -> bool { o is .Event { notice } && notice.event is .ReplyFinished { .. } }
+
+test "messages arrive whole however they are cut up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(3), 1) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert refused_with(a.ask(.ListThreads)) == .Some(.Invalid)
+            assert refused_with(a.ask(.Hello { version: 99, client: "old" })) == .Some(.VersionMismatch)
+            assert a.hello()
+            let id = a.thread()
+            // One byte at a time, through the middle of characters.
+            let line = "${protocol.encode_request(protocol.Request { id: 50, command: .RenameThread { thread_id: id.clone(), title: "né 🙂" } })}\n"
+            for b in std.bytes.of_str(line) { std.sys.Net.send(a.fd, [b])? }
+            assert a.wait({ o => o is .Reply { id: 50, reply: .Done } })
+            assert protocol.Store.thread(id)?.title == "né 🙂"
+            // Many at once, with a broken one, some bytes that aren't text and a blank line among them.
+            let status = protocol.encode_request(protocol.Request { id: 60, command: .Status })
+            a.write("$status\n{oops\n\n")
+            std.sys.Net.send(a.fd, [0xffu8, 10u8])?
+            a.write("{\"id\":61,\"method\":\"nope\"}\n$status\n")
+            assert a.wait({ o => o is .Reply { id: 60, .. } })
+            assert a.read() is .Some(.Failed { id: .None, error: protocol.Error { kind: .BadMessage, .. } })
+            assert a.read() is .Some(.Failed { id: .None, error: protocol.Error { kind: .BadMessage, .. } })
+            assert a.read() is .Some(.Failed { id: .Some(61), error: protocol.Error { kind: .UnknownMethod, .. } })
+            assert a.read() is .Some(.Reply { id: 60, .. })
+        }
+    }
+}
+
+test "an endless line is refused and the connection goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(3), 1) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert a.hello()
+            let chunk = std.text.repeat("x", 1048576)
+            for _i in 0..20 { a.write(chunk) }
+            a.write("\n")
+            assert a.read() is .Some(.Failed { id: .None, error: protocol.Error { kind: .BadMessage, .. } })
+            assert a.ask(.Status) is .Reply { .. }
+        }
+    }
+}
+
+test "two clients see the same events and one can reconnect midway" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(300), 2) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert a.hello()
+            let id = a.thread()
+            let b = Wire.dial(path)?
+            defer b.close()
+            assert b.hello()
+            assert is_done(a.ask(.SendMessage { thread_id: id.clone(), text: "hi" }))
+            {
+                let c = Wire.dial(path)?
+                defer c.close()
+                assert c.hello()
+                assert c.wait({ o => o is .Event { notice } && notice.event is .TextAdded { .. } })
+            }
+            let c = Wire.dial(path)?
+            defer c.close()
+            assert c.hello()
+            assert c.ask(.OpenThread { thread_id: id.clone() }) is .Reply { .. }
+            assert a.wait({ o => is_finished(o) })
+            assert b.wait({ o => is_finished(o) })
+            assert c.wait({ o => is_finished(o) })
+            let want = std.text.join(letters(300), "")
+            assert follow(a.log, id) == want
+            assert follow(c.log, id) == want
+            let first = [n.clone() for o in b.log if o is .Event { notice: n }][0].seq
+            let theirs = [n.clone() for o in a.log if o is .Event { notice: n } && n.seq >= first]
+            assert [n.clone() for o in b.log if o is .Event { notice: n }] == theirs
+        }
+    }
+}
+
+test "a client that stops reading is told to reload and delays nobody" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider([std.text.repeat("x", 4000) for _i in 0..600], 2) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert a.hello()
+            let id = a.thread()
+            let slow = Wire.dial(path)?
+            defer slow.close()
+            assert slow.hello()
+            let waiting = slow.send(.Status)
+            let from = std.sys.Clock.now()
+            assert is_done(a.ask(.SendMessage { thread_id: id.clone(), text: "hi" }))
+            assert a.wait({ o => is_finished(o) })
+            assert std.sys.Clock.now() - from < 5000000000
+            assert a.log.all({ o => !(o is .Event { notice } && notice.event is .Reload) })
+            assert follow(a.log, id).len() == 2400000
+            assert slow.ask(.OpenThread { thread_id: id.clone() }) is .Reply { .. }
+            assert slow.log.any({ o => o is .Reply { id, .. } && id == waiting })
+            assert slow.log.any({ o => o is .Event { notice } && notice.event is .Reload })
+            assert slow.log[slow.log.len() - 1] is .Reply { reply: .Thread { thread, .. }, .. } && thread.messages[1].text.len() == 2400000
+        }
+    }
+}
+
+test "a client that has finished sending still gets its answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(3), 1) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert a.hello()
+            let last = a.send(.ListAccounts)
+            std.sys.Net.shutdown_write(a.fd)?
+            assert a.read() is .Some(.Reply { id, .. }) && id == last
+            assert a.read() is .None
+        }
+    }
+}
+
+test "shutdown saves partial replies, says goodbye and removes the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        scope {
+            let server = fork { serve_quietly(path) }
+            defer std.tasks.Task.cancel(move server)
+            let a = Wire.dial(path)?
+            defer a.close()
+            assert a.hello()
+            let id = a.thread()
+            assert is_done(a.ask(.SendMessage { thread_id: id.clone(), text: "hi" }))
+            assert a.wait({ o => o is .Event { notice } && notice.event is .TextAdded { .. } })
+            assert is_done(a.ask(.Shutdown))
+            assert a.wait({ o => is_finished(o) })
+            assert !a.wait({ _ => false })
+            assert !std.sys.Fs.exists(path)?
+            assert protocol.Store.thread(id)?.messages[1].status == protocol.MessageStatus.Stopped
+            assert protocol.Store.thread(id)?.messages[1].text.len() > 0
+        }
+    }
+}
+
+/// True when a second server gives up and the first carries on.
+priv fn second_is_refused(path: str) -> bool needs { protocol.Store, protocol.Provider, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let a = Wire.dial(path)?
+    defer a.close()
+    let greeted = a.hello()
+    let second = try serve(path)
+    greeted && second is .Err(e) && e.kind == .Exists && a.ask(.Status) is .Reply { .. }
+}
+
+test "a server left idle stops, replaces a dead socket and never a live one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1) } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("run/server.sock")?
+        make_socket_dir(path)?
+        std.sys.Net.close(std.sys.Unix.listen(path, 1)?)?
+        assert std.sys.Fs.exists(path)?
+        protocol.Store.save_settings(protocol.Settings { when_idle: .Immediately })?
+        scope {
+            let server = fork { serve_quietly(path) }
+            let refused = second_is_refused(path) ?? false
+            std.tasks.Task.join_ok(move server)
+            assert refused
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "idle time follows the settings and can't overflow" {
+    let s = protocol.Settings {}
+    assert idle_deadline(s, 5, false) == .Some(600000000005)
+    s.idle_minutes = 0xffffffffffffffff
+    assert idle_deadline(s, 5, true).is_some()
+    s.when_idle = .Never
+    assert idle_deadline(s, 5, true) is .None
+    s.when_idle = .Immediately
+    assert idle_deadline(s, 5, true) == .Some(5)
+}
+
+test "a long socket path gets a short private one" {
+    assert protocol.socket_path("/Users/me/.bloodyharness", 501) == "/Users/me/.bloodyharness/run/server.sock"
+    let long = "/${std.text.repeat("x", 100)}"
+    let short = protocol.socket_path(long, 501)
+    assert short.starts_with("/tmp/bloodyharness-501/")
+    assert short == protocol.socket_path(long, 501)
+    assert short != protocol.socket_path("${long}y", 501)
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        // The longest path that is kept can really be listened on.
+        let base = dir.path().clone()
+        while base.len() < 85 { base.push("/x") }
+        while protocol.socket_path(base, 1).starts_with(base) { base.push("x") }
+        let last = protocol.socket_path(base[0..base.len() - 1].clone(), 1)
+        make_socket_dir(last)?
+        std.sys.Net.close(std.sys.Unix.listen_with_mode(last, 1, 0o600)?)?
+        let open = dir.join("open")?
+        std.sys.Fs.create_dir_mode(open, 0o755)?
+        assert (try make_socket_dir("$open/s.sock")).is_err()
+    }
+}

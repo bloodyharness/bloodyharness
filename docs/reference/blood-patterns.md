@@ -33,15 +33,26 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - `IoChild` commands stop when their scope is cancelled. To honour a token from outside, cancel an inner scope from a small watcher task. See `live_sign_in` in `packages/providers/live.blood`.
 - Shared state: `std.sync.Shared.new_mutex(value)`, then `std.sync.Shared.with_mutex(s, { mut v => ... })`. Never do I/O inside.
 
+- `priv` methods are private to their file, but `priv` free functions are visible across the package.
+- Inside `fork { }`, call a named function instead of using closures such as `mutex.with`.
+- A test that forks needs `defer Task.cancel(move t)`, or `?` and `assert` won't compile.
+
 ## Layers
+
+- A wrapper layer can forward everything it doesn't change with `..`, which is handy for faulty stand-ins.
 
 - A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
 - A layer's `let` needs a written type. A layer can use `fails`, with `let x: T = f()?`.
 - A `linear` struct can't be state in a shareable layer. Hold the `Shared` directly.
 - For a lock held during I/O, use a `Semaphore` with one permit: `acquire(1)`, then `defer release(1)`.
 
+- To lend something to a `fork`, use a plain struct. A `linear` struct can't be lent, though a plain one may have linear fields.
+- Put `defer { stop; join }` straight after a `fork`, or every `?` below it is refused.
+- `match` and `is` can't change what an enum or `Option` holds, and a closure can't take ownership of an outer value. Use `std.mem.replace`.
+
 ## Tests
 
+- Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
 - Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.
@@ -60,13 +71,14 @@ Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limi
 ## Sockets
 
 - `std.sys.Unix.listen_with_mode(path, 64, 0o600)`, `accept` and `connect`; then `std.sys.Net.recv`, `send`, `readable`, `shutdown_write` and `close`.
-- To stop an accept loop, make the listener non-blocking. The prototype slept 5 ms between tries; `std.sys.Poll` is better.
+- For a loop over many sockets, use `std.sys.Poll`, with `Poller.waker` so other tasks can wake it. After a full send, look for more output before waiting, or a slow client stalls. See `packages/server/serve.blood`.
+- `listen_with_mode` needs 14 spare bytes of path length, because it creates the socket in a temporary subfolder first.
 - To stop a task blocked in `recv`, call `shutdown_write` so the other side closes.
 - On macOS an accepted socket inherits the listener's non-blocking mode.
 
 ## Starting a detached process
 
-Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.sys.IoChild.detach`. On failure it returns the child, which must be ended with `IoChild.abort`.
+Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.sys.IoChild.detach`. On failure it returns the child, which must be ended with `IoChild.abort`. A detached child stays a zombie while its parent lives, so keep it, call `try_wait`, and detach only at the end. See `packages/client/dial.blood`.
 
 ## Window
 

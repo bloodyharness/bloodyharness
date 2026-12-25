@@ -1,6 +1,6 @@
 # Concurrency
 
-Status: planned, not built. The approach was tested in a small throwaway program.
+Status: built in `packages/server`. Tested on macOS with ten replies at once from a local test provider, and up to 64 with stand-ins.
 
 ## Goal
 
@@ -12,7 +12,11 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - **One reply at a time per thread**, any number of threads at once. Sending to a busy thread is refused, and the app shows Stop instead of Send.
 - Only Stop, deleting the thread or shutting down the server cancels a reply. Switching threads sends the server nothing that affects work.
 - One failed reply doesn't affect the others.
-- Limit active replies to 64 at first, as a safety cap. Over that, the server gives a clear error.
+- Limit active replies to 64, as a safety cap. Over that, the server gives a clear error.
+- **Stop takes effect at once.** The reply is saved and its thread is free, even if the provider takes seconds to let go. Late text is ignored.
+- One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
+
+**Known limits:** one lock covers starting and ending replies, opening threads and changing accounts, so a very slow disk delays those for everyone, though not streaming. A thread over 16 MB can't be opened, because that is the largest message.
 
 In the app, the thread list shows which threads are working, finished but unread, or failed.
 

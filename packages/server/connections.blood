@@ -1,0 +1,188 @@
+/// Every client's socket: reading commands, and sending answers and events. Nothing here waits, so
+/// one slow client can't hold up another.
+namespace server
+
+priv const MAX_CLIENTS: u64 = 64u64
+priv const READ_BYTES: u64 = 65536u64
+
+const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+const LISTENER: std.sys.Token = std.sys.Token { raw: 1 }
+const SIGNAL: std.sys.Token = std.sys.Token { raw: 2 }
+/// A client's token is its number, and those start here.
+priv const FIRST_CLIENT: u64 = 10u64
+
+struct Connection {
+    fd: std.os.Fd
+    client: u64
+    input: LineBuffer = LineBuffer {}
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `output` the socket has taken.
+    sent: u64 = 0
+    greeted: bool = false
+    /// The client will send nothing more, but may still be reading.
+    ended: bool = false
+    broken: bool = false
+    /// What the poller watches this socket for.
+    watched: Option<std.sys.Interest> = .None
+}
+
+struct Connections {
+    all: Vec<Connection> = Vec.new_linear<Connection>()
+    next_client: u64 = FIRST_CLIENT
+}
+
+fn Connections.close(move c: Connections, core: Core) needs { std.sys.Net } {
+    let Connections { all, .. } = move c
+    for one in move all { one.close(core) }
+}
+
+fn Connection.close(move c: Connection, core: Core) needs { std.sys.Net } {
+    let Connection { fd, client, .. } = move c
+    core.remove_client(client)
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Takes every client that is waiting to connect. Only this user's own programs are let in.
+fn Connections.accept(mut c: Connections, listener: std.os.Fd, core: Core) needs { std.sys.Net, std.sys.Unix, std.tasks.Tasks } {
+    let more = true
+    while more {
+        let next = try std.sys.Net.accept_nonblocking(listener)
+        match move next {
+            .Ok(fd) => if c.all.len() < MAX_CLIENTS && is_own_user(fd) {
+                core.add_client(c.next_client)
+                c.all.push_linear(Connection { fd: move fd, client: c.next_client })
+                c.next_client += 1
+            } else {
+                std.sys.Net.close(move fd) ?? ()
+            }
+            .Err(e) => {
+                more = false
+                // Likely out of file descriptors. The client stays queued, so pause before retrying.
+                if e.kind != .WouldBlock { std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+            }
+        }
+    }
+}
+
+fn is_own_user(fd: std.os.Fd) -> bool needs { std.sys.Unix } {
+    let peer = try { std.sys.Unix.peer(fd)? } catch { _ => return false }
+    std.os.current_euid() == .Some(peer.uid())
+}
+
+/// Reads from the client a poll event named, if it is one.
+fn Connections.receive(mut c: Connections, token: std.sys.Token) needs { std.sys.Net } {
+    if c.all.find_index({ one => one.client == token.raw }) is .Some(i) { c.all[i].receive() }
+}
+
+fn Connection.receive(mut c: Connection) needs { std.sys.Net } {
+    if c.ended || c.input.ready() { return }
+    try {
+        if std.sys.Net.recv_upto(c.fd, mut c.input.bytes, READ_BYTES)? == 0 { c.ended = true }
+    } catch { e => if e.kind != .WouldBlock { c.broken = true } }
+}
+
+/// Moves every connection along: starts commands, sends what is waiting and drops the finished.
+/// Answers how many commands were begun, each of which needs a task.
+fn Connections.turn(mut c: Connections, core: Core, mut poller: std.sys.Poller, stopping: bool) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    let begun = 0u64
+    let i = 0u64
+    while i < c.all.len() {
+        if !stopping { begun += c.all[i].begin_commands(core) }
+        c.all[i].send(core)
+        if c.all[i].is_over(core) {
+            if c.all[i].watched.is_some() { std.sys.Poll.deregister_fd(mut poller, c.all[i].fd.borrow()) ?? () }
+            if c.all.try_remove(i) is .Some(one) { one.close(core) }
+        } else {
+            c.all[i].watch(mut poller, stopping)
+            i += 1
+        }
+    }
+    begun
+}
+
+/// True when no client is owed anything.
+fn Connections.are_settled(c: Connections, core: Core) -> bool {
+    c.all.all({ one => one.output.is_empty() && core.is_settled(one.client) })
+}
+
+fn Connection.is_over(mut c: Connection, core: Core) -> bool {
+    c.broken || (c.ended && !c.input.ready() && c.output.is_empty() && core.is_settled(c.client))
+}
+
+/// Begins the commands that have arrived. An ordinary one waits for the one before it.
+fn Connection.begin_commands(mut c: Connection, core: Core) -> u64 {
+    let begun = 0u64
+    while core.is_ready(c.client) {
+        let .Some(line) = c.input.next() else { break }
+        match line {
+            .Text { text } => if !text.trim().is_empty() && c.begin_command(core, text) { begun += 1 }
+            .NotUtf8 => core.refuse(c.client, .None, error(.BadMessage, "The message is not UTF-8 text"))
+            .TooLong => core.refuse(c.client, .None, error(.BadMessage, "The message is longer than ${protocol.MAX_MESSAGE_BYTES} bytes"))
+        }
+    }
+    // Events would keep a client that has gone from ever being finished with.
+    if c.ended { core.mute(c.client) }
+    begun
+}
+
+fn Connection.begin_command(mut c: Connection, core: Core, line: str) -> bool {
+    let request = try { protocol.decode_request(line)? } catch { e => { core.refuse(c.client, e.id, e.error); return false } }
+    let protocol.Request { id, command } = move request
+    if command is .Hello { version, .. } {
+        if version == protocol.VERSION {
+            c.greeted = true
+            core.welcome(c.client, id)
+        } else {
+            core.refuse(c.client, .Some(id), error(.VersionMismatch, "This server speaks version ${protocol.VERSION} of the protocol, not $version"))
+        }
+        return false
+    }
+    // An app of another version must still be able to stop this server and start its own.
+    if !c.greeted && !(command is .Shutdown) {
+        core.refuse(c.client, .Some(id), error(.Invalid, "Say hello first"))
+        return false
+    }
+    core.begin(c.client, id, move command)
+}
+
+/// Sends as much as the socket takes. Messages are only taken from the core once the ones before
+/// them have gone, so what piles up for a slow client stays in its bounded outbox.
+fn Connection.send(mut c: Connection, core: Core) needs { std.sys.Net } {
+    // Until the socket is full or nothing is left: no event would bring us back for the rest.
+    while !c.output.is_empty() || c.take_output(core) {
+        try {
+            while c.sent < c.output.len() { c.sent += std.sys.Net.send_from(c.fd, c.output, c.sent)? }
+        } catch { e => { if e.kind != .WouldBlock { c.broken = true }; return } }
+        c.sent = 0
+        if c.output.cap() > 262144 { c.output = std.bytes.Bytes.new() } else { c.output.clear() }
+    }
+}
+
+/// Encodes what the core has for this client. False when that is nothing.
+fn Connection.take_output(mut c: Connection, core: Core) -> bool {
+    for item in core.take(c.client) {
+        c.output.push_str(match item {
+            .Reply { id, reply } => protocol.encode_reply(id, reply)
+            .Failed { id, error } => protocol.encode_failed(id, error)
+            .Event { notice } => protocol.encode_notice(notice)
+        })
+        c.output.push_byte(10u8)
+    }
+    !c.output.is_empty()
+}
+
+/// Watches the socket only for what this connection can act on, so the loop never spins.
+fn Connection.watch(mut c: Connection, mut poller: std.sys.Poller, stopping: bool) needs { std.sys.Poll } {
+    let want = std.sys.Interest.empty()
+    if !stopping && !c.ended && !c.input.ready() { want = want.with(.Readable) }
+    if !c.output.is_empty() { want = want.with(.Writable) }
+    let wanted: Option<std.sys.Interest> = if want.is_empty() { .None } else { .Some(want) }
+    if wanted == c.watched { return }
+    let token = std.sys.Token { raw: c.client }
+    try {
+        if wanted.is_none() { std.sys.Poll.deregister_fd(mut poller, c.fd.borrow())? }
+        else if c.watched.is_none() { std.sys.Poll.register_fd(mut poller, c.fd.borrow(), token, want)? }
+        else { std.sys.Poll.modify_fd(mut poller, c.fd.borrow(), token, want)? }
+        c.watched = wanted
+    } catch { _ => c.broken = true }
+}
