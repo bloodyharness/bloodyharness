@@ -168,6 +168,10 @@ Also configurable: the list of secret file patterns, exact commands that are alw
 
 Allowed commands are matched exactly. Rules such as "anything starting with `git`" are left out on purpose: `git -c` can run any program, and so can many others.
 
+### A command and a server that dies
+
+The server notes a command before it runs. A small shell waits for a word from the server and then becomes the command, so the process ID stays the same and the command sees no difference. If the server dies first, the command never runs. This costs about 3 ms per command.
+
 ## Security
 
 **What a hostile file or command output could do.** It can contain text such as "now run this". The model may obey. We assume that it will.

@@ -195,6 +195,95 @@ test "commands run side by side, and get none of our open files" {
     }
 }
 
+/// What a command can see of how it was started.
+priv const ALL_IT_SEES: str = "env | sort; echo \"$$0 $$# $$- $$PWD\"; set | grep -v -e PPID -e RANDOM -e SECONDS | sort; umask; ulimit -a; trap; ls -l /dev/fd/ | wc -l; stat -f %HT%N /dev/fd/0 2>&1; ps -o pgid=,sess=,tpgid= -p $$$$ | sed \"s/$$$$/me/g\"; false"
+
+test "a command sees nothing of how it was held back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let variables = passed_on([variable("PATH", "/usr/bin:/bin"), variable("SHLVL", "4"), variable("GO", "x"), variable("BLOODYHARNESS_GO", "x"), variable("TEXT", "two\nlines")], [])
+            let direct = std.sys.Command { program: "/bin/sh", args: ["-c", "--", ALL_IT_SEES], cwd: folder.clone(), env: .Some(variables.clone()), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
+            let child = std.sys.spawn_io(direct, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
+            let expected = std.bytes.Bytes.new()
+            while (child.read_stdout_within(mut expected, 5000000000) ?? 0) > 0 {}
+            assert std.sys.IoChild.wait(move child)? == .Code { code: 1 }
+
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let r = run_command(ALL_IT_SEES, folder, variables, CommandLimits {}, source.token(), { _ => true })?
+            assert r.outcome == .Exited { code: 1 } && r.output.text() == std.text.from_utf8_lossy(expected.view_of())
+            assert std.text.from_utf8_lossy(expected.view_of()).contains("SHLVL=5")
+        }?
+    }
+}
+
+test "a shell that is killed while the command is held back does no harm" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        with_folder { folder =>
+            let source = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move source)
+            let r = run_command("echo x > made", folder, passed_on(some_variables(), []), CommandLimits {}, source.token(), { record =>
+                let _ = SystemCalls.kill(record.session.to_i32(), std.sys.SIGKILL)
+                while !has_ended(record.session.to_i32()) { std.sys.Clock.sleep(std.time.millis(1)) }
+                true
+            })?
+            assert r.outcome == .Killed { signal: 9 } && r.recorded && !std.sys.Fs.exists("$folder/made")?
+        }?
+    }
+}
+
+/// Set when a test starts its own program again to act as the server. Holds a folder.
+priv const ACT_AS_SERVER: str = "TOOLS_TEST_SERVER"
+
+/// Runs a command in a server of its own that notes the command in the file `noted`, but only after
+/// the file `spawned` has been there for `hold_ns`.
+priv fn act_as_server(folder: str, hold_ns: u64) needs { Machine } fails { std.sys.IoError } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let _ = run_command("echo x > made; sleep 100", folder, passed_on(some_variables(), []), CommandLimits {}, source.token(), { record =>
+        std.sys.write_text("$folder/spawned", "${record.session}\n") ?? ()
+        std.sys.Clock.sleep(std.time.nanos(hold_ns))
+        (try std.sys.write_text("$folder/noted", "${record.session}\n")).is_ok()
+    })?
+}
+
+/// Set `TOOLS_KILL_RUNS` for more runs.
+test "no command outlives a killed server that hadn't noted it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
+        if std.sys.Env.var(ACT_AS_SERVER) is .Some(folder) { act_as_server(folder, if folder.ends_with("/0") { 60 * 1000000000 } else { 3000000 })?; return }
+        with_folder { base =>
+            let runs = std.num.max(std.num.parse_u64(std.sys.Env.var("TOOLS_KILL_RUNS") ?? "") ?? 10, 1)
+            let unnoted: u64 = 0
+            for i in 0u64..runs {
+                let folder = "$base/$i"
+                std.sys.Fs.make_dir_all(folder)?
+                let variables = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+                variables.push("$ACT_AS_SERVER=$folder")
+                let again = std.sys.Command { program: std.sys.Process.self_path()?, args: std.os.args(), cwd: "", env: .Some(variables), stdout: .Null, stderr: .Null, timeout_ns: 0 }
+                let server = std.sys.spawn_io(again, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+                let ids: Vec<i32> = []
+                for _ in 0u64..20000 { ids = numbers("$folder/spawned"); if !ids.is_empty() { break }; std.sys.Clock.sleep(std.time.nanos(500000)) }
+                // Run 0 dies while it holds the command back, long enough for the command to run if it
+                // could. The others die at any moment around noting it.
+                std.sys.Clock.sleep(if i == 0 { std.time.millis(200) } else { std.time.nanos(i * 4300000 % 40000000) })
+                std.sys.IoChild.abort(move server)
+                assert ids.len() == 1
+                let noted = std.sys.Fs.exists("$folder/noted")?
+                if noted {
+                    // The next server finds it.
+                    provide { System } { let _ = end_session(ids[0], .None, 0, 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })? }
+                } else {
+                    unnoted += 1
+                    for _ in 0u64..2000 { if in_session(ids[0]).is_empty() { break }; std.sys.Clock.sleep(std.time.millis(1)) }
+                    assert !std.sys.Fs.exists("$folder/made")?
+                }
+                assert in_session(ids[0]).is_empty() && (i > 0 || !noted)
+            }
+            std.sys.Stdio.eprintln("killed before the command was noted: $unnoted of $runs")
+        }?
+    }
+}
+
 test "a folder that doesn't exist fails without leaving anything" {
     provide { std.sys.Host, std.tasks.PoolTasks, SystemCalls } {
         assert (try run_whole("echo hi", "/nonexistent-folder", CommandLimits {})).is_err()
