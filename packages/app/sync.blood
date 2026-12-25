@@ -65,6 +65,7 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         for (_, why) in move std.mem.replace(mut s.asks, Map.new<u64, Ask>()).into_entries() {
             if why is .Create { text, project_id, .. } { s.creating = false; s.restore(new_draft_key(project_id), text) }
             if why is .NewRules { thread_id, text } { s.creating = false; s.restore(thread_id, text) }
+            if why is .NewOptions { thread_id, text, .. } { s.creating = false; s.restore(thread_id, text) }
             if why is .StopOther { s.other_answered("The connection was lost before it answered.") }
         }
         for x in mut s.sending { x.unsure = true }
@@ -116,21 +117,21 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
             let .Thread { thread, seq } = move reply else { s.restore(new_draft_key(project_id), text); return }
             let thread_id = thread.id.clone()
             if s.drafting.moved is .Some((from, _)) { let key = from.clone(); s.drafting.moved = .Some((key, thread_id.clone())) }
-            let plain = rules == (protocol.Permissions {})
-            // It must not start with other permissions than the user chose.
-            if !plain {
-                s.creating = true
-                let _ = s.ask(.SetThreadPermissions { thread_id: thread_id.clone(), permissions: rules.clone() }, .NewRules { thread_id: thread_id.clone(), text: text.clone() })
-                thread.permissions = rules.clone()
-            }
+            thread.permissions = rules.clone()
+            let options = s.take_options(thread.account_id)
+            if options is .Some(o) && std.mem.take(mut thread.harness) is .Some(h) { h.effort = o.effort.clone(); h.mode = o.mode.clone(); thread.harness = .Some(move h) }
             // Stay put if the user has gone elsewhere in the meantime.
             if s.open is .None && s.page == Page.Chat && s.projects.new_in == project_id {
                 // Keep what was typed since.
                 s.open = .Some(thread_id.clone())
                 s.set_thread(move thread, seq)
             }
-            if plain { s.send_to(thread_id, text) }
+            if options is .Some(o) {
+                s.creating = true
+                let _ = s.ask(.SetHarnessOptions { thread_id: thread_id.clone(), effort: o.effort.clone(), mode: o.mode.clone() }, .NewOptions { thread_id, text: text.clone(), rules: rules.clone() })
+            } else { s.set_new_rules(thread_id, text, rules) }
         }
+        .NewOptions { thread_id, text, rules } => { s.creating = false; s.set_new_rules(thread_id, text, rules) }
         .NewRules { thread_id, text } => { s.creating = false; s.send_to(thread_id, text) }
         .Projects => { if move reply is .Projects { projects } { s.set_projects(id, move projects); s.count_report() } }
         .Archive => { if move reply is .Threads { threads, seq } { s.set_archive(id, move threads, seq) } }
@@ -153,7 +154,7 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .ExportUsage => s.export_answered(id, move reply)
         .DeleteUsage { range } => s.usage_deleted(range, "")
         .Alert { thread_id, what } => s.alert_answered(thread_id, what, .Some(move reply))
-        .Retry { .. } | .Answer { .. } | .Rules { .. } | .OpenProject | .Beside | .Draft | .Other => ()
+        .Retry { .. } | .Answer { .. } | .Rules { .. } | .OpenProject | .Beside | .Draft | .Options | .Other => ()
     }
 }
 
@@ -167,7 +168,7 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
             if error.kind == protocol.ErrorKind.NotFound { s.forget(thread_id) } else { s.load_error = .Some(error_words(error)); return }
         }
         .Create { text, project_id, .. } => { s.creating = false; s.restore(new_draft_key(project_id), text) }
-        .NewRules { thread_id, text } => { s.creating = false; s.restore(thread_id, text); s.fetch_thread() }
+        .NewRules { thread_id, text } | .NewOptions { thread_id, text, .. } => { s.creating = false; s.restore(thread_id, text); s.fetch_thread() }
         // An older server has none.
         .Projects => { s.projects.fetching = .None; if error.kind == .UnknownMethod { return } }
         .Folders | .OpenProject => { s.folder_refused(id, error_words(error)); return }
@@ -183,7 +184,7 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Edit { thread_id, message_id } => { s.retrying.retain({ x => x != thread_id }); s.edit_answered(message_id, false) }
         .Detail { .. } | .Answer { .. } | .Undo { .. } => { s.fail_card(id, why, error); return }
         // It may have been shown as done already, so look again.
-        .Other => s.refetch()
+        .Other | .Options => s.refetch()
         // The defaults do.
         .Prefs => return
         .Archive => s.archive_refused(id)
@@ -195,6 +196,13 @@ priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) n
         .Accounts | .Fork { .. } => ()
     }
     s.notice = .Some(printable(error_words(error)))
+}
+
+/// Sends the first message of a new thread. It must not start with other permissions than the user chose.
+priv fn State.set_new_rules(mut s: State, thread_id: str, text: str, rules: protocol.Permissions) needs { protocol.Harness } {
+    if rules == (protocol.Permissions {}) { s.send_to(thread_id, text); return }
+    s.creating = true
+    let _ = s.ask(.SetThreadPermissions { thread_id: thread_id.clone(), permissions: rules.clone() }, .NewRules { thread_id: thread_id.clone(), text: text.clone() })
 }
 
 /// Takes back a message the server refused and returns its text to the message box.
@@ -289,6 +297,7 @@ priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.H
     if s.fetching_threads is .Some(_) || s.fetching_thread is .Some(_) { s.held.push(n.clone()) }
     if n.event is .AccountsChanged { let _ = s.ask(.ListAccounts, .Accounts) }
     if n.event is .ProjectsChanged { s.fetch_projects() }
+    if n.event is .HarnessesChanged { s.settings.reload_harnesses() }
     if n.event is .ReplyFinished { .. } { s.usage_changed() }
     if n.event is .ThreadSettingsChanged { thread_id } && s.open == Option.Some(thread_id.clone()) { s.reload_cards(true) }
     // An answer that is on its way may not have it yet, so this doesn't wait for that one.
@@ -364,6 +373,7 @@ priv fn State.forget(mut s: State, thread_id: str) {
 /// The open thread's messages. Fetches the thread again if an event doesn't fit.
 priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { protocol.Harness } {
     if event is .QueueChanged { thread_id, queue } { if s.open == Option.Some(thread_id.clone()) { s.show_queue(queue) }; return }
+    if event is .ThreadHarnessChanged { thread_id, harness } { s.harness_changed(thread_id, harness); return }
     let id = match event {
         .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .PartSet { thread_id, .. } | .ReplyFinished { thread_id, .. } => thread_id.clone()
         _ => return
