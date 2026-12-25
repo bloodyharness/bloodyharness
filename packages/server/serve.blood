@@ -2,10 +2,14 @@
 /// task of its own and wakes the loop when it has something to send.
 namespace server
 
-/// How long stopping may take before the program ends anyway.
+/// How long saving every reply may take before the program ends anyway.
 priv const STOP_NS: u64 = 5000000000u64
 /// How long clients then get to read their last messages.
 priv const GOODBYE_NS: u64 = 1000000000u64
+/// How long tasks still waiting on a provider then get to let go.
+priv const LINGER_NS: u64 = 300000000u64
+/// How often to check on all that while stopping.
+priv const STOP_TICK_NS: u64 = 20000000u64
 /// With `WhenIdle.Immediately`, how long to wait for a first client.
 priv const FIRST_CLIENT_NS: u64 = 10000000000u64
 
@@ -15,8 +19,9 @@ struct Running {
 }
 
 /// Serves clients at `path` until told to stop or left idle for long enough. Every partial reply is
-/// saved and the socket file removed before this returns. Fails `Exists` when another server
-/// already answers there.
+/// saved and the socket file removed before this returns. If a provider still won't let go of a
+/// cancelled reply, this ends the program with status 0 instead. Fails `Exists` when another
+/// server already answers there.
 ///
 /// The caller must hold the data folder's lock. That is what makes it safe to remove a socket file
 /// left behind by a crash.
@@ -43,29 +48,31 @@ pub fn serve(path: str) needs { protocol.Store, protocol.Provider, std.sys.Net, 
     let served = false
     let idle_since = std.sys.Clock.now()
     let stopping_since: Option<u64> = .None
-    let quiet_since: Option<u64> = .None
+    let saved_since: Option<u64> = .None
     scope {
         let tasks = Vec.new_linear<Running>()
         let running = true
         while running {
-            let busy = !connections.all.is_empty() || !tasks.is_empty()
-            let stop_at: Option<u64> = if quiet_since is .Some(t) { .Some(t + GOODBYE_NS) } else if stopping_since is .Some(t) { .Some(t + STOP_NS) } else if busy { .None } else { idle_deadline(core.settings(), idle_since, served) }
-            wait(mut poller, mut events, earliest(stop_at, core.flush_at()))
+            let idle = connections.all.is_empty() && tasks.is_empty()
+            let deadline: Option<u64> = if stopping_since.is_some() { .Some(std.sys.Clock.now() + STOP_TICK_NS) } else if idle { idle_deadline(core.settings(), idle_since, served) } else { .None }
+            wait(mut poller, mut events, earliest(deadline, core.flush_at()))
             let now = std.sys.Clock.now()
-            if std.tasks.scope_cancelled() { core.stop() }
-            let overdue = stop_at is .Some(t) && now >= t
 
             for e in events {
                 if e.token == SIGNAL && (std.sys.Signals.try_recv(signals) ?? .None).is_some() { core.stop() }
                 if e.readable { connections.receive(e.token) }
             }
+            if std.tasks.scope_cancelled() { core.stop() }
             if stopping_since.is_none() {
                 connections.accept(listener, core)
-                if !connections.all.is_empty() { served = true } else if overdue { core.stop() }
+                if !connections.all.is_empty() { served = true } else if deadline is .Some(at) && now >= at { core.stop() }
                 if core.is_stopping() {
                     stopping_since = .Some(now)
                     std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
                     std.sys.Fs.remove(path) ?? ()
+                    let number = next_task
+                    next_task += 1
+                    tasks.push_linear(Running { number, task: fork { end_replies(core, number, finished) } })
                 }
             }
             core.flush(now)
@@ -79,18 +86,23 @@ pub fn serve(path: str) needs { protocol.Store, protocol.Provider, std.sys.Net, 
             }
 
             if !connections.all.is_empty() || !tasks.is_empty() { idle_since = now }
-            if stopping_since.is_some() {
-                if tasks.is_empty() {
-                    if quiet_since.is_none() { quiet_since = .Some(now) }
-                    running = !connections.are_settled(core) && !(quiet_since is .Some(t) && now >= t + GOODBYE_NS)
-                } else if overdue {
-                    // A provider or disk isn't answering. Partial replies were saved along the way.
-                    std.sys.Process.exit(0)
-                }
+            if stopping_since is .Some(stopped) {
+                if saved_since.is_none() && core.has_ended() { saved_since = .Some(now) }
+                let done = saved_since is .Some(saved) && (connections.are_settled(core) || now >= saved + GOODBYE_NS)
+                if done && tasks.is_empty() { running = false }
+                // Nothing is lost here: every reply is saved, or the disk has stopped answering.
+                else if (done && saved_since is .Some(saved) && now >= saved + LINGER_NS) || now >= stopped + STOP_NS { std.sys.Process.exit(0) }
             }
         }
         for r in move tasks { r.join() }
     }
+}
+
+/// Saves every reply for the last time.
+priv fn end_replies(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { protocol.Store, std.sys.Clock } {
+    core.end_all()
+    finished.with({ mut f => f.push(number) })
+    core.waker.wake()
 }
 
 /// Runs one command to its end, then tells the loop which task to join.

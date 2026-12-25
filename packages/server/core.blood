@@ -1,9 +1,10 @@
 /// Everything the server does, without sockets: clients' commands go in through [[Core.begin]] and
 /// [[Core.run_next]], answers and events come out through [[Core.take]].
 ///
-/// Two locks, always taken in this order:
+/// Three locks, always taken in this order:
 /// - `editing` is held across file work by anything that changes accounts, or changes which replies
 ///   are active. So whoever holds it sees files and memory agree.
+/// - `Active.writing` is held while one working thread's file is written.
 /// - `state` is held only for moments, never during file or network work. Events are numbered and
 ///   queued under it, so a snapshot taken under it matches its event number exactly.
 namespace server
@@ -21,16 +22,18 @@ struct Work {
     command: protocol.Command
 }
 
-/// A reply being written.
+/// A reply being written. Its task may outlive it: a cancelled provider can take seconds to give
+/// up, and what it says after that is ignored.
 struct Active {
     /// The newest copy, ending with the reply. The one on disk may be a second older.
     thread: protocol.Thread
     /// How many bytes of the reply's text clients have been sent.
     sent: u64 = 0
     cancel: std.tasks.CancelSource
-    stopped: bool = false
-    /// Deletions to carry out, and answer, once the reply has ended.
-    deletions: Vec<Work> = []
+    /// Held while this thread's file is written, so that an old copy never lands on a newer one.
+    writing: std.sync.Shared<std.sync.Semaphore>
+    /// Its last save has begun. Nothing may change it any more.
+    ended: bool = false
 }
 
 struct State {
@@ -39,10 +42,14 @@ struct State {
     outboxes: Vec<Outbox> = []
     work: Vec<Work> = []
     slow: u64 = 0
+    /// Tasks still talking to a provider for a reply, including replies that were stopped.
+    streams: u64 = 0
     settings: protocol.Settings
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
     stopping: bool = false
+    /// Every reply has been saved after `stopping`, and no more will start.
+    all_ended: bool = false
 }
 
 pub struct Core {
@@ -72,8 +79,9 @@ pub fn Core.release(move core: Core) {
 }
 
 fn Active.close(move a: Active) {
-    let Active { cancel, .. } = move a
+    let Active { cancel, writing, .. } = move a
     cancel.close()
+    writing.release()
 }
 
 fn error(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
@@ -194,7 +202,7 @@ priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provid
             .SetThreadModel { thread_id, account_id, model } => core.set_thread_model(work, thread_id, account_id, model)?
             .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Some(text.clone()))?
             .RetryReply { thread_id } => core.reply_to(work, thread_id, .None)?
-            .StopReply { thread_id } => core.stop_reply(work, thread_id)
+            .StopReply { thread_id } => core.stop_reply(work, thread_id)?
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
             .SaveAccount { account } => core.save_account(work, account)?
             .DuplicateAccount { account_id } => core.duplicate_account(work, account_id)?
@@ -243,11 +251,11 @@ priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) 
     core.answer(work, .Done)
 }
 
-/// Cancels every reply and refuses new ones. Each still saves what it has.
-pub fn Core.stop(core: Core) needs { std.tasks.Tasks } {
+/// Refuses new replies and cancels the active ones. [[Core.end_all]] must follow, to save them.
+pub fn Core.stop(core: Core) {
     core.state.with({ mut s =>
         s.stopping = true
-        for a in mut s.active { a.stop() }
+        for a in s.active { a.cancel.cancel() }
     })
     core.waker.wake()
 }
@@ -272,6 +280,9 @@ pub fn Core.flush(core: Core, now: u64) {
 fn State.outbox(s: State, client: u64) -> Option<u64> { s.outboxes.find_index({ b => b.client == client }) }
 
 fn State.find(s: State, thread_id: str) -> Option<u64> { s.active.find_index({ a => a.thread.id == thread_id }) }
+
+/// The active reply with this message ID, unless it has ended.
+fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }
 
 fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work, .Reply { id: work.id, reply: reply.clone() }) }
 
@@ -303,8 +314,3 @@ fn State.send_text(mut s: State, i: u64) {
 
 /// Where the reply is in the thread. There always is one: see [[Core.reply_to]].
 fn Active.reply(a: Active) -> u64 { a.thread.messages.len() - 1 }
-
-fn Active.stop(mut a: Active) {
-    a.stopped = true
-    a.cancel.cancel()
-}

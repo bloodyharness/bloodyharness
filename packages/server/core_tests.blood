@@ -39,6 +39,7 @@ priv fn Bench.pump(b: Bench) needs { protocol.Store, protocol.Provider, std.sys.
             running = try { std.tasks.sleep(std.time.millis(1))?; !b.core.is_stopping() } catch { _ => false }
         }
         b.core.stop()
+        b.core.end_all()
         for t in move tasks { std.tasks.Task.join_ok(move t) }
     }
 }
@@ -150,6 +151,17 @@ layer SlowLists: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } 
     fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
         std.tasks.sleep(std.time.millis(500)) catch { _ => () }
         protocol.Provider.list_models(account, key)?
+    }
+    ..
+}
+
+/// Never notices a cancel, and says something late.
+layer DeafProvider: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, _cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
+        on_text("early")
+        std.tasks.sleep(std.time.millis(600)) catch { _ => () }
+        on_text("late")
+        fail error(.Unreachable, "cut off")
     }
     ..
 }
@@ -526,4 +538,42 @@ test "titles are one short line" {
     assert tidy("  a\n\tb  c\r\n", 60) == "a b c"
     assert tidy("ééééé", 3) == "ééé…"
     assert tidy(" \n ", 3) == ""
+}
+
+test "Stop, delete and shutdown don't wait for a provider that won't let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), DeafProvider } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "ok")
+            let gone = t.thread(b, account, "ok")
+            let from = std.sys.Clock.now()
+            assert is_done(t.say(b, id, "one"))
+            assert is_done(t.say(b, gone, "one"))
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .TextAdded { thread_id, .. } && thread_id == id })
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert t.wait_finished(b, id)
+            assert is_done(t.ask(b, .DeleteThread { thread_id: gone.clone() }))
+            // The thread is free at once, and the old reply's late words don't end up in the new one.
+            assert is_done(t.ask(b, .RetryReply { thread_id: id.clone() }))
+            assert std.sys.Clock.now() - from < 400000000
+            std.tasks.sleep(std.time.millis(620)) catch { _ => () }
+            let (thread, _) = t.open(b, id)
+            assert thread.messages.len() == 2
+            assert thread.messages[1].text == "earlylate" || thread.messages[1].text == "early"
+            assert follow(t.log, id) == thread.messages[1].text
+            assert protocol.Store.thread_summaries()?.len() == 1
+            assert is_done(t.say(b, t.thread(b, account, "ok"), "two"))
+            let stopping = std.sys.Clock.now()
+            b.core.stop()
+            b.core.end_all()
+            assert std.sys.Clock.now() - stopping < 200000000
+            assert protocol.Store.thread_summaries()?.len() == 2
+            assert (try protocol.Store.thread(gone)).is_err()
+        }
+    }
 }
