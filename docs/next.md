@@ -4,7 +4,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-1. **[Compacting](phases/compacting.md)** long conversations, so that work goes on when the context is full.
+1. **[Compacting](phases/compacting.md)** is built. What is left: trying it with a real model and a real Ollama.
 2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, finding, drafts, export and the macOS app and your own instructions are released.
 3. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
 4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
