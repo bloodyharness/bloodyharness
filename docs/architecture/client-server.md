@@ -186,6 +186,10 @@ A thread is called by the start of its first message. If the user chose a model 
 - Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
 - **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
+## Files in messages
+
+A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).
+
 ## Your own instructions
 
 They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.

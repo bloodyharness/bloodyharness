@@ -218,6 +218,18 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
+## New: text files in messages
+
+- [ ] Copy a text file in Finder and paste it in the message box. A tile shows its name and size. The paperclip and ⌘U let you choose several.
+- [ ] Write the full path of a text file, such as `~/notes.txt`, and wait a moment. A tile offers it. "Add" takes the path out of the text.
+- [ ] Send it with a question. The tile stands above your message, and a click on it copies or saves the text.
+- [ ] Edit the message, take the file away and send. The version before still has it.
+- [ ] Add a file called `.env`. The tile asks first.
+- [ ] Add a picture. The tile says that only text files work for now.
+- [ ] Add a file, quit without sending and start again. It is still there.
+- [ ] Settings > General > Files in messages has the two limits.
+- [ ] **With a real model:** ask about something that is only in the file.
+
 ## Not in this version
 
 The rest of the [small features](phases/small-features.md) is planned.
