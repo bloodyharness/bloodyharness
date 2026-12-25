@@ -1,0 +1,88 @@
+/// Asking models to show their thinking, and how hard to think.
+namespace providers
+
+/// A request to a model that is known to think.
+priv fn thinker(api: protocol.ApiType, settings: protocol.ModelSettings) -> protocol.ChatRequest {
+    protocol.ChatRequest { settings: settings.clone(), info: .Some(protocol.ModelInfo { id: "m", thinks: .Some(true) }), ..tool_request(api, [question("q")]) }
+}
+
+/// The field `name` of the body that is sent, or empty.
+priv fn sent_field(r: protocol.ChatRequest, name: str) -> str fails { protocol.Error } {
+    let body = body_of(r)?
+    if body.get_view(name) is .Some(v) { v.encode() } else { "" }
+}
+
+priv fn effort(name: str) -> protocol.ModelSettings { protocol.ModelSettings { effort: .Some(name.clone()) } }
+
+test "each api is asked for the thinking in its own way" {
+    let plain = protocol.ModelSettings {}
+    for (api, field, asked, both) in [
+        (protocol.ApiType.OpenAI, "reasoning", r#"{"summary":"auto"}"#, r#"{"effort":"high","summary":"auto"}"#),
+        (.Ollama, "reasoning", r#"{"summary":"auto"}"#, r#"{"effort":"high","summary":"auto"}"#),
+        (.Anthropic, "thinking", r#"{"type":"adaptive","display":"summarized"}"#, r#"{"type":"adaptive","display":"summarized"}"#),
+        (.Google, "generation_config", r#"{"thinking_summaries":"auto"}"#, r#"{"thinking_summaries":"auto","thinking_level":"high"}"#),
+        // Custom servers with Chat Completions show it by themselves, or can't.
+        (.Custom, "reasoning_effort", "", "\"high\""),
+    ] {
+        assert sent_field(thinker(api, plain), field)? == asked
+        assert sent_field(thinker(api, effort(" high ")), field)? == both
+        // Nothing is asked of a model that we don't know, or that doesn't think.
+        for info in [Option<protocol.ModelInfo>.None, .Some(protocol.ModelInfo { id: "m" }), .Some(protocol.ModelInfo { id: "m", thinks: .Some(false) })] {
+            let r = protocol.ChatRequest { info: info.clone(), ..thinker(api, effort(" ")) }
+            assert sent_field(r, field)? == ""
+            assert body_of(r)? == body_of(protocol.ChatRequest { settings: plain.clone(), ..r.clone() })?
+        }
+    }
+    assert sent_field(thinker(.Anthropic, effort("max")), "output_config")? == r#"{"effort":"max"}"#
+}
+
+priv fn own_fields(json: str) -> protocol.ModelSettings { protocol.ModelSettings { effort: .Some("low"), extra_json: .Some(json.clone()) } }
+
+test "the user's own fields win" {
+    assert sent_field(thinker(.OpenAI, own_fields(r#"{"reasoning":{"effort":"max","summary":"concise"}}"#)), "reasoning")? == r#"{"effort":"max","summary":"concise"}"#
+    assert sent_field(thinker(.OpenAI, own_fields(r#"{"reasoning":null}"#)), "reasoning")? == "null"
+    assert sent_field(thinker(.Google, own_fields(r#"{"generation_config":{"thinking_summaries":"none"}}"#)), "generation_config")? == r#"{"thinking_summaries":"none","thinking_level":"low"}"#
+    assert sent_field(thinker(.Custom, own_fields(r#"{"reasoning_effort":"max"}"#)), "reasoning_effort")? == "\"max\""
+    // Merged with ours, this would say to show thinking that is turned off, which is refused.
+    assert sent_field(thinker(.Anthropic, own_fields(r#"{"thinking":{"type":"disabled"},"output_config":{"effort":"high"}}"#)), "thinking")? == r#"{"type":"disabled"}"#
+    // The older Claude models take no temperature while they think.
+    assert sent_field(thinker(.Anthropic, protocol.ModelSettings { temperature: .Some(0.5) }), "thinking")? == ""
+}
+
+test "live asks once more without the thinking, and remembers it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LiveSignInMemory(std.sys.EnvMap.empty()), Live } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, log =>
+            let request = protocol.ChatRequest { account: local_account(base), key: .Some(protocol.Secret { value: "k" }), model: "no-summary", ..thinker(.Custom, effort("high")) }
+            let run = 0u64
+            for sent in [2u64, 3, 4] {
+                assert (try protocol.Provider.stream(request, source.token(), { _ => run += 1 })) is .Ok(e) && e.finish == .Complete
+                assert calls(log) == sent && run == (sent - 1) * 2
+            }
+            let heads = std.sync.Shared.with_mutex(log, { mut c => c.heads.clone() })
+            assert [h.contains("\"summary\"") for h in heads] == [true, false, false, false]
+            // The effort is the user's own choice, so it stays.
+            assert heads.all({ h => h.contains("\"effort\":\"high\"") })
+            // Another model is asked, and a refusal for another reason isn't remembered.
+            for (model, sent) in [("ok", 5u64), ("never", 7), ("never", 9), ("limited", 10)] {
+                let _ = try protocol.Provider.stream(protocol.ChatRequest { model: model.clone(), ..request.clone() }, source.token(), { _ => () })
+                assert calls(log) == sent
+            }
+            // Nothing was asked for, so there is nothing to leave out.
+            let _ = try protocol.Provider.stream(protocol.ChatRequest { model: "never", info: .None, ..request.clone() }, source.token(), { _ => () })
+            assert calls(log) == 11
+        })?
+    }
+}
+
+test "providers say which of their models think" {
+    let claude = anthropic_read_models(r#"{"data":[
+        {"id":"new","capabilities":{"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},"effort":{"supported":true,"max":{"supported":true},"low":{"supported":true},"xhigh":null,"high":{"supported":false}}}},
+        {"id":"old","capabilities":{"thinking":{"supported":true,"types":{"adaptive":{"supported":false},"enabled":{"supported":true}}},"effort":{"supported":false}}},
+        {"id":"odd","capabilities":{"thinking":7,"effort":[]}},{"id":"none"}]}"#)?.models
+    assert [m.thinks for m in claude] == [Option.Some(true), .Some(false), .None, .None]
+    assert claude[0].efforts == ["low", "max"] && claude[1].efforts.is_empty() && claude[2].efforts.is_empty()
+    let gemini = google_interactions_read_models(r#"{"models":[{"name":"models/a","thinking":true},{"name":"models/b","thinking":"x"},{"name":"models/c"}]}"#)?.models
+    assert [m.thinks for m in gemini] == [Option.Some(true), .None, .None]
+}
