@@ -1,0 +1,143 @@
+/// The files that the user put in messages: `files/<thread>/<id>.txt`. A new one is `files/new/<id>`, with what is
+/// known of it in `<id>.json`, and `<id>.part` until all of it has come.
+///
+/// They have no last good copy, and one that is damaged costs only itself. A thread's copy is a hard link to the
+/// new one where the disk can do that, so no file is ever written twice, nor changed once it is there.
+namespace store
+
+priv fn thread_files(p: Places, thread_id: str) -> str fails { protocol.Error } {
+    check_id(thread_id)?
+    if thread_id == "new" { fail protocol.Error { kind: .Invalid, message: "Invalid ID" } }
+    std.path.join(attachments_dir(p), thread_id)
+}
+
+/// Never made from its name.
+priv fn kept_name(a: protocol.Attachment) -> str { if a.media_type == protocol.PLAIN_TEXT { "${a.id}.txt" } else { a.id.clone() } }
+
+priv fn new_file(p: Places, id: str) -> str { std.path.join(new_attachments_dir(p), id) }
+
+priv fn no_file() -> protocol.Error { protocol.Error { kind: .NotFound, message: "This file isn't there any more. Add it again" } }
+
+priv fn write_piece(p: Places, id: str, at: u64, data: Vec<u8>) needs { std.sys.Fs } fails { protocol.Error } {
+    let path = "${new_file(p, id)}.part"
+    let fd: std.os.Fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600)? } catch { e => fail io_error("Can't open", path, e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let written = 0u64
+        while written < data.len() { written += std.sys.Fs.write_at(fd, at + written, data[written..data.len()])? }
+    } catch { e => fail io_error("Can't save", path, e.kind) }
+}
+
+priv fn read_unfinished(p: Places, id: str) -> Vec<u8> needs { std.sys.Fs } fails { protocol.Error } {
+    let path = "${new_file(p, id)}.part"
+    try { std.sys.Fs.read(path)? } catch { e => if e.kind is .NotFound { fail no_file() } else { fail io_error("Can't read", path, e.kind) } }
+}
+
+priv fn finish_file(p: Places, a: protocol.Attachment) needs { std.sys.Fs } fails { protocol.Error } {
+    let path = new_file(p, a.id)
+    // What it is comes last. Without it, the file isn't found, and goes after a day.
+    try {
+        std.sys.Fs.rename("$path.part", path)?
+        write_file("$path.json", std.json.encode(a), .None)?
+    } catch { e => fail io_error("Can't save", path, e.kind) }
+}
+
+priv fn read_new(p: Places, id: str) -> protocol.Attachment needs { std.sys.Fs } fails { protocol.Error } {
+    let .Bytes { bytes } = read_content("${new_file(p, id)}.json") else { fail no_file() }
+    let found = std.json.decode_bytes<protocol.Attachment>(bytes) ?? fail no_file()
+    if found.id != id { fail no_file() }
+    found
+}
+
+priv fn delete_new(p: Places, id: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let path = new_file(p, id)
+    try { for ending in [".json", ".part", ""] { remove_if_there("$path$ending")? } } catch { e => fail io_error("Can't delete", path, e.kind) }
+}
+
+priv fn keep_file(p: Places, thread_id: str, from: Option<str>, a: protocol.Attachment) needs { std.sys.Fs } fails { protocol.Error } {
+    check_id(a.id)?
+    let folder = thread_files(p, thread_id)?
+    let source = if from is .Some(other) { std.path.join(thread_files(p, other)?, kept_name(a)) } else { new_file(p, a.id) }
+    let path = std.path.join(folder, kept_name(a))
+    if std.sys.Fs.exists(path) ?? false { return }
+    make_folder(folder)?
+    let linked = try std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(path))
+    let .Err(e) = linked else { return }
+    if e.kind is .Exists { return }
+    if e.kind is .NotFound { fail no_file() }
+    // Some disks know no hard links.
+    try { let _ = std.sys.Fs.copy_file_with(source, path, std.sys.CopyOptions {})? } catch { e => fail io_error("Can't save", path, e.kind) }
+}
+
+priv fn read_kept(p: Places, thread_id: str, a: protocol.Attachment, from: u64, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { protocol.Error } {
+    check_id(a.id)?
+    let path = if thread_id.is_empty() { new_file(p, a.id) } else { std.path.join(thread_files(p, thread_id)?, kept_name(a)) }
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch { e => if e.kind is .NotFound { fail no_file() } else { fail io_error("Can't read", path, e.kind) } }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        if std.sys.Fs.size(fd)? != a.bytes { fail storage_error("$path was changed or is damaged") }
+        let bytes = std.bytes.Bytes.new()
+        let begin = std.num.min(from, a.bytes)
+        let end = begin + std.num.min(most, a.bytes - begin)
+        while begin < end {
+            let more = std.sys.Fs.read_at(fd, begin, end - begin, mut bytes)?
+            if more == 0 { fail storage_error("$path was changed or is damaged") }
+            begin += more
+        }
+        bytes.view_of().to_vec()
+    } catch { std.sys.IoError { kind, .. } => fail io_error("Can't read", path, kind), protocol.Error { kind, message } => fail protocol.Error { kind, message } }
+}
+
+/// Nobody can be told of a failure, and the next start tries again.
+priv fn remove_attachments(p: Places, thread_id: str) needs { std.sys.Fs } {
+    if (try thread_files(p, thread_id)) is .Ok(folder) { let _ = try std.sys.Fs.remove_tree(folder) }
+}
+
+// ------------------------------------------------------------- cleaning up
+
+/// The names of what is in `folder` and was written before `before`.
+priv fn old_files(folder: str, before: i64) -> Vec<str> needs { std.sys.Fs } {
+    [e.name.clone() for e in std.sys.Fs.list(folder) ?? [] if is_older(std.path.join(folder, e.name), before)]
+}
+
+priv fn is_older(path: str, before: i64) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns / 1000000 < before } catch { _ => false } }
+
+priv fn list_old(p: Places, before: i64) -> Vec<str> needs { std.sys.Fs } fails { protocol.Error } {
+    let root = attachments_dir(p)
+    let entries = try { std.sys.Fs.list(root)? } catch { e => fail io_error("Can't list", root, e.kind) }
+    // As for records of tool calls: rather the folder was moved than that no thread was left.
+    let has_threads = (std.sys.Fs.list(threads_dir(p)) ?? []).any({ e => e.name.ends_with(".json") && e.name != "index.json" })
+    let found: Vec<str> = []
+    for e in entries {
+        if !(e.kind is .Dir) || !is_id(e.name) { continue }
+        if e.name == "new" { if !old_files(new_attachments_dir(p), before).is_empty() { found.push("") }; continue }
+        if !(std.sys.Fs.exists(file_of(threads_dir(p), e.name)) ?? true) { if has_threads { remove_attachments(p, e.name) }; continue }
+        if !old_files(std.path.join(root, e.name), before).is_empty() { found.push(e.name.clone()) }
+    }
+    found
+}
+
+priv fn clean_files(s: Shelf, thread_id: str, in_use: Vec<str>, before: i64) needs { std.sys.Fs } fails { protocol.Error } {
+    let p = s.places
+    let folder = if thread_id.is_empty() { new_attachments_dir(p) } else { thread_files(p, thread_id)? }
+    let named: Set<str> = Set.new()
+    for id in in_use { let _ = named.insert(id.clone()) }
+    if thread_id.is_empty() {
+        let path = drafts_file(p)
+        let drafts = with_file(s, path, { => load(path, false, { n, mut bad => read_new_drafts(n, mut bad) }) })
+        if drafts.problem.is_some() { return }
+        for d in drafts.value ?? [] { for a in d.attachments { let _ = named.insert(a.id.clone()) } }
+    } else {
+        let path = file_of(threads_dir(p), thread_id)
+        let thread = with_file(s, path, { => load(path, false, { n, mut bad => read_thread(n, thread_id, mut bad) }) })
+        // Whatever couldn't be read might name any of them.
+        if thread.problem.is_some() { return }
+        let .Some(t) = thread.value else { return }
+        for a in protocol.attachments_of(t) { let _ = named.insert(a.id.clone()) }
+    }
+    for name in old_files(folder, before) {
+        let id = name.split(".")[0].clone()
+        if named.contains(id) || !is_id(id) { continue }
+        let _ = try std.sys.Fs.remove(std.path.join(folder, name))
+    }
+}

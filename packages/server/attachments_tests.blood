@@ -1,0 +1,271 @@
+/// Files in messages, over the stand-in store. What the real one does is tested in `store`.
+namespace server
+
+priv fn file_in(o: Outgoing) -> protocol.Attachment { if o is .Reply { reply: .AttachmentReady { attachment }, .. } { attachment.clone() } else { protocol.Attachment { id: "none", name: message_of(o) } } }
+
+priv fn started_file(o: Outgoing) -> (str, u64, bool) { if o is .Reply { reply: .AttachmentStarted { attachment_id, have, is_secret }, .. } { (attachment_id.clone(), have, is_secret) } else { ("", 0, false) } }
+
+priv fn Tester.start_file(mut t: Tester, b: Bench, path: str, text: str, writer: str = "w") -> (str, u64, bool) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    started_file(t.ask(b, .StartAttachment { path: path.clone(), bytes: text.len(), hash: protocol.attachment_hash(std.bytes.of_str(text)), writer: writer.clone() }))
+}
+
+priv fn Tester.send_piece(mut t: Tester, b: Bench, id: str, at: u64, bytes: [u8]) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    t.ask(b, .AttachmentPiece { attachment_id: id.clone(), at, data: std.enc.base64_str(bytes, .Standard) })
+}
+
+/// Sends a file in two pieces, or in one if it is that short.
+fn Tester.attach(mut t: Tester, b: Bench, path: str, text: str) -> protocol.Attachment needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let (id, have, _) = t.start_file(b, path, text)
+    let bytes = std.bytes.of_str(text)
+    let half = std.num.max(text.len() / 2, 1)
+    let _ = t.send_piece(b, id, have, bytes[0..half])
+    if half < text.len() { let _ = t.send_piece(b, id, half, bytes[half..bytes.len()]) }
+    file_in(t.ask(b, .EndAttachment { attachment_id: id }))
+}
+
+priv fn Tester.send_with(mut t: Tester, b: Bench, id: str, ids: Vec<str>, text: str) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    t.ask(b, .SendMessage { thread_id: id.clone(), text: text.clone(), attachments: ids.clone() })
+}
+
+/// What is in it, as a client gets it.
+priv fn Tester.content(mut t: Tester, b: Bench, thread_id: str, id: str) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let o = t.ask(b, .GetAttachment { thread_id: thread_id.clone(), attachment_id: id.clone(), from: 0 })
+    let .Reply { reply: .AttachmentData { data, .. }, .. } = o else { return message_of(o) }
+    std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? return "not Base64") ?? "not text"
+}
+
+/// A client with a thread whose model repeats all it gets, unless it is `slow`.
+@inline
+priv fn with_echo(body: |Bench, mut Tester, str| -> () fails E) needs { std.sys.Stdio, std.sys.Host, std.tasks.Tasks, protocol.Store } fails { std.sys.IoError, protocol.Error, E } {
+    provide { testkit.NoTools, testkit.ScriptedProvider(letters(300), 5), Echo } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "echo")
+            body(b, mut t, id)?
+        }
+    }
+}
+
+test "a file comes in pieces, and only whole text files are taken" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, _id =>
+            let text = "héllo wörld"
+            let bytes = std.bytes.of_str(text)
+            let (id, have, is_secret) = t.start_file(b, "/Users/me/notes.txt", text)
+            assert id != "" && have == 0 && !is_secret
+            assert is_done(t.send_piece(b, id, 0, bytes[0..2]))
+            // Neither a gap, nor the same again, nor more than there is.
+            for at in [0u64, 5] { assert refused_with(t.send_piece(b, id, at, bytes[at..at + 1])) == .Some(.Invalid) }
+            assert refused_with(t.send_piece(b, id, 2, bytes)) == .Some(.Invalid) && refused_with(t.ask(b, .AttachmentPiece { attachment_id: id.clone(), at: 2, data: "%" })) == .Some(.Invalid)
+            assert refused_with(t.ask(b, .EndAttachment { attachment_id: id.clone() })) == .Some(.Invalid)
+
+            // After a lost connection the same window goes on. Nobody else learns that the server has it.
+            let again = b.join(2)
+            assert again.start_file(b, "/Users/me/notes.txt", text) == (id.clone(), 2, false)
+            assert again.start_file(b, "/Users/me/notes.txt", text, "other").1 == 0 && again.start_file(b, "/Users/me/notes.txt", text, "").1 == 0 && again.start_file(b, "/Users/me/other.txt", text).1 == 0
+            assert is_done(again.send_piece(b, id, 2, bytes[2..bytes.len()]))
+            let a = file_in(again.ask(b, .EndAttachment { attachment_id: id.clone() }))
+            assert a.id == id && a.name == "notes.txt" && a.bytes == bytes.len() && a.tokens > 5 && t.content(b, "", id) == text
+            // A finished one isn't found by its hash either.
+            assert t.start_file(b, "/Users/me/notes.txt", text) != (id.clone(), 0, false) && t.start_file(b, "/Users/me/notes.txt", text).1 == 0
+
+            assert file_in(t.ask(b, .StartAttachment { path: "a", bytes: 0, hash: "1", writer: "w" })).name == "This file is empty"
+            assert file_in(t.ask(b, .StartAttachment { path: "a", bytes: 300000, hash: "1", writer: "w" })).name.contains("293 KB. A text file can have 256 KB")
+            assert t.attach(b, "a.bin", "a\u{0}b").name.starts_with("This isn't a text file")
+            let (wrong, _, _) = started_file(t.ask(b, .StartAttachment { path: "a", bytes: 1, hash: "1", writer: "w" }))
+            let _ = t.send_piece(b, wrong, 0, bytes[0..1])
+            assert file_in(t.ask(b, .EndAttachment { attachment_id: wrong.clone() })).name.contains("damaged on its way") && refused_with(t.ask(b, .EndAttachment { attachment_id: wrong })) == .Some(.NotFound)
+
+            assert is_done(t.ask(b, .DropAttachment { attachment_id: id.clone() })) && t.content(b, "", id) == "No such file"
+        }?
+    }
+}
+
+test "names that usually mean a secret are said before anything is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, _id =>
+            for (path, is_secret) in [("/a/.env", true), ("/Users/me/.ssh/config", true), ("/a/environment.txt", false)] { assert t.start_file(b, path, "x").2 == is_secret }
+            let own = protocol.Settings { tools: protocol.ToolSettings { secret_files: .Some(["plan*"]) } }
+            assert is_done(t.ask(b, .SaveSettings { settings: own.clone() })) && t.start_file(b, "/a/plan.txt", "x").2 && !t.start_file(b, "/a/.env", "x").2
+            own.tools.permissions.mode = .Some(.NeverAsk)
+            assert is_done(t.ask(b, .SaveSettings { settings: own })) && !t.start_file(b, "/a/plan.txt", "x").2
+        }?
+    }
+}
+
+test "a message's files go to the model with their names, now and later" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, id =>
+            let one = t.attach(b, "/a/one \"1\".txt", "first file")
+            let two = t.attach(b, "/a/two.txt", "second file")
+            let words = "[The user attached the file \"one \\\"1\\\".txt\". Its content follows.]\nfirst file\n[End of the file \"one \\\"1\\\".txt\"]"
+            let after = t.told(b, .SendMessage { thread_id: id.clone(), text: "look", attachments: [one.id.clone(), two.id.clone(), one.id.clone()] }, id)
+            assert after.messages[0].attachments == [one.clone(), two.clone()] && said(after.messages[0]) == "look" && after.title == "look"
+            let sent = said(after.messages[1])
+            assert sent.starts_with("re $words") && sent.contains("second file") && sent.ends_with("look")
+            // It goes again with every message, and stays although the new one is gone.
+            assert is_done(t.ask(b, .DropAttachment { attachment_id: one.id.clone() })) && t.content(b, id, one.id) == "first file"
+            assert said(t.told(b, .SendMessage { thread_id: id.clone(), text: "more" }, id).messages[3]).starts_with("re $words")
+            assert t.content(b, "", one.id) == "No such file" && t.content(b, id, "f1") == "No such file"
+
+            // Another version keeps some and adds some. The first one keeps its own.
+            let three = t.attach(b, "three.txt", "third")
+            let edited = t.told(b, .EditMessage { thread_id: id.clone(), message_id: after.messages[0].id.clone(), text: "", attachments: [one.id.clone(), three.id.clone()] }, id)
+            assert edited.messages[0].attachments == [one.clone(), three.clone()] && edited.branches[0].messages[0].attachments == [one.clone(), two.clone()]
+            assert said(edited.messages[1]) == "re $words${file_words("three.txt", "third")}"
+
+            // A copy has files of its own.
+            let copy = thread_in(t.ask(b, .ForkThread { thread_id: id.clone(), message_id: edited.messages[1].id.clone() }))
+            assert copy.messages[0].attachments == edited.messages[0].attachments
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() })) && t.content(b, copy.id, one.id) == "first file" && t.content(b, id, one.id) == "No such thread"
+            assert t.content(b, copy.id, two.id) == "No such file"
+        }?
+    }
+}
+
+test "what can't be sent is refused, and nothing changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, id =>
+            for bad in ["f1", "../x"] { assert refused_with(t.send_with(b, id, [bad.clone()], "x")) == .Some(.NotFound) }
+            assert refused_with(t.send_with(b, id, ["f$i" for i in 0..21u64], "x")) == .Some(.Invalid) && refused_with(t.send_with(b, id, [], " ")) == .Some(.Invalid)
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { attachments: .Some(protocol.AttachmentSettings { text_kb: 1024, request_mb: 1 }) } }))
+            let big = std.text.repeat("word ", 130000)
+            let one = t.attach(b, "one.txt", big)
+            let two = t.attach(b, "two.txt", big)
+            let refused = t.send_with(b, id, [one.id.clone(), two.id.clone()], "")
+            assert message_of(refused).contains("too large together: 1.3 MB, and 1 MB is the most") && t.open(b, id).0.messages.is_empty()
+            // An app that doesn't know of the limits leaves them.
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings {} })) && b.core.settings().attaching().text_kb == 1024
+            let thread = t.open(b, id).0
+            protocol.Store.save_thread(protocol.Thread { id: "h", harness: .Some(protocol.ThreadHarness { session_id: "s" }), ..thread })?
+            assert message_of(t.ask(b, .SetDraft { thread_id: "h", text: "", writer: "", attachments: .Some([one.id.clone()]) })).contains("harness")
+        }?
+    }
+}
+
+test "a file that is lost costs only itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, id =>
+            let lost = protocol.Attachment { id: "f0", name: "gone.txt", bytes: 4 }
+            protocol.Store.save_thread(protocol.Thread { messages: [protocol.Message { id: "m0", role: .User, parts: [protocol.text_part("old")], attachments: [lost.clone()] }], ..t.open(b, id).0 })?
+            let after = t.told(b, .SendMessage { thread_id: id.clone(), text: "new", attachments: ["f0"] }, id)
+            assert said(after.messages[2]) == "re ${missing_words("gone.txt")}old/${missing_words("gone.txt")}new"
+            assert t.content(b, id, "f0") == "No such file"
+            assert thread_in(t.ask(b, .ForkThread { thread_id: id.clone(), message_id: "m0" })).messages[0].attachments == [lost]
+        }?
+    }
+}
+
+test "a queue and drafts keep their files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, id =>
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: t.open(b, id).0.account_id, model: "slow" }))
+            let one = t.attach(b, "one.txt", "first")
+            let two = t.attach(b, "two.txt", "second")
+            assert is_started(t.say(b, id, "go"))
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "", attachments: [one.id.clone()] })) && is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "", writer: "w", attachments: .Some([two.id.clone()]) }))
+            for a in [one.clone(), two.clone()] { assert is_done(t.ask(b, .DropAttachment { attachment_id: a.id.clone() })) && t.content(b, id, a.id).len() > 4 }
+            let now = t.open(b, id).0
+            assert now.queue.messages[0].attachments == [one.clone()] && now.draft_attachments == [two.clone()]
+            // Without a text it needs a file, and an older app leaves the files alone.
+            assert is_done(t.ask(b, .EditQueued { thread_id: id.clone(), queued_id: now.queue.messages[0].id.clone(), text: "" })) && refused_with(t.queue(b, id, " ")) == .Some(.Invalid)
+            assert is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "typed", writer: "old" })) && t.open(b, id).0.draft_attachments == [two.clone()]
+            let last = t.wait_quiet(b, id)
+            assert last.messages[2].attachments == [one.clone()] && last.queue.messages.is_empty()
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .DraftChanged { attachments, text, .. } && text == "typed" && attachments == [two.clone()] })
+            b.core.save_drafts(false)
+            assert protocol.Store.thread(id)?.draft_attachments == [two.clone()] && is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "", writer: "w", attachments: .Some([]) })) && t.open(b, id).0.draft_attachments.is_empty()
+
+            // A draft of a new thread can be nothing but a file.
+            let three = t.attach(b, "three.txt", "third")
+            assert is_done(t.ask(b, .SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some([three.id.clone()]) }))
+            assert is_done(t.ask(b, .SetNewDraft { project_id: .None, text: "a", writer: "old" }))
+            assert t.ask(b, .ListNewDrafts) is .Reply { reply: .NewDrafts { drafts }, .. } && drafts == [protocol.NewDraft { text: "a", attachments: [three] }]
+            assert is_done(t.ask(b, .SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some([]) })) && t.ask(b, .ListNewDrafts) is .Reply { reply: .NewDrafts { drafts }, .. } && drafts.is_empty()
+        }?
+    }
+}
+
+test "a search and an export know the files of a thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore } {
+        with_echo { b, mut t, id =>
+            let one = t.attach(b, "Invoice `7`.txt", "the total is ninety")
+            let thread = t.told(b, .SendMessage { thread_id: id.clone(), text: "", attachments: [one.id.clone()] }, id)
+            assert thread.title == "Invoice `7`.txt"
+            for text in ["invoice", "NINETY"] {
+                assert t.ask(b, .Search { text: text.clone(), project_id: .None, archived: false, from: "" }) is .Reply { reply: .Found { threads, .. }, .. } && threads[0].matches.any({ m => m.message_id == thread.messages[0].id })
+            }
+            assert t.ask(b, .ExportThread { thread_id: id.clone(), format: .Markdown, from: "" }) is .Reply { reply: .Exported { text, .. }, .. } && text.contains("## You\n\n- File: `` Invoice `7`.txt ``\n")
+            assert t.ask(b, .ExportThread { thread_id: id.clone(), format: .Json, from: "" }) is .Reply { reply: .Exported { text, .. }, .. } && text.contains("\"name\":\"Invoice `7`.txt\"")
+        }?
+    }
+}
+
+priv fn with_file_at(at: u64) -> protocol.Thread {
+    let t = a_thread()
+    t.messages[at].attachments = [protocol.Attachment { id: "f1", name: "a.txt", bytes: 5, tokens: 5000 }]
+    t
+}
+
+test "files count towards the limit, and stay with their message when the thread is compacted" {
+    let base = protocol.ChatRequest { account: protocol.Account { id: "a", label: "", api: .OpenAI }, key: .None, model: "m", messages: [] }
+    let plain = weight_of_request(protocol.ChatRequest { messages: history_of(a_thread()), ..base.clone() })
+    let t = with_file_at(0)
+    assert weight_of_request(protocol.ChatRequest { messages: history_of(t), ..base.clone() }) == plain + 5000 + FRAME
+
+    // The summary has to cover them, and then they are gone. Otherwise they stand between the summary and the text.
+    let texts: Map<str, str> = Map.new()
+    texts.insert("f1", "what is in it")
+    let m = Measure { limit: .Some(100000), is_strict: false, rate: 1.0, full_at: 80000 }
+    let after = Cut { made: Place { message: 3, part: 9 }, from: Place { message: 2, part: 0 } }
+    assert said_before(t, texts, after, m, 1000, 1000)[0] == "{\"from\":\"the file a.txt, which the user attached\",\"text\":\"what is in it\"}"
+    let mark = protocol.Mark { id: "k", summary: "S" }
+    assert history_of(with_mark(t, after, mark)).all({ m => m.attachments.is_empty() })
+    let kept = with_file_at(2)
+    assert !said_before(kept, texts, after, m, 1000, 1000).any({ l => l.contains("a.txt") })
+    let sent = history_of(with_mark(kept, after, mark))
+    assert sent[0].attachments.len() == 1 && sent[0].files_at == 1 && sent[0].parts.len() == kept.messages[2].parts.len() + 1
+    // From the middle of a reply, its question comes along.
+    let inside = history_of(with_mark(kept, Cut { made: Place { message: 3, part: 9 }, from: Place { message: 3, part: 1 } }, mark))
+    assert inside[0].attachments.len() == 1 && inside[0].files_at == 1 && inside[1].attachments.is_empty()
+}
+
+/// The store says that these have old files. `log` gets what is cleaned, and what is said to be in use.
+layer Dusty(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.Store needs { protocol.Store } {
+    fn old_attachments(_before: i64) -> Vec<str> { ["", "t1"] }
+    fn clean_attachments(thread_id: str, in_use: Vec<str>, _before: i64) { std.sync.Shared.with_mutex(log, { mut all => all.push("$thread_id: ${std.text.join(in_use, " ")}") }) }
+    ..
+}
+
+test "cleaning up spares what only the server's memory names yet" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, Dusty(log), testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            for _ in 0..500 { if testkit.lines_of(log).len() == 2 { break }; std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+            assert testkit.lines_of(log) == [": ", "t1: "]
+            protocol.Store.save_thread(protocol.Thread { id: "t1" })?
+            let one = t.attach(b, "a.txt", "x")
+            let two = t.attach(b, "b.txt", "y")
+            // Once a day is enough.
+            assert testkit.lines_of(log).len() == 2
+            assert is_done(t.ask(b, .SetDraft { thread_id: "t1", text: "", writer: "w", attachments: .Some([one.id.clone()]) })) && is_done(t.ask(b, .SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some([two.id.clone()]) }))
+            b.core.clean_files()
+            assert testkit.lines_of(log)[2..4].to_vec() == [": ${two.id}", "t1: ${one.id}"]
+            b.core.state.with({ mut s => s.cleaned_at -= 86400000 })
+            let _ = t.attach(b, "c.txt", "z")
+            for _ in 0..500 { if testkit.lines_of(log).len() == 6 { break }; std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+            assert testkit.lines_of(log).len() == 6
+        }
+    }
+}

@@ -1,0 +1,205 @@
+/// Files that the user puts in messages: how they arrive, who has them, and what a model gets of them. The
+/// store keeps their content beside the thread, and the thread names them. See `docs/phases/attachments.md`.
+///
+/// A new one belongs to nobody until a message, a queue or a draft names it. From then on the thread has its
+/// own, which nothing changes. A day later, those that nothing names are deleted.
+namespace server
+
+/// Half of a file for a message.
+struct Upload { id: str, name: str, writer: str, hash: str, bytes: u64, have: u64 = 0 }
+
+/// More at once are only those that nobody goes on with.
+priv const MAX_UPLOADS: u64 = 100u64
+priv const DAY_MS: i64 = 86400000i64
+
+/// `1.5 MB`, and so on.
+fn size_words(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes bytes" }
+    if bytes < 1048576 { return "${(bytes + 1023) / 1024} KB" }
+    let tenths = (bytes * 10 + 1048575) / 1048576
+    if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+}
+
+fn Core.start_attachment(core: Core, work: Work, path: str, bytes: u64, hash: str, writer: str) needs { std.sys.Random } fails { protocol.Error } {
+    let settings = core.settings()
+    let most = settings.attaching().text_kb * 1024
+    if bytes == 0 { fail error(.Invalid, "This file is empty") }
+    if bytes > most { fail error(.Invalid, "This file is too large: ${size_words(bytes)}. A text file can have ${size_words(most)}, and you can change that in the settings") }
+    if hash.is_empty() || hash.len() > 64 { fail error(.Invalid, "The file has no usable hash") }
+    // As in [[Core.place]]: whoever never wants to be asked isn't asked here either.
+    let is_secret = settings.tools.permissions.mode != Option.Some(protocol.Mode.NeverAsk) && tools.is_secret_path(path, settings.tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec())
+    let name = protocol.attachment_name(path)
+    let new = Upload { id: new_id("f")?, name, writer: writer.clone(), hash: hash.clone(), bytes }
+    core.state.with({ mut s =>
+        // Only what the same window has begun. Otherwise anyone could find out which files the server has.
+        let old: Option<Upload> = if writer.is_empty() { .None } else { s.uploads.find({ u => u.writer == new.writer && u.hash == new.hash && u.bytes == new.bytes && u.name == new.name }) }
+        if old.is_none() {
+            // What is on the disk of the forgotten one goes after a day.
+            if s.uploads.len() >= MAX_UPLOADS { let _ = s.uploads.try_remove(0) }
+            s.uploads.push(new.clone())
+        }
+        let u = old ?? new.clone()
+        s.answer(work, .AttachmentStarted { attachment_id: u.id.clone(), have: u.have, is_secret })
+    })
+    core.waker.wake()
+}
+
+priv fn Core.upload(core: Core, id: str) -> Upload fails { protocol.Error } {
+    let found = core.state.with({ mut s => s.uploads.find({ u => u.id == id }) })
+    found ?? fail error(.NotFound, "This file has to be sent again from its start")
+}
+
+fn Core.attachment_piece(core: Core, work: Work, id: str, at: u64, data: str) needs { protocol.Store } fails { protocol.Error } {
+    let u = core.upload(id)?
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? fail error(.Invalid, "This piece of the file is damaged")
+    if at != u.have || bytes.is_empty() || bytes.len() > protocol.ATTACHMENT_PIECE || at + bytes.len() > u.bytes { fail error(.Invalid, "This piece doesn't follow the one before") }
+    protocol.Store.write_attachment(id, at, bytes)?
+    core.state.with({ mut s =>
+        for x in mut s.uploads { if x.id == id { x.have = at + bytes.len() } }
+        s.answer(work, .Done)
+    })
+    core.waker.wake()
+}
+
+fn Core.end_attachment(core: Core, work: Work, id: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
+    let u = core.upload(id)?
+    if u.have != u.bytes { fail error(.Invalid, "Not all of the file has come") }
+    let bytes = protocol.Store.unfinished_attachment(id)?
+    core.state.with({ mut s => s.uploads.retain({ x => x.id != id }) })
+    // Whatever is wrong with it, a second try begins anew.
+    let done = try {
+        if bytes.len() != u.bytes || protocol.attachment_hash(bytes) != u.hash { fail error(.Invalid, "The file was damaged on its way. Add it again") }
+        if !protocol.is_plain_text(bytes) { fail error(.Invalid, "This isn't a text file, and other files can't be sent yet") }
+        let a = protocol.Attachment { id: id.clone(), name: u.name.clone(), bytes: u.bytes, tokens: weight_of(file_words(u.name, std.text.from_utf8(bytes) ?? "")) }
+        protocol.Store.finish_attachment(a)?
+        a
+    }
+    match done {
+        .Ok(a) => core.answer(work, .AttachmentReady { attachment: a.clone() })
+        .Err(e) => { let _ = try protocol.Store.delete_attachment(id); fail e.clone() }
+    }
+    core.plan_cleaning()
+}
+
+fn Core.get_attachment(core: Core, work: Work, thread_id: str, id: str, from: u64) needs { protocol.Store } fails { protocol.Error } {
+    if !is_id(id) { fail error(.NotFound, "No such file") }
+    let a = if thread_id.is_empty() { protocol.Store.new_attachment(id)? } else { core.named_now(thread_id)?.find({ a => a.id == id }) ?? fail error(.NotFound, "No such file") }
+    let bytes = protocol.Store.attachment_bytes(thread_id, a, from, protocol.ATTACHMENT_PIECE)?
+    let end = from + bytes.len()
+    core.answer(work, .AttachmentData { data: std.enc.base64_str(bytes, .Standard), next: if end < a.bytes && !bytes.is_empty() { .Some(end) } else { .None } })
+}
+
+/// Also what is only in a draft that isn't saved yet.
+priv fn Core.named_now(core: Core, thread_id: str) -> Vec<protocol.Attachment> needs { protocol.Store } fails { protocol.Error } {
+    let named = protocol.attachments_of(core.current_thread(thread_id)?)
+    named.append_move(core.state.with({ mut s => if s.drafts.lookup(thread_id) is .Some(d) { d.attachments } else { [] } }))
+    named
+}
+
+fn Core.drop_attachment(core: Core, work: Work, id: str) needs { protocol.Store } fails { protocol.Error } {
+    if !is_id(id) { fail error(.NotFound, "No such file") }
+    core.state.with({ mut s => s.uploads.retain({ u => u.id != id }) })
+    protocol.Store.delete_attachment(id)?
+    core.answer(work, .Done)
+}
+
+// ------------------------------------------------------------- who has them
+
+/// What these IDs stand for: files that `known` names already, or new ones.
+fn find_attachments(ids: Vec<str>, known: Vec<protocol.Attachment>) -> Vec<protocol.Attachment> needs { protocol.Store } fails { protocol.Error } {
+    if ids.len() > protocol.MAX_ATTACHMENTS { fail error(.Invalid, "A message can have ${protocol.MAX_ATTACHMENTS} files") }
+    let found: Vec<protocol.Attachment> = []
+    for id in ids {
+        if !is_id(id) { fail error(.NotFound, "No such file") }
+        if found.any({ a => a.id == id }) { continue }
+        found.push(if known.find({ a => a.id == id }) is .Some(a) { a.clone() } else { protocol.Store.new_attachment(id)? })
+    }
+    found
+}
+
+/// Before anything that names them is saved, so that the thread always has what it names. One that it had and
+/// lost costs only itself.
+fn keep_attachments(thread_id: str, wanted: Vec<protocol.Attachment>, known: Vec<protocol.Attachment>) needs { protocol.Store } fails { protocol.Error } {
+    for a in wanted { if !known.any({ k => k.id == a.id }) { protocol.Store.keep_attachment(thread_id, .None, a)? } }
+}
+
+fn check_attachments(t: protocol.Thread, ids: Vec<str>) fails { protocol.Error } {
+    if t.harness.is_some() && !ids.is_empty() { fail error(.Invalid, "This harness can't be sent files yet") }
+}
+
+/// Every request sends all of them again.
+fn check_request(t: protocol.Thread, s: protocol.Settings) fails { protocol.Error } {
+    let most = s.attaching().request_mb * 1048576
+    let sum = 0u64
+    for m in history_of(t) { for a in m.attachments { sum += a.bytes } }
+    if sum > most { fail error(.Invalid, "The files of this conversation are too large together: ${size_words(sum)}, and ${size_words(most)} is the most. Compact it, or send fewer. You can change the limit in the settings") }
+}
+
+// ---------------------------------------------------------- what a model gets
+
+/// How a text file stands in a message. These words must never change for a thread that has them: see decision
+/// 0011.
+fn file_words(name: str, text: str) -> str { "[The user attached the file ${std.json.encode(name)}. Its content follows.]\n$text\n[End of the file ${std.json.encode(name)}]" }
+
+fn missing_words(name: str) -> str { "[The user attached the file ${std.json.encode(name)}, but it can't be read any more.]" }
+
+/// All of its text, or `.None` if it can't be read any more.
+fn attached_text(thread_id: str, a: protocol.Attachment) -> Option<str> needs { protocol.Store } {
+    if a.media_type != protocol.PLAIN_TEXT { return .None }
+    let bytes = protocol.Store.attachment_bytes(thread_id, a, 0, a.bytes) ?? return .None
+    .Some(std.text.from_utf8(bytes) ?? return .None)
+}
+
+/// Puts the files' text into the messages that have them. This reads them all, so never while holding `state`.
+fn with_files(r: protocol.ChatRequest, thread_id: str) -> protocol.ChatRequest needs { protocol.Store } {
+    if r.messages.all({ m => m.attachments.is_empty() }) { return r.clone() }
+    let messages: Vec<protocol.ChatMessage> = []
+    for m in r.messages {
+        if m.attachments.is_empty() { messages.push(m.clone()); continue }
+        let parts: Vec<protocol.Part> = []
+        for p in 0..m.parts.len() + 1 {
+            if p == std.num.min(m.files_at, m.parts.len()) { for a in m.attachments { parts.push(protocol.text_part(match attached_text(thread_id, a) { .Some(text) => file_words(a.name, text), .None => missing_words(a.name) })) } }
+            // Some providers refuse an empty text, and a message with files may have one.
+            if p < m.parts.len() && !(m.parts[p].body is .Text { text } && text.trim().is_empty()) { parts.push(m.parts[p].clone()) }
+        }
+        messages.push(protocol.ChatMessage { role: m.role, parts, setup: m.setup.clone(), compacted: m.compacted })
+    }
+    protocol.ChatRequest { messages, ..r.clone() }
+}
+
+fn weight_of_files(all: Vec<protocol.Attachment>) -> u64 { let sum = 0u64; for a in all { sum += FRAME + a.tokens }; sum }
+
+/// The names, for whoever gets to know no more.
+fn names_of(all: Vec<protocol.Attachment>) -> str { std.text.join([a.name.clone() for a in all], ", ") }
+
+// ------------------------------------------------------------- cleaning up
+
+/// Has it done if the last time was a day ago. New garbage comes only with new files, so nothing else asks.
+priv fn Core.plan_cleaning(core: Core) needs { std.sys.Clock } {
+    let now = wall_ms()
+    core.state.with({ mut s => if now - s.cleaned_at >= DAY_MS || now < s.cleaned_at { s.cleaned_at = now; s.add_job(.CleanFiles) } })
+    core.waker.wake()
+}
+
+/// One thread after the other, so that nobody waits long for `editing`.
+fn Core.clean_files(core: Core) needs { protocol.Store, std.sys.Clock } {
+    let before = wall_ms() - DAY_MS
+    core.editing.acquire(1)
+    // A copy of a thread has its files before it is there itself, but only while someone holds `editing`.
+    let found = protocol.Store.old_attachments(before) ?? []
+    core.editing.release(1)
+    for id in found {
+        if core.is_stopping() { return }
+        core.editing.acquire(1)
+        let in_use = core.state.with({ mut s =>
+            let named: Vec<protocol.Attachment> = []
+            if id.is_empty() { for d in s.new_drafts { named.append_cloned(d.attachments) } } else {
+                if s.drafts.lookup(id) is .Some(d) { named.append_cloned(d.attachments) }
+                if s.find(id) is .Some(i) { named.append_move(protocol.attachments_of(s.active[i].thread)) }
+            }
+            [a.id.clone() for a in named]
+        })
+        let _ = try protocol.Store.clean_attachments(id, in_use, before)
+        core.editing.release(1)
+    }
+}
