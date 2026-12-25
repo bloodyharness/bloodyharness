@@ -1,0 +1,136 @@
+/// The real OpenCode, where it is installed, on macOS only. It never touches the user's own: the program is copied
+/// into the test's folder and runs in a box (`sandbox-exec`) that refuses every file of the user, every write
+/// outside of the folder, and every connection to another computer. Its only provider is `packages/mock_openai`.
+namespace e2e
+
+/// What the box allows. `W` is the folder. The ports are those where OpenCode looks for local models by itself, and
+/// where `packages/mock_openai` runs for tests by hand.
+priv const BOX: str = r#"(version 1)
+(allow default)
+(deny network*)
+(allow network-bind (local ip "localhost:*"))
+(allow network-inbound (local ip "localhost:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound (remote ip "localhost:11434") (remote ip "localhost:1234") (remote ip "localhost:8000") (remote ip "localhost:8123"))
+(allow network* (local unix-socket (subpath (param "W"))))
+(allow network* (remote unix-socket (subpath (param "W"))))
+(deny file-write*)
+(allow file-write* (subpath (param "W")) (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (literal "/dev/ptmx") (regex #"^/dev/ttys"))
+(deny file-read* (subpath "/Users") (subpath "/private/tmp") (subpath "/private/var/folders"))
+(allow file-read* (subpath (param "W")))
+(allow file-read-metadata (subpath "/private/tmp"))
+(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.pasteboard.1") (global-name "com.apple.coreservices.launchservicesd"))
+(deny signal)
+(allow signal (target self) (target same-sandbox))
+"#
+
+/// The program that the entry names. With other arguments than the server gives it, it runs those in the box.
+priv const BOXED: str = r#"#!/bin/sh
+W=$(cd "$(dirname "$0")" && pwd -P)
+cd "$W/p" || exit 1
+case "$1" in acp|--version) set -- "$W/oc/bin/opencode" "$@" ;; esac
+exec /usr/bin/sandbox-exec -D "W=$W" -f "$W/oc/box.sb" /usr/bin/env -i HOME="$W/oc" PATH=/usr/bin:/bin TMPDIR="$W/oc/tmp" LANG=en_US.UTF-8 \
+  XDG_CONFIG_HOME="$W/oc/config" XDG_DATA_HOME="$W/oc/data" XDG_CACHE_HOME="$W/oc/cache" XDG_STATE_HOME="$W/oc/state" XDG_RUNTIME_DIR="$W/oc/run" OPENCODE_PTY_SOCKET_DIR="$W/oc/run" \
+  OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_DISABLE_FILEWATCHER=1 "$@"
+"#
+
+priv fn opencode_config(url: str) -> str {
+    let models = std.text.join(["\"$m\":{\"name\":\"The $m\",\"limit\":{\"context\":64000,\"output\":4000}}" for m in ["mock-fast", "mock-tool-named", "mock-thinking", "mock-long"]], ",")
+    "{\"update\":\"disable\",\"share\":\"disabled\",\"automations\":false,\"snapshots\":false,\"lsp\":false,\"formatter\":false,\"websearch\":false,\"plugins\":[],\"warming\":false,\"enabled_providers\":[\"mock\"],\"model\":\"mock/mock-tool-named\",\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}],\"providers\":{\"mock\":{\"name\":\"Mock\",\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"baseURL\":\"$url\",\"apiKey\":\"${mock_openai.KEY_PREFIX}ok\"},\"models\":{$models}}}}"
+}
+
+/// Puts OpenCode and its box into the folder. `.None`, with a message, when it can't run here.
+priv fn Home.opencode(h: Home, url: str) -> Option<str> needs { Machine } fails { std.sys.IoError } {
+    let theirs = "${std.sys.Env.var("HOME") ?? ""}/.opencode/bin/opencode"
+    if !std.sys.Fs.exists(theirs)? || !std.sys.Fs.exists("/usr/bin/sandbox-exec")? {
+        std.sys.Stdio.eprintln("Skipped: OpenCode isn't installed, or this isn't macOS.")
+        return .None
+    }
+    let _ = h.make_folder()?
+    std.sys.Fs.make_dir_all("${h.path}/oc/config/opencode")?
+    std.sys.Fs.make_dir_all("${h.path}/oc/run")?
+    std.sys.Fs.make_dir_all("${h.path}/oc/tmp")?
+    std.sys.Fs.make_dir_all("${h.path}/oc/bin")?
+    std.sys.write_text("${h.path}/oc/config/opencode/opencode.json", opencode_config(url))?
+    std.sys.write_text("${h.path}/oc/box.sb", BOX)?
+    std.sys.write_text("${h.path}/opencode", BOXED)?
+    // A copy that takes no room, so that nothing of the user's has to be readable.
+    assert h.status("cp -c '$theirs' oc/bin/opencode && chmod 700 opencode")? == 0
+    // Without a box that holds, it isn't started at all.
+    assert h.status("./opencode /bin/cat a.txt >/dev/null")? == 0
+    for refused in ["/bin/ls '${std.path.parent(theirs) ?? "/Users"}'", "/usr/bin/touch /tmp/bloodyharness-box", "/usr/bin/touch /private/var/tmp/bloodyharness-box", "/usr/bin/nc -z -w 1 1.1.1.1 443", "/usr/bin/nc -z -w 1 127.0.0.1 8123"] {
+        assert ok(h.status("./opencode $refused >/dev/null 2>&1")? != 0, refused)
+    }
+    .Some("${h.path}/opencode")
+}
+
+priv fn Home.says(h: Home, script: str) -> str needs { Machine } { (std.sys.Process.run_status(h.shell(script)) ?? return "").stdout.trim().clone() }
+
+/// The processes of everything in the folder's `oc`, one in each line, with their memory in KB.
+priv fn Home.opencode_family(h: Home) -> str needs { Machine } { h.says("ps -axo pid=,rss=,command= | grep '${h.path}/oc/' | grep -v grep") }
+
+@tag("e2e")
+test "the real OpenCode, in a box and without an account" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.opencode(mock.base_url())? else { return }
+            // Its folders for tests have to be in the box too.
+            let server = home.serve_with("TMPDIR='${home.path}/oc/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let entry = c.save_harness(protocol.HarnessEntry { name: "OpenCode", program, args: ["acp"] })?
+            let .HarnessTested { checks, .. } = c.ask(.TestHarness { harness_id: entry.id.clone() })? else { assert false; return }
+            let _ = checks
+            let _ = c.ask(.SyncHarness { harness_id: entry.id.clone() })?
+            let project = c.add_project("${home.path}/p", .None)?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project) })? else { assert false; return }
+            let id = thread.id.clone()
+            let show = "x"
+            // Two questions, one refused.
+            c.say(id, "call shell {\"command\":\"echo first\"}\ncall shell {\"command\":\"echo second\"}")?
+            let x = c.question(id)?
+            c.answer_tool(id, x, .Allow)?
+            let y = c.question(id)?
+            c.answer_tool(id, y, .Refuse { note: "" })?
+            c.wait_finished(id)?
+            std.sys.Stdio.eprintln("REFUSED ${last_message(c.open_thread(id)?)}")
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-thinking" })?
+            let _ = c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("high"), mode: .Some("plan") })?
+            std.sys.Stdio.eprintln("THINK ${c.chat(id, "Hello")?}")
+            std.sys.Stdio.eprintln("H ${c.open_thread(id)?.harness}")
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-long" })?
+            c.say(id, "Hello")?
+            for _ in 0..12 { std.tasks.sleep(std.time.millis(250))?; let t = c.open_thread(id)?; std.sys.Stdio.eprintln("LONG ${last_message(t).error} ${c.state_of(id)?} ${last_message(t).status} ${said(last_message(t)).len()}") }
+            let from = std.sys.Clock.now()
+            let _ = c.ask(.StopReply { thread_id: id.clone() })?
+            c.wait_ended(id)?
+            std.sys.Stdio.eprintln("STOP ${(std.sys.Clock.now() - from) / 1000000} ms ${last_message(c.open_thread(id)?).status}")
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-tool-named" })?
+            let _ = c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .None, mode: .Some("build") })?
+            let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+            c.say(id, "call shell {\"command\":\"sleep 61\"}")?
+            std.tasks.sleep(std.time.seconds(3))?
+            std.sys.Stdio.eprintln("DURING ${home.says("ps -axo pid=,ppid=,pgid=,command= | grep 'sleep 6[0-9]' | grep -v grep")}")
+            let _ = c.ask(.StopReply { thread_id: id.clone() })?
+            c.wait_ended(id)?
+            std.tasks.sleep(std.time.seconds(1))?
+            std.sys.Stdio.eprintln("AFTER ${home.says("ps -axo pid=,ppid=,pgid=,command= | grep 'sleep 6[0-9]' | grep -v grep")}")
+            std.sys.Stdio.eprintln("LATE ${c.chat(id, "call shell {\"command\":\"sleep 2; echo late\",\"background\":true}")?}")
+            for _ in 0..8 {
+                std.tasks.sleep(std.time.seconds(1))?
+                let t = c.open_thread(id)?
+                std.sys.Stdio.eprintln("${c.state_of(id)?} ${t.messages.len()} ${said(last_message(t))}")
+            }
+            std.sys.Stdio.eprintln("NEXT ${c.chat(id, "Hi")?}")
+            std.sys.Stdio.eprintln("BG ${c.chat(id, "call shell {\"command\":\"sleep 62 & echo started\"}\ncall shell {\"command\":\"sleep 63; echo x\",\"background\":true}")?.status}")
+            std.sys.Stdio.eprintln("NOTES ${home.says("cat .bloodyharness/data/harness-programs/*")}")
+            std.sys.Stdio.eprintln("LEFT ${home.opencode_family()} ${home.says("ps -axo pid=,ppid=,pgid=,command= | grep 'sleep 6[0-9]' | grep -v grep")}")
+            let _ = c.ask(.DeleteThread { thread_id: id.clone() })?
+            std.tasks.sleep(std.time.seconds(4))?
+            std.sys.Stdio.eprintln("END ${home.opencode_family()} ${home.says("ps -axo pid=,ppid=,pgid=,command= | grep 'sleep 6[0-9]' | grep -v grep")}")
+        })?
+    }
+}
