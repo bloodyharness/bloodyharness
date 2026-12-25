@@ -1,0 +1,268 @@
+/// Messages that wait, and that none of them is lost or sent twice.
+namespace server
+
+/// Keeps every version of a thread that was saved: what a killed server could leave behind.
+layer Journal(saved: std.sync.Shared<std.sync.Mutex<Vec<protocol.Thread>>>): protocol.Store needs { protocol.Store } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        protocol.Store.save_thread(thread)?
+        std.sync.Shared.with_mutex(saved, { mut all => all.push(thread.clone()) })
+    }
+    ..
+}
+
+/// Models that count: `ok` for a tenth of a second, `slow` until stopped, `quick` almost not. `fail`, `cut` and
+/// `refuse` are like `ok` with another ending.
+layer Paced: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let ours: Vec<str> = ["ok", "slow", "quick", "fail", "cut", "refuse"]
+        if !ours.contains(request.model) { return protocol.Provider.stream(request, cancel, { p => on_piece(p) })? }
+        for i in 0..(match request.model { "slow" => 100000u64, "quick" => 5, _ => 50 }) {
+            if cancel.wait_timeout(2000000) { return protocol.Ending { finish: .Cancelled } }
+            on_piece(.Text { text: "$i," })
+        }
+        if request.model == "fail" { fail error(.Provider, "Scripted failure") }
+        protocol.Ending { finish: match request.model { "cut" => .MaxTokens, "refuse" => .Refused, _ => .Complete } }
+    }
+    ..
+}
+
+/// What the user has written, first what is sent and then what waits.
+priv fn written(t: protocol.Thread) -> Vec<str> {
+    let all = [said(m) for m in t.messages if m.role == .User]
+    for q in t.queue.messages { all.push(q.text.clone()) }
+    all
+}
+
+priv fn waiting(t: protocol.Thread) -> str { "${std.text.join([q.text.clone() for q in t.queue.messages], " ")}${if t.queue.paused { " (paused)" } else { "" }}" }
+
+fn Tester.queue(mut t: Tester, b: Bench, id: str, text: str) -> Outgoing needs { std.tasks.Tasks } { t.ask(b, .QueueMessage { thread_id: id.clone(), text: text.clone() }) }
+
+/// Waits until a thread has no reply and nothing of its queue is about to be sent.
+fn Tester.wait_quiet(mut t: Tester, b: Bench, id: str) -> protocol.Thread needs { std.tasks.Tasks } {
+    for _ in 0..8000 {
+        if b.core.state.with({ mut s => s.find(id).is_none() && s.streams == 0 }) { break }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    t.open(b, id).0
+}
+
+@inline
+fn with_client(body: |Bench, mut Tester, str| -> () fails E) needs { Services, std.sys.Poll } fails { std.sys.IoError, E } {
+    let b = Bench.new()?
+    defer b.close()
+    scope {
+        let pump = fork { b.pump() }
+        defer std.tasks.Task.cancel(move pump)
+        let t = b.join(1)
+        let account = t.account(b, "Work")
+        body(b, mut t, account)?
+    }
+}
+
+test "queued messages follow each other in order, and can be changed while they wait" {
+    let saved = std.sync.Shared.new_mutex<Vec<protocol.Thread>>([])
+    defer std.sync.Shared.release_mutex(move saved)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, Journal(saved), testkit.NoTools, testkit.ScriptedModels(scripts()), Paced } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "ok")
+            // Nothing to wait for.
+            assert is_started(t.queue(b, id, "one"))
+            for text in ["two", "three", "four", "five"] { assert is_done(t.queue(b, id, text)) }
+            let q = t.open(b, id).0.queue
+            assert [m.text.clone() for m in q.messages] == ["two", "three", "four", "five"] && !q.paused
+            assert is_done(t.ask(b, .MoveQueued { thread_id: id.clone(), queued_id: q.messages[3].id.clone(), to: 0 }))
+            assert is_done(t.ask(b, .EditQueued { thread_id: id.clone(), queued_id: q.messages[1].id.clone(), text: "THREE" }))
+            assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: q.messages[0].id.clone() }))
+            assert is_done(t.ask(b, .MoveQueued { thread_id: id.clone(), queued_id: q.messages[1].id.clone(), to: 99 }))
+            assert waiting(t.open(b, id).0) == "five four THREE" && waiting(protocol.Store.thread(id)?) == "five four THREE"
+            assert refused_with(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: q.messages[0].id.clone() })) == .Some(.NotFound)
+            assert refused_with(t.ask(b, .EditQueued { thread_id: id.clone(), queued_id: q.messages[1].id.clone(), text: " " })) == .Some(.Invalid)
+            assert refused_with(t.queue(b, id, " \n")) == .Some(.Invalid)
+            assert refused_with(t.queue(b, id, std.text.repeat("x", 600000))) == .Some(.Invalid)
+            let done = t.wait_quiet(b, id)
+            assert written(done) == ["one", "five", "four", "THREE"] && done.queue == protocol.Queue {} && done.messages.len() == 8
+            assert done.messages.all({ m => m.status == .Complete })
+            // Every client hears of each change of the queue, and of nothing else that has no event.
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .QueueChanged { queue: last, .. } && last.messages.is_empty() })
+            // In whatever moment the server is killed, no message is there twice.
+            for left in std.sync.Shared.with_mutex(saved, { mut all => all.clone() }) {
+                let there: Set<str> = Set.new()
+                for text in written(left) { assert there.insert(text.clone()) }
+            }
+        }?
+    }
+}
+
+test "the queue waits after a Stop, a failure or a reply cut short, and goes on when told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced } {
+        with_client { b, mut t, account =>
+            for model in ["ok", "fail", "cut", "refuse"] {
+                let id = t.thread(b, account, model)
+                assert is_started(t.say(b, id, "one"))
+                for text in ["two", "three"] { assert is_done(t.queue(b, id, text)) }
+                if model == "ok" { assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) }
+                let held = t.wait_quiet(b, id)
+                assert waiting(held) == "two three (paused)" && written(held) == ["one", "two", "three"]
+                assert t.log.any({ o => o is .Event { notice } && notice.event is .QueueChanged { thread_id, queue } && thread_id == id && queue.paused })
+                // More messages only join it, and one sent by hand doesn't set it going.
+                assert is_done(t.queue(b, id, "four"))
+                assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "ok" }))
+                assert is_started(t.say(b, id, "by hand"))
+                let still = t.wait_quiet(b, id)
+                assert waiting(still) == "two three four (paused)" && still.messages.len() == 4
+                // A single one, and the rest follows.
+                assert is_started(t.ask(b, .SendQueued { thread_id: id.clone(), queued_id: still.queue.messages[1].id.clone() }))
+                assert refused_with(t.ask(b, .SendQueued { thread_id: id.clone(), queued_id: still.queue.messages[1].id.clone() })) == .Some(.NotFound)
+                let done = t.wait_quiet(b, id)
+                assert written(done) == ["one", "by hand", "three", "two", "four"] && waiting(done).is_empty()
+            }
+            // A retry that ends well makes up for the failure.
+            let id = t.thread(b, account, "ok")
+            assert is_started(t.say(b, id, "one")) && is_done(t.queue(b, id, "two"))
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert is_started(t.ask(b, .RetryReply { thread_id: id.clone() }))
+            assert written(t.wait_quiet(b, id)) == ["one", "two"]
+            // Nothing is left that could wait once the last one is removed.
+            assert is_started(t.say(b, id, "three")) && is_done(t.queue(b, id, "four"))
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            let last = t.open(b, id).0.queue
+            assert last.paused && is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: last.messages[0].id.clone() }))
+            assert t.open(b, id).0.queue == protocol.Queue {} && is_started(t.queue(b, id, "five"))
+        }?
+    }
+}
+
+test "a queue that can't go on waits, and says why when asked to" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "ok")
+            assert is_started(t.say(b, id, "one")) && is_done(t.queue(b, id, "two"))
+            assert t.ask(b, .SaveAccount { account: protocol.Account { id: account.clone(), label: "Work", api: .Ollama, enabled: false } }) is .Reply { .. }
+            let held = t.wait_quiet(b, id)
+            assert waiting(held) == "two (paused)" && held.messages[1].status == .Complete
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .QueueChanged { queue, .. } && queue.paused })
+            let o = t.ask(b, .SendQueued { thread_id: id.clone(), queued_id: held.queue.messages[0].id.clone() })
+            assert message_of(o).contains("turned off") && waiting(t.open(b, id).0) == "two (paused)"
+        }?
+    }
+}
+
+test "Send now keeps what the reply has written, and never stops one for nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Echo } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "slow")
+            assert is_started(t.say(b, id, "one"))
+            for text in ["two", "three"] { assert is_done(t.queue(b, id, text)) }
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .TextAdded { .. } })
+            for command in [protocol.Command.SendNow { thread_id: id.clone(), text: " " }, .SendQueued { thread_id: id.clone(), queued_id: "none" }] { assert refused_with(t.ask(b, command)).is_some() }
+            assert t.open(b, id).0.messages[1].status == .Streaming
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "echo" }))
+            assert is_started(t.ask(b, .SendNow { thread_id: id.clone(), text: "now" }))
+            let done = t.wait_quiet(b, id)
+            // It wasn't a Stop by the user, so the queue goes on after it.
+            assert written(done) == ["one", "now", "two", "three"] && waiting(done).is_empty()
+            assert done.messages[1].status == .Stopped && said(done.messages[1]).starts_with("0,1,2,")
+            assert [m.status for m in done.messages[2..8]].all({ s => s == .Complete })
+            // Without a reply it just sends.
+            assert is_started(t.ask(b, .SendNow { thread_id: id.clone(), text: "last" })) && written(t.wait_quiet(b, id)).len() == 5
+        }?
+    }
+}
+
+test "a question makes the queue wait, and Send now answers it with a Stop" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Obedient } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "obey")
+            assert is_started(t.say(b, id, "run ls"))
+            assert !t.question(b, id).is_empty() && is_done(t.queue(b, id, "read a")) && is_let_go(b)
+            assert waiting(t.open(b, id).0) == "read a" && t.open(b, id).0.messages.len() == 2
+            assert is_started(t.ask(b, .SendNow { thread_id: id.clone(), text: "read b" }))
+            let done = t.wait_quiet(b, id)
+            assert outline(done.messages[1]) == "run Stopped" && written(done) == ["run ls", "read b", "read a"]
+            assert !testkit.lines_of(log).contains("run run ls")
+            // An answer lets the reply end, and then the queue goes on.
+            assert is_started(t.say(b, id, "run ls"))
+            let call = t.question(b, id)
+            assert is_done(t.queue(b, id, "read c")) && is_done(t.reply_with(b, id, call, .Allow))
+            let _ = t.wait_quiet(b, id)
+            assert written(t.wait_quiet(b, id)).len() == 5 && testkit.lines_of(log).contains("run read c")
+
+            // A pause after many steps waits too, and going on with the reply goes on with the queue.
+            let settings = core_settings(b)
+            settings.tools.max_steps = 1
+            assert is_done(t.ask(b, .SaveSettings { settings }))
+            let many = t.project_thread(b, account, project, "run-twice")
+            assert is_started(t.say(b, many, "one"))
+            let first = t.question(b, many)
+            assert is_done(t.queue(b, many, "two")) && is_done(t.reply_with(b, many, first, .AllowInThread))
+            let paused = t.wait_quiet(b, many)
+            assert paused.messages[paused.messages.len() - 1].finish == .Some(.StepLimit) && waiting(paused) == "two (paused)"
+            let raised = core_settings(b)
+            raised.tools.max_steps = 0
+            assert is_done(t.ask(b, .SaveSettings { settings: raised })) && is_started(t.ask(b, .ContinueReply { thread_id: many.clone() }))
+            assert written(t.wait_quiet(b, many)) == ["one", "two"]
+        }?
+    }
+}
+
+priv fn core_settings(b: Bench) -> protocol.Settings { b.core.settings() }
+
+test "whenever the server is killed, no message is lost or sent twice" {
+    let saved = std.sync.Shared.new_mutex<Vec<protocol.Thread>>([])
+    defer std.sync.Shared.release_mutex(move saved)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced } {
+        let id = ""
+        let account = ""
+        // What the user can count on after each answer.
+        let promised: Vec<(u64, str)> = []
+        provide { Journal(saved) } {
+            with_client { b, mut t, work =>
+                account = work.clone()
+                id = t.thread(b, account, "quick")
+                let r = 7u64
+                for n in 0..150u64 {
+                    let text = "m$n"
+                    let queue = t.open(b, id).0.queue
+                    r = (r * 1103515245 + 12345) % 2147483648
+                    let pick = r / 65536
+                    let sent = match pick % 8 {
+                        0 | 1 => t.ask(b, .SendNow { thread_id: id.clone(), text: text.clone() })
+                        2 if !queue.messages.is_empty() => { let _ = t.ask(b, .SendQueued { thread_id: id.clone(), queued_id: queue.messages[pick % queue.messages.len()].id.clone() }); t.queue(b, id, text) }
+                        3 => { let _ = t.ask(b, .StopReply { thread_id: id.clone() }); t.queue(b, id, text) }
+                        4 => { std.tasks.sleep(std.time.millis(15)) ?? (); t.queue(b, id, text) }
+                        _ => t.queue(b, id, text)
+                    }
+                    if is_done(sent) || is_started(sent) { promised.push((std.sync.Shared.with_mutex(saved, { mut all => all.len() }), text)) }
+                }
+            }?
+        }
+        let all = std.sync.Shared.with_mutex(saved, { mut x => std.mem.take(mut x) })
+        assert promised.len() > 140 && all.len() > 100
+        // Each save is what a killed server may leave.
+        let known = 0u64
+        for i in 0..all.len() {
+            let texts = written(all[i])
+            let there: Set<str> = Set.new()
+            for text in texts { assert there.insert(text.clone()) }
+            while known < promised.len() && promised[known].0 <= i + 1 { known += 1 }
+            for (_, text) in promised[0..known] { assert there.contains(text) }
+        }
+        // The next server shows the queue as waiting, and goes on with it when told to.
+        let step = all.len() / 12
+        for k in 0..12u64 {
+            let left = all[k * step].clone()
+            protocol.Store.save_thread(left)?
+            with_client { b, mut t, _work =>
+                let (now, _) = t.open(b, id)
+                assert written(now) == written(left) && now.queue.paused == !now.queue.messages.is_empty()
+                if now.queue.paused {
+                    assert is_started(t.ask(b, .SendQueued { thread_id: id.clone(), queued_id: now.queue.messages[0].id.clone() }))
+                    let done = t.wait_quiet(b, id)
+                    assert written(done) == written(left) && waiting(done).is_empty()
+                }
+            }?
+        }
+    }
+}
