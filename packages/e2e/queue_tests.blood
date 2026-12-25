@@ -1,0 +1,156 @@
+/// Messages that wait, and versions of a conversation, in the real server.
+namespace e2e
+
+/// What the user has written: what is sent and then what waits.
+priv fn written(t: protocol.Thread) -> Vec<str> {
+    let all = [said(m) for m in t.messages if m.role == .User]
+    for q in t.queue.messages { all.push(q.text.clone()) }
+    all
+}
+
+/// Goes on with a queue that waits, until it is empty.
+priv fn Client.drain(mut c: Client, id: str) -> protocol.Thread needs { Wire } fails { protocol.Error } {
+    let t = c.open_thread(id)?
+    if !t.queue.messages.is_empty() { let _ = c.ask(.SendQueued { thread_id: id.clone(), queued_id: t.queue.messages[0].id.clone() })? }
+    for _ in 0..3000 {
+        t = c.open_thread(id)?
+        if t.queue.messages.is_empty() && t.messages.all({ m => m.status != .Streaming }) { break }
+        std.tasks.sleep(std.time.millis(3)) ?? ()
+    }
+    t
+}
+
+@tag("e2e")
+test "however often the server is killed, each queued message is sent once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = ""
+            let promised: Vec<str> = []
+            let unsure = 0u64
+            for round in 0..12u64 {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                if id.is_empty() { id = c.add_thread(c.add_account("Work", provider.url, "key-1")?, "pace-6-2")? }
+                // What the last server left.
+                let left = c.open_thread(id)?
+                let there: Set<str> = Set.new()
+                for text in written(left) { assert there.insert(text.clone()) }
+                for text in promised { assert there.contains(text) }
+                assert left.queue.paused == !left.queue.messages.is_empty()
+                if round % 3 == 2 {
+                    let done = c.drain(id)?
+                    assert done.queue.messages.is_empty() && written(done).len() == there.len()
+                }
+
+                // Many at once, so that the kill comes between any two steps.
+                let sent: Vec<(u64, str)> = []
+                for n in 0..8u64 {
+                    let text = "r${round}n$n"
+                    sent.push((c.send(if n % 4 == 3 { .SendNow { thread_id: id.clone(), text: text.clone() } } else { .QueueMessage { thread_id: id.clone(), text: text.clone() } }), text))
+                }
+                let _ = c.answer(sent[round % 8].0)?
+                std.tasks.sleep(std.time.millis((round * 5 % 12).to_i64()))?
+                signal(server, std.sys.SIGKILL)
+                assert ending(mut server) == .Some(.Signal { number: 9 })
+                while c.read() is .Some(_) {}
+                for (n, text) in sent { if c.log.any({ m => m is .Reply { id: answered, .. } && answered == n }) { promised.push(text.clone()) } else { unsure += 1 } }
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let done = c.drain(id)?
+            assert promised.len() > 10 && written(done).len() >= promised.len() && written(done).len() <= promised.len() + unsure
+            // The provider was never asked the same twice, apart from what a kill or a Send now cut short.
+            for text in promised { assert written(done).count({ w => w == text }) == 1 }
+            assert c.problems()?.is_empty()
+        }
+    }
+}
+
+@tag("e2e")
+test "the queue goes on without any window, and only then does an idle server end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let id = {
+                    let c = home.join()?
+                    defer c.close()
+                    let _ = c.ask(.SaveSettings { settings: protocol.Settings { when_idle: .Immediately } })?
+                    let id = c.add_thread(c.add_account("Work", provider.url, "key-1")?, "pace-20-3")?
+                    for i in 0..15 { let _ = c.ask(.QueueMessage { thread_id: id.clone(), text: "n$i" })? }
+                    id
+                }
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                id
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let t = c.open_thread(id)?
+            assert t.queue == protocol.Queue {} && t.messages.len() == 30 && t.messages.all({ m => m.status == .Complete })
+            for i in 0..15u64 { assert said(t.messages[2 * i]) == "n$i" && said(t.messages[2 * i + 1]) == reply_to("n$i", 20) }
+            assert provider.calls().len() == 15
+        }
+    }
+}
+
+@tag("e2e")
+test "versions of a conversation survive a restart, and the provider gets only the one shown" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let (id, first) = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                let id = c.add_thread(c.add_account("Work", provider.url, "key-1")?, "say-3")?
+                for text in ["a", "b", "c"] { let _ = c.chat(id, text)? }
+                let first = c.open_thread(id)?
+                assert c.ask(.Regenerate { thread_id: id.clone(), message_id: first.messages[3].id.clone() })? is .Started { .. }
+                c.wait_finished(id)?
+                assert c.open_thread(id)?.messages.len() == 4 && c.is_unbroken()
+                let _ = c.ask(.Shutdown { when: .Now })?
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                (id, first)
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let now = c.open_thread(id)?
+            assert now.messages.len() == 4 && now.branches.len() == 1 && now.branches[0].after == first.messages[2].id
+            assert c.ask(.SelectBranch { thread_id: id.clone(), branch_id: now.branches[0].id.clone() })? is .Done
+            assert c.open_thread(id)?.messages == first.messages
+            assert c.ask(.EditMessage { thread_id: id.clone(), message_id: first.messages[2].id.clone(), text: "B" })? is .Started { .. }
+            c.wait_finished(id)?
+            let calls = provider.calls()
+            assert calls[calls.len() - 1].messages.len() == 3 && calls[calls.len() - 1].messages[2] == "user: B"
+            assert c.ask(.ForkThread { thread_id: id.clone(), message_id: first.messages[1].id.clone() })? is .Thread { .. }
+            assert c.threads()?.len() == 2 && c.open_thread(id)?.branches.len() == 2
+        }
+    }
+}
