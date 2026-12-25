@@ -3,13 +3,14 @@
 /// The changes are written as terminal sequences again, so that the app can show them with
 /// `ui.terminal`. They contain nothing but text, styles, the cursor and a few modes that we chose, so
 /// nothing else of what the program prints ever leaves the server.
-namespace host
+namespace terminals
 
-/// Lines of the past that are sent at once at most. Older ones wait until someone scrolls up.
-pub const MAX_PAST: u64 = 500
+/// How many lines that left the top since the last change are sent with one. If there are more, the app lacks
+/// them until it asks.
+priv const MAX_NEW_PAST: u64 = 500
 
-/// What the app has on its screen.
-pub struct Seen {
+/// What an app has on its screen.
+struct Seen {
     keys: Vec<Option<vt.RowKey>> = []
     size: vt.GridSize = vt.GridSize { rows: 0, cols: 0 }
     alt: bool = false
@@ -17,22 +18,28 @@ pub struct Seen {
     cursor: str = ""
     /// Lines that have left the top of the screen since the start.
     past: u64 = 0
-    /// Of those, how many the app never got.
-    pub skipped: u64 = 0
+    /// Of those, how many the app never got, although some may still be there.
+    skipped: u64 = 0
+    /// It never got some that were there.
+    lacks: bool = false
 }
 
-pub struct Kept {
-    pub term: vt.Terminal
+struct Kept {
+    term: vt.Terminal
     snap: vt.Snapshot
     old: vt.Snapshot
 }
 
-pub fn Kept.new(rows: u64, cols: u64, lines: u64) -> Kept {
-    Kept { term: vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(rows, cols), scrollback: if lines == 0 { .Disabled } else { .Lines(lines) } }), snap: vt.Snapshot.empty(), old: vt.Snapshot.empty() }
+fn Kept.new(rows: u64, cols: u64, lines: u64) -> Kept {
+    let k = Kept { term: vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(rows, cols), scrollback: if lines == 0 { .Disabled } else { .Lines(lines) } }), snap: vt.Snapshot.empty(), old: vt.Snapshot.empty() }
+    // We never show pictures, and it would keep up to 64 MB of them.
+    k.term.sink.kitty = vt.KittyGraphicsStore.with_limit(0)
+    k
 }
 
-/// Everything that has to change on the screen of the app. Empty when nothing has.
-pub fn Kept.changes(mut k: Kept, mut seen: Seen) -> str {
+/// Everything that has to change on the screen of an app. Empty when nothing has. If it begins anew, it gets at
+/// most `most` lines of the past.
+fn Kept.changes(mut k: Kept, mut seen: Seen, most: u64) -> str {
     let out = std.text.with_capacity(256)
     let size = k.term.size()
     let alt = k.term.modes().screen is .Alternate
@@ -42,12 +49,12 @@ pub fn Kept.changes(mut k: Kept, mut seen: Seen) -> str {
         // Another size moves every line, so the app starts afresh.
         out.push("\x1b[?1049l\x1b[0m\x1b[H\x1b[2J\x1b[3J")
         seen = Seen { size, keys: Vec.filled<Option<vt.RowKey>>(size.rows, .None) }
-        let first = if past > MAX_PAST { past - MAX_PAST } else { 0 }
-        seen.past = std.num.max(first, k.term.primary.evicted_rows)
+        seen.past = std.num.max(past - std.num.min(past, most), k.term.primary.evicted_rows)
         seen.skipped = seen.past
+        seen.lacks = seen.past > k.term.primary.evicted_rows
     }
     if !alt && seen.alt { out.push("\x1b[?1049l"); seen.alt = false; blank(mut seen) }
-    if !alt { k.push_past(mut seen, past, mut out) }
+    if !alt { k.push_past(mut seen, past, if anew { most } else { MAX_NEW_PAST }, mut out) }
     if alt && !seen.alt { out.push("\x1b[?1049h"); seen.alt = true; blank(mut seen) }
     k.term.snapshot_into(mut k.snap)
     write_rows(k.snap, size.rows, mut seen, mut out)
@@ -63,9 +70,9 @@ priv fn blank(mut seen: Seen) { for i in 0..seen.keys.len() { seen.keys[i] = .No
 
 /// Lines that have left the top go into the app's own past, in the same way as in any terminal: they are
 /// on the screen first and are then pushed out at the top.
-priv fn Kept.push_past(mut k: Kept, mut seen: Seen, past: u64, mut out: str) {
+priv fn Kept.push_past(mut k: Kept, mut seen: Seen, past: u64, most: u64, mut out: str) {
     if past == seen.past { return }
-    if past - seen.past > MAX_PAST { seen.skipped += past - MAX_PAST - seen.past; seen.past = past - MAX_PAST }
+    if past - seen.past > most { seen.skipped += past - most - seen.past; seen.lacks = true; seen.past = past - most }
     let rows = seen.size.rows
     while seen.past < past {
         let count = std.num.min(rows, past - seen.past)
@@ -164,9 +171,27 @@ priv fn cursor_of(s: vt.Snapshot) -> str {
 
 /// Answers that a program may get without the user: where the cursor is, and what kind of terminal this is.
 /// Only digits and a few signs, never text that the program chose.
-pub fn is_safe_answer(b: [u8]) -> bool {
+fn is_safe_answer(b: [u8]) -> bool {
     if b.len() < 4 || b.len() > 64 || b[0] != 27 || b[1] != '[' { return false }
     for i in 2..b.len() - 1 { if !((b[i] >= '0' && b[i] <= '9') || b[i] == ';' || b[i] == '?' || b[i] == '>' || b[i] == '$') { return false } }
     let last = b[b.len() - 1]
     last == 'R' || last == 'c' || last == 'n' || last == 'y' || last == 'u'
 }
+
+/// The title without anything that changes how text is shown: controls, invisible characters and those that turn the
+/// direction of writing.
+fn clean_title(title: str) -> str {
+    let out = ""
+    let count = 0u64
+    for c in title.chars() {
+        let hidden = c < 32 || (c >= 127 && c < 160) || c == 0xad || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff0 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+        if hidden { continue }
+        if count == MAX_TITLE { break }
+        out.push_char(c)
+        count += 1
+    }
+    out.trim().clone()
+}
+
+/// In characters.
+priv const MAX_TITLE: u64 = 200

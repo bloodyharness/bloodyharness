@@ -1,0 +1,262 @@
+/// The user's terminals. Each has a task of its own from [[Core.run_terminal]], which is reached through its
+/// [[terminals.Inbox]]. What someone types or sees there is never kept, noted or sent to a model.
+///
+/// An inbox's lock may be taken while `state` is held, never the other way round.
+namespace server
+
+/// How many ended ones are remembered, so that the user can see why they ended.
+priv const MAX_ENDED: u64 = 20
+
+struct Terminal {
+    id: str
+    project_id: str
+    number: u64
+    title: str = ""
+    busy: bool = true
+    /// It would be ended soon anyway if nobody came, and so keeps no server running.
+    rests: bool = false
+    ended: Option<protocol.TerminalEnd> = .None
+    start: terminals.Start
+    /// While it has a task. After that nobody would answer.
+    box: Vec<std.sync.Shared<std.sync.Mutex<terminals.Inbox>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<terminals.Inbox>>>()
+    /// The user wants to see no more of it.
+    closing: bool = false
+}
+
+fn Terminal.close(move t: Terminal) { let Terminal { box, .. } = move t; for b in move box { terminals.release_inbox(move b) } }
+
+priv fn Terminal.info(t: Terminal) -> protocol.TerminalInfo {
+    protocol.TerminalInfo { id: t.id.clone(), project_id: t.project_id.clone(), number: t.number, title: t.title.clone(), busy: t.busy && t.ended.is_none(), ended: t.ended.clone() }
+}
+
+priv fn Terminal.post(t: Terminal, ask: terminals.Ask) { for b in t.box { b.with_mutex({ mut i => i.post(ask.clone()) }) } }
+
+/// Those that an earlier server had. It couldn't note the end of the ones that ran when it was killed.
+fn old_terminals(records: Vec<protocol.TerminalRecord>) -> Vec<Terminal> {
+    let all = Vec.new_linear<Terminal>()
+    for i in records.len().saturating_sub(MAX_ENDED)..records.len() {
+        let r = records[i]
+        let ended: protocol.TerminalEnd = if r.ended is .Some(e) { e.clone() } else { .ServerGone }
+        all.push_linear(Terminal { id: r.id.clone(), project_id: r.project_id.clone(), number: r.number, busy: false, ended: .Some(ended), start: terminals.Start { folder: "", rows: 24, cols: 80 } })
+    }
+    all
+}
+
+// --------------------------------------------------------------- commands
+
+priv fn State.terminal(s: State, id: str) -> Option<u64> { s.terminals.find_index({ t => t.id == id && !t.closing }) }
+
+fn Core.open_terminal(core: Core, work: Work, project_id: str, rows: u64, cols: u64) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    let project = find_project(project_id)?
+    let id = new_id("terminal")?
+    let wanted = core.settings().terminal ?? protocol.TerminalSettings {}
+    let problem = core.state.with({ mut s =>
+        if s.stopping { return "The server is stopping" }
+        if s.terminals.count({ t => t.box.len() > 0 && t.ended.is_none() }) >= wanted.most { return "${wanted.most} terminals are open. Close one first, or allow more in Settings" }
+        let number = 1u64
+        for t in s.terminals { if t.project_id == project_id && !t.closing && t.number >= number { number = t.number + 1 } }
+        let start = terminals.Start { folder: project.path.clone(), shell: wanted.shell.clone(), lines: wanted.lines, rows, cols, rules: s.terminal_rules() }
+        let box = Vec.new_linear<std.sync.Shared<std.sync.Mutex<terminals.Inbox>>>()
+        box.push_linear(terminals.new_inbox())
+        let t = Terminal { id: id.clone(), project_id: project_id.clone(), number, start, box: move box }
+        let info = t.info()
+        s.terminals.push_linear(move t)
+        s.new_terminals.push(id.clone())
+        s.terminal_starts += 1
+        s.answer(work, .Terminal { terminal: info })
+        s.emit(.TerminalsChanged)
+        ""
+    })
+    if !problem.is_empty() { fail error(.Busy, problem) }
+    core.waker.wake()
+    core.save_terminals()
+}
+
+fn Core.list_terminals(core: Core, work: Work) {
+    core.answer(work, .Terminals { terminals: core.state.with({ mut s => [t.info() for t in s.terminals if !t.closing] }) })
+}
+
+fn Core.close_terminal(core: Core, work: Work, id: str) needs { protocol.Store } fails { protocol.Error } {
+    let found = core.state.with({ mut s =>
+        let .Some(i) = s.terminal(id) else { return false }
+        s.close_at(i)
+        s.emit(.TerminalsChanged)
+        true
+    })
+    if !found { fail error(.NotFound, "There is no such terminal") }
+    core.answer(work, .Done)
+    core.save_terminals()
+}
+
+/// Its task takes it off the list. Without one, that happens here.
+priv fn State.close_at(mut s: State, i: u64) {
+    s.terminals[i].closing = true
+    s.terminals[i].post(.Close)
+    if s.terminals[i].box.is_empty() { if s.terminals.try_remove(i) is .Some(t) { t.close() } }
+}
+
+/// Refuses while a program runs in one of the project's terminals. Closes them otherwise.
+fn Core.close_terminals_of(core: Core, project_id: str) needs { protocol.Store } fails { protocol.Error } {
+    let free = core.state.with({ mut s =>
+        if s.terminals.any({ t => t.project_id == project_id && !t.closing && t.ended.is_none() && t.busy }) { return false }
+        while s.terminals.find_index({ t => t.project_id == project_id && !t.closing }) is .Some(i) { s.close_at(i) }
+        s.emit(.TerminalsChanged)
+        true
+    })
+    if !free { fail error(.Busy, "A program runs in a terminal of this project. End it first") }
+    core.save_terminals()
+}
+
+/// Begins `LookAtTerminal` or `TypeInTerminal`, which need no task. Returns false for any other command. The caller
+/// holds `state`.
+///
+/// Neither holds up the client's other commands. A look is answered when there is something to see.
+fn State.begin_in_terminal(mut s: State, box: u64, id: u64, command: protocol.Command) -> bool {
+    let terminal_id = match command { .LookAtTerminal { terminal_id, .. } => terminal_id, .TypeInTerminal { terminal_id, .. } => terminal_id, _ => return false }
+    let client = s.outboxes[box].client
+    let outgoing: Outgoing = if s.terminal(terminal_id) is .Some(i) {
+        match command {
+            .LookAtTerminal { after, rows, cols, past, .. } => {
+                if s.terminals[i].box.len() > 0 {
+                    s.outboxes[box].unanswered += 1
+                    s.terminals[i].post(.Look { client, id, after, rows, cols, past })
+                    return true
+                }
+                .Reply { id, reply: .TerminalScreen { screen: gone_screen(s.terminals[i].ended, rows, cols) } }
+            }
+            .TypeInTerminal { data, .. } => {
+                let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(data.value), .Standard)? } catch { _ => [] }
+                if s.terminals[i].ended.is_some() || s.terminals[i].box.is_empty() { .Failed { id: .Some(id), error: error(.Invalid, "This terminal has ended") } }
+                else if bytes.is_empty() || bytes.len() > protocol.MOST_TYPED { .Failed { id: .Some(id), error: error(.Invalid, "That can't be typed") } }
+                else if s.terminals[i].box[0].with_mutex({ mut b => b.type_in(client, bytes) }) { s.terminals[i].rests = false; .Reply { id, reply: .Done } }
+                else { .Failed { id: .Some(id), error: error(.Busy, "The program in this terminal isn't reading what you type") } }
+            }
+            _ => return false
+        }
+    } else { .Failed { id: .Some(id), error: error(.NotFound, "There is no such terminal") } }
+    s.outboxes[box].items.push(outgoing)
+    true
+}
+
+/// Of one whose task is gone, only the end can be told.
+priv fn gone_screen(ended: Option<protocol.TerminalEnd>, rows: u64, cols: u64) -> protocol.TerminalScreen {
+    let end: protocol.TerminalEnd = if ended is .Some(e) { e.clone() } else { .ServerGone }
+    protocol.TerminalScreen { number: 1, fresh: true, text: "", rows: std.num.clamp(rows, 2, protocol.MOST_TERMINAL_ROWS), cols: std.num.clamp(cols, 2, protocol.MOST_TERMINAL_COLS), ended: .Some(end) }
+}
+
+// ------------------------------------------------------------- their tasks
+
+/// How many new tasks must each call [[Core.run_terminal]] once.
+fn Core.take_terminals(core: Core) -> u64 { core.state.with({ mut s => std.mem.replace(mut s.terminal_starts, 0) }) }
+
+/// Runs the oldest terminal without a task until it is closed.
+fn Core.run_terminal(core: Core) needs { terminals.Programs, protocol.Store } {
+    let .Some(id) = core.state.with({ mut s => s.new_terminals.try_remove(0) }) else { return }
+    let found = Vec.new_linear<std.sync.Shared<std.sync.Mutex<terminals.Inbox>>>()
+    let start = core.state.with({ mut s =>
+        let .Some(i) = s.terminals.find_index({ t => t.id == id }) else { return Option.None<terminals.Start> }
+        for b in s.terminals[i].box { found.push_linear(b.share()) }
+        Option.Some<terminals.Start> { value: s.terminals[i].start.clone() }
+    })
+    if start is .Some(start) { for b in found { terminals.Programs.run(start, b, { client, look, screen => core.show_terminal(client, look, screen) }, { => core.note_terminal(id) }) } }
+    for b in move found { terminals.release_inbox(move b) }
+    core.state.with({ mut s =>
+        let .Some(i) = s.terminals.find_index({ t => t.id == id }) else { return }
+        if s.terminals[i].closing { if s.terminals.try_remove(i) is .Some(t) { t.close() } } else {
+            // Only when the server stops.
+            if s.terminals[i].ended.is_none() { s.terminals[i].ended = .Some(.ServerStopped) }
+            while s.terminals[i].box.try_remove(0) is .Some(b) { terminals.release_inbox(move b) }
+        }
+    })
+    core.save_terminals()
+}
+
+/// Sends a client what it asked to see.
+priv fn Core.show_terminal(core: Core, client: u64, id: u64, screen: Option<protocol.TerminalScreen>) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.outbox(client) else { return }
+        s.outboxes[i].items.push(if screen is .Some(new) { .Reply { id, reply: .TerminalScreen { screen: new.clone() } } } else { .Failed { id: .Some(id), error: error(.NotFound, "This terminal was closed") } })
+        s.outboxes[i].unanswered = s.outboxes[i].unanswered.saturating_sub(1)
+    })
+    core.waker.wake()
+}
+
+/// Reads what a terminal's task says about it.
+priv fn Core.note_terminal(core: Core, id: str) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.terminals.find_index({ t => t.id == id }) else { return }
+        if s.terminals[i].box.is_empty() { return }
+        let before = s.terminals[i].info()
+        let (title, busy, rests, ended) = s.terminals[i].box[0].with_mutex({ mut b => (b.title.clone(), b.busy, b.is_resting, b.ended.clone()) })
+        s.terminals[i].title = title
+        s.terminals[i].busy = busy
+        s.terminals[i].rests = rests
+        s.terminals[i].ended = ended
+        if s.terminals[i].info() == before { return }
+        if before.ended.is_none() && s.terminals[i].ended.is_some() { s.add_job(.SaveTerminals); s.forget_oldest() }
+        if !s.terminals[i].closing { s.emit(.TerminalsChanged) }
+    })
+    core.waker.wake()
+}
+
+/// Each keeps its last screen, so not too many.
+priv fn State.forget_oldest(mut s: State) {
+    if s.terminals.count({ t => t.ended.is_some() && !t.closing }) > MAX_ENDED {
+        if s.terminals.find_index({ t => t.ended.is_some() && !t.closing }) is .Some(i) { s.close_at(i) }
+    }
+}
+
+/// Which there are and how they ended, but nothing of what was in them.
+fn Core.save_terminals(core: Core) needs { protocol.Store } {
+    core.noting_terminals.acquire(1)
+    defer core.noting_terminals.release(1)
+    let records = core.state.with({ mut s => [protocol.TerminalRecord { id: t.id.clone(), project_id: t.project_id.clone(), number: t.number, ended: t.ended.clone() } for t in s.terminals if !t.closing] })
+    // If the disk is full, only the note about how they ended is lost.
+    let _ = try protocol.Store.save_terminals(records)
+}
+
+fn check_terminal_settings(t: protocol.TerminalSettings) fails { protocol.Error } {
+    if t.lines > protocol.MOST_TERMINAL_LINES { fail error(.Invalid, "A terminal can keep at most ${protocol.MOST_TERMINAL_LINES} lines") }
+    if t.most == 0 || t.most > protocol.MOST_TERMINALS { fail error(.Invalid, "There can be 1 to ${protocol.MOST_TERMINALS} terminals") }
+    if t.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
+    if !t.shell.is_empty() && !t.shell.starts_with("/") { fail error(.Invalid, "Give the shell's full path, such as /bin/zsh") }
+}
+
+// ------------------------------------------------------------ their lifetime
+
+/// When a shell that waits is ended.
+priv fn State.terminal_rules(s: State) -> terminals.Rules {
+    let own = s.settings.terminal ?? protocol.TerminalSettings {}
+    let (when, minutes) = if own.when_idle is .Some(w) { (w, own.idle_minutes) } else { (s.settings.when_idle, s.settings.idle_minutes) }
+    terminals.Rules { is_used: !s.outboxes.is_empty(), idle_ns: match when { .Never => .None, .Immediately => .Some(0), .AfterIdle => .Some(std.num.min(minutes, 525600) * 60000000000) } }
+}
+
+/// After an app came or went, or the settings changed.
+fn State.tell_terminals(mut s: State) {
+    let rules = s.terminal_rules()
+    for t in s.terminals { if t.ended.is_none() { t.post(.Follow { rules }) } }
+}
+
+fn State.leave_terminals(mut s: State, client: u64) { for t in s.terminals { t.post(.Left { client }) } }
+
+/// Programs that run in terminals. A shell that waits at its prompt doesn't count.
+fn State.busy_terminals(s: State) -> u64 { s.terminals.count({ t => t.box.len() > 0 && t.ended.is_none() && t.busy }) }
+
+/// How many tasks of terminals don't keep the server running.
+fn Core.resting_terminals(core: Core) -> u64 {
+    core.state.with({ mut s =>
+        // With a time of their own, they may have to stay longer than the server would.
+        let own = s.settings.terminal is .Some(t) && t.when_idle.is_some()
+        s.terminals.count({ t => t.box.len() > 0 && (t.ended.is_some() || (t.rests && !own)) })
+    })
+}
+
+fn Core.has_open_terminals(core: Core) -> bool { core.state.with({ mut s => s.terminals.any({ t => t.box.len() > 0 }) }) }
+
+/// Ends them all. The caller holds `state`.
+fn State.end_terminals(mut s: State, reason: protocol.StopReason) {
+    for t in s.terminals {
+        if t.ended.is_none() { t.post(.End { why: if reason is .Idle { .Idle } else { .ServerStopped } }) }
+        t.post(.Close)
+    }
+}

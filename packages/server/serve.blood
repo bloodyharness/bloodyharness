@@ -28,13 +28,19 @@ struct Running {
 ///
 /// The caller must hold the data folder's lock. That is what makes it safe to remove a socket file
 /// left behind by a crash.
-pub fn serve(path: str, folders: Folders) needs { Services, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, protocol.Error } {
+///
+/// `watcher` does what is asked through `list`.
+pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.sync.Shared<std.sync.Mutex<tools.WatchList>>) needs { Services, terminals.Programs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, protocol.Error } {
     // First, so that on Linux every later thread leaves these signals to the loop.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, SIGNAL, std.sys.Interest.of(.Readable))? }
+    let waker = poller.waker(WAKE)?
+    list.with_mutex({ mut l => l.wake_with(waker.share()) })
+    waker.release()
+    defer { list.with_mutex({ mut l => l.let_go() }) }
     let core = Core.new(poller.waker(WAKE)?, folders)
     defer core.release()
     let listener = open_listener(path)?
@@ -57,7 +63,7 @@ pub fn serve(path: str, folders: Folders) needs { Services, std.sys.Net, std.sys
         let tasks = Vec.new_linear<Running>()
         let running = true
         while running {
-            let idle = connections.all.is_empty() && tasks.is_empty()
+            let idle = connections.all.is_empty() && tasks.len() <= core.resting_terminals()
             let deadline: Option<u64> = if stopping_since.is_some() { .Some(std.sys.Clock.now() + STOP_TICK_NS) } else if idle { idle_deadline(core.settings(), idle_since, served) } else { .None }
             wait(mut poller, mut events, if connections.more { .Some(0) } else { earliest(deadline, core.flush_at()) })
             let now = std.sys.Clock.now()
@@ -86,11 +92,17 @@ pub fn serve(path: str, folders: Folders) needs { Services, std.sys.Net, std.sys
                 next_task += 1
                 tasks.push_linear(Running { number, task: fork { run_task(core, number, finished) } })
             }
+            watcher.turn(list)
+            for _i in 0..core.take_terminals() {
+                let number = next_task
+                next_task += 1
+                tasks.push_linear(Running { number, task: fork { run_terminal(core, number, finished) } })
+            }
             for number in finished.with({ mut f => std.mem.take(mut f) }) {
                 if tasks.find_index({ r => r.number == number }) is .Some(i) { if tasks.try_remove(i) is .Some(r) { r.join() } }
             }
 
-            if !connections.all.is_empty() || !tasks.is_empty() { idle_since = now }
+            if !connections.all.is_empty() || tasks.len() > core.resting_terminals() { idle_since = now }
             if stopping_since is .Some(stopped) {
                 if !killing && now >= stopped + KILL_NS && core.has_tools_at_work() {
                     killing = true
@@ -103,10 +115,11 @@ pub fn serve(path: str, folders: Folders) needs { Services, std.sys.Net, std.sys
                 if done && tasks.is_empty() { running = false }
                 // Nothing is lost here: every reply is saved, or the disk has stopped answering. What the system
                 // didn't let us end of a command is noted, and the next server tries again.
-                else if (done && !core.has_tools_at_work() && saved_since is .Some(saved) && now >= saved + LINGER_NS) || now >= stopped + STOP_NS { std.sys.Process.exit(0) }
+                else if (done && !core.has_tools_at_work() && !core.has_open_terminals() && saved_since is .Some(saved) && now >= saved + LINGER_NS) || now >= stopped + STOP_NS { std.sys.Process.exit(0) }
             }
         }
         for r in move tasks { r.join() }
+        watcher.turn(list)
     }
 }
 
@@ -126,6 +139,12 @@ priv fn kill_commands(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>
 /// Does one job to its end, then tells the loop which task to join.
 priv fn run_task(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { Services } {
     core.run_next()
+    finished.with({ mut f => f.push(number) })
+    core.waker.wake()
+}
+
+priv fn run_terminal(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { terminals.Programs, protocol.Store } {
+    core.run_terminal()
     finished.with({ mut f => f.push(number) })
     core.waker.wake()
 }
