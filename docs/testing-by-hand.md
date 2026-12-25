@@ -215,7 +215,8 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
-- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We haven't tried it yet.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
+- [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
 ## Not in this version
 

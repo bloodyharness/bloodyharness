@@ -175,7 +175,7 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 ## Milestones
 
 - [x] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
-- [ ] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness. The real OpenCode comes next.
+- [x] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness, and with the real OpenCode 2.6.3 and pretend models.
 - [ ] **2. Claude Code.** Our server program as its permission hook.
 - [ ] **3. OpenCode** through its own server, with steering, undo and versions.
 - [ ] **4. Codex.** Needs its installation on this Mac.
@@ -212,6 +212,7 @@ Before this starts, these should be released: search and tidying, the user's own
 - **One program for each thread.** It stays between turns, and ends after the idle time in Settings. The next message starts it again with the same session, if the harness can take one up. If it can't, the reply says so, and a new thread is needed.
 - **Everything it started ends with it,** also what left for a session of its own, as Node programs do with `detached`. That includes a server that it left running on purpose. A `tmux` server that a harness started ends too, with every window in it, also those that you opened there later. One that ran before is left alone, with all that the harness had started in it. After `kill -9` of our server, the next one does it from a note. What left its session in the last 5 seconds before a kill, between turns, can be missing there. On Linux, a process whose parent ended before we saw it can't be recognised.
 - **When our server ends,** it ends all harnesses side by side, and waits for them up to 5 seconds. What is left then is noted for the next server.
+- **A harness can end a turn by itself.** The reply is then stopped, and the app says that the harness did it, and whether that was after a no.
 - **Turned off or deleted, its programs end,** and with them the secrets that they were given. A reply may end first when the entry is turned off or changed. When it is deleted, the reply is stopped.
 - **A question shows exactly what is answered.** If a harness asks about a call that has ended, or twice about one, each question gets a card of its own. The card doesn't change while it waits. It shows all that the question carries: its text, its change, and as JSON every field that we don't know. If something of it had to be cut or can't be shown, such as an image, it can only be refused, which the server checks too. What was shown at the answer stays in the record, and a change that the harness shows later stands in the output.
 - **After its reply it may go on.** Then the thread shows as working, and Stop ends the program. What it says then isn't shown, and its questions are refused. A harness that works on in silence can't be noticed, and calls that it leaves open count for 5 minutes after its last news. "End the harness's program" in the command palette ends it anyway.
@@ -224,7 +225,7 @@ Before this starts, these should be released: search and tidying, the user's own
 
 ### The screens
 
-Built and tested against the pretend server, and once through with the real server and the mock harness: adding, testing, a conversation, a question, Stop, and a killed server. No real harness has been tried with them yet.
+Built and tested against the pretend server, and once through with the real server and the mock harness: adding, testing, a conversation, a question, Stop, and a killed server. The state behind them led a conversation with the real OpenCode too. Its screens with it are still to be looked at by eye.
 
 - **Settings > Harnesses** lists them, with a form, a test that shows each step, and their models. The welcome page mentions harnesses to a new user.
 - **A harness belongs to the server it was added on**, and runs on that server's computer. Its pages name that computer, and the login is the one it has there.
@@ -242,3 +243,30 @@ Built and tested against the pretend server, and once through with the real serv
 - After a missing event, the app fetches accounts, harnesses and settings again, besides the threads.
 
 Missing: a button to copy a harness's settings to a new one, and one to send something into a running turn, for which the protocol has no command.
+
+### What the real OpenCode does through ACP
+
+Seen with version 2.6.3 on this Mac, with our mock OpenAI server as its only provider and no account. `packages/e2e/opencode_tests.blood` repeats it in a sandbox, and is skipped where OpenCode isn't installed.
+
+- **Works:** Test, models, modes (`build` and `plan`), efforts, thinking, commands, token counts, its own answers to questions, Stop, and going on after our server was killed. It doesn't say whether it is logged in. Cost was always 0 here.
+- **A no ends the whole turn.** Another call that still ran is broken off too.
+- **Two questions of one turn come one after the other.** It shows a new file's content only in its question, so our server keeps that.
+- **Its programs:** `opencode acp`, a second one, `opencode serve`, and a third for terminals when a command needs it. The second and third each have a session of their own.
+- **Memory:** 83 to 145 MB for the first and 190 to 320 MB for the second, for each thread. The idle time in Settings ends them.
+- **A command that it leaves running** outlives OpenCode's own end. When we end it, that ends too, also after `kill -9` of our server.
+- **It looks around on its own.** It tries `127.0.0.1` on ports 11434, 1234 and 8000 for local model servers, and we found no setting against that. It looks for its configuration in every folder above the project. Unless turned off in its own settings, it also asks the internet for its list of models.
+
+### Proposal: one program for several threads
+
+Not built. Tried by hand with one `opencode acp`, two folders and six sessions:
+
+- Six sessions took about as much memory as one. A further session took 0.01 to 0.05 seconds in a folder that it knew, and about 1 second in a new one.
+- Two turns ran at the same time, each in its own folder. Stopping one, changing its model and closing it left the other alone.
+
+What it would cost us:
+
+- A crash, or a program that we have to end because it doesn't react to Stop, would end every thread that shares it.
+- We couldn't say which thread left a command running, so deleting a thread could no longer end what it had left. Only the end of the whole program would.
+- Every other harness would have to be tried by itself. ACP allows several sessions, but doesn't promise that they stay apart.
+
+**Suggestion:** keep one program for each thread by default. If memory is a problem, first shorten the idle time. Sharing belongs in milestone 3, where OpenCode's own server is made for it. It should then be a setting, and only among threads of the same entry and project.

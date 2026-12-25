@@ -99,7 +99,7 @@ test "the real OpenCode, in a box and without an account" {
             c.say(id, "call write {\"path\":\"new.txt\",\"content\":\"one\\ntwo\\n\"}")?
             let made = c.question(id)?
             let asked = c.detail(id, made)?
-            assert asked.question == "new.txt" && asked.diff.contains("+two") && !asked.cut && [x.id.clone() for x in asked.choices] == ["once", "always", "reject"]
+            assert asked.question.starts_with("new.txt\n") && asked.diff.contains("+two") && !asked.cut && [x.id.clone() for x in asked.choices] == ["once", "always", "reject"]
             c.answer_tool(id, made, .Choose { id: "always" })?
             c.wait_finished(id)?
             assert c.detail(id, made)?.diff.contains("+two") && home.says("cat p/new.txt") == "one\ntwo"
@@ -109,14 +109,14 @@ test "the real OpenCode, in a box and without an account" {
             // It asks one after the other, and a no ends the turn.
             c.say(id, "call shell {\"command\":\"cat new.txt\"}\ncall shell {\"command\":\"rm new.txt\"}")?
             let x = c.question(id)?
-            assert c.detail(id, x)?.question == "cat new.txt" && !c.detail(id, x)?.cut
+            assert c.detail(id, x)?.question.starts_with("cat new.txt\n") && !c.detail(id, x)?.cut
             c.answer_tool(id, x, .Allow)?
             let y = c.question(id)?
             c.answer_tool(id, y, .Refuse { note: "" })?
             c.wait_finished(id)?
             let refused = last_message(c.open_thread(id)?)
             // An allowed one that still runs is broken off by that.
-            assert refused.status == .Stopped && outcomes_of(refused).contains(.Refused) && results_of(refused).len() == 2 && std.sys.Fs.exists("${home.path}/p/new.txt")?
+            assert refused.status == .Stopped && refused.finish == .Some(.Cancelled) && outcomes_of(refused).contains(.Refused) && results_of(refused).len() == 2 && std.sys.Fs.exists("${home.path}/p/new.txt")?
 
             // Another model, effort and mode.
             let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-thinking" })?
@@ -132,7 +132,7 @@ test "the real OpenCode, in a box and without an account" {
             let from = std.sys.Clock.now()
             let _ = c.ask(.StopReply { thread_id: id.clone() })?
             c.wait_ended(id)?
-            assert std.sys.Clock.now() - from < SECOND && last_message(c.open_thread(id)?).status == .Stopped
+            assert std.sys.Clock.now() - from < SECOND && last_message(c.open_thread(id)?).status == .Stopped && last_message(c.open_thread(id)?).finish.is_none()
             let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-tool-named" })?
             let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
             c.say(id, "call shell {\"command\":\"echo $$$$ >pid; exec sleep 60\"}")?
@@ -164,5 +164,73 @@ test "the real OpenCode, in a box and without an account" {
             for _ in 0..100 { if home.opencode_family().is_empty() { break }; std.tasks.sleep(std.time.millis(50))? }
             assert home.opencode_family().is_empty()
         })?
+    }
+}
+
+@tag("e2e")
+test "the app's state leads a conversation with the real OpenCode, in a box and without an account" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.opencode(mock.base_url())? else { return }
+            // The server's folders for tests have to be in the box too.
+            let target = match home.local()? {
+                .Local { socket, server } => {
+                    let all = server.env.clone() ?? []
+                    all.retain({ v => !v.starts_with("TMPDIR=") })
+                    all.push("TMPDIR=${home.path}/oc/tmp")
+                    client.Target.Local { socket: socket.clone(), server: std.sys.Command { env: .Some(all), ..server.clone() } }
+                }
+                other => other.clone()
+            }
+            drive_opencode(home, target, program)?
+        })?
+    }
+}
+
+priv fn drive_opencode(home: Home, target: client.Target, program: str) needs { Machine, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { protocol.Error, std.sys.IoError } {
+    let link = client.Link.new(target.clone())
+    defer link.close()
+    scope {
+        let work = fork { link.run() }
+        defer { link.stop(); std.tasks.Task.join_ok(move work) }
+        provide { client.Connected(link) } {
+            let w = HarnessDesk { s: app.State.new() }
+            w.wait({ s => s.connection is .Connected && s.can(protocol.CAN_HARNESSES) })?
+            w.turn(.OpenSettings)
+            w.turn(.Settings { msg: .Harness { msg: .New { kind: .AcpCompatible } } })
+            w.s.settings.inputs.set(.Label, "OpenCode")
+            w.s.settings.inputs.set(.Program, program)
+            w.s.settings.inputs.set(.Args, "acp")
+            w.turn(.Settings { msg: .Save })
+            w.wait({ s => s.settings.harness.offered.len() == 1 })?
+            let id = w.s.settings.harness.offered[0].account.id.clone()
+            w.turn(.Settings { msg: .Harness { msg: .Test { id: id.clone() } } })
+            w.wait({ s => s.harness_of(id) is .Some(h) && !h.models.models.is_empty() })?
+            w.open_project()?
+            w.turn(.PickModel { account_id: id.clone(), model: "mock/mock-tool-named" })
+            assert w.tell("Hi", 2)?.status == .Complete
+
+            // Its question can be read and allowed.
+            w.type_text("call shell {\"command\":\"echo one >made\"}")
+            w.turn(.Send)
+            let first = w.read_question(4)?
+            assert w.s.cards.view_of(first) is .Some(c) && c.detail is .Some(d) && d.question.starts_with("echo one >made") && !d.cut
+            w.turn(.Card { id: first.clone(), act: .Allow })
+            w.wait({ s => is_over(s, 4) })?
+            assert reply_of(w.s, 4) is .Some(m) && m.status == .Complete && std.sys.Fs.exists("${home.path}/p/made")?
+
+            // A no ends the turn, and the app says who did.
+            w.type_text("call shell {\"command\":\"rm made\"}")
+            w.turn(.Send)
+            let second = w.read_question(6)?
+            w.turn(.Card { id: second.clone(), act: .Refuse })
+            w.wait({ s => is_over(s, 6) })?
+            let .Some(refused) = reply_of(w.s, 6) else { assert false; return }
+            assert refused.status == .Stopped && app.ending_note(refused) is .Some(note) && note.contains("because you refused")
+            assert std.sys.Fs.exists("${home.path}/p/made")?
+            assert w.tell("Hi again", 8)?.status == .Complete && w.s.notice.is_none()
+        }
     }
 }
