@@ -109,6 +109,7 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
+- Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
 
 A broken SSH link is noticed only when `ssh` exits, so set `ServerAliveInterval` in your SSH settings.
 
