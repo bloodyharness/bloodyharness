@@ -64,5 +64,6 @@ Linux can be a real computer, a cloud machine or a virtual machine on the Mac. T
 1. The lead reads each branch and merges them one at a time, running the full checks after each.
 2. A reviewer checks the result, and real problems are fixed.
 3. The lead updates the docs, then removes the merged worktrees and branches.
+4. The lead runs `scripts/update-latest.sh`, so the user always has a working version in `build/latest/`, and updates [what to test](testing-by-hand.md).
 
 Real API keys are used only by the lead, and only in the last wave. Builders use recorded streams.
