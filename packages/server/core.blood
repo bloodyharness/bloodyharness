@@ -1,0 +1,310 @@
+/// Everything the server does, without sockets: clients' commands go in through [[Core.begin]] and
+/// [[Core.run_next]], answers and events come out through [[Core.take]].
+///
+/// Two locks, always taken in this order:
+/// - `editing` is held across file work by anything that changes accounts, or changes which replies
+///   are active. So whoever holds it sees files and memory agree.
+/// - `state` is held only for moments, never during file or network work. Events are numbered and
+///   queued under it, so a snapshot taken under it matches its event number exactly.
+namespace server
+
+pub const MAX_ACTIVE_REPLIES: u64 = 64u64
+/// Commands that wait on a provider and so run alongside a client's other commands.
+priv const MAX_SLOW_COMMANDS: u64 = 16u64
+/// How long text is gathered before it is sent to clients.
+priv const TEXT_GROUP_NS: u64 = 30000000u64
+
+/// A command waiting for a task to run it.
+struct Work {
+    client: u64
+    id: u64
+    command: protocol.Command
+}
+
+/// A reply being written.
+struct Active {
+    /// The newest copy, ending with the reply. The one on disk may be a second older.
+    thread: protocol.Thread
+    /// How many bytes of the reply's text clients have been sent.
+    sent: u64 = 0
+    cancel: std.tasks.CancelSource
+    stopped: bool = false
+    /// Deletions to carry out, and answer, once the reply has ended.
+    deletions: Vec<Work> = []
+}
+
+struct State {
+    seq: u64 = 0
+    active: Vec<Active> = Vec.new_linear<Active>()
+    outboxes: Vec<Outbox> = []
+    work: Vec<Work> = []
+    slow: u64 = 0
+    settings: protocol.Settings
+    /// When gathered text is due to be sent, on the monotonic clock.
+    flush_at: Option<u64> = .None
+    stopping: bool = false
+}
+
+pub struct Core {
+    state: std.sync.Mutex<State>
+    editing: std.sync.Semaphore
+    /// Wakes the connection loop after anything it should look at.
+    waker: std.sys.Waker
+    started_at: u64
+}
+
+pub fn Core.new(move waker: std.sys.Waker) -> Core needs { protocol.Store, std.sys.Clock } {
+    // Unreadable settings must not stop the server. `GetSettings` reports the problem.
+    let settings = protocol.Store.settings() ?? protocol.Settings {}
+    Core {
+        state: std.sync.Mutex.new(State { settings })
+        editing: std.sync.Semaphore.new(1)
+        waker: move waker
+        started_at: std.sys.Clock.now()
+    }
+}
+
+pub fn Core.release(move core: Core) {
+    let Core { state, waker, .. } = move core
+    let State { active, .. } = std.sync.Mutex.into_inner(move state)
+    active.drain_with({ move a => a.close() })
+    waker.release()
+}
+
+fn Active.close(move a: Active) {
+    let Active { cancel, .. } = move a
+    cancel.close()
+}
+
+fn error(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
+
+fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000 }
+
+/// A new ID that is safe as a file name.
+fn new_id(prefix: str) -> str needs { std.sys.Random } fails { protocol.Error } {
+    let random = try { std.sys.Random.bytes(12)? } catch { e => fail error(.Internal, "No random numbers: $e") }
+    let id = std.bytes.of_str(prefix)
+    for b in random { id.push_hex(b.to_u64(), 2, .Lower) }
+    id.to_str() ?? fail error(.Internal, "Could not make an ID")
+}
+
+/// Whether text from a client could be an ID made here. Anything else never reaches the store.
+fn is_id(text: str) -> bool {
+    text.len() > 0 && text.len() <= 64 && std.bytes.of_str(text).all({ b => (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95 })
+}
+
+// ------------------------------------------------------------------ clients
+
+pub fn Core.add_client(core: Core, client: u64) {
+    core.state.with({ mut s => s.outboxes.push(Outbox { client }) })
+}
+
+pub fn Core.remove_client(core: Core, client: u64) {
+    core.state.with({ mut s => s.outboxes.retain({ b => b.client != client }) })
+}
+
+/// Greets a client and starts sending it events.
+pub fn Core.welcome(core: Core, client: u64, id: u64) {
+    core.state.with({ mut s =>
+        if s.outbox(client) is .Some(i) {
+            s.outboxes[i].items.push(.Reply { id, reply: .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION" } })
+            s.outboxes[i].listening = true
+        }
+    })
+}
+
+/// Stops events to a client that will send nothing more, keeping answers it is still owed.
+pub fn Core.mute(core: Core, client: u64) {
+    core.state.with({ mut s =>
+        if s.outbox(client) is .Some(i) {
+            s.outboxes[i].listening = false
+            s.outboxes[i].drop_events()
+        }
+    })
+}
+
+/// Refuses something that never became a command.
+pub fn Core.refuse(core: Core, client: u64, id: Option<u64>, error: protocol.Error) {
+    core.state.with({ mut s => if s.outbox(client) is .Some(i) { s.outboxes[i].items.push(.Failed { id, error: error.clone() }) } })
+}
+
+/// Everything waiting to be sent to a client, oldest first.
+pub fn Core.take(core: Core, client: u64) -> Vec<Outgoing> {
+    core.state.with({ mut s =>
+        let .Some(i) = s.outbox(client) else { return [] }
+        s.outboxes[i].event_bytes = 0
+        std.mem.take(mut s.outboxes[i].items)
+    })
+}
+
+/// True when a client's next command may start: the last one is answered and the client is
+/// reading its answers.
+pub fn Core.is_ready(core: Core, client: u64) -> bool {
+    core.state.with({ mut s =>
+        let .Some(i) = s.outbox(client) else { return false }
+        s.outboxes[i].current is .None && s.outboxes[i].items.count({ item => !(item is .Event { .. }) }) < 16
+    })
+}
+
+/// True when a client is owed nothing.
+pub fn Core.is_settled(core: Core, client: u64) -> bool {
+    core.state.with({ mut s =>
+        let .Some(i) = s.outbox(client) else { return true }
+        s.outboxes[i].unanswered == 0 && s.outboxes[i].items.is_empty()
+    })
+}
+
+// ----------------------------------------------------------------- commands
+
+fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } }
+
+/// Accepts a command. True means a new task must call [[Core.run_next]] once.
+pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) -> bool {
+    core.state.with({ mut s =>
+        let .Some(i) = s.outbox(client) else { return false }
+        let slow = is_slow(command)
+        if slow && s.slow >= MAX_SLOW_COMMANDS {
+            s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
+            return false
+        }
+        if slow { s.slow += 1 } else { s.outboxes[i].current = .Some(id) }
+        s.outboxes[i].unanswered += 1
+        s.work.push(Work { client, id, command: move command })
+        true
+    })
+}
+
+/// Runs the oldest accepted command to its end, including any reply it starts.
+pub fn Core.run_next(core: Core) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let .Some(work) = core.state.with({ mut s => s.work.try_remove(0) }) else { return }
+    core.run(work)
+    if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
+    core.waker.wake()
+}
+
+priv fn Core.run(core: Core, work: Work) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try {
+        match work.command {
+            .Hello { .. } => core.answer(work, .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION" })
+            .ListThreads => core.list_threads(work)?
+            .CreateThread { account_id, model } => core.create_thread(work, account_id, model)?
+            .OpenThread { thread_id } => core.open_thread(work, thread_id)?
+            .RenameThread { thread_id, title } => core.rename_thread(work, thread_id, title)?
+            .DeleteThread { thread_id } => core.delete_thread(work, thread_id)?
+            .SetThreadModel { thread_id, account_id, model } => core.set_thread_model(work, thread_id, account_id, model)?
+            .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Some(text.clone()))?
+            .RetryReply { thread_id } => core.reply_to(work, thread_id, .None)?
+            .StopReply { thread_id } => core.stop_reply(work, thread_id)
+            .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
+            .SaveAccount { account } => core.save_account(work, account)?
+            .DuplicateAccount { account_id } => core.duplicate_account(work, account_id)?
+            .DeleteAccount { account_id } => core.delete_account(work, account_id)?
+            .SetKey { account_id, key } => core.set_key(work, account_id, key)?
+            .TestAccount { account_id } => core.test_account(work, account_id)?
+            .SyncModels { account_id } => core.sync_models(work, account_id)?
+            .GetSettings => core.answer(work, .Settings { settings: core.settings(), data_dir: protocol.Store.data_dir(), problems: protocol.Store.problems() })
+            .SaveSettings { settings } => core.save_settings(work, settings)?
+            .Status => core.answer(work, core.status())
+            .Shutdown => { core.answer(work, .Done); core.stop() }
+        }
+    } catch { e => core.state.with({ mut s => s.settle(work, .Failed { id: .Some(work.id), error: e.clone() }) }) }
+}
+
+/// Answers a command that has nothing to do with event order.
+fn Core.answer(core: Core, work: Work, reply: protocol.Reply) {
+    core.state.with({ mut s => s.answer(work, reply) })
+    core.waker.wake()
+}
+
+/// Answers a command and queues an event right behind it.
+fn Core.answer_and_emit(core: Core, work: Work, reply: protocol.Reply, event: protocol.Event) {
+    core.state.with({ mut s =>
+        s.answer(work, reply)
+        s.emit(event)
+    })
+    core.waker.wake()
+}
+
+priv fn Core.status(core: Core) -> protocol.Reply needs { std.sys.Clock } {
+    let uptime_ms = std.sys.Clock.now().saturating_sub(core.started_at) / 1000000
+    core.state.with({ mut s => .Status { active_replies: s.active.len(), clients: s.outboxes.len(), uptime_ms } })
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+pub fn Core.settings(core: Core) -> protocol.Settings { core.state.with({ mut s => s.settings.clone() }) }
+
+priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) needs { protocol.Store } fails { protocol.Error } {
+    if settings.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    protocol.Store.save_settings(settings)?
+    core.state.with({ mut s => s.settings = settings.clone() })
+    core.answer(work, .Done)
+}
+
+/// Cancels every reply and refuses new ones. Each still saves what it has.
+pub fn Core.stop(core: Core) needs { std.tasks.Tasks } {
+    core.state.with({ mut s =>
+        s.stopping = true
+        for a in mut s.active { a.stop() }
+    })
+    core.waker.wake()
+}
+
+pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
+
+/// When [[Core.flush]] next has something to send, if ever.
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => s.flush_at }) }
+
+/// Sends the text gathered so far, if its time has come.
+pub fn Core.flush(core: Core, now: u64) {
+    core.state.with({ mut s =>
+        if s.flush_at is .Some(at) && now >= at {
+            s.flush_at = .None
+            for i in 0..s.active.len() { s.send_text(i) }
+        }
+    })
+}
+
+// ------------------------------------------------------------------- state
+
+fn State.outbox(s: State, client: u64) -> Option<u64> { s.outboxes.find_index({ b => b.client == client }) }
+
+fn State.find(s: State, thread_id: str) -> Option<u64> { s.active.find_index({ a => a.thread.id == thread_id }) }
+
+fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work, .Reply { id: work.id, reply: reply.clone() }) }
+
+/// Queues the one answer a command gets and lets the client's next command start.
+fn State.settle(mut s: State, work: Work, outgoing: Outgoing) {
+    let .Some(i) = s.outbox(work.client) else { return }
+    s.outboxes[i].items.push(outgoing.clone())
+    s.outboxes[i].unanswered = s.outboxes[i].unanswered.saturating_sub(1)
+    if s.outboxes[i].current == .Some(work.id) { s.outboxes[i].current = .None }
+}
+
+/// Numbers an event and queues it for every client.
+fn State.emit(mut s: State, event: protocol.Event) {
+    s.seq += 1
+    let notice = protocol.Notice { seq: s.seq, event: event.clone() }
+    for box in mut s.outboxes { box.add_event(notice) }
+}
+
+/// Sends clients the reply text they don't have yet.
+fn State.send_text(mut s: State, i: u64) {
+    let a = s.active[i]
+    let reply = a.thread.messages[a.reply()]
+    let len = reply.text.len()
+    if len <= a.sent { return }
+    let event: protocol.Event = .TextAdded { thread_id: a.thread.id.clone(), message_id: reply.id.clone(), at: a.sent, text: reply.text[a.sent..len].clone() }
+    s.active[i].sent = len
+    s.emit(event)
+}
+
+/// Where the reply is in the thread. There always is one: see [[Core.reply_to]].
+fn Active.reply(a: Active) -> u64 { a.thread.messages.len() - 1 }
+
+fn Active.stop(mut a: Active) {
+    a.stopped = true
+    a.cancel.cancel()
+}

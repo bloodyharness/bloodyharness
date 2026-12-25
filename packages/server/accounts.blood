@@ -1,0 +1,121 @@
+/// Commands on provider accounts, their keys and their model lists.
+namespace server
+
+priv const MAX_LABEL_CHARS: u64 = 100u64
+
+fn find_account(id: str) -> protocol.Account needs { protocol.Store } fails { protocol.Error } {
+    protocol.Store.accounts()?.find({ a => a.id == id }) ?? fail error(.NotFound, "No such account")
+}
+
+/// What clients see. A key or model list that can't be read must not hide the account.
+priv fn view_account(account: protocol.Account) -> protocol.AccountView needs { protocol.Store } {
+    let key = protocol.Store.key(account.id) ?? .None
+    let models = try { protocol.Store.models(account.id)? } catch { e => protocol.ModelList { error: .Some(e.message.clone()) } }
+    protocol.AccountView { account: account.clone(), has_key: key.is_some(), models }
+}
+
+fn account_views() -> Vec<protocol.AccountView> needs { protocol.Store } fails { protocol.Error } {
+    let accounts = protocol.Store.accounts()?
+    [view_account(a) for a in accounts]
+}
+
+priv fn same_label(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+fn Core.save_account(core: Core, work: Work, given: protocol.Account) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    let account = given.clone()
+    account.label = tidy(given.label, MAX_LABEL_CHARS)
+    if account.label.is_empty() { fail error(.Invalid, "The account needs a label") }
+    if account.api == .Custom && (account.base_url ?? "").trim().is_empty() { fail error(.Invalid, "A custom server needs an address") }
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let others = protocol.Store.accounts()?
+    if account.id.is_empty() { account.id = new_id("a")? } else if !others.any({ a => a.id == account.id }) { fail error(.NotFound, "No such account") }
+    if others.any({ a => a.id != account.id && same_label(a.label, account.label) }) { fail error(.Invalid, "Another account is already called \"${account.label}\"") }
+    protocol.Store.save_account(account)?
+    core.answer_and_emit(work, .Account { account: view_account(account) }, .AccountsChanged)
+}
+
+/// Copies the settings but not the key, which the user must enter again.
+fn Core.duplicate_account(core: Core, work: Work, id: str) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let copy = find_account(id)?
+    let all = protocol.Store.accounts()?
+    let base = "${copy.label} copy"
+    let label = base.clone()
+    let n = 2u64
+    while all.any({ a => same_label(a.label, label) }) { label = "$base $n"; n += 1 }
+    copy.id = new_id("a")?
+    copy.label = label
+    protocol.Store.save_account(copy)?
+    core.answer_and_emit(work, .Account { account: view_account(copy) }, .AccountsChanged)
+}
+
+/// Active replies on the account carry on: they already have what they need.
+fn Core.delete_account(core: Core, work: Work, id: str) needs { protocol.Store } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let account = find_account(id)?
+    protocol.Store.delete_account(account.id)?
+    core.answer_and_emit(work, .Done, .AccountsChanged)
+}
+
+fn Core.set_key(core: Core, work: Work, id: str, key: Option<str>) needs { protocol.Store } fails { protocol.Error } {
+    let trimmed: Option<str> = if key is .Some(k) { .Some(k.trim()) } else { .None }
+    if trimmed is .Some(k) && k.is_empty() { fail error(.Invalid, "The key is empty") }
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let account = find_account(id)?
+    protocol.Store.set_key(account.id, trimmed)?
+    core.answer_and_emit(work, .Done, .AccountsChanged)
+}
+
+fn stored_key(account: protocol.Account) -> Option<str> needs { protocol.Store } fails { protocol.Error } {
+    if account.sign_in is .StoredKey { protocol.Store.key(account.id)? } else { .None }
+}
+
+/// Checks the address and sign-in. For a custom server it also remembers which API it speaks.
+fn Core.test_account(core: Core, work: Work, id: str) needs { protocol.Store, protocol.Provider } fails { protocol.Error } {
+    let account = find_account(id)?
+    let chat_api = protocol.Provider.probe(account, stored_key(account)?)?
+    if account.api == .Custom {
+        core.editing.acquire(1)
+        defer core.editing.release(1)
+        // Read it again: it may have been edited or deleted while the test ran.
+        let now = find_account(id)?
+        if now.chat_api != chat_api {
+            now.chat_api = chat_api
+            protocol.Store.save_account(now)?
+            core.state.with({ mut s => s.emit(.AccountsChanged) })
+        }
+    }
+    core.answer(work, .Tested { chat_api, message: "Connected to ${account.label}" })
+}
+
+/// Fetches the provider's model list. If that fails the old list stays, with the error beside it.
+fn Core.sync_models(core: Core, work: Work, id: str) needs { protocol.Store, protocol.Provider, std.sys.Clock } fails { protocol.Error } {
+    let account = find_account(id)?
+    let key = stored_key(account)?
+    let fetched = try { protocol.Provider.list_models(account, key)? }
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let account = find_account(id)?
+    let old = protocol.Store.models(id) ?? protocol.ModelList {}
+    let list = match fetched {
+        .Ok(models) => protocol.ModelList { models: merge_models(old.models, models), synced_at: .Some(wall_ms()) }
+        .Err(e) => protocol.ModelList { error: .Some(e.message.clone()), ..old }
+    }
+    protocol.Store.save_models(id, list)?
+    core.state.with({ mut s => s.emit(.AccountsChanged) })
+    if fetched is .Err(e) { fail e.clone() }
+    core.answer(work, .Account { account: view_account(account) })
+}
+
+/// The new list, followed by models the provider no longer lists. Threads may still use those.
+fn merge_models(old: Vec<protocol.ModelInfo>, fetched: Vec<protocol.ModelInfo>) -> Vec<protocol.ModelInfo> {
+    let known: Set<str> = Set.new()
+    let merged: Vec<protocol.ModelInfo> = []
+    for m in fetched { if known.insert(m.id.clone()) { merged.push(protocol.ModelInfo { listed: true, ..m.clone() }) } }
+    for m in old { if known.insert(m.id.clone()) { merged.push(protocol.ModelInfo { listed: false, ..m.clone() }) } }
+    merged
+}

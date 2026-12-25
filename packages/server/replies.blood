@@ -1,0 +1,154 @@
+/// Writing replies: one task each, from the user's message to the last save.
+namespace server
+
+priv const SAVE_EVERY_NS: u64 = 1000000000u64
+priv const TITLE_CHARS: u64 = 60u64
+
+/// Adds the user's message, or drops the last reply when `text` is `.None`, then streams a new
+/// reply until it ends. The command is answered as soon as the reply has started.
+fn Core.reply_to(core: Core, work: Work, id: str, text: Option<str>) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Error } {
+    let cancel = std.tasks.CancelSource.new()
+    defer cancel.close()
+    let request = core.start_reply(work, id, text, cancel)?
+    let saved_at = std.sys.Clock.now()
+    let (status, problem): (protocol.MessageStatus, Option<str>) = try {
+        let finish = protocol.Provider.stream(request, cancel.token(), { piece =>
+            let now = std.sys.Clock.now()
+            core.add_text(id, piece, now)
+            if now.saturating_sub(saved_at) >= SAVE_EVERY_NS {
+                core.save_partial(id)
+                saved_at = std.sys.Clock.now()
+            }
+        })?
+        match finish {
+            .Complete | .MaxTokens => (.Complete, .None)
+            .Refused => (.Failed, .Some("The provider refused to answer"))
+            .Cancelled => (.Stopped, .None)
+        }
+    } catch { e => (.Failed, .Some(e.message.clone())) }
+    core.finish_reply(id, status, problem)
+}
+
+/// Why a new reply can't start on a thread now, if it can't.
+priv fn State.refusal(s: State, id: str) -> Option<str> {
+    if s.stopping { return .Some("The server is stopping") }
+    if s.find(id).is_some() { return .Some("This thread is already working on a reply") }
+    if s.active.len() >= MAX_ACTIVE_REPLIES { return .Some("Too many replies are active. Wait for one to finish") }
+    .None
+}
+
+/// Checks and saves everything a new reply needs, then marks it active.
+priv fn Core.start_reply(core: Core, work: Work, id: str, text: Option<str>, cancel: std.tasks.CancelSource) -> protocol.ChatRequest needs { protocol.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Error } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    if core.state.with({ mut s => s.refusal(id) }) is .Some(message) { fail error(.Busy, message) }
+    let thread = load_thread(id)?
+    let account = find_account(thread.account_id)?
+    if !account.enabled { fail error(.Invalid, "The account \"${account.label}\" is turned off") }
+    if thread.model.is_empty() { fail error(.Invalid, "Choose a model") }
+    let key = stored_key(account)?
+
+    let now = wall_ms()
+    if text is .Some(text) {
+        if text.trim().is_empty() { fail error(.Invalid, "The message is empty") }
+        if thread.title.is_empty() { thread.title = tidy(text, TITLE_CHARS) }
+        thread.messages.push(protocol.Message { id: new_id("m")?, role: .User, text: text.clone(), created_at: now })
+    } else {
+        if thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].role == .Assistant { let _ = thread.messages.pop() ?? fail error(.Internal, "No reply") }
+        if thread.messages.is_empty() { fail error(.Invalid, "There is nothing to retry") }
+    }
+    let request = chat_request(account, key, thread)
+    let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: thread.model.clone(), created_at: now }
+    thread.messages.push(reply.clone())
+    thread.updated_at = now
+    protocol.Store.save_thread(thread)?
+
+    core.state.with({ mut s =>
+        s.answer(work, .Done)
+        s.emit(.ReplyStarted { thread_id: id.clone(), message: reply.clone() })
+        s.emit(.ThreadChanged { thread: summary(thread, true) })
+        s.active.push_linear(Active { thread: thread.clone(), cancel: cancel.share() })
+        // The server may have begun stopping while the thread was being saved.
+        if s.stopping { s.active[s.active.len() - 1].stop() }
+    })
+    core.waker.wake()
+    request
+}
+
+priv fn chat_request(account: protocol.Account, key: Option<str>, thread: protocol.Thread) -> protocol.ChatRequest needs { protocol.Store } {
+    // A broken model list only costs what the provider reported about the model.
+    let known = protocol.Store.models(account.id) ?? protocol.ModelList {}
+    protocol.ChatRequest {
+        account: account.clone()
+        key: key.clone()
+        model: thread.model.clone()
+        settings: match account.overrides.find({ o => o.model == thread.model }) { .Some(o) => o.settings, .None => protocol.ModelSettings {} }
+        info: known.models.find({ m => m.id == thread.model })
+        messages: [protocol.ChatMessage { role: m.role, text: m.text.clone() } for m in thread.messages if !m.text.is_empty()]
+    }
+}
+
+/// Adds text from the provider. The connection loop sends it on in groups.
+priv fn Core.add_text(core: Core, id: str, piece: str, now: u64) {
+    if piece.is_empty() { return }
+    let wake = core.state.with({ mut s =>
+        let .Some(i) = s.find(id) else { return false }
+        let last = s.active[i].reply()
+        s.active[i].thread.messages[last].text.push(piece)
+        if s.flush_at.is_some() { return false }
+        s.flush_at = .Some(now + TEXT_GROUP_NS)
+        true
+    })
+    if wake { core.waker.wake() }
+}
+
+/// Saves the reply so far. A failure isn't reported here, because the last save will report it.
+priv fn Core.save_partial(core: Core, id: str) needs { protocol.Store } {
+    let copy = core.state.with({ mut s => match s.find(id) { .Some(i) => Option.Some(s.active[i].thread.clone()), .None => Option.None } })
+    if copy is .Some(thread) { protocol.Store.save_thread(thread) catch { _ => () } }
+}
+
+/// Saves the finished reply, or carries out a deletion that was waiting for it.
+priv fn Core.finish_reply(core: Core, id: str, status: protocol.MessageStatus, problem: Option<str>) needs { protocol.Store, std.sys.Clock } {
+    core.editing.acquire(1)
+    defer core.editing.release(1)
+    let now = wall_ms()
+    // Holding `editing` keeps everyone else from seeing the thread between here and the removal.
+    let ended = core.state.with({ mut s =>
+        let .Some(i) = s.find(id) else { return Option.None }
+        s.send_text(i)
+        let last = s.active[i].reply()
+        // An error after Stop is only the connection being cut.
+        let stopped = s.active[i].stopped && status == .Failed
+        s.active[i].thread.messages[last].status = if stopped { .Stopped } else { status }
+        s.active[i].thread.messages[last].error = if stopped { .None } else { problem.clone() }
+        s.active[i].thread.updated_at = now
+        .Some((s.active[i].thread.clone(), s.active[i].deletions.clone()))
+    })
+    let .Some((thread, deletions)) = move ended else { return }
+    let deleting = !deletions.is_empty()
+    let result = try { if deleting { protocol.Store.delete_thread(id)? } else { protocol.Store.save_thread(thread)? } }
+    let last = thread.messages.len() - 1
+    if !deleting && result is .Err(e) && thread.messages[last].status != .Failed {
+        thread.messages[last].status = .Failed
+        thread.messages[last].error = .Some("The reply could not be saved: ${e.message}")
+    }
+    core.state.with({ mut s =>
+        if s.find(id) is .Some(i) { if s.active.try_remove(i) is .Some(a) { a.close() } }
+        let reply = thread.messages[last]
+        s.emit(.ReplyFinished { thread_id: id.clone(), message_id: reply.id.clone(), status: reply.status, error: reply.error.clone() })
+        if deleting && result.is_ok() { s.emit(.ThreadDeleted { thread_id: id.clone() }) } else { s.emit(.ThreadChanged { thread: summary(thread, false) }) }
+        for work in deletions {
+            s.settle(work, match result { .Ok(_) => .Reply { id: work.id, reply: .Done }, .Err(e) => .Failed { id: .Some(work.id), error: e.clone() } })
+        }
+    })
+    core.waker.wake()
+}
+
+/// Stopping a thread that isn't working is not an error: the reply may just have ended.
+fn Core.stop_reply(core: Core, work: Work, id: str) needs { std.tasks.Tasks } {
+    core.state.with({ mut s =>
+        if s.find(id) is .Some(i) { s.active[i].stop() }
+        s.answer(work, .Done)
+    })
+}
