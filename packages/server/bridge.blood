@@ -1,0 +1,76 @@
+/// `bloodyharness-server connect`: joins this program's input and output to the server's socket, so
+/// that anything able to run a command here can reach the server.
+namespace server
+
+/// How long to keep trying to reach a server.
+priv const START_NS: u64 = 10000000000u64
+/// How long a started server gets before another is started in its place.
+priv const RESTART_NS: u64 = 2000000000u64
+
+pub fn connect(path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Process.ignore_sigpipe()
+    let fd = reach_server(path)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    scope {
+        let input = fork { copy_input(fd) }
+        copy_output(fd)
+        // The server has closed the connection. The other task may be waiting for input that never
+        // comes, so end the program instead of waiting for it.
+        std.sys.Process.exit(0)
+        std.tasks.Task.join_ok(move input)
+    }
+}
+
+/// Input to socket. At the end of input the server is told so, answers what it still owes and
+/// closes the connection, which ends the other direction.
+priv fn copy_input(fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut bytes)? > 0 { std.sys.Net.send(fd, bytes.view_of())?; bytes.clear() }
+    } catch { std.sys.IoError { .. } => () }
+    std.sys.Net.shutdown_write(fd) ?? ()
+}
+
+priv fn copy_output(fd: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.Net.recv_upto(fd, mut bytes, 65536)? > 0 { std.sys.Stdio.write_out(bytes.view_of())?; bytes.clear() }
+    } catch { std.sys.IoError { .. } => () }
+}
+
+/// Connects, starting the server in the background if nothing answers. Two programs may do this at
+/// once: the data folder's lock lets one server win, and both reach that one.
+priv fn reach_server(path: str) -> std.os.Fd needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let begun = std.sys.Clock.now()
+    let started_at: Option<u64> = .None
+    let pause = 1i64
+    while std.sys.Clock.now().saturating_sub(begun) < START_NS {
+        let attempt = try std.sys.Unix.connect(path)
+        if move attempt is .Ok(fd) {
+            if is_own_user(fd) { return move fd }
+            std.sys.Net.close(move fd) ?? ()
+            fail std.sys.io(.Denied, path)
+        }
+        let now = std.sys.Clock.now()
+        if started_at.is_none() || (started_at is .Some(t) && now.saturating_sub(t) > RESTART_NS) {
+            start_server()?
+            started_at = .Some(now)
+            pause = 1
+        }
+        std.tasks.sleep(std.time.millis(pause)) catch { _ => () }
+        pause = std.num.min(pause * 2, 50)
+    }
+    fail std.sys.io(.TimedOut, path)
+}
+
+/// Starts this same program as a server that outlives us and holds none of our streams.
+priv fn start_server() needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.Command { program: std.sys.Process.self_path()?, args: ["serve"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true })?
+    let detached = std.sys.IoChild.detach(move child)
+    if move detached is .Err(e) {
+        let std.sys.IoDetachError { child, error } = move e
+        std.sys.IoChild.abort(move child)
+        fail error
+    }
+}

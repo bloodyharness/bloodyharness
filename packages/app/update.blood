@@ -1,0 +1,197 @@
+/// What each message does.
+namespace app
+
+/// The message box, for `cmds.focus`.
+pub fn composer_id() -> ui.Id {
+    ui.key("window").child("page").child("main").child("chat").child("composer").child("box").child("input")
+}
+
+pub fn State.ask(mut s: State, command: protocol.Command, move why: Ask) -> u64 needs { protocol.Harness } {
+    let id = protocol.Harness.send(command)
+    s.asks.insert(id, move why)
+    id
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    // These happen often and never change the thread list by themselves.
+    let quiet = msg is .Tick | .Compose { .. } | .ScrollTo { .. } | .Pasted { .. }
+    if !quiet { s.sidebar_rev += 1 }
+    match move msg {
+        .Tick => { for item in move protocol.Harness.poll() { s.receive(move item, mut cmds) } }
+        .NewThread => { s.go_to(.None); cmds.focus(composer_id()) }
+        .Open { thread_id } => { s.go_to(.Some(move thread_id)); cmds.focus(composer_id()) }
+        .OpenSettings => {
+            s.page = .Settings
+            s.menu = .None
+            cmds.send(.Settings { msg: .Opened })
+        }
+        .Settings { msg: inner } => {
+            let own = ui.Cmds.new<app.settings.Msg>()
+            app.settings.update(mut s.settings, move inner, mut own)
+            pass_on(move own, mut cmds)
+        }
+        .ShowModels => { s.menu = if s.menu is .Models { .None } else { .Models } }
+        .ShowThreadMenu { thread_id } => {
+            let same = s.menu is .Thread { id } && id == thread_id
+            s.menu = if same { .None } else { .Thread { id: move thread_id } }
+        }
+        .CloseMenu => { s.menu = .None }
+        .PickModel { account_id, model } => { s.pick_model(ModelRef { account_id: move account_id, model: move model }); cmds.focus(composer_id()) }
+        .StartRename { thread_id } => {
+            s.menu = .None
+            let field = ui.TextField {}
+            if s.summary(thread_id) is .Some(t) { field.set(t.title); field.select_all() }
+            s.rename = .Some(Rename { thread_id: move thread_id, field: move field })
+            cmds.focus(rename_id())
+        }
+        .EditRename { change } => { if s.rename is .Some(r) { let field = r.field.clone(); let _ = field.apply_change(change); s.rename = .Some(Rename { thread_id: r.thread_id.clone(), field }) } }
+        .SaveRename => {
+            if std.mem.take(mut s.rename) is .Some(r) {
+                let title = r.field.value.trim()
+                if !title.is_empty() { let _ = s.ask(.RenameThread { thread_id: r.thread_id, title }, .Other) }
+            }
+        }
+        .CancelRename => { s.rename = .None }
+        .AskDelete { thread_id } => { s.menu = .None; s.confirm_delete = .Some(move thread_id) }
+        .CancelDelete => { s.confirm_delete = .None }
+        .ConfirmDelete => { if std.mem.take(mut s.confirm_delete) is .Some(id) { let _ = s.ask(.DeleteThread { thread_id: id }, .Other) } }
+        .Send => { s.send(); cmds.focus(composer_id()) }
+        .Stop => { if s.open is .Some(id) { let _ = s.ask(.StopReply { thread_id: id.clone() }, .Other) } }
+        .Retry => s.retry()
+        .Compose { what, rect, top } => { s.composer_rect = rect; s.composer.top = top; s.compose(move what) }
+        .Pasted { text } => s.composer.insert(text)
+        .ScrollTo { to } => { s.scroll = to }
+        .CopyMessage { index } => { if s.thread is .Some(t) && index < t.messages.len() { s.wants.push(.WriteClipboard { text: t.messages[index].text.clone() }) } }
+        .DismissNotice => { s.notice = .None }
+    }
+}
+
+/// Hands on the commands of the Settings screens. `Cmds.scope` can't be used: its body may not change `State`.
+priv fn pass_on(move own: ui.Cmds<app.settings.Msg>, mut cmds: ui.Cmds<Msg>) {
+    own.drain({ move effect => match move effect {
+        .Send { msg } => cmds.send(.Settings { msg: move msg })
+        .After { delay_ns, msg } => cmds.push(.After { delay_ns, msg: .Settings { msg: move msg } })
+        .Focus { key } => cmds.focus(key)
+        .Animate { key, prop, to, token } => cmds.animate(key, prop, to, token)
+        .Quit => cmds.quit()
+        .Fullscreen => cmds.fullscreen()
+        .Authority { change } => cmds.push(.Authority { change })
+    } })
+}
+
+/// Where the rename field lives, for `cmds.focus`.
+pub fn rename_id() -> ui.Id {
+    ui.key("window").child("page").child("sidebar").child("threads").child("rows").child("rename")
+}
+
+/// Shows a thread, or the New thread page. Only ever asks the server to read, so it can't affect
+/// a reply that is under way.
+priv fn State.go_to(mut s: State, move target: Option<str>) needs { protocol.Harness } {
+    s.page = .Chat
+    s.menu = .None
+    s.rename = .None
+    if target is .Some(id) { let _ = s.unread.remove(id) }
+    // Opening the open thread again only matters when loading it failed.
+    if target == s.open && s.load_error is .None { return }
+    let from = s.open.clone() ?? ""
+    let to = target.clone() ?? ""
+    let leaving = std.mem.replace(mut s.composer, s.drafts.remove(to) ?? Editor {})
+    leaving.dragging = false
+    leaving.composing = ""
+    if !leaving.text.is_empty() { s.drafts.insert(from, move leaving) }
+    s.open = move target
+    s.thread = .None
+    s.load_error = .None
+    s.fetching_thread = .None
+    s.scroll = .Follow
+    s.fetch_thread()
+}
+
+priv fn State.pick_model(mut s: State, move m: ModelRef) needs { protocol.Harness } {
+    s.menu = .None
+    let .Some(id) = s.open.clone() else { s.new_model = .Some(move m); return }
+    for t in mut s.threads { if t.id == id { t.account_id = m.account_id.clone(); t.model = m.model.clone() } }
+    let _ = s.ask(.SetThreadModel { thread_id: id, account_id: m.account_id, model: m.model }, .Other)
+}
+
+priv fn State.send(mut s: State) needs { protocol.Harness } {
+    if s.composer.is_blank() || s.creating || s.blocked() is .Some(_) { return }
+    if s.open is .Some(id) && s.is_working(id) { return }
+    let text = std.mem.replace(mut s.composer, Editor {}).text
+    s.notice = .None
+    match s.open.clone() {
+        .Some(id) => s.send_to(id, text)
+        .None => {
+            let m = s.current_model()
+            s.creating = true
+            let _ = s.ask(.CreateThread { account_id: m.account_id, model: m.model }, .Create { text })
+        }
+    }
+}
+
+pub fn State.send_to(mut s: State, thread_id: str, text: str) needs { protocol.Harness } {
+    let _ = s.ask(.SendMessage { thread_id: thread_id.clone(), text: text.clone() }, .Send { thread_id: thread_id.clone() })
+    let base: u64 = 0
+    if s.open == Option.Some(thread_id.clone()) {
+        if s.thread is .Some(t) { base = t.messages.len() }
+        s.show_sent(text)
+        s.scroll = .Follow
+    }
+    s.sending.push(Sending { thread_id: thread_id.clone(), text: text.clone(), base })
+}
+
+/// Shows a message we sent before the server has returned it.
+pub fn State.show_sent(mut s: State, text: str) {
+    let .Some(t) = std.mem.take(mut s.thread) else { return }
+    t.messages.push(protocol.Message { id: "", role: .User, text: text.clone() })
+    s.thread = .Some(move t)
+}
+
+priv fn State.retry(mut s: State) needs { protocol.Harness } {
+    let .Some(id) = s.open.clone() else { return }
+    if s.is_working(id) || s.blocked() is .Some(_) { return }
+    s.notice = .None
+    s.retrying.push(id.clone())
+    s.scroll = .Follow
+    let _ = s.ask(.RetryReply { thread_id: id.clone() }, .Retry { thread_id: id })
+}
+
+priv fn State.compose(mut s: State, move what: Compose) {
+    match move what {
+        .Insert { text } => s.composer.insert(text)
+        .Place { at, extend } => { s.composer.place(at, extend); s.composer.dragging = true }
+        .Move { to, extend } => s.composer.place(to, extend)
+        .SelectWord { at } => { s.composer.select_word(at); s.composer.dragging = false }
+        .SelectAll => s.composer.select(0, s.composer.text.len())
+        .Drag { at } => s.composer.place(at, true)
+        .Release => { s.composer.dragging = false }
+        .Composing { text } => { s.composer.composing = printable(text) }
+        .Focus { on } => { s.composer_focused = on; if !on { s.composer.composing = ""; s.composer.dragging = false } }
+        .Edit { key } => match key {
+            .Move { unit, right, extend } => s.composer.step(right, unit, extend)
+            .Delete { unit, right } => s.composer.delete(right, unit)
+            .SelectAll => s.composer.select(0, s.composer.text.len())
+            .Copy => s.copy_selection()
+            .Cut => { s.copy_selection(); if s.composer.anchor != s.composer.caret { s.composer.delete(false, .Grapheme) } }
+            .Paste => s.wants.push(.ReadClipboard)
+            .Undo => s.composer.undo()
+            .Redo => s.composer.redo()
+            .Pass => ()
+        }
+    }
+}
+
+priv fn State.copy_selection(mut s: State) {
+    let text = s.composer.selected()
+    if !text.is_empty() { s.wants.push(.WriteClipboard { text }) }
+}
+
+/// Puts text that could not be sent back in the message box it came from, before anything typed since.
+pub fn State.restore(mut s: State, thread_id: str, text: str) {
+    if (s.open.clone() ?? "") == thread_id {
+        s.composer = if s.composer.text.is_empty() { Editor.of(text) } else { Editor.of("$text\n${s.composer.text}") }
+        return
+    }
+    let later = if s.drafts.get_view(thread_id) is .Some(d) { "\n${d.text}" } else { "" }
+    s.drafts.insert(thread_id.clone(), Editor.of("$text$later"))
+}

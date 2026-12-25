@@ -33,7 +33,13 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - `IoChild` commands stop when their scope is cancelled. To honour a token from outside, cancel an inner scope from a small watcher task. See `live_sign_in` in `packages/providers/live.blood`.
 - Shared state: `std.sync.Shared.new_mutex(value)`, then `std.sync.Shared.with_mutex(s, { mut v => ... })`. Never do I/O inside.
 
+- `priv` methods are private to their file, but `priv` free functions are visible across the package.
+- Inside `fork { }`, call a named function instead of using closures such as `mutex.with`.
+- A test that forks needs `defer Task.cancel(move t)`, or `?` and `assert` won't compile.
+
 ## Layers
+
+- A wrapper layer can forward everything it doesn't change with `..`, which is handy for faulty stand-ins.
 
 - A layer for a `shareable` service can't need `std.sys.Env`, because `Env` isn't shareable. Pass in `std.sys.Env.snapshot()` when creating the layer.
 - A layer's `let` needs a written type. A layer can use `fails`, with `let x: T = f()?`.
@@ -60,7 +66,8 @@ Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limi
 ## Sockets
 
 - `std.sys.Unix.listen_with_mode(path, 64, 0o600)`, `accept` and `connect`; then `std.sys.Net.recv`, `send`, `readable`, `shutdown_write` and `close`.
-- To stop an accept loop, make the listener non-blocking. The prototype slept 5 ms between tries; `std.sys.Poll` is better.
+- For a loop over many sockets, use `std.sys.Poll`, with `Poller.waker` so other tasks can wake it. After a full send, look for more output before waiting, or a slow client stalls. See `packages/server/serve.blood`.
+- `listen_with_mode` needs 14 spare bytes of path length, because it creates the socket in a temporary subfolder first.
 - To stop a task blocked in `recv`, call `shutdown_write` so the other side closes.
 - On macOS an accepted socket inherits the listener's non-blocking mode.
 
@@ -71,3 +78,9 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 ## Window
 
 `ui.app.Runner.next(mut state, shell, draw, update)` in a `while` loop. Declare the window and `sh.every("name", std.time.millis(33), .Tick)` in `shell`, and drain a channel with `try_recv` in `update`. Turns stayed at about 33 ms while replies streamed.
+
+- `ui`'s own multi-line editor draws only on desktop and takes no input by itself. Ours is built on `v.on_input`, `ui.edit_key` and `ui.edit_step`.
+- An app can't set the position of `v.scroll`. To stay at the bottom, use `v.list` with your own `ui.ListAt`.
+- Focusing an ID that doesn't exist does nothing and gives no error. The top container's ID is `ui.key("its-name")`.
+- `Scene.input_with` and `dispatch_with` refuse an update that needs a service. `packages/app/screen_tests.blood` shows what to do instead.
+- `Runner.open_headless` with `with_window` and `sh.screenshot(path)` makes PNGs without touching the screen. Render every new screen and look at it, in dark and light.
