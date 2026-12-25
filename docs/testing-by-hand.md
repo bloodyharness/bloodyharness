@@ -185,12 +185,22 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Change the address of a server while there is text that isn't saved. The form warns first.
 - [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
 
+## New: several threads at once
+
+- [ ] ⌘-click some threads in the sidebar. They get a color, none opens, and nothing moves. The number is above the filter.
+- [ ] ⇧-click selects up to there. ⇧↑ and ⇧↓, Space and ⌘A do it by keyboard, and Esc selects none.
+- [ ] Right-click one of them: the menu is for all of them.
+- [ ] Delete them. One question shows the number and the names.
+- [ ] Archive them, go to the archived threads, and bring back several there.
+- [ ] Archive several of which one is still working. That one stays selected, and a line says why.
+
 ## New: saved prompts
 
 - [ ] In **Settings > General > Saved prompts**, add one with `{{topic}}` twice and `{{length}}` once in its text.
 - [ ] Type `/` in an empty message box. Your prompts are listed, and in a thread of a harness below its commands.
 - [ ] Choose it with the arrows and Enter. Nothing is sent. Type a topic and press Tab: both places have it, and the next one is selected.
 - [ ] Press Enter with a place still empty. It goes to that place instead of sending. Esc leaves the places as text, and then Enter sends.
+- [ ] Quit with a place still empty and start again. Enter still goes to it.
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
