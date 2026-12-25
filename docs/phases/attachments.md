@@ -1,0 +1,174 @@
+# Images and files in messages
+
+Status: designed, 2026-12-26, not built. The [questions](#questions-for-you) and [what Blood can't do](#what-blood-can-and-cant-do) come before building.
+
+## What it does
+
+You add pictures, PDFs and text files to a message: paste them, choose them with a button, or drop them on the window. They show as small tiles above the message box and in the message. The model sees them for as long as they are part of the conversation.
+
+For a file of the project, naming it with `@` will be better: the model reads it with its own tool, and its newest text. Attaching is for everything outside a project.
+
+## Where the bytes are
+
+`data/files/<thread>/<id>.<ending>`, beside the thread and never inside it. The thread only has an entry in `Message.attachments`:
+
+`Attachment { id, name, kind, media_type, bytes, width, height, pages }`
+
+- **A new field of the message, not a new kind of part.** An app or server from before can't read an unknown kind of part and would lose the thread. It skips an unknown field.
+- **A file never changes once it is sent.** What was sent stays as it was ([0011](../decisions/0011-history-only-grows.md)), so each picture is made ready once, before it is first sent, and that version is the one kept.
+- **Name:** only for showing. The server makes the ID, and the name never becomes a path.
+- **Before sending,** a file waits in `data/files/new/<id>` and belongs to a draft. What no draft or thread names is deleted a day later, and at the start.
+- Files are `0600`, like everything else. There is no `.bak`. A missing or damaged file costs only itself: the tile says so, and the model gets a line of text in its place.
+
+## Making a picture ready
+
+The app does it, so that a large photo needn't travel to a remote server. The server checks the result again, because it can't trust a client.
+
+1. Read its kind from its first bytes, never from its name.
+2. Turn it as the photo says (EXIF). Blood's decoder leaves that to us.
+3. Make it smaller if a side is over **2,000 points**. This is a setting.
+4. Write it anew, as PNG if it was one, otherwise as JPEG at quality 85. If PNG gets over 3.5 MB, JPEG too. Writing it anew also drops everything else in the file, such as **the place where a photo was taken**.
+
+2,000 fits everywhere: Anthropic refuses more than 3,000 with over 20 pictures in a request, and scales down to 2,576 or 1,568 itself. OpenAI's older models take 2,048. 3.5 MB become 4.7 MB as base64, below Bedrock's 5.
+
+Tried with Blood's `image` package on this busy Mac: a picture of 5000 × 3000 took 36 ms to read, 75 ms to make smaller and 7 ms to write as JPEG (20 as PNG).
+
+## Limits
+
+| What | Default | Setting |
+|---|---|---|
+| Longest side of a picture | 2,000 | 512 to 8,000 |
+| A picture before it is made smaller | 50 MB and 32 million points | No |
+| A PDF | 20 MB | 1 to 50 MB |
+| A text file | 256 KB | 16 KB to 1 MB |
+| Files in one message | 20 | No |
+| All files in one request | 20 MB, 27 MB as base64 | Yes |
+
+The last one matters most, because every request sends all files of the conversation again. When a new file doesn't fit, sending is refused with the sizes, and the message stays in the box. Compacting makes room. 27 MB is below the smallest limit of the providers we have, which is 30 MB for Claude at Google Cloud. Bedrock, which we don't have, takes 20.
+
+## What each API takes
+
+Read on 2026-12-26. Nothing here was tried with a real provider.
+
+| | Pictures | PDF | Limits | Tells what a model can see |
+|---|---|---|---|---|
+| **Anthropic** | `{"type":"image","source":{"type":"base64","media_type","data"}}`. JPEG, PNG, GIF, WebP | The same as `"document"` | Request 128 MB, picture 10 MB as base64, 8,000 points, 100 or 600 pictures, 100 or 600 PDF pages. Bedrock: request 20 MB, picture 5 MB. Google Cloud: 30 MB. Foundry: 32 MB | `capabilities.image_input` and `pdf_input` in the model list |
+| **OpenAI, Responses** | `{"type":"input_image","image_url":"data:…","detail"}`. PNG, JPEG, WebP, still GIF | `{"type":"input_file","filename","file_data":"data:…"}` | Request 512 MB, 1,500 pictures. Files under 50 MB, together too | No |
+| **OpenAI, Chat Completions** | `{"type":"image_url","image_url":{"url":"data:…","detail"}}` | `{"type":"file","file":{"filename","file_data"}}`, only PDF | As above. Tool results can only be text | No |
+| **Azure OpenAI** | As OpenAI | As OpenAI, not checked | Picture 20 MB | No |
+| **Google, Interactions** | `{"type":"image","data","mime_type"}`. PNG, JPEG, WebP, HEIC, HEIF | `{"type":"document","data","mime_type"}` | Request 100 MB, though the page on pictures still says 20. PDF 50 MB and 1,000 pages | Not found |
+| **Ollama** | `"images":["<base64>"]` in `/api/chat`. Through the Chat Completions address that we use: as OpenAI, to try | No | Not written down | `"vision"` in `capabilities` of `/api/show` |
+| **OpenRouter and other compatible ones** | As Chat Completions | Differs | Differs | OpenRouter: `architecture.input_modalities` |
+
+Pages: Anthropic [vision](https://platform.claude.com/docs/en/build-with-claude/vision), [image sizes](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates), [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support), [request sizes](https://platform.claude.com/docs/en/api/overview) and [model list](https://platform.claude.com/docs/en/api/models/list). OpenAI [images](https://developers.openai.com/api/docs/guides/images-vision), [files](https://developers.openai.com/api/docs/guides/file-inputs) and [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). [Azure](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/gpt-with-vision). Google [images](https://aistudio.google.com/docs/image-understanding), [documents](https://aistudio.google.com/docs/document-processing) and [sending files](https://aistudio.google.com/docs/file-input-methods). Ollama [vision](https://docs.ollama.com/capabilities/vision) and [API](https://raw.githubusercontent.com/ollama/ollama/main/docs/api.md). OpenRouter [models](https://openrouter.ai/docs/guides/overview/models).
+
+- **Always base64 in the request.** The providers' stores for files would keep your files with them, have to be cleaned up, and differ from each other. Addresses would need a public server.
+- **Files come before the text** of their message, as Anthropic recommends.
+- **Only PNG and JPEG are sent**, which all of them take. So HEIC, GIF and WebP need no rules of their own.
+- **Text files** go as text, with their name in front, to every model. They need nothing from the API.
+
+### Models that can't see pictures
+
+`ModelInfo` gets `sees` and `reads_pdf`, each yes, no or unknown. They come from the provider's model list, then from the price list (`modalities` at models.dev), and your own setting for the model goes first.
+
+The price list alone can't say no. It has this for all 10,839 of its models, but it says that `gpt-5.2` takes no PDF, while OpenAI's page says that every model that sees pictures does. So its no counts as unknown.
+
+- **No:** the tile says "This model can't see pictures", and Send is refused with a hint to another model. Nothing is left out silently.
+- **Unknown:** it is sent. If the provider refuses it, the error says so and offers **Try without the files**.
+- **You switch to such a model later:** earlier pictures become a line such as "[Picture: login.png, 1200 × 800, not shown to you]". A line above the box says how many. Going back to the first model sends them again.
+
+## Protocol
+
+Announced as `files`. The app shows nothing of this without it.
+
+A message is at most 16 MB of JSON, so files travel in pieces of **1 MB**, as base64. Small pieces also let the events of a running reply through in between.
+
+| Command | Answer |
+|---|---|
+| `StartFile { name, media_type, bytes, hash }` | `File { id, have }`. `have` says from where to go on |
+| `FilePiece { id, at, data }` | `Done`, once it is on the disk |
+| `EndFile { id }` | `FileReady { attachment }` after checking size, hash and content, or why not |
+| `GetFile { thread_id, file_id, at }` | `FileData { data, at, bytes }`, one piece |
+| `DropFile { id }` | `Done`. Only for one that wasn't sent |
+
+`SendMessage`, `EditMessage` and `Queue…` get `files: [id]`, and so does a draft.
+
+- **One piece is on its way at a time** for each file. After a lost connection the app asks with the same hash and goes on at `have`. Nothing is sent twice.
+- **Remote servers** need nothing more: it is the same connection. The tile shows how far it is, and Send waits for it.
+- **The app keeps small pictures** in memory, up to 64 MB, and fetches others when they come into view. It never gets a path on the server.
+
+## The rest of the app
+
+| | |
+|---|---|
+| **Versions** | Each version has its own list. Editing a message starts with its files, and you can take some away or add some. Files of other versions stay |
+| **Fork** | The files that the copy needs are copied too, as hard links where the disk can do it. So each thread owns its folder and can be deleted alone |
+| **Delete a thread** | First its file, then its folder, as with `calls/`. If that is interrupted, the next start finishes it |
+| **Queue** | A queued message keeps its files. Deleting it deletes them |
+| **Export** | Markdown and JSON name them: "[Picture: login.png]". A second choice, **with files**, writes a folder with the text and the files in it |
+| **Search** | Finds names. The text of a text file counts as well. Not what is in a PDF |
+| **Titles** | The model for titles gets the names only, never the files |
+| **Reports** | Nothing new: the provider counts them as input |
+| **Copy** | Copy on a message copies its text. A picture has its own Copy and Save |
+| **Secrets** | A file that usually holds keys, such as `.env`, asks first. The same list as for tools |
+
+## Compacting
+
+The estimate can't know a picture's size from its text, so it needs a number that is safe for all:
+
+- **Picture:** the larger of `⌈w/28⌉ × ⌈h/28⌉` and 1.2 × `⌈w/32⌉ × ⌈h/32⌉`, so at most about 5,200 tokens at 2,000 × 2,000. Models that scale it down take less. A few old OpenAI models count in tiles, and `gpt-4o-mini` counts far more, 25,500 tokens for a square picture and up to 48,200 for a long one. So for it, and for each model that surprises us, the correction from the last request helps only afterwards. The path for "too long" stays the safety net.
+- **PDF:** for each page, 3,000 tokens for its text and 1,600 for its picture, or 4,800 for Claude 4.7 and later. These are the largest numbers on Anthropic's pages, which don't say how large a page is drawn. Google says at most 1,120, and OpenAI gives no number. The server counts the pages. If it can't, it takes the size: a page for each 50 KB, and at least one.
+- **The correction** learns from text only. A request with pictures would teach it a wrong ratio, so their estimate is taken away before it is compared.
+
+**The summary:** the writer of the summary gets the pictures if it can see them, otherwise their names. After the mark, pictures from before it are no longer sent, and the summary says what mattered in them. Your newest messages keep theirs. The files themselves stay, so you still see everything.
+
+## What a harness gets
+
+ACP has three ways ([content](https://agentclientprotocol.com/protocol/content)):
+
+- **Pictures** as an `image` block with base64, if the harness announces `image`.
+- **Text files** as a `resource` with its text, if it announces `embeddedContext`.
+- **Otherwise a `resource_link`** to the file in our data folder. Every harness must take these, and it runs on the server's computer, so it can read the file. But it reads outside its project and may ask you for that.
+
+A harness that can take none of it in a useful way gets the same refusal as a model that can't see. Tools of a harness that return pictures are out of scope.
+
+## Safety
+
+- **A file is data from anywhere.** Size and points are checked before anything is decoded, against pictures that are small as a file and huge when opened. Decoding fails with an error and never ends the program.
+- The server decodes nothing. It reads the header for the size, and compares it with what the app said.
+- A PDF is passed on and never opened by us, apart from counting its pages.
+- Text in a picture can try to steer the model. Permissions don't change by that: questions are asked as before.
+- `config.json`, logs and reports never hold names or content of files.
+
+## What Blood can and can't do
+
+Read in version 0.0.22. Only reading and writing pictures was tried, on macOS:
+
+| | macOS | Linux |
+|---|---|---|
+| Read PNG, JPEG, GIF, make smaller, write PNG and JPEG (`image`) | Yes. WebP not tried | Same code, not tried |
+| HEIC, the usual format of iPhone photos | **No.** `sips`, a program of macOS, can change it to JPEG | No |
+| Choose files (`ui.desktop.open_files`) | Yes | **No** |
+| Paste a picture or files (`clipboard_read_png`, `clipboard_read_files`) | Yes | **No**, only text |
+| **Drop files on the window** | **No.** The window library reports no such event | **No** |
+
+- **Dropping can't be built with Blood 0.0.22.** It needs an event in its window library, or our own code against macOS inside its window. The second is a workaround that breaks with the next version. So we'd ask Blood for it, and build paste and choose now.
+- **On Linux** none of the three works. There, a path typed or pasted into the box can be offered as a file. It works everywhere, and needs nothing from the system.
+
+## Order
+
+Each can be released by itself.
+
+1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export.
+2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary.
+3. **PDF.**
+4. **Harnesses**, once the first real one runs.
+5. **Dropping**, once Blood has it.
+
+Before 2, someone with keys should send one small picture to each provider that you use.
+
+## Questions for you
+
+1. **Is it fine to start without dropping?** Paste, a button and a typed path work on macOS now.
+2. **Always make pictures smaller, to 2,000 points?** It is cheaper and works everywhere. Very fine print in a large screenshot can get lost. The setting allows more.
+3. **Should pictures go to the model that writes summaries?** They cost again there, but otherwise it can't know what was in them.

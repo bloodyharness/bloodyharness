@@ -1,0 +1,444 @@
+/// An open file: loading it piece by piece, where it is scrolled to, what is selected or found in it, and
+/// what the model changed there.
+namespace app
+
+/// How much of a file is loaded by itself, how much more each time the user asks, and the most.
+priv const LOADED_AT_ONCE: u64 = 4194304
+priv const AT_MOST: u64 = 33554432
+priv const TRIES_TO_READ: u64 = 5
+
+/// What has arrived of one version of a file.
+pub struct FileLoad {
+    pub version: str = ""
+    pub size: u64 = 0
+    /// `.None` until the first piece is here.
+    pub content: Option<protocol.FileContent> = .None
+    pub secret: bool = false
+    pub damaged: bool = false
+    /// Lines end with `\n` only, whatever the file has.
+    pub text: str = ""
+    pub is_windows: bool = false
+    /// A picture's bytes.
+    data: Vec<u8> = []
+    /// Where lines start.
+    pub lines: Vec<u64> = [0]
+    /// How long the longest line is, in bytes.
+    pub longest: u64 = 0
+    pub next: Option<u64> = .None
+}
+
+/// What is selected: from `anchor` to `now`, which are stretches when words or lines are.
+@derive(Copy, Eq, Show)
+pub struct FileSelection { anchor: (u64, u64), now: (u64, u64), grain: FileGrain, dragging: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum FileGrain { Letter, Word, Line }
+
+pub struct FileFind {
+    pub field: ui.TextField = ui.TextField {}
+    needle: str = ""
+    version: str = ""
+    length: u64 = 0
+    pub hits: Vec<(u64, u64)> = []
+    pub at: u64 = 0
+}
+
+pub struct FileView {
+    pub path: str
+    pub shown: FileLoad = FileLoad {}
+    /// A newer version on its way. The old one stays until it is complete.
+    coming: Option<FileLoad> = .None
+    fetching: Option<u64> = .None
+    tries: u64 = 0
+    /// How far to load.
+    limit: u64 = LOADED_AT_ONCE
+    stale: bool = true
+    pub failed: str = ""
+    pub at: PaneAt = PaneAt {}
+    /// A line to bring into view once it is loaded, and the one that was.
+    goto: Option<u64> = .None
+    pub spot: Option<u64> = .None
+    pub selection: Option<FileSelection> = .None
+    pub sliding: bool = false
+    pub find: Option<FileFind> = .None
+    pub image: Option<FileImage> = .None
+    /// Which of the model's changes is shown in place of the file.
+    pub change: Option<u64> = .None
+    pub change_at: PaneAt = PaneAt {}
+}
+
+/// `id` is none if it can't be shown, and `problem` says why.
+pub struct FileImage { pub id: ui.ImageId, pub w: u64, pub h: u64, pub problem: str }
+
+pub enum ViewMsg {
+    Look { at: PaneAt }
+    /// The pointer went down on byte `at`.
+    Press { at: u64, grain: FileGrain, extend: bool }
+    Drag { at: u64, look: Option<PaneAt> }
+    Slide { at: u64 }
+    Release
+    SelectAll
+    Unselect
+    Copy
+    LoadMore
+    OpenFind
+    CloseFind
+    TypeFind { change: ui.FieldChange }
+    StepFind { down: bool }
+    /// `.None` shows the file.
+    Change { index: Option<u64> }
+    LookChange { at: PaneAt }
+}
+
+// ----------------------------------------------------------------- loading
+
+fn FileLoad.add(mut l: FileLoad, move p: protocol.FilePiece) {
+    if l.content.is_none() { l.secret = p.secret }
+    l.version = p.version
+    l.size = p.size
+    l.next = p.next
+    if p.damaged { l.damaged = true }
+    // Each piece is Base64 by itself. What can't be read is missing, and so the picture is damaged.
+    if !p.data.is_empty() && (try std.enc.base64_decode_vec(std.bytes.of_str(p.data), .Standard)) is .Ok(bytes) { l.data.append_move(move bytes) }
+    if p.content == protocol.FileContent.Text {
+        let text = if p.text.contains("\r\n") { l.is_windows = true; p.text.replace("\r\n", "\n") } else { p.text }
+        // The two halves of a line's end came apart.
+        if l.text.ends_with("\r") && text.starts_with("\n") { l.is_windows = true; l.text = l.text[0..l.text.len() - 1].clone() }
+        let from = l.text.len()
+        for i in 0..text.len() {
+            if text.byte(i) != '\n' { continue }
+            let start = from + i + 1
+            l.longest = std.num.max(l.longest, start - l.lines[l.lines.len() - 1])
+            l.lines.push(start)
+        }
+        l.text.push(text)
+        l.longest = std.num.max(l.longest, l.text.len() - l.lines[l.lines.len() - 1])
+    }
+    l.content = .Some(move p.content)
+}
+
+/// How many lines there are to see.
+pub fn FileLoad.line_count(l: FileLoad) -> u64 { if l.text.is_empty() || l.text.ends_with("\n") { l.lines.len() - 1 } else { l.lines.len() } }
+
+/// The line with byte `at`, counted from 0.
+pub fn FileLoad.line_of(l: FileLoad, at: u64) -> u64 {
+    let (lo, hi) = (0u64, l.lines.len())
+    while hi - lo > 1 { let mid = (lo + hi) / 2; if l.lines[mid] <= at { lo = mid } else { hi = mid } }
+    lo
+}
+
+/// Where line `n` starts and where it ends, without its line break.
+pub fn FileLoad.line_at(l: FileLoad, n: u64) -> (u64, u64) {
+    if n >= l.lines.len() { return (l.text.len(), l.text.len()) }
+    (l.lines[n], if n + 1 < l.lines.len() { l.lines[n + 1] - 1 } else { l.text.len() })
+}
+
+fn State.open_file(mut s: State, i: u64, path: str, line: Option<u64>) needs { protocol.Harness } {
+    if s.files.places[i].file is .Some(f) && f.path == path {
+        let again = std.mem.take(mut s.files.places[i].file) ?? return
+        again.change = .None
+        if line.is_some() { again.goto = line; again.arrive() }
+        if !again.failed.is_empty() { again.failed = ""; again.stale = true }
+        s.files.places[i].file = .Some(move again)
+    } else {
+        s.close_file(i)
+        s.files.places[i].file = .Some(FileView { path: path.clone(), goto: line })
+    }
+    s.files.places[i].file_first = true
+    s.files.changed = true
+}
+
+fn State.close_file(mut s: State, i: u64) {
+    let old = std.mem.take(mut s.files.places[i].file) ?? return
+    if old.image is .Some(x) && !x.id.is_none() { s.wants.push(.DropImage { image: x.id }) }
+    s.files.changed = true
+}
+
+/// Asks for the next piece of the open file, if there is any to want.
+fn State.read_file(mut s: State, i: u64) needs { protocol.Harness } {
+    let f = std.mem.take(mut s.files.places[i].file) ?? return
+    if f.fetching.is_none() && f.failed.is_empty() {
+        let ask: Option<(u64, str)> = .None
+        if f.stale {
+            f.stale = false
+            f.coming = if f.shown.content.is_some() { .Some(FileLoad {}) } else { .None }
+            f.shown = if f.shown.content.is_some() { f.shown } else { FileLoad {} }
+            ask = .Some((0, ""))
+        } else {
+            let l = if f.coming is .Some(c) { c } else { f.shown }
+            let pictured = l.content is .Some(c) && c is .Image { .. }
+            if l.next is .Some(from) && (pictured || from < f.limit) { ask = .Some((from, l.version.clone())) }
+        }
+        if ask is .Some((from, version)) { f.fetching = .Some(s.ask_files(s.files.places[i].project_id, .Read { path: f.path.clone(), from, version }, .Piece { path: f.path.clone() })) }
+    }
+    s.files.places[i].file = .Some(move f)
+}
+
+fn State.piece_came(mut s: State, i: u64, id: u64, path: str, move piece: protocol.FilePiece) {
+    let f = std.mem.take(mut s.files.places[i].file) ?? return
+    if f.path != path || f.fetching != Option.Some(id) { s.files.places[i].file = .Some(move f); return }
+    f.fetching = .None
+    let done = false
+    if std.mem.take(mut f.coming) is .Some(c) {
+        c.add(move piece)
+        // Until as much of it is here as is on screen.
+        let pictured = c.content is .Some(x) && x is .Image { .. }
+        if c.next is .Some(n) && (pictured || n < f.limit) { f.coming = .Some(move c) }
+        else {
+            let line = f.shown.line_of(f.at.at)
+            let same = c.version == f.shown.version && c.text == f.shown.text
+            if !same { f.selection = .None; f.spot = .None }
+            f.shown = move c
+            if !same { f.at = PaneAt { at: f.shown.line_at(std.num.min(line, f.shown.lines.len() - 1)).0 } }
+            done = true
+        }
+    } else { f.shown.add(move piece); done = f.shown.next.is_none() }
+    if f.shown.next.is_none() && f.fetching.is_none() { f.tries = 0 }
+    f.arrive()
+    f.search()
+    if done && f.shown.content is .Some(c) && c is .Image { .. } {
+        let data = std.mem.take(mut f.shown.data)
+        if data.is_empty() { f.image = .Some(FileImage { id: ui.ImageId.none(), w: 0, h: 0, problem: "This picture is too large to show here." }) }
+        else { s.wants.push(.ShowImage { project_id: s.files.places[i].project_id.clone(), path: f.path.clone(), version: f.shown.version.clone(), data }) }
+    }
+    s.files.places[i].file = .Some(move f)
+}
+
+fn State.piece_refused(mut s: State, i: u64, id: u64, path: str, error: protocol.Error) {
+    let f = std.mem.take(mut s.files.places[i].file) ?? return
+    if f.path == path && f.fetching == Option.Some(id) {
+        f.fetching = .None
+        f.coming = .None
+        f.tries += 1
+        // It changed while we read it, so begin again.
+        if error.kind == .Busy && f.tries < TRIES_TO_READ {
+            f.stale = true
+            if f.shown.next.is_some() { f.shown = FileLoad {} }
+        } else { f.failed = printable(error_words(error)); f.tries = 0 }
+    }
+    s.files.places[i].file = .Some(move f)
+}
+
+/// What the platform made of a picture's data.
+fn State.image_came(mut s: State, move msg: FilesMsg) {
+    let .ImageReady { project_id, path, version, image, w, h, problem } = move msg else { return }
+    let at = s.files.places.find_index({ p => p.project_id == project_id })
+    if at is .Some(i) && std.mem.take(mut s.files.places[i].file) is .Some(f) {
+        let fits = f.path == path && f.shown.version == version
+        if fits {
+            if f.image is .Some(old) && !old.id.is_none() { s.wants.push(.DropImage { image: old.id }) }
+            f.image = .Some(FileImage { id: image, w, h, problem })
+        }
+        s.files.places[i].file = .Some(move f)
+        if fits { return }
+    }
+    if !image.is_none() { s.wants.push(.DropImage { image }) }
+}
+
+/// Goes to the line that was asked for, once it is here.
+fn FileView.arrive(mut f: FileView) {
+    let .Some(n) = f.goto else { return }
+    if n + 1 >= f.shown.lines.len() && f.shown.next.is_some() {
+        // Further down than is loaded by itself.
+        if f.shown.next is .Some(at) && at >= f.limit && f.limit < AT_MOST { f.limit = std.num.min(f.limit + LOADED_AT_ONCE, AT_MOST) }
+        return
+    }
+    if f.shown.content.is_none() { return }
+    f.goto = .None
+    let line = std.num.min(n, f.shown.line_count().saturating_sub(1))
+    f.spot = .Some(line)
+    f.show_byte(f.shown.line_at(line).0)
+}
+
+/// Scrolls so that byte `at` is a little below the top.
+fn FileView.show_byte(mut f: FileView, at: u64) {
+    let line = f.shown.line_of(at)
+    let from = f.shown.line_at(line.saturating_sub(4)).0
+    // Lines can be so long that the one above starts screens before.
+    f.at = PaneAt { at: if at - from > 2000 { at } else { from } }
+}
+
+// ---------------------------------------------------------------- the user
+
+fn State.update_view(mut s: State, i: u64, move msg: ViewMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    let f = std.mem.take(mut s.files.places[i].file) ?? return
+    match move msg {
+        .Look { at } => { f.at = at }
+        .Press { at, grain, extend } => {
+            let here = f.shown.stretch(at, grain)
+            let anchor = if extend && f.selection is .Some(x) { x.anchor } else { here }
+            f.selection = .Some(FileSelection { anchor, now: here, grain, dragging: true })
+            f.spot = .None
+        }
+        .Drag { at, look } => {
+            if f.selection is .Some(x) && x.dragging { f.selection = .Some(FileSelection { now: f.shown.stretch(at, x.grain), ..x }) }
+            if look is .Some(to) { f.at = to }
+        }
+        .Slide { at } => { f.sliding = true; f.at = PaneAt { at: f.shown.line_at(f.shown.line_of(at)).0 } }
+        .Release => { f.sliding = false; if f.selection is .Some(x) { f.selection = if f.selected().0 == f.selected().1 { .None } else { .Some(FileSelection { dragging: false, ..x }) } } }
+        .SelectAll => { f.selection = .Some(FileSelection { anchor: (0, 0), now: (f.shown.text.len(), f.shown.text.len()), grain: .Letter }) }
+        .Unselect => { f.selection = .None; f.spot = .None }
+        .Copy => { let (lo, hi) = f.selected(); if hi > lo { s.copy_text(f.shown.text[lo..hi].clone(), mut cmds) }; s.menu = .None; cmds.focus(file_view_id()) }
+        .LoadMore => { f.limit = std.num.min(f.limit + LOADED_AT_ONCE, AT_MOST); s.files.changed = true }
+        .OpenFind => {
+            let x = std.mem.take(mut f.find) ?? FileFind {}
+            let (lo, hi) = f.selected()
+            if hi > lo && hi - lo <= 200 && !f.shown.text[lo..hi].contains("\n") { x.field.set(f.shown.text[lo..hi].clone()) }
+            x.field.select_all()
+            f.find = .Some(move x)
+            f.search()
+            cmds.focus(file_find_id())
+        }
+        .CloseFind => { f.find = .None; cmds.focus(file_view_id()) }
+        .TypeFind { change } => {
+            if std.mem.take(mut f.find) is .Some(x) { let _ = x.field.apply_change(change); f.find = .Some(move x) }
+            if f.search() { f.show_hit() }
+        }
+        .StepFind { down } => {
+            if std.mem.take(mut f.find) is .Some(x) {
+                let n = x.hits.len()
+                if n > 0 { x.at = if down { (x.at + 1) % n } else { (x.at + n - 1) % n } }
+                f.find = .Some(move x)
+                f.show_hit()
+            }
+        }
+        .Change { index } => { f.change = index; f.change_at = PaneAt {} }
+        .LookChange { at } => { f.change_at = at }
+    }
+    let (change, path) = (f.change, f.path.clone())
+    s.files.places[i].file = .Some(move f)
+    // Its difference is with the call, on the server.
+    if change is .Some(k) {
+        let ids = s.changes_of(path)
+        if k < ids.len() && !(s.cards.view_of(ids[k]) is .Some(c) && (c.detail.is_some() || c.fetching.is_some())) { s.load_card(ids[k]) }
+    }
+}
+
+/// The word or line around byte `at`, or just that place.
+fn FileLoad.stretch(l: FileLoad, at: u64, grain: FileGrain) -> (u64, u64) {
+    let place = std.num.min(at, l.text.len())
+    match grain {
+        .Letter => (place, place)
+        .Line => { let n = l.line_of(place); (l.line_at(n).0, if n + 1 < l.lines.len() { l.lines[n + 1] } else { l.text.len() }) }
+        .Word => {
+            let (lo, hi) = (place, place)
+            while lo > 0 && is_word_byte(l.text.byte(lo - 1)) { lo -= 1 }
+            while hi < l.text.len() && is_word_byte(l.text.byte(hi)) { hi += 1 }
+            if lo == hi && hi < l.text.len() && l.text.byte(hi) != '\n' { hi += 1 }
+            (lo, hi)
+        }
+    }
+}
+
+priv fn is_word_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 128 }
+
+/// The selected bytes, or nothing at 0.
+pub fn FileView.selected(f: FileView) -> (u64, u64) {
+    let .Some(x) = f.selection else { return (0, 0) }
+    let hi = std.num.min(std.num.max(x.anchor.1, x.now.1), f.shown.text.len())
+    (std.num.min(std.num.min(x.anchor.0, x.now.0), hi), hi)
+}
+
+/// The first and the last line that have something selected, counted from 0.
+pub fn FileView.selected_lines(f: FileView) -> Option<(u64, u64)> {
+    let (lo, hi) = f.selected()
+    if hi <= lo { return .None }
+    .Some((f.shown.line_of(lo), f.shown.line_of(hi - 1)))
+}
+
+pub fn lines_words(first: u64, last: u64) -> str { if first == last { "line ${first + 1}" } else { "lines ${first + 1} to ${last + 1}" } }
+
+/// The selected lines for a message: where they are from, and the lines as a block of code.
+fn FileView.quoted_lines(f: FileView) -> Option<str> {
+    let .Some((first, last)) = f.selected_lines() else { return .None }
+    let text: view str = f.shown.text[f.shown.line_at(first).0..f.shown.line_at(last).1]
+    // Longer than any row of backticks inside.
+    let fence = "```"
+    let run: u64 = 0
+    for b in std.bytes.of_str(text) { run = if b == '`' { run + 1 } else { 0 }; if run >= fence.len() { fence.push("`") } }
+    let name = file_name(f.path)
+    let dot = name.rfind(".") ?? 0
+    let kind = if dot > 0 { name[dot + 1..name.len()].clone() } else { "" }
+    .Some("`${revealed(f.path)}`, ${lines_words(first, last)}:\n$fence$kind\n$text\n$fence\n")
+}
+
+// ----------------------------------------------------------------- finding
+
+priv const MOST_HITS_IN_FILE: u64 = 10000
+
+priv fn small_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Where `text` has `needle`, whatever the size of plain letters.
+priv fn hits_in(text: str, needle: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = needle.len()
+    if n == 0 || text.len() < n { return out }
+    let low = [small_byte(b) for b in std.bytes.of_str(needle)]
+    let all = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i + n <= all.len() {
+        if small_byte(all[i]) == low[0] {
+            let k: u64 = 1
+            while k < n && small_byte(all[i + k]) == low[k] { k += 1 }
+            if k == n { out.push((i, i + n)); if out.len() >= MOST_HITS_IN_FILE { return out }; i += n; continue }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Looks again if the words or the text are new. True if they were.
+fn FileView.search(mut f: FileView) -> bool {
+    let x = std.mem.take(mut f.find) ?? return false
+    let fresh = x.field.value != x.needle || x.version != f.shown.version || x.length != f.shown.text.len()
+    if fresh {
+        let typed = x.field.value != x.needle
+        x.needle = x.field.value.clone()
+        x.version = f.shown.version.clone()
+        x.length = f.shown.text.len()
+        x.hits = hits_in(f.shown.text, x.needle)
+        // The first one from where the user is.
+        if typed { x.at = x.hits.find_index({ h => h.0 >= f.at.at }) ?? 0 }
+        x.at = std.num.min(x.at, x.hits.len().saturating_sub(1))
+    }
+    f.find = .Some(move x)
+    fresh
+}
+
+fn FileView.show_hit(mut f: FileView) {
+    let at: Option<u64> = if f.find is .Some(x) && x.at < x.hits.len() { .Some(x.hits[x.at].0) } else { .None }
+    if at is .Some(b) { f.show_byte(b) }
+}
+
+// ---------------------------------------------------------- from tool cards
+
+/// The line that a card's file is opened at, counted from 0: the first change, or what was read first.
+fn State.line_of_call(s: State, id: str, arguments: str) -> Option<u64> {
+    if s.cards.view_of(id) is .Some(c) && c.detail is .Some(d) && !d.diff.is_empty() { return first_change(d.diff) }
+    if (try std.json.Value.parse(arguments)) is .Ok(v) && v.get_view("from_line") is .Some(n) && n.as_i64() is .Some(x) && x > 0 { return .Some((x - 1).to_u64()) }
+    .None
+}
+
+/// The first line of a difference that was added or is where something was removed.
+fn first_change(diff: str) -> Option<u64> {
+    let at: Option<u64> = .None
+    for l in diff.split("\n") {
+        if l.starts_with("@@") {
+            if at.is_some() { break }
+            let plus = l.find(" +") ?? continue
+            let n: u64 = 0
+            for b in std.bytes.of_str(l[plus + 2..l.len()]) { if b < '0' || b > '9' || n > 100000000 { break }; n = n * 10 + (b - '0').to_u64() }
+            at = .Some(n.saturating_sub(1))
+        } else if at is .Some(n) { if l.starts_with(" ") { at = .Some(n + 1) } else { break } }
+    }
+    at
+}
+
+fn State.open_from_card(mut s: State, id: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(root) = s.open_root() else { return }
+    let found: Option<(str, Option<u64>)> = .None
+    if s.thread is .Some(t) && find_call(t, id) is .Some((i, k)) && t.messages[i].parts[k].body is .ToolCall { tool, arguments, .. } {
+        if in_project(root, CallWords.of(tool, arguments).file) is .Some(path) { found = .Some((path, s.line_of_call(id, arguments))) }
+    }
+    if found is .Some((path, line)) { cmds.send(.Files { msg: .Open { path: path.clone(), line } }) }
+}

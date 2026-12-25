@@ -185,6 +185,20 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Change the address of a server while there is text that isn't saved. The form warns first.
 - [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
 
+## New: the header in a narrow window, and hints in fields
+
+- [ ] Open a harness thread and make the window narrow (about 700 points). The title stays readable. The harness's mode, then the permissions, then the view become signs, and only the model's name is cut.
+- [ ] Rest the pointer on a sign. After half a second it says what is chosen, for example "Permissions: Asks", and stays while the pointer moves on the sign. A click opens the same menu as before.
+- [ ] Look at empty fields in both themes: the filter, find, the palette, renaming, settings and reports. Their hints are gray, and what you type isn't.
+
+## New: titles written by a model
+
+- [ ] Settings > General > Thread titles: nobody writes them at first, and a new thread is called by its first message.
+- [ ] Choose a model. With the mock server, `mock-limit-8000` writes "About" and your first words. The title of a new thread changes shortly after the first reply, and nothing in the list moves.
+- [ ] Rename a thread. Its title stays, whatever you send.
+- [ ] Reports says how much went into titles.
+- [ ] **With a real model:** are the titles good, and in the language you wrote in? No test can tell.
+
 ## New: several threads at once
 
 - [ ] ⌘-click some threads in the sidebar. They get a color, none opens, and nothing moves. The number is above the filter.
