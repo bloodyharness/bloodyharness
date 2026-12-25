@@ -185,6 +185,12 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Change the address of a server while there is text that isn't saved. The form warns first.
 - [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
 
+## New: the header in a narrow window, and hints in fields
+
+1. Open a harness thread and make the window narrow (about 700 points). The title stays readable. The harness's mode, then the permissions, then the view become signs, and only the model's name is cut.
+2. Rest the pointer on a sign. After half a second it says what is chosen, for example "Permissions: Asks", and stays while the pointer moves on the sign. A click opens the same menu as before.
+3. Look at empty fields in both themes: the filter, find, the palette, renaming, settings and reports. Their hints are gray, and what you type isn't.
+
 ## New: titles written by a model
 
 - [ ] Settings > General > Thread titles: nobody writes them at first, and a new thread is called by its first message.
