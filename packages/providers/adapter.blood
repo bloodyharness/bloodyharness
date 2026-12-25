@@ -53,7 +53,10 @@ pub struct Reader {
     priv incomplete: bool = false
     /// The reply is a refusal, which only its end can say.
     priv refused: bool = false
-    priv input_tokens: u64 = 0
+    /// What the provider counted so far.
+    priv usage: Option<protocol.Usage> = .None
+    /// How a Chat Completions reply ended. The counts can still follow.
+    priv ended: Option<protocol.Finish> = .None
     priv gathered: u64 = 0
 }
 
@@ -71,9 +74,15 @@ priv struct Block {
     signature: str = ""
     /// Google's summary, one entry for each delta.
     summary: Vec<std.json.Value> = []
+    /// OpenAI's number of the summary section being written.
+    section: u64 = 0
+    /// Reasoning that is passed on as it arrives.
+    live: bool = false
+    /// Its complete part was passed on early, so the rest is ignored.
+    given: bool = false
 }
 
-priv struct Held { index: u64, part: protocol.Part }
+priv struct Held { index: u64, part: protocol.Part, shown: bool }
 
 /// Counts reasoning and arguments that arrived.
 fn Reader.gather(mut r: Reader, bytes: u64) fails { protocol.Error } {
@@ -81,9 +90,20 @@ fn Reader.gather(mut r: Reader, bytes: u64) fails { protocol.Error } {
     if r.gathered > MAX_GATHERED { fail protocol.Error { kind: .Provider, message: "The provider sent more reasoning or arguments than fit in a reply" } }
 }
 
-/// Starts a block, in place of an unfinished one with the same number.
-fn Reader.start(mut r: Reader, move b: Block) {
+/// Starts a block, in place of an unfinished one with the same number. Reasoning is announced at once, even
+/// without text, unless something before it still waits: then it comes only as a whole, so that the
+/// complete parts keep their order.
+fn Reader.start(mut r: Reader, mut step: Step, move b: Block) {
+    if r.open.any({ o => o.index == b.index && o.live }) { r.close_live(mut step) }
     let _ = r.stop(b.index)
+    if !b.is_call {
+        // Without a seal it doesn't matter what follows them.
+        if !r.held.any({ h => h.part.extra.is_some() }) { r.release(mut step, true) }
+        if r.held.is_empty() && !r.open.any({ o => !o.given }) {
+            b.live = true
+            step.pieces.push(.Reasoning { text: b.text.clone() })
+        }
+    }
     r.open.push(move b)
 }
 
@@ -93,43 +113,75 @@ fn Reader.stop(mut r: Reader, index: u64) -> Option<Block> {
     r.open.try_remove(i)
 }
 
-/// Adds to the reasoning or the call with this number. A piece that belongs to neither is ignored.
-fn Reader.more(mut r: Reader, index: u64, is_call: bool, text: str) fails { protocol.Error } {
+/// Adds to the call with this number. A piece that belongs to no call is ignored.
+fn Reader.more(mut r: Reader, index: u64, text: str) fails { protocol.Error } {
     r.gather(text.len())?
-    for b in mut r.open { if b.index == index && b.is_call == is_call { b.text.push(text) } }
+    for b in mut r.open { if b.index == index && b.is_call { b.text.push(text) } }
 }
 
-/// Keeps a complete part until it is clear what follows, in the order of the numbers.
-fn Reader.hold(mut r: Reader, index: u64, move part: protocol.Part) {
+/// Adds to the reasoning with this number, and passes it on at once if it was announced.
+fn Reader.think(mut r: Reader, mut step: Step, index: u64, text: str) {
+    if text.is_empty() { return }
+    for b in mut r.open {
+        if b.index != index || b.is_call || b.given { continue }
+        b.text.push(text)
+        if b.live { step.pieces.push(.Reasoning { text: text.clone() }) }
+    }
+}
+
+/// Ends announced reasoning that something else interrupted, with the text so far. It can't go back.
+priv fn Reader.close_live(mut r: Reader, mut step: Step) {
+    for b in mut r.open {
+        if !b.live || b.given { continue }
+        b.given = true
+        step.pieces.push(.Whole { part: protocol.Part { body: .Reasoning { text: b.text.clone() } } })
+    }
+}
+
+/// Keeps a complete part until it is clear what follows, in the order of the numbers. `shown` says that it
+/// was announced, so nothing may get before it and it must follow even when it is empty.
+fn Reader.hold(mut r: Reader, index: u64, move part: protocol.Part, shown: bool = false) {
     if r.incomplete && part.body is .Reasoning { .. } { part.extra = .None }
     let at = r.held.len()
-    while at > 0 && r.held[at - 1].index > index { at -= 1 }
-    r.held.insert(at, Held { index, part: move part }) ?? ()
+    while at > 0 && r.held[at - 1].index > index && !r.held[at - 1].shown { at -= 1 }
+    r.held.insert(at, Held { index, part: move part, shown }) ?? ()
 }
+
+/// Whether the reply has a complete call.
+fn Reader.has_calls(r: Reader) -> bool { r.called || r.held.any({ h => h.part.body is .ToolCall { .. } }) }
 
 /// Passes on what was held. `keep` says that what follows is stored too, so that reasoning just before it
 /// can go back. Reasoning before a call always can.
 fn Reader.release(mut r: Reader, mut step: Step, keep: bool) {
+    r.close_live(mut step)
     if r.held.is_empty() { return }
     let held = move std.mem.take(mut r.held)
     let calls: u64 = 0
     for h in held { if h.part.body is .ToolCall { .. } { calls += 1 } }
     for h in move held {
+        let shown = h.shown
         let part = move h.part
         if part.body is .ToolCall { .. } { calls -= 1; r.called = true } else {
             if !keep && calls == 0 { part.extra = .None } else if part.extra.is_some() { r.sealed = true }
         }
         let empty = part.body is .Reasoning { text } && text.is_empty()
-        if !empty || part.extra.is_some() { step.pieces.push(.Whole { part: move part }) }
+        if shown || !empty || part.extra.is_some() { step.pieces.push(.Whole { part: move part }) }
     }
 }
 
-/// Passes on the last of a reply. `may_run` says that the provider ended it as usual or to wait for its
-/// tools. After any other end the last call can be cut short and none may run, so held ones are dropped.
+/// Passes on the last of a reply, with reasoning that never got to its end. `may_run` says that the
+/// provider ended it as usual or to wait for its tools. After any other end the last call can be cut short
+/// and none may run, so held ones are dropped.
 fn Reader.finish(mut r: Reader, mut step: Step, may_run: bool) {
     if !may_run { r.held.retain({ h => !(h.part.body is .ToolCall { .. }) }) }
     r.release(mut step, false)
+    for b in move std.mem.take(mut r.open) {
+        if !b.is_call && !b.given && !b.text.is_empty() { step.pieces.push(.Whole { part: protocol.Part { body: .Reasoning { text: b.text.clone() } } }) }
+    }
 }
+
+/// How the reply ended, when only its counts were still missing.
+fn Reader.known_end(r: Reader) -> Option<protocol.Ending> { if r.ended is .Some(finish) { .Some(protocol.Ending { finish, usage: r.usage }) } else { .None } }
 
 /// A call as it is stored. Some servers leave out arguments when there are none.
 priv fn made_call(tool: str, arguments: str, kept: std.json.Value) -> protocol.Part {
@@ -147,6 +199,13 @@ priv fn released_text(mut reader: Reader, text: str) -> Step {
     step.pieces.push(.Text { text: text.clone() })
     step
 }
+/// Counts of tokens, all counted alike: what was read from or written to a cache is part of the input, and
+/// reasoning part of the output. A server that counts some of it outside can't make a part bigger than the
+/// whole, which would give a negative price.
+priv fn made_usage(input: u64, output: u64, cached: u64, cache_write: u64, reasoning: u64) -> protocol.Usage {
+    protocol.Usage { input_tokens: std.num.max(input, cached.saturating_add(cache_write)), output_tokens: std.num.max(output, reasoning), cached_tokens: cached, cache_write_tokens: cache_write, reasoning_tokens: reasoning }
+}
+
 priv fn ending_step(finish: protocol.Finish) -> Step { Step { ending: .Some(protocol.Ending { finish }) } }
 
 @derive(Eq, Show)
