@@ -54,44 +54,14 @@ Two things differ from the plan:
 
 ## Protocol for tools
 
-Raises the protocol version again, because the server sends new kinds of parts.
+Written, as version 3. The types are in `packages/protocol`, with comments: permissions, projects and tool calls in `types.blood`, commands and events in `messages.blood`, the tools themselves in `tools.blood`. The server, store, adapters and app don't use them yet.
 
-```blood
-// More PartBody variants
-ToolCall { id: str, tool: str, arguments: str, state: ToolState },
-ToolResult { id: str, output: str, outcome: ToolOutcome, cut: bool },
+What the plan didn't say:
 
-pub enum ToolState { Waiting, Running, Finished }
-pub enum ToolOutcome { Done, Failed, Refused, Stopped }
-pub enum Rule { Allow, Ask, Never }
-pub enum Mode { Ask, AllowEdits, NeverAsk, Custom }
-/// `.None` anywhere means: use the next level, from thread to project to Settings.
-pub struct Permissions {
-    pub mode: Option<Mode> = .None
-    /// Used in `Custom` mode.
-    pub read: Option<Rule> = .None
-    pub read_secret: Option<Rule> = .None
-    pub edit: Option<Rule> = .None
-    pub edit_hidden: Option<Rule> = .None
-    pub run: Option<Rule> = .None
-    pub outside: Option<Rule> = .None
-    /// Exact commands that never ask.
-    pub commands: Vec<str> = []
-}
-pub enum Answer { Allow, AllowInThread, AllowInProject, Refuse { note: str } }
-
-pub struct Project { pub id: str, pub name: str, pub path: str, pub permissions: Permissions = Permissions {}, pub created_at: i64 = 0 }
-/// Fetched when a tool call is opened, so threads stay small.
-pub struct ToolDetail { pub question: str = "", pub diff: str = "", pub output: str = "", pub can_undo: bool = false }
-```
-
-| Kind | Added |
-|---|---|
-| Commands | `ListProjects`, `OpenProject { path }`, `RenameProject`, `ForgetProject`, `ListFolders { path }`, `AnswerTool { thread_id, call_id, answer }`, `GetToolDetail { thread_id, call_id }`, `UndoEdit { thread_id, call_id }`, `SetThreadPermissions`, `SetProjectPermissions` |
-| Existing types | `CreateThread`, `Thread` and `ThreadSummary` get `project_id: Option<str>`. `Thread` and `Settings` get `permissions`, and `Settings` gets the tool limits and secret file patterns. `ThreadState` gets `Waiting`. `Finish` gets `ToolCalls`. `ModelSettings` gets `tools: Option<bool>`, to turn tools off for one model |
-| Events | `ProjectsChanged` |
-
-`ListFolders` is for the folder picker. It works the same for a remote server, where the app can't see the disk.
+- **The server makes the IDs of tool calls.** A provider's ID is text we don't control and could repeat, so the adapter keeps it in `extra` and uses it only when talking to that provider.
+- **Going on after too many steps** is a command, `ContinueReply`. The reply keeps its ID and parts.
+- **`ToolRecord`** holds what a thread doesn't need every time: the question, diff, full output and the file before the change. One file per call.
+- **The built-in lists** of secret files and variables are used unless the settings hold others, so improvements reach everyone.
 
 **One reply is one message, however many steps it takes.** Results follow their calls in `parts`. A part of another kind after a result starts the next step. Adapters use that to rebuild each provider's own layout:
 
@@ -154,8 +124,7 @@ The server decides on permissions and calls the tools. `tools` knows nothing abo
 data/
   threads/<id>.json                 parts, permissions, files seen
   projects/<id>.json                name, folder, permissions
-  changes/<thread>/<call>.json      the file before an edit, for diffs and undo
-  outputs/<thread>/<call>.txt       full command output
+  calls/<thread>/<call>.json        question, diff, full output, and the file before an edit
 ```
 
 - Nothing is written into the project folder except by the tools.
@@ -242,9 +211,10 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 
 **0. Shared parts first.** Lead only.
 
-- [ ] Everything under [change now](#change-now), if it isn't done yet.
-- [ ] The tool types, `Tools` and the new commands in `protocol`.
-- [ ] In `testkit`: pretend tools, and a scripted provider that makes tool calls.
+- [x] Everything under [change now](#change-now).
+- [x] The tool types, `Tools` and the new commands in `protocol`.
+- [x] In `testkit`: a scripted provider that makes tool calls.
+- [ ] In `testkit`: pretend tools.
 - [x] Prove that a command and everything it started can be stopped. 2,800 stopped commands left nothing running on macOS. Programs that start their own session (`setsid`) still escape. Not tried on Linux.
 
 **1. Build the parts**, at the same time:
