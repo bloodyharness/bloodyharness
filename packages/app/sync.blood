@@ -1,0 +1,290 @@
+/// Keeps our copy of the server's threads up to date. See "Staying in sync" in
+/// `docs/architecture/client-server.md`.
+///
+/// Fetched copies carry the event number they are current to, and only later events are applied to
+/// them. Events that arrive during a fetch are also held, then applied again to the fetched copy.
+namespace app
+
+/// Handles one thing from the server.
+pub fn State.receive(mut s: State, move item: protocol.Incoming, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move item {
+        .Connection { state } => s.set_connection(move state)
+        .Event { notice } => s.receive_event(notice)
+        .Reply { id, reply } => {
+            s.sidebar_rev += 1
+            match s.asks.remove(id) {
+                .Some(why) => s.succeed(id, why, move reply)
+                .None => cmds.send(.Settings { msg: .Answered { id, reply: move reply } })
+            }
+        }
+        .Failed { id, error } => {
+            s.sidebar_rev += 1
+            match s.asks.remove(id) {
+                .Some(why) => s.fail_ask(id, why, error)
+                .None => cmds.send(.Settings { msg: .Refused { id, error: move error } })
+            }
+        }
+    }
+}
+
+priv fn State.set_connection(mut s: State, move state: protocol.Connection) needs { protocol.Harness } {
+    s.sidebar_rev += 1
+    s.connection = move state
+    if s.connection is .Connected {
+        // It may be a new server that counts events from the start again.
+        s.last_seen = .None
+        s.threads_seq = 0
+        s.thread_seq = 0
+        s.refetch()
+        let _ = s.ask(.ListAccounts, .Accounts)
+        return
+    }
+    if s.connection is .Lost { .. } {
+        for (_, why) in move std.mem.replace(mut s.asks, Map.new<u64, Ask>()).into_entries() {
+            if why is .Create { text } { s.creating = false; s.restore("", text) }
+        }
+        for x in mut s.sending { x.unsure = true }
+        s.retrying.clear()
+        s.fetching_threads = .None
+        s.fetching_thread = .None
+        s.held.clear()
+    }
+}
+
+/// Asks for the thread list and the open thread again.
+priv fn State.refetch(mut s: State) needs { protocol.Harness } {
+    s.fetching_threads = .Some(s.ask(.ListThreads, .Threads))
+    s.fetch_thread()
+}
+
+pub fn State.fetch_thread(mut s: State) needs { protocol.Harness } {
+    if s.open.clone() is .Some(id) && s.connection is .Connected {
+        s.fetching_thread = .Some(s.ask(.OpenThread { thread_id: id.clone() }, .Open { thread_id: id }))
+    }
+}
+
+/// For events that don't fit our copy. Waits if a fetch is already on its way.
+priv fn State.repair_thread(mut s: State) needs { protocol.Harness } { if s.fetching_thread is .None { s.fetch_thread() } }
+
+// ------------------------------------------------------------------ answers
+
+priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Reply) needs { protocol.Harness } {
+    match why {
+        .Threads => { if s.fetching_threads == Option.Some(id) && move reply is .Threads { threads, seq } { s.set_threads(move threads, seq) } }
+        .Accounts => { if move reply is .Accounts { accounts } { s.accounts = move accounts; s.accounts_loaded = true } }
+        .Open { .. } => { if s.fetching_thread == Option.Some(id) && move reply is .Thread { thread, seq } { s.set_thread(move thread, seq) } }
+        .Create { text } => {
+            s.creating = false
+            let .Thread { thread, seq } = move reply else { s.restore("", text); return }
+            let thread_id = thread.id.clone()
+            // Stay put if the user has gone elsewhere in the meantime.
+            if s.open is .None && s.page == Page.Chat {
+                // Keep what was typed since.
+                s.open = .Some(thread_id.clone())
+                s.set_thread(move thread, seq)
+            }
+            s.send_to(thread_id, text)
+        }
+        .Send { thread_id } => {
+            s.sending.retain({ x => !(x.thread_id == thread_id && x.started) })
+            for x in mut s.sending { if x.thread_id == thread_id { x.accepted = true } }
+        }
+        .Retry { .. } | .Other => ()
+    }
+}
+
+priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) needs { protocol.Harness } {
+    match why {
+        .Threads => { if s.fetching_threads == Option.Some(id) { s.fetching_threads = .None; s.release_held() } }
+        .Open { thread_id } => {
+            if s.fetching_thread != Option.Some(id) { return }
+            s.fetching_thread = .None
+            s.release_held()
+            if error.kind == protocol.ErrorKind.NotFound { s.forget(thread_id) } else { s.load_error = .Some(error.message.clone()); return }
+        }
+        .Create { text } => { s.creating = false; s.restore("", text) }
+        .Send { thread_id } => s.unsend(thread_id)
+        .Retry { thread_id } => s.retrying.retain({ x => x != thread_id })
+        // It may have been shown as done already, so look again.
+        .Other => s.refetch()
+        .Accounts => ()
+    }
+    s.notice = .Some(printable(error.message))
+}
+
+/// Takes back a message the server refused and returns its text to the message box.
+priv fn State.unsend(mut s: State, thread_id: str) {
+    let .Some(i) = s.sending.find_index({ x => x.thread_id == thread_id }) else { return }
+    let x = s.sending.remove(i) catch { _ => return }
+    if s.open == Option.Some(thread_id.clone()) && std.mem.take(mut s.thread) is .Some(t) {
+        if t.messages.find_index({ m => m.id.is_empty() }) is .Some(at) { t.messages.truncate(at) }
+        s.thread = .Some(move t)
+    }
+    s.restore(thread_id, x.text)
+}
+
+priv fn State.set_threads(mut s: State, move threads: Vec<protocol.ThreadSummary>, seq: u64) needs { protocol.Harness } {
+    s.fetching_threads = .None
+    for t in threads {
+        // A reply that ended while we weren't being told.
+        let was_working = s.summary(t.id) is .Some(old) && old.state == protocol.ThreadState.Working
+        if was_working && t.state != protocol.ThreadState.Working { s.mark_unread(t.id) }
+    }
+    s.threads = move threads
+    s.sort_threads()
+    s.threads_loaded = true
+    s.threads_seq = seq
+    if s.last_seen is .None { s.last_seen = .Some(seq) }
+    for n in s.held { if n.seq > seq { s.apply_to_list(n.event) } }
+    s.release_held()
+}
+
+priv fn State.set_thread(mut s: State, move thread: protocol.Thread, seq: u64) needs { protocol.Harness } {
+    s.fetching_thread = .None
+    s.load_error = .None
+    let id = thread.id.clone()
+    s.thread = .Some(move thread)
+    s.thread_seq = seq
+    if s.sending.find_index({ x => x.thread_id == id }) is .Some(i) { s.check_sent(i) }
+    for n in s.held.clone() { if n.seq > seq { s.apply_to_thread(n.event) } }
+    s.release_held()
+}
+
+/// Looks for message `i` of `sending` in the fetched open thread.
+priv fn State.check_sent(mut s: State, i: u64) {
+    let .Some(t) = s.thread else { return }
+    let x = s.sending[i].clone()
+    let arrived = false
+    for k in 0..t.messages.len() { if k >= x.base && t.messages[k].role == protocol.Role.User && t.messages[k].text == x.text { arrived = true } }
+    if x.accepted || (x.unsure && arrived) { let _ = s.sending.remove(i) ?? x.clone(); return }
+    if x.unsure { let _ = s.sending.remove(i) ?? x.clone(); s.restore(x.thread_id, x.text); return }
+    if !arrived { s.show_sent(x.text) }
+}
+
+priv fn State.release_held(mut s: State) { if s.fetching_threads is .None && s.fetching_thread is .None { s.held.clear() } }
+
+// ------------------------------------------------------------------- events
+
+priv fn State.receive_event(mut s: State, n: protocol.Notice) needs { protocol.Harness } {
+    let gap = false
+    if s.last_seen is .Some(seen) {
+        if n.seq <= seen { return }
+        gap = n.seq - seen > 1
+    }
+    s.last_seen = .Some(n.seq)
+    if gap || n.event is .Reload {
+        // What we waited for may be among the events we missed. The new copies will tell.
+        s.sending.retain({ x => !x.accepted })
+        s.retrying.clear()
+        s.held.clear()
+        s.refetch()
+    }
+    if s.fetching_threads is .Some(_) || s.fetching_thread is .Some(_) { s.held.push(n.clone()) }
+    if n.event is .AccountsChanged { let _ = s.ask(.ListAccounts, .Accounts) }
+    if n.seq > s.threads_seq { s.apply_to_list(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.reply_began(thread_id) }
+    if n.seq > s.thread_seq { s.apply_to_thread(n.event) } else if n.event is .ReplyStarted { thread_id, .. } { s.retrying.retain({ x => x != thread_id }) }
+}
+
+/// Everything about threads except the open one's messages.
+priv fn State.apply_to_list(mut s: State, event: protocol.Event) {
+    if !(event is .TextAdded { .. }) { s.sidebar_rev += 1 }
+    match event {
+        .ReplyStarted { thread_id, .. } => { s.reply_began(thread_id); s.set_state(thread_id, .Working) }
+        .ReplyFinished { thread_id, status, .. } => {
+            s.reply_began(thread_id)
+            s.set_state(thread_id, if status == protocol.MessageStatus.Failed { .Failed } else { .Idle })
+            s.mark_unread(thread_id)
+        }
+        .ThreadChanged { thread } => {
+            if s.threads.find_index({ t => t.id == thread.id }) is .Some(i) { s.threads[i] = thread.clone() } else { s.threads.push(thread.clone()) }
+            s.sort_threads()
+        }
+        .ThreadDeleted { thread_id } => s.forget(thread_id)
+        .TextAdded { .. } | .AccountsChanged | .Reload => ()
+    }
+}
+
+priv fn State.set_state(mut s: State, thread_id: str, state: protocol.ThreadState) {
+    for t in mut s.threads { if t.id == thread_id { t.state = state } }
+}
+
+/// The server is dealing with what we last asked for in this thread.
+priv fn State.reply_began(mut s: State, thread_id: str) {
+    s.sending.retain({ x => !(x.thread_id == thread_id && x.accepted) })
+    for x in mut s.sending { if x.thread_id == thread_id { x.started = true } }
+}
+
+priv fn State.mark_unread(mut s: State, thread_id: str) {
+    let reading = s.page == Page.Chat && s.open == Option.Some(thread_id.clone())
+    if !reading { let _ = s.unread.insert(thread_id.clone()) }
+}
+
+priv fn State.sort_threads(mut s: State) { s.threads.sort_by({ a, b => std.Ord.cmp(b.updated_at, a.updated_at) }) }
+
+/// Drops a deleted thread.
+priv fn State.forget(mut s: State, thread_id: str) {
+    s.threads.retain({ t => t.id != thread_id })
+    s.sending.retain({ x => x.thread_id != thread_id })
+    s.retrying.retain({ x => x != thread_id })
+    let _ = s.drafts.remove(thread_id)
+    let _ = s.unread.remove(thread_id)
+    if s.open == Option.Some(thread_id.clone()) {
+        s.open = .None
+        s.thread = .None
+        s.fetching_thread = .None
+        s.composer = s.drafts.remove("") ?? Editor {}
+        s.scroll = .Follow
+    }
+}
+
+/// The open thread's messages. Fetches the thread again if an event doesn't fit.
+priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { protocol.Harness } {
+    let id = match event {
+        .ReplyStarted { thread_id, .. } | .TextAdded { thread_id, .. } | .ReplyFinished { thread_id, .. } => thread_id.clone()
+        _ => return
+    }
+    if s.open != Option.Some(id.clone()) { s.retrying.retain({ x => x != id }); return }
+    let .Some(t) = std.mem.take(mut s.thread) else { return }
+    let fits = apply_to_messages(mut t.messages, event, s.retrying.contains(id))
+    s.thread = .Some(move t)
+    s.retrying.retain({ x => x != id })
+    if !fits { s.repair_thread() }
+}
+
+/// False when the event doesn't match the messages we have.
+priv fn apply_to_messages(mut messages: Vec<protocol.Message>, event: protocol.Event, retrying: bool) -> bool {
+    match event {
+        .ReplyStarted { message, .. } => {
+            if messages.is_empty() { return false }
+            let last = messages.len() - 1
+            if messages[last].role == protocol.Role.Assistant {
+                // Only a retry replaces a reply. Otherwise a message we haven't seen came in between.
+                if !retrying && messages[last].id != message.id { return false }
+                messages.truncate(last)
+            }
+            messages.push(message.clone())
+            true
+        }
+        .TextAdded { message_id, at, text, .. } => {
+            for m in mut messages {
+                if m.id != message_id { continue }
+                let have = m.text.len()
+                if at > have { return false }
+                // We may already have the start of this piece, or all of it.
+                let skip = have - at
+                if skip >= text.len() { return true }
+                if !text.is_char_boundary(skip) { return false }
+                m.text.push(text[skip..text.len()])
+                return true
+            }
+            false
+        }
+        .ReplyFinished { message_id, status, error, .. } => {
+            for m in mut messages {
+                if m.id == message_id { m.status = status; m.error = error.clone(); return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
