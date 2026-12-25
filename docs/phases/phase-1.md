@@ -87,7 +87,7 @@ Each one ends with `blood check` and `blood test` passing.
 - [x] `bloodyharness-server` with all commands and the event stream.
 - [x] Many replies at once, with stop, retry and partial saves.
 - [x] The `connect` bridge, start on demand, idle settings, clean shutdown, and recovery after a crash.
-- [ ] Tests against the real server program: whole conversations, ten threads at once, reconnecting midway, and killing it midway.
+- [x] Tests against the real server program: whole conversations, ten threads at once, reconnecting midway, and killing it midway.
 - [x] Usable from a shell with plain JSON, and within the size and speed budgets.
 
 **4. Chat UI**

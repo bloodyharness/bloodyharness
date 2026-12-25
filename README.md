@@ -33,4 +33,4 @@ build/bloodyharness-server --help
 
 ## Work on it
 
-Start at [docs/README.md](docs/README.md). Run `blood check` and `blood test` after every change.
+Start at [docs/README.md](docs/README.md). Run `blood check` and `blood test` after every change, and `scripts/check.sh` before merging. It also builds both programs and tests the real server, in about a minute.

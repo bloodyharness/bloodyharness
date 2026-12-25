@@ -1,0 +1,163 @@
+/// Ordinary use of the real program: talking, leaving, coming back.
+namespace e2e
+
+@tag("e2e")
+test "a conversation goes on after the server is stopped and started again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                let account = c.add_account("Work", provider.url, "key-1")?
+                let id = c.add_thread(account, "say-5")?
+                assert c.chat(id, "one")?.text == reply_to("one", 5)
+                assert c.chat(id, "two")?.text == reply_to("two", 5)
+                assert c.is_unbroken()
+                let _ = c.ask(.Shutdown)?
+                assert ending(mut server) == .Some(.Code { code: 0 })
+                assert !std.sys.Fs.exists(home.file("run/server.sock"))?
+                id
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let threads = c.threads()?
+            assert threads.len() == 1 && threads[0].id == id && threads[0].title == "one"
+            assert c.open_thread(id)?.messages.len() == 4
+            assert c.chat(id, "three")?.text == reply_to("three", 5)
+            let calls = provider.calls()
+            assert calls.len() == 3
+            assert calls[2].messages == ["user: one", "assistant: ${reply_to("one", 5)}", "user: two", "assistant: ${reply_to("two", 5)}", "user: three"]
+            assert calls[2].key == "key-1"
+        }
+    }
+}
+
+@tag("e2e")
+test "a reply goes on without its client and nothing is lost or doubled on coming back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+
+            // Nobody at all is connected while the second half arrives.
+            let (held, paced) = {
+                let a = home.join()?
+                defer a.close()
+                let account = a.add_account("Work", provider.url, "key-1")?
+                let held = a.add_thread(account, "hold-40")?
+                let paced = a.add_thread(account, "pace-200-6")?
+                a.say(held, "held")?
+                a.wait_text(held, reply_to("held", 20).len())?
+                (held, paced)
+            }
+            provider.let_go()
+            {
+                let b = home.join()?
+                defer b.close()
+                while b.open_thread(held)?.messages[1].status == .Streaming { std.tasks.sleep(std.time.millis(2)) ?? () }
+                let reply = b.open_thread(held)?.messages[1]
+                assert reply.status == .Complete && reply.text == reply_to("held", 40)
+                b.say(paced, "paced")?
+                b.wait_text(paced, 200)?
+            }
+
+            // This one comes back in the middle of the reply.
+            let c = home.join()?
+            defer c.close()
+            let midway = last_message(c.open_thread(paced)?)
+            assert midway.status == .Streaming && midway.text.len() >= 200
+            c.wait_finished(paced)?
+            assert c.seen(paced) == reply_to("paced", 200)
+            assert c.is_unbroken()
+            assert std.sys.Fs.read_text(home.file("data/threads/$paced.json"))?.contains(reply_to("paced", 200))
+        }
+    }
+}
+
+/// Opens one thread after another until told to stop, then each once more. Answers how many times,
+/// or what went wrong.
+priv fn switch_threads(socket: str, ids: Vec<str>, want: Vec<str>, enough: std.sync.Atomic<bool>) -> Result<u64, protocol.Error> needs { Wire } {
+    let c = match move (try join_at(socket)) { .Ok(c) => c, .Err(e) => return .Err(e) }
+    defer c.close()
+    let opened: u64 = 0
+    try {
+        while !enough.load(.Acquire) {
+            let _ = c.open_thread(ids[opened % ids.len()])?
+            opened += 1
+        }
+        for i in 0..ids.len() {
+            let _ = c.open_thread(ids[i])?
+            if c.seen(ids[i]) != want[i] { fail problem("Thread $i went wrong: ${c.seen(ids[i])}") }
+        }
+        opened
+    }
+}
+
+/// Sends one message to each thread and answers how long each reply took, in the same order.
+priv fn time_replies(mut c: Client, ids: Vec<str>) -> Vec<u64> needs { Wire } fails { protocol.Error } {
+    let started: Vec<u64> = []
+    for i in 0..ids.len() {
+        started.push(std.sys.Clock.now())
+        c.say(ids[i], "thread-$i")?
+    }
+    let took = started.clone()
+    for _ in 0..ids.len() {
+        let id = c.next_finished()?
+        for i in 0..ids.len() { if ids[i] == id { took[i] = std.sys.Clock.now() - started[i] } }
+    }
+    took
+}
+
+@tag("e2e")
+test "ten threads reply at once while another client switches between them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let account = c.add_account("Work", provider.url, "key-1")?
+            let ids: Vec<str> = []
+            for _ in 0..10 { ids.push(c.add_thread(account, "pace-200-6")?) }
+            let want = [reply_to("thread-$i", 200) for i in 0..10]
+
+            let socket = home.file("run/server.sock")
+            let enough = std.sync.Atomic.new(false)
+            // Nothing between these two lines may fail, or the task would be left behind.
+            let switching = fork { switch_threads(socket, ids, want, enough) }
+            let timed = try time_replies(mut c, ids)
+            enough.store(true, .Release)
+            let opened = std.tasks.Task.join_ok(move switching)?
+            let took = timed?
+            assert opened > 100
+            for i in 0..10 { assert c.seen(ids[i]) == want[i] }
+            assert c.is_unbroken()
+            // The provider takes 1.2 seconds over each. One after another would take 12.
+            for t in took { assert t >= SECOND && t < 2 * SECOND }
+            assert provider.calls().all({ call => call.messages.len() == 1 })
+            std.sys.Stdio.eprintln("slowest of ten 1.2 s replies: ${took.fold(0u64, { a, b => std.num.max(a, b) }) / 1000000} ms, threads opened meanwhile: $opened")
+        }
+    }
+}

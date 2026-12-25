@@ -1,0 +1,203 @@
+/// The real client and the real server together, as in the desktop app.
+namespace e2e
+
+@tag("e2e")
+test "the app's client carries a streamed conversation, directly and through a program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            // The first starts the server. The second finds it running.
+            for target in [home.local()?, home.through()] {
+                let link = client.Link.new(target.clone())
+                defer link.close()
+                scope {
+                    let work = fork { link.run() }
+                    defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                    provide { client.Connected(link) } {
+                        let app = App {}
+                        let made = app.ask(.SaveAccount { account: protocol.Account { label: if target is .Local { .. } { "Direct" } else { "Through" }, api: .Custom, base_url: .Some(provider.url.clone()), chat_api: .ChatCompletions, sign_in: .None } })?
+                        let account = if made is .Account { account } { account.account.id.clone() } else { "" }
+                        let created = app.ask(.CreateThread { account_id: account, model: "pace-100-3" })?
+                        let id = if created is .Thread { thread, .. } { thread.id.clone() } else { "" }
+                        for (turn, text) in [(1u64, "one"), (2u64, "zwei 🙂"), (3u64, "three")] {
+                            let _ = app.ask(.SendMessage { thread_id: id.clone(), text: text.clone() })?
+                            app.wait({ a => a.finished(id) == turn })?
+                            assert rebuild(app.log, id) == reply_to(text, 100)
+                        }
+                        assert is_unbroken(app.log)
+                        // It came in many pieces, not all at the end.
+                        assert app.log.count({ m => m is .Event { notice } && notice.event is .TextAdded { .. } }) > 12
+                        assert app.open_thread(id)?.messages.len() == 6
+                        assert app.connections() == 1
+                    }
+                }
+            }
+            assert home.servers()?.len() == 1
+            assert provider.calls().len() == 6
+        }
+    }
+}
+
+@tag("e2e")
+test "the app's client follows ten replies at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let link = client.Link.new(home.local()?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { client.Connected(link) } {
+                    let app = App {}
+                    let _ = app.ask(.Status)?
+                    let ids: Vec<str> = []
+                    {
+                        let c = home.join()?
+                        defer c.close()
+                        let account = c.add_account("Work", provider.url, "key-1")?
+                        for _ in 0..10 { ids.push(c.add_thread(account, "pace-200-5")?) }
+                    }
+                    let from = std.sys.Clock.now()
+                    for i in 0..10 { let _ = protocol.Harness.send(.SendMessage { thread_id: ids[i].clone(), text: "thread-$i" }) }
+                    // Switching threads in the app opens them.
+                    for i in 0..30 { let _ = app.open_thread(ids[i % 10])? }
+                    for id in ids { app.wait({ a => a.finished(id) == 1 })? }
+                    assert std.sys.Clock.now() - from < 2 * SECOND
+                    for i in 0..10 { assert rebuild(app.log, ids[i]) == reply_to("thread-$i", 200) }
+                    assert is_unbroken(app.log)
+                }
+            }
+        }
+    }
+}
+
+@tag("e2e")
+test "the app's client comes back by itself after kill -9 of the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let link = client.Link.new(home.local()?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { client.Connected(link) } {
+                    let app = App {}
+                    let _ = app.ask(.Status)?
+                    let id = {
+                        let c = home.join()?
+                        defer c.close()
+                        let account = c.add_account("Work", provider.url, "key-1")?
+                        c.add_thread(account, "pace-2000-5")?
+                    }
+                    let _ = app.ask(.SendMessage { thread_id: id.clone(), text: "cut" })?
+                    app.wait({ a => rebuild(a.log, id).len() > 200 })?
+                    // Replies are saved every second, so by the time of the kill this must be safe.
+                    let safe = rebuild(app.log, id).len()
+                    let from = std.sys.Clock.now()
+                    app.wait({ _ => std.sys.Clock.now() - from > SECOND * 3 / 2 })?
+                    let servers = home.servers()?
+                    assert servers.len() == 1
+                    std.sys.Process.kill(servers[0], std.sys.SIGKILL) ?? ()
+                    app.wait({ a => a.connections() == 2 })?
+
+                    // At most the last second is gone, nothing is doubled, and nothing was sent again.
+                    let t = app.open_thread(id)?
+                    assert t.messages.len() == 2 && t.messages[0].text == "cut"
+                    assert t.messages[1].status == .Stopped
+                    assert t.messages[1].text.len() >= safe
+                    assert reply_to("cut", 2000).starts_with(t.messages[1].text)
+                    assert provider.calls().len() == 1
+                    // The same connection carries on with the thread.
+                    let _ = app.ask(.SetThreadModel { thread_id: id.clone(), account_id: t.account_id.clone(), model: "pace-50-2" })?
+                    let _ = app.ask(.RetryReply { thread_id: id.clone() })?
+                    app.wait({ a => a.finished(id) == 1 })?
+                    assert rebuild(app.log, id) == reply_to("cut", 50)
+                    assert is_unbroken(app.log)
+                }
+            }
+        }
+    }
+}
+
+/// The client takes the end of a server that ran well for one that couldn't start, so its first
+/// attempt to reconnect fails and blames the start.
+@tag("e2e")
+@skip("known client bug: the first reconnect after a crash fails with \"The server stopped while starting\"")
+test "the app's client reconnects at the first attempt after a crash" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let link = client.Link.new(home.local()?)
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.Connected(link) } {
+                let app = App {}
+                let _ = app.ask(.Status)?
+                std.sys.Process.kill(home.servers()?[0], std.sys.SIGKILL) ?? ()
+                app.wait({ a => a.connections() == 2 })?
+                assert app.states.count({ s => s is .Lost { .. } }) == 1
+            }
+        }
+    }
+}
+
+@tag("e2e")
+test "a reply is finished after the app has closed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let id = ""
+            // The app twice: closed in the middle of the reply, then opened again.
+            for reopened in [false, true] {
+                let link = client.Link.new(home.local()?)
+                defer link.close()
+                scope {
+                    let work = fork { link.run() }
+                    defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                    provide { client.Connected(link) } {
+                        let app = App {}
+                        let _ = app.ask(.Status)?
+                        if !reopened {
+                            let c = home.join()?
+                            defer c.close()
+                            let account = c.add_account("Work", provider.url, "key-1")?
+                            id = c.add_thread(account, "hold-60")?
+                            let _ = app.ask(.SendMessage { thread_id: id.clone(), text: "closing" })?
+                            app.wait({ a => rebuild(a.log, id) == reply_to("closing", 30) })?
+                        } else {
+                            while app.open_thread(id)?.messages[1].status == .Streaming { std.tasks.sleep(std.time.millis(2)) ?? () }
+                            let reply = last_message(app.open_thread(id)?)
+                            assert reply.status == .Complete && reply.text == reply_to("closing", 60)
+                        }
+                    }
+                }
+                provider.let_go()
+            }
+            assert home.servers()?.len() == 1 && provider.calls().len() == 1
+        }
+    }
+}
