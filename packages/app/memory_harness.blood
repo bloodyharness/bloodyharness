@@ -10,6 +10,14 @@ pub struct MemoryWorld {
     pub problems: Vec<protocol.FileProblem> = []
     /// Commands to refuse, once each, to see how the interface copes.
     pub refusals: Vec<Refusal> = []
+    pub projects: Vec<protocol.Project> = []
+    pub folders: MemoryFolders = MemoryFolders {}
+    /// Someone asked it to stop. The next command starts it again.
+    pub stopped: bool = false
+    /// It stops once no reply is active.
+    quiet: bool = false
+    /// It speaks this version, so only `Shutdown` works. Then one of our own takes its place.
+    pub other_version: Option<u64> = .None
     active: Vec<MemoryReply> = []
     failed: Vec<str> = []
     /// Tool calls by ID, questions that won't be asked again, and how many polls the open call has had.
@@ -27,7 +35,7 @@ pub struct MemoryWorld {
 
 /// The settings commands that can be made to fail.
 @derive(Copy, Eq)
-pub enum Deed { SaveAccount, Duplicate, Delete, SetKey, Test, Sync, LoadSettings, SaveSettings }
+pub enum Deed { SaveAccount, Duplicate, Delete, SetKey, Test, Sync, LoadSettings, SaveSettings, SetRules, Restore, Stop, OpenProject }
 
 pub struct Refusal {
     pub deed: Deed
@@ -44,6 +52,10 @@ priv fn deed_of(command: protocol.Command) -> Option<Deed> {
         .SyncModels { .. } => .Some(.Sync)
         .GetSettings => .Some(.LoadSettings)
         .SaveSettings { .. } => .Some(.SaveSettings)
+        .SetThreadPermissions { .. } | .SetProjectPermissions { .. } => .Some(.SetRules)
+        .RestoreFile { .. } => .Some(.Restore)
+        .Shutdown { .. } => .Some(.Stop)
+        .OpenProject { .. } => .Some(.OpenProject)
         _ => .None
     }
 }
@@ -135,7 +147,7 @@ priv fn MemoryWorld.label_taken(w: MemoryWorld, label: str, except: str) -> bool
 priv fn MemoryWorld.summary(w: MemoryWorld, i: u64) -> protocol.ThreadSummary {
     let t = w.threads[i]
     let state: protocol.ThreadState = if w.active.find_index({ a => a.thread_id == t.id }) is .Some(_) { if w.open_call(i) is .Some((_, _, .Waiting)) { .Waiting } else { .Working } } else if w.failed.contains(t.id) { .Failed } else { .Idle }
-    protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
+    protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), project_id: t.project_id.clone(), account_id: t.account_id.clone(), model: t.model.clone(), state, updated_at: t.updated_at }
 }
 
 fn MemoryWorld.changed(mut w: MemoryWorld, i: u64) {
@@ -209,6 +221,7 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
         let _ = w.refusals.remove(i) ?? Refusal { deed, message: "" }
         fail protocol.Error { kind: .Storage, message }
     }
+    if w.quiet && command is .SendMessage { .. } | .RetryReply { .. } { fail protocol.Error { kind: .Busy, message: "The server is about to stop" } }
     match command {
         .Hello { .. } => .Welcome { version: protocol.VERSION, server: "memory" }
         .ListThreads => {
@@ -216,9 +229,9 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
             threads.sort_by({ a, b => std.Ord.cmp(b.updated_at, a.updated_at) })
             .Threads { threads, seq: w.seq }
         }
-        .CreateThread { account_id, model, .. } => {
+        .CreateThread { account_id, model, project_id } => {
             let _ = w.find_account(account_id)?
-            let thread = protocol.Thread { id: w.new_id("thread"), account_id: account_id.clone(), model: model.clone(), created_at: w.now, updated_at: w.now }
+            let thread = protocol.Thread { id: w.new_id("thread"), project_id: project_id.clone(), account_id: account_id.clone(), model: model.clone(), created_at: w.now, updated_at: w.now }
             w.threads.push(thread.clone())
             w.changed(w.threads.len() - 1)
             .Thread { thread, seq: w.seq }
@@ -270,8 +283,7 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
         .AnswerTool { thread_id, call_id, answer } => { w.answer_tool(thread_id, call_id, answer)?; .Done }
         .GetToolDetail { call_id, .. } => .ToolDetail { detail: w.tool_detail(call_id)? }
         .UndoEdit { thread_id, call_id } => { w.undo_edit(thread_id, call_id)?; .Done }
-        .SetThreadPermissions { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } =>
-            fail protocol.Error { kind: .UnknownMethod, message: "Projects and tools aren't built yet" }
+        .SetThreadPermissions { .. } | .ListProjects | .OpenProject { .. } | .RenameProject { .. } | .SetProjectPermissions { .. } | .ForgetProject { .. } | .ListFolders { .. } => w.answer_about_projects(command)?
         .GetUsage { .. } | .EditMessage { .. } | .Regenerate { .. } | .SelectBranch { .. } | .ForkThread { .. } | .RateMessage { .. } | .SetThreadView { .. } | .QueueMessage { .. } | .EditQueued { .. } | .RemoveQueued { .. } | .MoveQueued { .. } | .SendQueued { .. } | .SendNow { .. } =>
             fail protocol.Error { kind: .UnknownMethod, message: "This isn't built yet" }
         .ListAccounts => .Accounts { accounts: w.accounts.clone() }
@@ -336,7 +348,11 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
             w.problems.retain({ p => p.path != path })
             .Settings { settings: w.settings.clone(), data_dir: w.data_dir.clone(), problems: w.problems.clone() }
         }
-        .Shutdown { .. } => .Done
+        .Shutdown { when } => {
+            w.quiet = true
+            if when == .Now { for a in w.active.clone() { w.finish_reply(a.thread_id, .Stopped, .None, .None)? } }
+            .Done
+        }
     }
 }
 
@@ -344,6 +360,8 @@ priv fn MemoryWorld.answer(mut w: MemoryWorld, command: protocol.Command) -> pro
 pub fn MemoryWorld.send(mut w: MemoryWorld, command: protocol.Command) -> u64 {
     w.requests += 1
     let id = w.requests
+    if w.other_version.is_some() { w.answer_as_other(id, command); return id }
+    if w.stopped { w.stopped = false; w.polls = 0 }
     let before = w.outbox.len()
     let answer = try { protocol.Incoming.Reply { id, reply: w.answer(command)? } } catch { e => protocol.Incoming.Failed { id, error: e } }
     // Events that the command caused come after its answer.
@@ -353,17 +371,20 @@ pub fn MemoryWorld.send(mut w: MemoryWorld, command: protocol.Command) -> u64 {
 
 /// Moves replies on and returns what happened since the last call. Connects on the second.
 pub fn MemoryWorld.poll(mut w: MemoryWorld) -> Vec<protocol.Incoming> {
+    if w.stopped { return std.mem.take(mut w.outbox) }
     w.polls += 1
     if w.polls == 1 { w.outbox.push(.Connection { state: .Connecting }); return std.mem.take(mut w.outbox) }
+    if w.polls == 2 && w.other_version is .Some(v) { w.outbox.push(.Connection { state: .Lost { reason: "The app and the server are different versions", other_version: .Some(v) } }); w.polls = 0; return std.mem.take(mut w.outbox) }
     if w.polls == 2 { w.outbox.push(.Connection { state: .Connected }) }
     w.advance()
+    w.stop_when_quiet()
     std.mem.take(mut w.outbox)
 }
 
 /// Drops the connection with every answer still on its way. The next poll connects again.
 pub fn MemoryWorld.hang_up(mut w: MemoryWorld) {
     w.outbox.clear()
-    w.outbox.push(.Connection { state: .Lost { reason: "" } })
+    w.outbox.push(.Connection { state: .Lost { reason: "", other_version: .None } })
     w.polls = 0
 }
 
