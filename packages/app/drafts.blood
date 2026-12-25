@@ -1,0 +1,134 @@
+/// Keeps what is typed and not sent with the server, so that it is still there after a restart and in
+/// every window.
+///
+/// A window sends its text after a short pause, and at once for a thread that was left. It takes over what
+/// another window typed unless the user is typing here, or has text here that wasn't sent yet. The last one
+/// to type wins.
+namespace app
+
+/// How long the user has to pause before the text is sent, and how long it waits at most.
+priv const DRAFT_PAUSE_MS: i64 = 800
+priv const LONGEST_MS: i64 = 5000
+/// So long after the last letter the user still counts as typing.
+priv const TYPING_MS: i64 = 3000
+/// What a server that crashed may not have written yet.
+priv const UNSURE_MS: i64 = 5000
+
+priv struct Saved { id: u64, at: i64 }
+
+/// All by [[State.draft_key]].
+pub struct Drafting {
+    /// The texts that the server and we agreed on last. Where ours differs, the user has changed it since.
+    known: Map<str, str> = Map.new()
+    /// What is asked for before this request may be older than what we have.
+    saved: Map<str, Saved> = Map.new()
+    typed_at: Option<i64> = .None
+    /// Since when the text in the message box waits to be sent.
+    waiting_since: Option<i64> = .None
+    /// The text for a new thread stays saved until this thread has accepted it. Empty while it is made.
+    moved: Option<(str, str)> = .None
+}
+
+priv fn State.draft_text(s: State, key: str) -> str {
+    if key == s.draft_key() { return s.composer.text.clone() }
+    if s.drafts.get_view(key) is .Some(e) { e.text.clone() } else { "" }
+}
+
+/// The user has changed the message box less than `ms` ago.
+priv fn State.typed_within(s: State, ms: i64) -> bool { s.drafting.typed_at is .Some(at) && s.now_ms - at < ms }
+
+/// The text has left the message box, but the server hasn't taken it as a message yet.
+priv fn State.is_on_its_way(s: State, key: str) -> bool {
+    let thread = key.clone()
+    if s.drafting.moved is .Some((from, to)) && from == key {
+        if s.creating { return true }
+        thread = to.clone()
+    }
+    s.sending.any({ x => x.thread_id == thread && x.message_id.is_empty() }) || s.queue.pending.any({ p => p.thread_id == thread })
+}
+
+/// Sends the texts that have changed. With `leaving`, also what the user is typing right now.
+pub fn State.follow_drafts(mut s: State, leaving: bool) needs { protocol.Harness } {
+    if !s.can(protocol.CAN_DRAFTS) || !(s.connection is .Connected) { return }
+    let here = s.draft_key()
+    let keys = [k.clone() for k in s.drafts.keys()]
+    for k in s.drafting.known.keys() { if !keys.contains(k) { keys.push(k.clone()) } }
+    if !keys.contains(here) { keys.push(here.clone()) }
+    let waiting = false
+    for k in keys {
+        let text = s.draft_text(k)
+        if text == (s.drafting.known.lookup(k) ?? "") || (text.is_empty() && s.is_on_its_way(k)) { continue }
+        if k == here && !leaving {
+            let since = s.drafting.waiting_since ?? s.now_ms
+            if s.typed_within(DRAFT_PAUSE_MS) && s.now_ms - since < LONGEST_MS { s.drafting.waiting_since = .Some(since); waiting = true; continue }
+        }
+        let command = if k.is_empty() || k.starts_with(NEW_IN) { protocol.Command.SetNewDraft { project_id: if k.is_empty() { .None } else { .Some(k[NEW_IN.len()..k.len()].clone()) }, text: text.clone(), writer: s.writer.clone() } } else { protocol.Command.SetDraft { thread_id: k.clone(), text: text.clone(), writer: s.writer.clone() } }
+        let id = s.ask(command, .Draft)
+        s.drafting.known.insert(k.clone(), text)
+        s.drafting.saved.insert(k.clone(), Saved { id, at: s.now_ms })
+    }
+    if !waiting { s.drafting.waiting_since = .None }
+}
+
+/// A draft from the server: in answer to request `copy`, or because another window changed it.
+pub fn State.draft_came(mut s: State, key: str, text: str, copy: Option<u64>) {
+    if !s.can(protocol.CAN_DRAFTS) { return }
+    if copy is .Some(asked) && s.drafting.saved.get_view(key) is .Some(x) && x.id >= asked { return }
+    // A copy that is already on its way may not have it.
+    if copy.is_none() && s.fetching_thread is .Some(id) { s.drafting.saved.insert(key.clone(), Saved { id, at: 0 }) }
+    let known = s.drafting.known.lookup(key) ?? ""
+    let ours = s.draft_text(key)
+    if text == known { return }
+    if ours == text { s.drafting.known.insert(key.clone(), text.clone()); return }
+    let here = key == s.draft_key()
+    if ours != known || s.is_on_its_way(key) || (here && (s.typed_within(TYPING_MS) || !s.composer.composing.is_empty())) { return }
+    s.drafting.known.insert(key.clone(), text.clone())
+    if here { s.composer = Editor.of(text) } else if text.is_empty() { let _ = s.drafts.remove(key) } else { s.drafts.insert(key.clone(), Editor.of(text)) }
+}
+
+/// The drafts of all New thread pages, in answer to request `copy`.
+pub fn State.new_drafts_came(mut s: State, drafts: Vec<protocol.NewDraft>, copy: u64) {
+    let gone = [k.clone() for k in s.drafting.known.keys() if k.is_empty() || k.starts_with(NEW_IN)]
+    for d in drafts {
+        let key = new_draft_key(d.project_id)
+        gone.retain({ k => k != key })
+        s.draft_came(key, d.text, .Some(copy))
+    }
+    for k in gone { s.draft_came(k, "", .Some(copy)) }
+}
+
+/// The server may be gone together with what it hadn't written yet. That is sent again.
+pub fn State.doubt_drafts(mut s: State) {
+    for k in s.drafting.saved.keys().clone() {
+        if s.drafting.saved.get_view(k) is .Some(x) && x.at > 0 && s.now_ms - x.at < UNSURE_MS && !s.draft_text(k).is_empty() { let _ = s.drafting.known.remove(k) }
+    }
+    // A new connection counts its requests on, but its copies are all newer.
+    s.drafting.saved.clear()
+}
+
+pub fn State.forget_draft(mut s: State, key: str) {
+    let _ = s.drafts.remove(key)
+    let _ = s.drafting.known.remove(key)
+    let _ = s.drafting.saved.remove(key)
+}
+
+// ------------------------------------------------------ the last message again
+
+/// The user's last message in the open thread, if it can be changed now.
+pub fn State.last_own(s: State) -> Option<u64> {
+    let Option.Some(t) = s.thread else { return .None }
+    if !s.can(protocol.CAN_VERSIONS) || s.is_working(t.id) { return .None }
+    let i = t.messages.len()
+    while i > 0 { i -= 1; if t.messages[i].role == .User { return if t.messages[i].id.is_empty() { .None } else { .Some(i) } } }
+    .None
+}
+
+/// Edits it. The conversation only moves if it isn't in sight.
+pub fn edit_last(s: State, page: Transcript, mut cache: Cache) -> Option<Msg> {
+    let i = s.last_own() ?? return .None
+    let Option.Some(t) = s.thread else { return .None }
+    let placed = page.place(t.messages, s.cards, s.scroll, mut cache)
+    let pin = Scroll.At { message: i, offset: 0.0 - EDGE }
+    if placed.find({ b => b.index == i }) is .Some(b) && b.y >= 0.0 && b.y + b.height <= page.height { pin = .At { message: placed[0].index, offset: 0.0 - placed[0].y } }
+    .Some(.Edit { message_id: t.messages[i].id.clone(), act: .Begin { pin } })
+}

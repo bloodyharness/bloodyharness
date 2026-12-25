@@ -1,0 +1,156 @@
+/// The app's own state against the real server: pins, the archive, search, drafts and export.
+namespace e2e
+
+priv fn Screen.say_this(mut x: Screen, text: str) needs { Using } fails { protocol.Error } {
+    x.turn(.Pasted { text: text.clone() })
+    x.turn(.Send)
+    x.settle()?
+}
+/// Until the account that another client made is known here with its key, however busy the computer is.
+priv fn Screen.hear_of(mut x: Screen, account: str) needs { Using } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    while !x.s.accounts.any({ a => a.account.id == account && a.has_key }) {
+        if std.sys.Clock.now() - from > PATIENCE { fail told("The app never heard of it") }
+        x.settle()?
+    }
+}
+/// Long enough for whatever waits for a pause.
+priv fn Screen.pause(mut x: Screen) needs { Using } fails { protocol.Error } { x.s.now_ms += 10000; x.turn(.Tick); x.settle()? }
+priv fn Screen.texts(x: Screen) -> Vec<str> { if x.s.thread is .Some(t) { [protocol.joined_text(m.parts) for m in t.messages] } else { [] } }
+priv fn Screen.file(mut x: Screen, id: str, format: protocol.ExportFormat) -> (str, str) needs { Using } fails { protocol.Error } {
+    x.turn(.Export { thread_id: id.clone(), format })
+    x.settle()?
+    let out = ("", "")
+    for w in move std.mem.take(mut x.s.wants) { if move w is .SaveFile { name, text, .. } { out = (name, text) } }
+    out
+}
+priv fn Client.draft_of(mut c: Client, id: str) -> str needs { Wire } fails { protocol.Error } {
+    let .Thread { thread, .. } = c.ask(.OpenThread { thread_id: id.clone() })? else { return "no thread" }
+    thread.draft
+}
+
+@tag("e2e")
+test "pins, archive, search, drafts and export of the app with the real server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let link = client.Link.new(home.local()?)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { client.Connected(link) } {
+                    let x = Screen { s: app.State.new() }
+                    x.s.writer = "first window"
+                    x.s.now_ms = 100000
+                    x.settle()?
+                    for f in [protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS] { assert x.s.can(f) }
+                    let other = home.join()?
+                    defer other.close()
+                    let .Account { account: made } = other.ask(.SaveAccount { account: protocol.Account { label: "Work", api: .Custom, base_url: .Some(provider.url.clone()), chat_api: .ChatCompletions, custom_models: ["say-5"] } })? else { assert false; return }
+                    let account = made.account.id.clone()
+                    let _ = other.ask(.SetKey { account_id: account.clone(), key: .Some(protocol.Secret { value: "key-1" }) })?
+                    x.hear_of(account)?
+                    x.turn(.PickModel { account_id: account, model: "say-5" })
+                    x.say_this("Where do herons nest?")?
+                    x.say_this("And what do otters eat?")?
+                    let one = x.s.open.clone() ?? fail told("No thread was made: ${x.s.notice ?? ""} ${x.s.composer.text}")
+                    assert x.texts().len() == 4
+                    // The first question is asked in another way, so the otters are only in the older version.
+                    let first = (x.s.thread.clone() ?? fail told("The thread isn't loaded")).messages[0].id.clone()
+                    x.turn(.Edit { message_id: first.clone(), act: .Begin { pin: .Follow } })
+                    x.turn(.Edit { message_id: first.clone(), act: .Change { what: .SelectAll, rect: ui.Rect.zero(), top: 0 } })
+                    x.turn(.Edit { message_id: first.clone(), act: .Change { what: .Insert { text: "Where do storks nest?" }, rect: ui.Rect.zero(), top: 0 } })
+                    x.turn(.Edit { message_id: first, act: .Send })
+                    x.settle()?
+                    assert x.texts().len() == 2 && x.texts()[0] == "Where do storks nest?"
+                    x.turn(.NewThread)
+                    x.say_this("Something else")?
+                    let two = x.s.open.clone() ?? fail told("No second thread was made: ${x.s.notice ?? ""} ${x.s.composer.text}")
+
+                    x.turn(.List { msg: .Pin { thread_id: one.clone(), on: true } })
+                    x.settle()?
+                    assert (x.s.threads.find({ t => t.id == one }) ?? fail told("The pinned thread is gone")).pinned
+                    x.turn(.List { msg: .Archive { thread_id: one.clone(), on: true } })
+                    x.settle()?
+                    assert x.s.threads.len() == 1 && x.s.threads[0].id == two
+                    let .Threads { threads: kept, .. } = other.ask(.ListArchived)? else { assert false; return }
+                    assert kept.len() == 1 && kept[0].id == one
+
+                    x.turn(.Palette { msg: .Open { window: 700.0 } })
+                    x.turn(.Palette { msg: .Type { change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection {}, text: "OTTERS" } } })
+                    x.turn(.Palette { msg: .Search { text: "OTTERS" } })
+                    x.settle()?
+                    let stops = [r.clone() for r in x.s.palette_rows() if r.is_stop()]
+                    let at = stops.find_index({ r => r is .Match { .. } }) ?? fail told("Nothing was found: ${if x.s.palette is .Some(p) { "${p.found.len()} ${p.left} ${p.problem}" } else { "no palette" }}")
+                    // The question, in the version that isn't shown.
+                    assert x.s.palette is .Some(p) && p.found.len() == 1 && p.found[0].thread.id == one && !p.found[0].matches[0].branches.is_empty()
+                    x.turn(.Palette { msg: .Choose { at } })
+                    x.settle()?
+                    assert x.s.open == .Some(one.clone()) && x.texts().len() == 4 && x.texts()[2] == "And what do otters eat?"
+                    assert x.s.find is .Some(f) && f.hits.len() > 1 && f.hits[f.at].0 == 2 && x.s.notice is .None
+
+                    x.turn(.List { msg: .Archive { thread_id: one.clone(), on: false } })
+                    x.settle()?
+                    assert x.s.threads.len() == 2
+
+                    // Drafts, for a thread and for a new one.
+                    x.turn(.Pasted { text: "half a thought" })
+                    x.pause()?
+                    assert other.draft_of(one)? == "half a thought"
+                    x.turn(.NewThread)
+                    x.turn(.Pasted { text: "a new one" })
+                    x.pause()?
+                    // The disk gets them a little later.
+                    let from = std.sys.Clock.now()
+                    while home.status("grep -rq 'a new one' .bloodyharness/data && grep -rq 'half a thought' .bloodyharness/data")? != 0 { assert std.sys.Clock.now() - from < PATIENCE; std.tasks.sleep(std.time.millis(50)) ?? () }
+                    // The app starts again.
+                    let y = Screen { s: app.State.new() }
+                    y.s.writer = "second window"
+                    y.s.now_ms = 100000
+                    let again = client.Link.new(home.local()?)
+                    defer again.close()
+                    scope {
+                        let more = fork { again.run() }
+                        defer { again.stop(); std.tasks.Task.join_ok(move more) }
+                        provide { client.Connected(again) } {
+                            y.settle()?
+                            assert y.s.composer.text == "a new one"
+                            y.turn(.Open { thread_id: one.clone() })
+                            y.settle()?
+                            assert y.s.composer.text == "half a thought"
+                            y.turn(.Pasted { text: ", and the rest" })
+                            // The window closes at once, as the desktop program does it.
+                            y.s.follow_drafts(true)
+                        }
+                    }
+                    // The first window learns of it, and sending clears it for everyone.
+                    x.settle()?
+                    x.turn(.Open { thread_id: one.clone() })
+                    x.settle()?
+                    assert x.s.composer.text == "half a thought, and the rest"
+                    x.turn(.Send)
+                    x.settle()?
+                    x.pause()?
+                    assert other.draft_of(one)? == ""
+                    x.turn(.NewThread)
+                    assert x.s.composer.text == "a new one"
+                    x.turn(.Send)
+                    x.settle()?
+                    x.pause()?
+                    assert other.ask(.ListNewDrafts)? is .NewDrafts { drafts } && drafts.is_empty()
+
+                    let (name, text) = x.file(one, .Markdown)?
+                    assert name.ends_with(".md") && text.contains("otters") && !text.contains("storks")
+                    let (named, all) = x.file(one, .Json)?
+                    assert named.ends_with(".json") && all.contains("otters") && all.contains("storks") && !all.contains("key-1")
+                }
+            }
+        }
+    }
+}
