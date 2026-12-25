@@ -32,7 +32,7 @@ A **Unix socket** is a file that two programs on the same machine use to talk, l
 
 **`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
 
-Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user.
+Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user. The server refuses programs that a model runs, see [the hurdle](../phases/harnesses.md#the-server).
 
 The exact messages are in `packages/protocol`.
 

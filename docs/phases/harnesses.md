@@ -1,6 +1,6 @@
 # Other coding harnesses
 
-Status: ACP compatible harnesses work, tested with a pretend harness only. The rest is planned. The facts below come from official pages and source code read on 2026-12-25. Nothing was tried with a real harness or a real account yet.
+Status: ACP compatible harnesses work, tried with a pretend harness and the real OpenCode with pretend models. Claude Code is built after its documentation and tested with a pretend one only: the real `claude` was never started for it. The rest is planned. The facts below come from official pages and source code read on 2026-12-25. Nothing was tried with a real account yet.
 
 ## Goal
 
@@ -99,9 +99,15 @@ Our reading, which isn't legal advice: running your own installed and logged-in 
 
 ### How we connect
 
-Design, written before the code. The facts were read on 2026-12-25 (UTC) under `https://code.claude.com/docs/en/`, and the page is named after each. **Guess** marks what those pages leave open. The user's first real try below settles the guesses.
+The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `https://code.claude.com/docs/en/`, and the page is named after each. **Guess** marks what those pages leave open. The user's first real try below settles the guesses.
 
-**One process for each turn:** `claude -p --output-format stream-json --verbose --include-partial-messages`, with the message on its input (`headless`). First `--session-id` with an ID of ours, then `--resume` (`cli-reference`). Model, effort and mode are given each time, because `-p` doesn't restore the mode (`permission-modes`). The turn lasts as long as the process, which waits for commands that it left in the background (`headless`). Stop sends SIGINT, which ends the turn (`headless`). **Guess:** the process then ends by itself. After 3 seconds we end it with everything it started.
+**One process for each turn:** `claude -p --output-format stream-json --verbose --include-partial-messages`, with the message on its input (`headless`). First `--session-id` with an ID of ours, then `--resume` (`cli-reference`). Model, effort and mode are given each time, because `-p` doesn't restore the mode (`permission-modes`). Stop sends SIGINT, which ends the turn (`headless`). **Guess:** the process then ends by itself. After 3 seconds we end it with everything it started.
+
+**A reply ends with its `result` message,** which closes each turn (`headless`), and not with the process. That one can stay, because it waits for commands that it left in the background, such as a development server (`headless`). The thread then shows as working, as with ACP. "End the harness's program" or Stop ends the process and what it started. So does the idle time, counted from its last word. A question that it asks meanwhile is refused.
+
+- What it says within a second after its result still belongs to the reply, since another turn can follow by itself (`headless`).
+- **Guess: the result comes before the background work ends.** If it is held back instead, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
+- **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands that end with it. After a no, the message isn't sent, and says so. "Never asks" ends it.
 
 **A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.
 
@@ -112,9 +118,15 @@ Design, written before the code. The facts were read on 2026-12-25 (UTC) under `
 
 **All that a question carries is shown, or it can only be refused,** as with ACP. The input is shown as it is, and a file's change as a diff. Fields that we don't know are shown as JSON, also who asks if that is a subagent. The hook doesn't get the ID of the call (`hooks`), so a question belongs to a call only if the tool and its whole input are the same. Otherwise it has a card of its own. Answers: "Allow once", "Refuse", and what Claude Code suggests to remember, only if we know what it means, with the exact rule and where it is kept.
 
-**What it loads:** everything, as in your terminal: your settings, hooks, MCP servers and skills, and those of the project. The entry shows this, and offers "Only my own", which leaves out the project's settings, hooks and MCP servers (`--setting-sources user`, `cli-reference`). `-p` runs what a project brings **without its question about trusting the folder** (`headless`). So before the first message of a thread we ask it ourselves, if the project has such files.
+**What it loads:** everything, as in your terminal: your settings, hooks, MCP servers and skills, and those of the project. The entry shows this, and offers "Only my own", which leaves out the project's settings, hooks and MCP servers (`--setting-sources user`, `cli-reference`). `-p` runs what a project brings **without its question about trusting the folder** (`headless`, `permissions`). So we ask it ourselves, before the first message that would load it:
 
-**"Never asks"** answers yes to each question that arrives. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
+- It is asked **once for each project**, not for each thread. The server keeps the answer with a hash of each file, and asks again only when one is new or has changed. The question names those files.
+- It shows what would run: each setting, command and server, line by line. Values whose names look like secrets are left out, with a sign. A file that is too long or can't be read can only be refused.
+- It looks at `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`, and at the skills and commands that have hooks, allow themselves tools, or run commands while they load. It also looks at the top of the repository.
+- **A no** means "Only my own" for that project. It stays until you change it in the project's permissions. "Never asks" says yes, and that isn't kept as an answer.
+- A script that such a hook starts can change without a new question. So can what Claude Code itself reads later in a turn.
+
+**"Never asks"** answers yes to each question that arrives. It never chooses to remember something. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
 
 **Test costs nothing:** it looks for the program, and runs `claude --version` and `claude auth status` (`cli-reference`). Of the second we use only whether it is logged in. "Answers" says "not tried, because it would use your plan". There is no command that lists models, so the names of `model-config` are offered, and others can be typed. Nothing in our app sends Claude Code anything but the user's own messages, so nothing else can cost.
 
@@ -130,10 +142,11 @@ Rules that follow from the traps:
 
 ### The first real try
 
-One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about four messages, and settles every guess.
+One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about seven messages, and settles every guess. The first row matters most, and can be sent once Claude Code is added.
 
 | Do | Expected | Settles |
 |---|---|---|
+| Send "Start `sleep 120` in the background and tell me when it runs". Then send "Hello" | The reply ends within about 6 seconds, and the thread shows as working. "Hello" first asks whether to end `sleep 120` | **Whether `result` comes before the background work ends.** After about 1 second it does, after about 5 it doesn't. Please write down which |
 | Add Claude Code, press Test | Found, version at least 2.1.295, "Answers" not tried, logged in, the known models | Nothing is charged for a test |
 | Send "Say hello, then create a file a.txt with the word one" | The text grows word by word, once. A question shows the file and its content as a diff. Nothing is there before "Allow once" | Text isn't doubled. The hook runs, and the question belongs to its card |
 | Send "Run date with the shell, and then ls", and refuse the first | The call says that it was refused, and Claude goes on | What a no does |
@@ -198,7 +211,7 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 
 - [x] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
 - [x] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness, and with the real OpenCode 2.6.3 and pretend models.
-- [ ] **2. Claude Code.** Our server program as its permission hook.
+- [ ] **2. Claude Code.** Built, with our server program as its permission hook, and tested with a pretend one. Missing: an independent review, and [the first real try](#the-first-real-try).
 - [ ] **3. OpenCode** through its own server, with steering, undo and versions.
 - [ ] **4. Codex.** Needs its installation on this Mac.
 - [ ] **5. The others,** one after the other, as far as the user has them.
@@ -244,7 +257,9 @@ Before this starts, these should be released: search and tidying, the user's own
 - **Our server refuses a harness and what it started** as a client, and the commands of our own tools too, so that a model doesn't answer its own questions. **This is a hurdle and not a boundary.** A program that leaves its family still gets in, and so does one that goes through `ssh localhost`. Only a [sandbox](later.md#a-sandbox-for-commands) would change that. In any doubt a program is let in, so that your own app never is refused. A terminal of ours isn't meant by it: there you type. The look takes about 15 millionths of a second for each connection, and only while such a program runs.
 - **Stop during the start** ends the program if no session exists yet. Nothing is lost then, because nothing was said.
 
-`packages/mock_harness` is the pretend harness, `mock-harness`. The first word of a message says what it does: `think`, `tools`, `ask`, `plan`, `crash`, `endless` and more. The list is `BEHAVIOURS` in its `main.blood`, and `mock-harness --help` shows the ways it can start.
+**Claude Code** is in the same package: `claude.blood` reads its messages and questions, `claude_turn.blood` runs a turn, `ask.blood` is the hook and its socket, and `project_files.blood` finds what a project brings. `bloodyharness-server ask` is the hook program.
+
+`packages/mock_harness` is the pretend harness, `mock-harness`. With `claude` as its first argument it pretends to be Claude Code, as the documentation describes it. The first word of a message says what it does: `think`, `tools`, `ask`, `plan`, `crash`, `endless` and more. The list is `BEHAVIOURS` in its `main.blood`, and `mock-harness --help` shows the ways it can start.
 
 ### The screens
 

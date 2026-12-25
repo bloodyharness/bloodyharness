@@ -246,7 +246,7 @@ When the context gets full, the server [compacts](compacting.md) the conversatio
 ## Known limits of the tools
 
 - **A command can read your keys**, from our `secrets.json` or, if they are in environment variables, from the server's own environment (`ps eww`). We leave such variables out of the command's environment, but it runs as you. That is why commands ask.
-- **A command that you allow can also reach the server.** It runs as you, so it can connect to the server's socket, change permissions and answer questions, as the app does. Only [a sandbox](later.md#a-sandbox-for-commands) would prevent that.
+- **A command that you allow can also reach the server.** It runs as you. The server refuses the commands of our tools and what they started as clients, but [that is a hurdle and not a boundary](harnesses.md#the-server): one that gets past it can change permissions and answer questions, as the app does. Only [a sandbox](later.md#a-sandbox-for-commands) would prevent that.
 - **A command can hand work to the system** with `launchctl`, `cron` or `at`. What it starts that way goes on after Stop and after the server has ended, and we don't see it.
 - **A program that starts its own session** (`setsid`) goes on after Stop. If we saw it leave, the result says so.
 - **If the server is killed** while a command runs, the next start ends that command. If only its background programs are left, we can't be sure they are the same ones, so they are reported and not stopped.
