@@ -1,0 +1,117 @@
+/// Records of requests, what a reply cost, and reports.
+namespace server
+
+/// Says that every request read 1,000 tokens and wrote 100, unless it was cancelled.
+layer Metered: protocol.Provider needs { protocol.Provider } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let ending = protocol.Provider.stream(request, cancel, { p => on_piece(p) })?
+        if ending.finish == .Cancelled { ending } else { protocol.Ending { usage: .Some(protocol.Usage { input_tokens: 1000, output_tokens: 100 }), ..ending } }
+    }
+    ..
+}
+
+priv fn a_price(input: f64) -> protocol.Price { protocol.Price { rates: protocol.Rates { input, output: 10.0 } } }
+
+priv fn Tester.save_account(mut t: Tester, b: Bench, account: protocol.Account) -> str needs { std.tasks.Tasks } {
+    let o = t.ask(b, .SaveAccount { account: account.clone() })
+    if o is .Reply { reply: .Account { account: made }, .. } { made.account.id.clone() } else { message_of(o) }
+}
+
+priv fn Tester.usage(mut t: Tester, b: Bench) -> Vec<protocol.UsageRow> needs { std.tasks.Tasks } {
+    let o = t.ask(b, .GetUsage { from_day: 0, to_day: 60000, offset_minutes: 0 })
+    if o is .Reply { reply: .Usage { rows }, .. } { rows.clone() } else { [] }
+}
+
+priv fn near(a: Option<f64>, b: f64) -> bool { if a is .Some(x) { x - b < 0.0000001 && b - x < 0.0000001 } else { false } }
+
+/// Runs a reply to its end, and until its last request is recorded.
+priv fn Tester.cost_of(mut t: Tester, b: Bench, id: str) -> Option<f64> needs { std.tasks.Tasks } {
+    let _ = t.say(b, id, "go")
+    let thread = t.wait_quiet(b, id)
+    if thread.messages[thread.messages.len() - 1].stats is .Some(s) { s.cost } else { .None }
+}
+
+test "every request is recorded with its price, and a reply adds up its steps" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Paced, Metered } {
+        with_tools { b, mut t, free, project =>
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            let prices = [protocol.ModelOverride { model: model.clone(), settings: protocol.ModelSettings { price: .Some(a_price(2.0)) } } for model in ["read-run", "ok", "fail", "slow"]]
+            let paid = t.save_account(b, protocol.Account { label: "Paid", api: .OpenAI, overrides: prices })
+            // Three requests of 0.003 dollars each.
+            let id = t.project_thread(b, paid, project, "read-run")
+            assert near(t.cost_of(b, id), 0.009)
+            // The user's own computer costs nothing, and an unknown price is no price.
+            assert t.cost_of(b, t.thread(b, free, "ok")) == .Some(0.0)
+            assert t.cost_of(b, t.thread(b, paid, "unknown")) is .None
+            assert t.cost_of(b, t.thread(b, paid, "fail")) is .None
+            // What a stopped request used can't be told, except when it is free.
+            for account in [paid.clone(), free.clone()] {
+                let slow = t.thread(b, account, "slow")
+                t.log.clear()
+                assert is_started(t.say(b, slow, "go")) && t.wait(b, { o => o is .Event { notice } && notice.event is .TextAdded { .. } })
+                assert is_done(t.ask(b, .StopReply { thread_id: slow.clone() }))
+                let cost: Option<f64> = if t.wait_quiet(b, slow).messages[1].stats is .Some(s) { s.cost } else { .None }
+                assert cost == (if account == free { Option.Some(0.0) } else { Option.None })
+            }
+            let rows = t.usage(b)
+            let all = [("${r.account_label} ${r.model}", r.requests, r.failed, r.without_cost) for r in rows]
+            assert all == [("Paid fail", 1, 1, 1), ("Paid read-run", 3, 0, 0), ("Paid slow", 1, 0, 1), ("Paid unknown", 1, 0, 1), ("Work ok", 1, 0, 0), ("Work slow", 1, 0, 0)]
+            assert near(.Some(rows[1].cost), 0.009) && rows[1].project_id == .Some(project.clone()) && rows[1].usage.input_tokens == 3000
+            // `ok` writes for a tenth of a second.
+            assert rows[4].writing_ms > 50 && rows[4].total_ms >= rows[4].writing_ms
+
+            // What a deleted thread used stays, until the user deletes that.
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() })) && t.usage(b).len() == 6
+            assert is_done(t.ask(b, .DeleteUsage { from_day: 0, to_day: 60000, offset_minutes: 0 })) && t.usage(b).is_empty()
+        }?
+    }
+}
+
+test "a model that no list has gets its price from the price list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Metered } {
+        with_client { b, mut t, _account =>
+            let known = protocol.ModelInfo { id: "ok", price: .Some(a_price(5.0)), context_tokens: .Some(7) }
+            protocol.Store.save_price_list(protocol.PriceList { providers: [protocol.ListedProvider { id: "azure", url: "", models: [known.clone()] }] })?
+            let azure = t.save_account(b, protocol.Account { label: "Azure", api: .OpenAI, hosting: .Azure { resource: "r" }, custom_models: ["ok"] })
+            assert near(t.cost_of(b, t.thread(b, azure, "ok")), 0.006)
+            assert t.cost_of(b, t.thread(b, azure, "quick")) is .None
+        }?
+    }
+}
+
+test "an export comes in pieces of whole lines that make up the table" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        with_client { b, mut t, _account =>
+            for i in 0..12000u64 { protocol.Store.add_usage(protocol.UsageRecord { at: (i * 1000).to_i64(), account_id: "a", account_label: std.text.repeat("\"é", 100), model: "m$i" })? }
+            let whole = ""
+            protocol.Store.usage_csv(protocol.UsageRange { from_day: 0, to_day: 3 }, { text => whole.push(text) })?
+            let text = ""
+            let skip: Option<u64> = .Some(0)
+            let pieces = 0u64
+            while skip is .Some(from) {
+                let o = t.ask(b, .ExportUsage { from_day: 0, to_day: 3, offset_minutes: 0, skip: from })
+                let .Reply { reply: .UsageCsv { text: more, next }, .. } = o else { assert false; return }
+                assert more.ends_with("\n") && json_size(more) < protocol.MAX_MESSAGE_BYTES / 2
+                text.push(more)
+                pieces += 1
+                skip = next
+            }
+            assert text == whole && pieces >= 3
+            // Any number is safe, also one within a letter.
+            for from in [1000000000000u64, 251] { assert t.ask(b, .ExportUsage { from_day: 0, to_day: 3, offset_minutes: 0, skip: from }) is .Reply { reply: .UsageCsv { .. }, .. } }
+            assert whole_lines("ab\ncd\n", 4) == 3 && whole_lines("abcd\ne", 2) == 5 && whole_lines("abcd", 2) == 4
+        }?
+    }
+}
+
+test "other windows hear of new settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        with_client { b, mut t, _account =>
+            let other = b.join(2)
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { idle_minutes: 3 } }))
+            assert other.wait(b, { o => o is .Event { notice } && notice.event is .SettingsChanged })
+        }?
+    }
+}
