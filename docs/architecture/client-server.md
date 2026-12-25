@@ -1,6 +1,6 @@
 # Client and server
 
-Status: planned for phase 1. Remote machines and SDKs come later but use the same server.
+Status: the server and the `connect` bridge are built in `packages/server`. The client is in `packages/client`. Tested on macOS, with stand-in providers. Remote machines and SDKs come later but use the same server.
 
 ## Who owns what
 
@@ -31,7 +31,7 @@ A **Unix socket** is a file that two programs on the same machine use to talk, l
 
 **`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
 
-Socket paths have a length limit of about 100 characters. If the path is too long, use a short one in a private per-user temporary folder.
+Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user.
 
 The exact messages are in `packages/protocol`.
 
@@ -87,33 +87,36 @@ See [decision 0007](../decisions/0007-server-lifecycle.md).
 
 Also needed:
 
-- **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits and both apps connect to the winner.
+- **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits with status 3 and both apps connect to the winner.
 - **Left-over socket file after a crash:** whoever holds the lock removes it.
-- **Version mismatch after an upgrade:** the app compares protocol versions on connect. It asks an old server to finish its work and exit, then starts the new one.
+- **Version mismatch after an upgrade:** the app compares protocol versions on connect. It then says which one to update, and keeps trying. Still to be built: a button that stops the old server, so the new one can start. The only command a server accepts before versions match is `Shutdown`. For now that stops active replies, saving their text. Letting them finish first is still to be built.
 - **Server crash:** the app shows it, starts the server again and reloads. See [concurrency](concurrency.md).
-- **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit.
+- **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit, within about 0.3 seconds even if a provider doesn't let go. If saving itself hangs, the server gives up after 5 seconds.
 
 Starting at login through launchd or systemd is for later. It matters most on remote machines.
+
+## What the client promises the app
+
+- Each command gets one answer or one failure. **Nothing is sent twice**, because the server may already have done it.
+- A command sent while disconnected waits for the current or next attempt to connect. If that fails, it fails with "Not sent".
+- If the connection drops before an answer, the command fails with "may or may not have been done".
+- It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
+- If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
+- It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
+
+A broken SSH link is noticed only when `ssh` exits, so set `ServerAliveInterval` in your SSH settings.
 
 ## Size and speed
 
 The server ships in SDKs and runs on remote machines, so small and instant are requirements.
 
-| Measured on an Apple Silicon Mac | Program size | Memory |
+| | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Socket server and bridge prototype | 0.5 MB | under 2 MB |
-| Bare HTTP server | 0.7 MB | about 2 MB |
-| HTTPS client | 1.8 MB | |
+| Program size | 5 MB | 2.6 MB |
+| Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
+| Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
-The HTTP server prototype answered its first request 5 to 19 ms after launch. The very first run of a newly built program is slower.
-
-**Budgets for phase 1**, checked by an automated test at each milestone:
-
-| | Limit |
-|---|---|
-| Program size | 5 MB |
-| Memory when idle | 20 MB |
-| Launch to first reply, with 1,000 saved threads | 100 ms |
+Idle CPU use was too small to measure over 20 seconds. The threads in this test were small and empty.
 
 To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
 

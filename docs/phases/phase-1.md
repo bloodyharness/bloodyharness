@@ -84,16 +84,16 @@ Each one ends with `blood check` and `blood test` passing.
 
 **3. Headless server**
 
-- [ ] `bloodyharness-server` with all commands and the event stream.
-- [ ] Many replies at once, with stop, retry and partial saves.
-- [ ] The `connect` bridge, start on demand, idle settings, clean shutdown, and recovery after a crash.
+- [x] `bloodyharness-server` with all commands and the event stream.
+- [x] Many replies at once, with stop, retry and partial saves.
+- [x] The `connect` bridge, start on demand, idle settings, clean shutdown, and recovery after a crash.
 - [ ] Tests against the real server program: whole conversations, ten threads at once, reconnecting midway, and killing it midway.
-- [ ] Usable from a shell with plain JSON, and within the size and speed budgets.
+- [x] Usable from a shell with plain JSON, and within the size and speed budgets.
 
 **4. Chat UI**
 
 - [x] Thread list with status, conversation, composer, streaming, stop and retry.
-- [x] Switching threads while several are working (on the in-memory stand-in, not yet the real server).
+- [x] Switching threads while several are working (tested on the in-memory stand-in).
 
 **5. Settings UI**
 
@@ -103,7 +103,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [ ] Run "Done when" on macOS with real providers.
 - [ ] On a Linux machine, run the server tests, then the app.
-- [ ] Project README with setup steps.
+- [x] Project README with setup steps.
 
 ## Risks
 

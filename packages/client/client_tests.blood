@@ -1,0 +1,684 @@
+/// The connection against a scripted server, over real sockets and real programs.
+namespace client
+
+priv const SECOND: u64 = 1000000000u64
+/// Set when a test starts its own program again to act as the server. Holds the socket's path.
+priv const ACT_AS_SERVER: str = "BLOODYHARNESS_TEST_SERVER"
+
+// ------------------------------------------------------------------ helpers
+
+/// The scripted server's end of one connection. Nothing here waits longer than five seconds.
+struct Peer {
+    fd: std.os.Fd
+    input: LineBuffer = LineBuffer {}
+}
+
+priv fn listen(path: str) -> std.os.Fd needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode(path, 64, 0o600)?
+    errdefer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}
+
+priv fn Peer.accept(listener: std.os.Fd) -> Peer needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    for _i in 0..5000 {
+        let next = try std.sys.Net.accept_nonblocking(listener)
+        if move next is .Ok(fd) { return Peer { fd: move fd } }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    fail std.sys.io(.TimedOut, "accept")
+}
+
+priv fn Peer.close(move p: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move p
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Sends everything, waiting for room when there is none.
+priv fn Peer.write(p: Peer, bytes: [u8]) needs { std.sys.Net, std.tasks.Tasks } {
+    let left = std.bytes.Bytes.new()
+    left.push_bytes(bytes)
+    for _i in 0..5000 {
+        let n = try { std.sys.Net.send_from(p.fd, left, 0)? } catch { e => { if e.kind != .WouldBlock { return }; 0 } }
+        left.consume(n)
+        if left.is_empty() { return }
+        if n == 0 { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    }
+}
+
+priv fn Peer.say(p: Peer, line: str) needs { std.sys.Net, std.tasks.Tasks } { p.write(std.bytes.of_str("$line\n")) }
+
+priv fn Peer.receive(mut p: Peer) -> u64 needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.recv_upto(p.fd, mut p.input.bytes, 65536)? }
+
+/// The next command, or `.None` when the connection ended or nothing came.
+priv fn Peer.next(mut p: Peer) -> Option<protocol.Request> needs { std.sys.Net, std.tasks.Tasks } {
+    for _i in 0..5000 {
+        if p.input.next() is .Some(.Text { text }) { return .Some(protocol.decode_request(text) catch { _ => return .None }) }
+        let n = try { p.receive()? } catch { e => { if e.kind != .WouldBlock { return .None }; 1 } }
+        if n == 0 { return .None }
+        if n == 1 { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    }
+    .None
+}
+
+priv fn welcome(version: u64) -> str { protocol.encode_reply(0, .Welcome { version, server: "scripted 1.0" }) }
+
+/// Accepts a connection and answers its greeting.
+priv fn Peer.greet(listener: std.os.Fd) -> Peer needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = Peer.accept(listener)?
+    if p.next() is .Some(r) && r.id == 0 && r.command == (protocol.Command.Hello { version: protocol.VERSION, client: "bloodyharness" }) { p.say(welcome(protocol.VERSION)) }
+    p
+}
+
+/// Everything the app has been given.
+struct Log { items: Vec<protocol.Incoming> = [] }
+
+/// Polls until something in the log satisfies `wanted`. False after eight seconds.
+priv fn Log.wait(mut l: Log, wanted: |protocol.Incoming| -> bool) -> bool needs { protocol.Harness, std.tasks.Tasks } {
+    for _i in 0..8000 {
+        l.items.append_move(protocol.Harness.poll())
+        if l.items.any({ i => wanted(i) }) { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => return false }
+    }
+    false
+}
+
+/// One short word per item, in order, to compare against.
+priv fn Log.story(l: Log) -> str {
+    let words = [match i {
+        .Reply { id, .. } => "reply:$id"
+        .Failed { id, .. } => "failed:$id"
+        .Event { notice } => if notice.event is .Reload { "reload:${notice.seq}" } else { "event:${notice.seq}" }
+        .Connection { state: .Connecting } => "connecting"
+        .Connection { state: .Connected } => "connected"
+        .Connection { state: .Lost { .. } } => "lost"
+    } for i in l.items]
+    std.text.join(words, " ")
+}
+
+priv fn Log.lost(l: Log) -> str {
+    for i in l.items { if i is .Connection { state: .Lost { reason } } { return reason.clone() } }
+    ""
+}
+
+priv fn Log.failure(l: Log, wanted: u64) -> protocol.Error {
+    for i in l.items { if i is .Failed { id, error } && id == wanted { return error.clone() } }
+    protocol.Error { kind: .Internal, message: "it did not fail" }
+}
+
+priv fn is_connected(i: protocol.Incoming) -> bool { i is .Connection { state: .Connected } }
+priv fn is_lost(i: protocol.Incoming) -> bool { i is .Connection { state: .Lost { .. } } }
+priv fn answers(i: protocol.Incoming, wanted: u64) -> bool { match i { .Reply { id, .. } => id == wanted, .Failed { id, .. } => id == wanted, _ => false } }
+
+/// A server that is expected to be there already, since this can't start one.
+priv fn at(path: str) -> Target { .Local { socket: path.clone(), server: command("/nonexistent/server", [], "") } }
+
+priv fn sh(script: str) -> Target { through("/bin/sh", ["-c", script.clone()]) }
+
+priv fn text_event(seq: u64, text: str) -> str {
+    protocol.encode_notice(protocol.Notice { seq, event: .TextAdded { thread_id: "t", message_id: "m", at: 0, text: text.clone() } })
+}
+
+priv fn done(id: u64) -> str { protocol.encode_reply(id, .Done) }
+priv fn say_hi() -> protocol.Command { .SendMessage { thread_id: "t", text: "hi" } }
+
+// ------------------------------------------------------------ parts by themselves
+
+test "lines come out whole however they arrive" {
+    let whole = std.bytes.of_str("one\nné 🙂\n\nlast")
+    let b = LineBuffer {}
+    let got: Vec<str> = []
+    for byte in whole {
+        b.bytes.push_byte(byte)
+        while b.next() is .Some(line) { got.push(match line { .Text { text } => text.clone(), .Broken { .. } => "broken" }) }
+    }
+    assert got == ["one", "né 🙂", ""]
+    b.bytes.push_bytes([0xffu8, 10u8, 65u8, 10u8])
+    assert b.next() is .Some(.Broken { .. })
+    assert b.next() is .Some(.Text { text: "A" })
+    assert b.next() is .None
+}
+
+test "an endless line is refused once and its bytes are dropped" {
+    let b = LineBuffer {}
+    b.bytes.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\"")
+    let chunk = std.text.repeat("x", 1048576)
+    let refused = 0u64
+    for _i in 0..40 {
+        b.bytes.push_str(chunk)
+        while b.next() is .Some(line) { if line is .Broken { start, .. } && find_id(start) == .Some(7) { refused += 1 } }
+        assert b.bytes.len() <= protocol.MAX_MESSAGE_BYTES + 1048576
+    }
+    b.bytes.push_str("\"}\nnext\n")
+    assert refused == 1
+    assert b.next() is .Some(.Text { text: "next" })
+}
+
+test "an id is found in a message that is cut off or wrong" {
+    assert find_id("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"Thr") == .Some(5)
+    assert find_id("{\"id\":5,\"result\":{\"Nope\":1}}") == .Some(5)
+    for bad in ["", "hello", "[1]", "{\"id\":-1}", "{\"id\":\"a\"}", "{\"id\":99999999999999999999999}", "{\"id\":null}", "{\"id"] { assert find_id(bad) is .None }
+}
+
+test "an inbox nobody empties stays small and keeps every answer" {
+    let b = Inbox {}
+    defer b.close()
+    let id = b.send(.Status)
+    let _ = b.next_request()
+    b.connection(.Connected)
+    b.reply(id, .Done)
+    let second = b.send(.Status)
+    let _ = b.next_request()
+    for n in 1..100001u64 {
+        b.event(protocol.Notice { seq: n, event: .AccountsChanged }, 100)
+        assert b.items.len() < 12000
+    }
+    b.fail_command(second, unreachable("x"))
+    let items = b.take()
+    assert items.get_view(0) is .Some(.Reply { id: 1, .. })
+    assert items.get_view(1) is .Some(.Connection { state: .Connected })
+    assert items.get_view(2) is .Some(.Event { notice }) && notice.event is .Reload && notice.seq > 80000
+    assert items.get_view(items.len() - 1) is .Some(.Failed { id: 2, .. })
+    assert items.count({ i => i is .Event { notice } && notice.event is .Reload }) == 1
+    // Reconnecting for days without a poll is bounded too, and the newest state survives.
+    for _i in 0..50000 { b.connection(.Connecting); b.lose("gone") }
+    assert b.items.len() < 15000
+    assert b.items.get_view(b.items.len() - 1) is .Some(.Connection { state: .Lost { .. } }) | .Some(.Event { .. })
+}
+
+// ----------------------------------------------------------------- over a socket
+
+test "commands wait for the greeting, and answers and events keep their order" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let first = protocol.Harness.send(.ListAccounts)
+                let second = protocol.Harness.send(say_hi())
+                assert first == 1 && second == 2
+                let p = Peer.accept(listener)?
+                defer p.close()
+                assert p.next() is .Some(protocol.Request { id: 0, command: .Hello { .. } })
+                // Nothing else is sent before the welcome.
+                std.tasks.sleep(std.time.millis(50))?
+                assert std.sys.Net.readable(p.fd)? == 0
+                // Many messages in one write, answered out of order, with blank lines.
+                p.say("${welcome(protocol.VERSION)}\n${text_event(1, "a")}\n\n${done(2)}\n${text_event(2, "b")}\n")
+                assert p.next() is .Some(protocol.Request { id: 1, command: .ListAccounts })
+                assert p.next() is .Some(r) && r.id == 2 && r.command == say_hi()
+                p.say(protocol.encode_failed(.Some(1), protocol.Error { kind: .Storage, message: "disk" }))
+                // One byte at a time, through the middle of characters.
+                for byte in std.bytes.of_str("${text_event(3, "né 🙂")}\n") { p.write([byte]) }
+                assert log.wait({ i => i is .Event { notice } && notice.seq == 3 })
+                assert log.failure(1).kind == .Storage
+                assert log.items.any({ i => i is .Event { notice } && notice.event is .TextAdded { text: "né 🙂", .. } })
+                // `done(2)` came before command 2 was even sent, so it answers nothing.
+                assert log.story() == "connecting connected event:1 event:2 failed:1 event:3"
+                p.say("${done(2)}\n${done(2)}\n${done(77)}\n${text_event(4, "")}")
+                assert log.wait({ i => i is .Event { notice } && notice.seq == 4 })
+                assert log.story().ends_with("event:3 reply:2 event:4")
+            }
+        }
+    }
+}
+
+test "messages that can't be read don't end the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let p = Peer.greet(listener)?
+                defer p.close()
+                assert log.wait({ i => is_connected(i) })
+                for _i in 0..4 { let _ = protocol.Harness.send(.Status) }
+                for _i in 0..4 { assert p.next().is_some() }
+                p.say(text_event(8, "a"))
+                p.say("{oops")
+                p.write([0xffu8, 0xfeu8, 10u8])
+                p.say("null")
+                p.say("{\"method\":\"event\",\"params\":{\"seq\":9,\"event\":{\"Unknown\":{}}}}")
+                p.say("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"Unknown\":{}}}")
+                p.say(done(1))
+                // Longer than a message may be, but it says which command it answers.
+                p.say("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":\"${std.text.repeat("x", 17000000)}\"}")
+                p.say(done(4))
+                assert log.wait({ i => answers(i, 4) })
+                assert log.failure(2).kind == .BadMessage
+                assert log.failure(3).message.contains("longer than")
+                // Several unreadable events in a row need only one reload, if the app hasn't looked.
+                let story = log.story()
+                assert story.starts_with("connecting connected event:8 reload:8")
+                assert story.ends_with("failed:2 reply:1 failed:3 reply:4")
+            }
+        }
+    }
+}
+
+test "large commands go through a slow server, and too large ones fail by themselves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let p = Peer.greet(listener)?
+                defer p.close()
+                let big = std.text.repeat("y", 3000000)
+                let sent = std.sys.Clock.now()
+                let first = protocol.Harness.send(.SendMessage { thread_id: "t", text: big.clone() })
+                let huge = protocol.Harness.send(.SendMessage { thread_id: "t", text: std.text.repeat("z", 17000000) })
+                let last = protocol.Harness.send(.Status)
+                // Sending never waits for the server, which isn't reading yet.
+                assert std.sys.Clock.now() - sent < SECOND
+                p.say(text_event(1, "while writing"))
+                assert log.wait({ i => i is .Event { .. } })
+                assert p.next() is .Some(r) && r.id == first && r.command is .SendMessage { text, .. } && text.len() == big.len()
+                assert p.next() is .Some(r) && r.id == last
+                assert log.wait({ i => answers(i, huge) })
+                assert log.failure(huge).kind == .Invalid
+            }
+        }
+    }
+}
+
+test "a lost connection fails what was sent, sends nothing twice and comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let p = Peer.greet(listener)?
+                let a = protocol.Harness.send(say_hi())
+                let b = protocol.Harness.send(.Status)
+                assert p.next().is_some() && p.next().is_some()
+                // Answers one, and half of the other.
+                p.say("${text_event(1, "x")}\n${done(b)}")
+                p.write(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":$a,\"resu"))
+                p.close()
+                assert log.wait({ i => is_lost(i) })
+                assert log.story() == "connecting connected event:1 reply:$b failed:$a lost"
+                assert log.failure(a).kind == .Unreachable
+                assert log.failure(a).message.contains("may or may not")
+                // Sent while not connected: waits for the next attempt.
+                let c = protocol.Harness.send(.ListThreads)
+                let q = Peer.greet(listener)?
+                defer q.close()
+                assert q.next() is .Some(r) && r.id == c && r.command == .ListThreads
+                q.say(done(c))
+                assert log.wait({ i => answers(i, c) })
+                assert log.story().ends_with("lost connecting connected reply:$c")
+                std.tasks.sleep(std.time.millis(50))?
+                assert std.sys.Net.readable(q.fd)? == 0
+            }
+        }
+    }
+}
+
+test "a server of another version is refused with a clear reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let id = protocol.Harness.send(say_hi())
+                let p = Peer.accept(listener)?
+                assert p.next().is_some()
+                p.say(protocol.encode_failed(.Some(0), protocol.Error { kind: .VersionMismatch, message: "speaks 9" }))
+                // The command must not reach a server that may misread it.
+                assert p.next() is .None
+                p.close()
+                assert log.wait({ i => is_lost(i) })
+                assert log.story() == "connecting failed:$id lost"
+                assert log.failure(id).message.starts_with("Not sent: ")
+                assert log.lost().contains("different versions") && log.lost().contains("speaks 9")
+                let again = Log {}
+                let q = Peer.accept(listener)?
+                q.say(welcome(protocol.VERSION + 1))
+                assert again.wait({ i => is_lost(i) })
+                q.close()
+                assert again.lost().contains("different versions") && again.lost().contains("scripted 1.0 speaks version 2")
+            }
+        }
+    }
+}
+
+test "closing is quick when idle, unanswered or connecting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        // 0: connected and idle. 1: the server never answers a command. 2: nor the greeting.
+        for step in 0..3u64 {
+            let link = Link.new(at(path))
+            defer link.close()
+            let from = 0u64
+            let p = scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                let p = if step == 2 { Peer.accept(listener)? } else { Peer.greet(listener)? }
+                errdefer p.close()
+                provide { Connected(link) } {
+                    let log = Log {}
+                    if step < 2 { assert log.wait({ i => is_connected(i) }) }
+                    if step == 1 { let _ = protocol.Harness.send(say_hi()) }
+                }
+                from = std.sys.Clock.now()
+                p
+            }
+            defer p.close()
+            assert std.sys.Clock.now() - from < if step == 1 { SECOND } else { SECOND / 10 }
+            provide { Connected(link) } {
+                // Even now every command is accounted for.
+                let late = protocol.Harness.send(.Status)
+                let log = Log { items: protocol.Harness.poll() }
+                assert log.failure(late).kind == .Unreachable
+                if step == 1 {
+                    assert log.failure(1).kind == .Unreachable
+                    // It was sent before closing, so it isn't lost.
+                    assert p.next() is .Some(r) && r.command == say_hi()
+                }
+            }
+        }
+    }
+}
+
+test "a message sent just before closing still gets its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link.new(at(path))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let id = protocol.Harness.send(say_hi())
+                link.stop()
+                let p = Peer.greet(listener)?
+                defer p.close()
+                assert p.next() is .Some(r) && r.id == id
+                p.say(done(id))
+            }
+        }
+        provide { Connected(link) } {
+            let log = Log { items: protocol.Harness.poll() }
+            assert log.story() == "connecting connected reply:1"
+        }
+    }
+}
+
+// ------------------------------------------------------------- starting a server
+
+/// A server in a process of its own. It answers `Status` with its process ID as the uptime, stops
+/// on `Shutdown`, and in any case after 20 seconds.
+priv fn act_as_server(path: str) needs { std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let taken = try std.sys.Unix.connect(path)
+    if move taken is .Ok(fd) { std.sys.Net.close(move fd) ?? (); std.sys.Process.exit(ALREADY_RUNNING); return }
+    // As slow to start as a real one could be.
+    std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+    let listener = listen(path) catch { _ => { std.sys.Process.exit(ALREADY_RUNNING); return } }
+    defer { std.sys.Net.close(move listener) ?? () }
+    let peers = Vec.new_linear<Peer>()
+    defer peers.drain_with({ move p => p.close() })
+    let stop_at = std.sys.Clock.now() + 20 * SECOND
+    while std.sys.Clock.now() < stop_at {
+        let next = try std.sys.Net.accept_nonblocking(listener)
+        if move next is .Ok(fd) { peers.push_linear(Peer { fd: move fd }) }
+        for p in mut peers {
+            let _ = p.receive() ?? 0
+            while p.input.next() is .Some(.Text { text }) {
+                let r = protocol.decode_request(text) catch { _ => continue }
+                match r.command {
+                    .Hello { .. } => p.say(welcome(protocol.VERSION))
+                    .Status => p.say(protocol.encode_reply(r.id, .Status { active_replies: 0, clients: 0, uptime_ms: std.sys.Process.pid().to_u64() }))
+                    .Shutdown => { p.say(done(r.id)); std.sys.Process.exit(0) }
+                    _ => ()
+                }
+            }
+        }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+}
+
+/// Starts this same test in another process, where it only acts as the server.
+priv fn starting_ourselves(path: str) -> Target needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let vars = ["${v.0}=${v.1}" for v in std.sys.Env.vars()]
+    vars.push("$ACT_AS_SERVER=$path")
+    let server = command(std.sys.Process.self_path()?, std.os.args(), "")
+    server.env = .Some(vars)
+    .Local { socket: path.clone(), server }
+}
+
+priv fn Log.server_pid(l: Log, wanted: u64) -> u64 {
+    for i in l.items { if i is .Reply { id, reply: .Status { uptime_ms, .. } } && id == wanted { return uptime_ms } }
+    0
+}
+
+test "two apps starting at once share one server, which outlives them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var(ACT_AS_SERVER) is .Some(path) { act_as_server(path)?; return }
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let one = Link.new(starting_ourselves(path)?)
+        defer one.close()
+        let two = Link.new(starting_ourselves(path)?)
+        defer two.close()
+        let pids: Vec<u64> = []
+        scope {
+            let work_one = fork { one.run() }
+            defer { one.stop(); std.tasks.Task.join_ok(move work_one) }
+            let work_two = fork { two.run() }
+            defer { two.stop(); std.tasks.Task.join_ok(move work_two) }
+            provide { Connected(one) } { let _ = protocol.Harness.send(.Status) }
+            provide { Connected(two) } { let _ = protocol.Harness.send(.Status) }
+            provide { Connected(one) } { let log = Log {}; assert log.wait({ i => answers(i, 1) }); pids.push(log.server_pid(1)) }
+            provide { Connected(two) } { let log = Log {}; assert log.wait({ i => answers(i, 1) }); pids.push(log.server_pid(1)) }
+        }
+        assert pids[0] > 0 && pids[0] == pids[1] && pids[0] != std.sys.Process.pid().to_u64()
+
+        // Both have gone. A third finds the same server, and stopping it doesn't start another.
+        let three = Link.new(starting_ourselves(path)?)
+        defer three.close()
+        scope {
+            let work = fork { three.run() }
+            defer { three.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(three) } {
+                let log = Log {}
+                let status = protocol.Harness.send(.Status)
+                assert log.wait({ i => answers(i, status) })
+                assert log.server_pid(status) == pids[0]
+                let shutdown = protocol.Harness.send(.Shutdown)
+                assert log.wait({ i => is_lost(i) })
+                assert log.story().ends_with("reply:$shutdown lost")
+                assert log.lost() == "The server was stopped"
+                std.sys.Fs.remove(path)?
+                std.tasks.sleep(std.time.millis(800))?
+                assert protocol.Harness.poll().is_empty()
+                // Until there is something to do.
+                let next = protocol.Harness.send(.Status)
+                assert log.wait({ i => answers(i, next) })
+                assert log.server_pid(next) > 0 && log.server_pid(next) != pids[0]
+                let _ = protocol.Harness.send(.Shutdown)
+                assert log.wait({ i => answers(i, next + 1) })
+            }
+        }
+    }
+}
+
+test "a server that can't start says so, and is tried again ever less often" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        for broken in [("/nonexistent/server", "Can't start the server"), ("/usr/bin/false", "status 1")] {
+            let link = Link.new(.Local { socket: dir.join("s")?, server: command(broken.0, ["serve"], "") })
+            defer link.close()
+            let from = 0u64
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { Connected(link) } {
+                    let log = Log {}
+                    let id = protocol.Harness.send(say_hi())
+                    assert log.wait({ i => is_lost(i) })
+                    assert log.story() == "connecting failed:$id lost"
+                    assert log.lost().contains(broken.1)
+                    std.tasks.sleep(std.time.millis(1500))?
+                    log.items.append_move(protocol.Harness.poll())
+                    // Tries at about 0, 0.25 and 0.75 seconds, and next at 1.75.
+                    let tries = log.items.count({ i => is_lost(i) })
+                    assert tries >= 2 && tries <= 3
+                }
+                from = std.sys.Clock.now()
+            }
+            assert std.sys.Clock.now() - from < SECOND / 5
+        }
+    }
+}
+
+test "the local target follows the project and the override" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let program = dir.join("my-server")?
+        std.sys.write_text(program, "")?
+        let home = std.sys.Fs.resolve(dir.path())?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("HOME", dir.path())
+            std.sys.Env.TestControl.set("BLOODYHARNESS_DEV", "1")
+            assert local(dir.path())? is .Local { socket, server } && socket == "$home/.bloodyharness/run/server.sock" && server.program == "bloodyharness-server" && server.args == ["serve"] && server.cwd == home
+            std.sys.Env.TestControl.set(SERVER_VARIABLE, program)
+            assert local(dir.path())? is .Local { server, .. } && server.program == "$home/my-server"
+            std.sys.Env.TestControl.set(SERVER_VARIABLE, "/nonexistent/x")
+            let refused = try local(dir.path())
+            assert refused is .Err(e) && e.message.contains(SERVER_VARIABLE)
+        }
+    }
+}
+
+// ------------------------------------------------------------- through a program
+
+test "a program's output and input carry the same messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Prints a login message, floods its error output, then behaves like a server.
+        let script = "echo 'Welcome to Linux'; yes noise | head -c 400000 >&2; read hello; echo '${welcome(protocol.VERSION)}'; read a; echo '${text_event(1, "né")}'; echo '${done(1)}'; read b; case \"$$b\" in *thread.list*) echo '${done(2)}';; esac; read c; exit 4"
+        let link = Link.new(sh(script))
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                let log = Log {}
+                let first = protocol.Harness.send(.Status)
+                assert log.wait({ i => answers(i, first) })
+                let second = protocol.Harness.send(.ListThreads)
+                assert log.wait({ i => answers(i, second) })
+                let third = protocol.Harness.send(say_hi())
+                assert log.wait({ i => is_lost(i) })
+                assert log.story() == "connecting connected event:1 reply:1 reply:2 failed:$third lost"
+                // The start of all that noise is gone.
+                assert log.lost().contains("status 4") && log.lost().contains("noise") && log.lost().len() < 2300
+            }
+        }
+    }
+}
+
+test "a program that fails explains why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cases = [
+            (sh("printf 'me@host: \\033[1mPermission denied\\r\\n(publickey).\\n' >&2; exit 255"), "status 255): me@host: [1mPermission denied (publickey).")
+            (sh("exec 1>&-; echo late >&2; sleep 0.05; echo words >&2"), "late words")
+            (through("/bin/cat", []), "greeting can't be read")
+            (through("/nonexistent/ssh", ["host"]), "Can't run /nonexistent/ssh: No such file")
+        ]
+        for c in move cases {
+            let (target, expected) = move c
+            let link = Link.new(move target)
+            defer link.close()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { Connected(link) } {
+                    let log = Log {}
+                    let id = protocol.Harness.send(say_hi())
+                    assert log.wait({ i => is_lost(i) })
+                    assert log.story() == "connecting failed:$id lost"
+                    std.test.assert_eq("mentions $expected", log.lost().contains(expected), true)
+                }
+            }
+        }
+    }
+}
+
+test "closing ends a silent program and whatever it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let pids = dir.join("pids")?
+        let link = Link.new(sh("sleep 30 & echo \"$$$$ $$!\" > '$pids.new'; mv '$pids.new' '$pids'; wait"))
+        defer link.close()
+        let from = 0u64
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            for _i in 0..5000 { if std.sys.Fs.exists(pids)? { break }; std.tasks.sleep(std.time.millis(1))? }
+            from = std.sys.Clock.now()
+        }
+        assert std.sys.Clock.now() - from < SECOND / 2
+        for pid in std.sys.Fs.read_text(pids)?.trim().split(" ") {
+            let gone = false
+            for _i in 0..1000 {
+                gone = try { std.sys.Process.kill(std.num.parse_u64(pid)?, 0)?; false } catch { std.os.Errno { .. } => true, _ => false }
+                if gone { break }
+                std.tasks.sleep(std.time.millis(1))?
+            }
+            assert gone
+        }
+    }
+}

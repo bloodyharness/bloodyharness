@@ -1,0 +1,138 @@
+/// What the app's thread and the connection's task share. Every function here is quick and does no
+/// I/O, because the app's thread may be waiting for the lock.
+namespace client
+
+/// Most events kept while nobody calls `poll`. Past this they are replaced by one `Reload`.
+priv const MAX_EVENT_BYTES: u64 = 4194304u64
+/// Roughly what an item costs besides its text.
+priv const ITEM_BYTES: u64 = 300u64
+
+struct Inbox {
+    /// Wakes the connection's task, once it runs.
+    waker: Option<std.sys.Waker> = .None
+    items: Vec<protocol.Incoming> = []
+    /// What the events and connection states in `items` cost.
+    event_bytes: u64 = 0
+    /// The newest event's number.
+    seq: u64 = 0
+    /// Commands not yet given to a server, oldest first.
+    waiting: Vec<protocol.Request> = []
+    /// Commands a server may have seen and hasn't answered.
+    unanswered: Vec<u64> = []
+    /// 0 is for our own greeting.
+    next_id: u64 = 1
+    /// A `Shutdown` given to the server.
+    shutdown: Option<u64> = .None
+    /// The server agreed to shut down, so it isn't started again until there is a command for it.
+    server_stopped: bool = false
+    /// The app wants to close.
+    stopping: bool = false
+    /// The connection's task has ended, so nothing more will be sent.
+    finished: bool = false
+}
+
+fn unreachable(message: str) -> protocol.Error { protocol.Error { kind: .Unreachable, message: message.clone() } }
+
+fn Inbox.send(mut b: Inbox, command: protocol.Command) -> u64 {
+    let id = b.next_id
+    b.next_id += 1
+    if b.finished || b.stopping {
+        b.items.push(.Failed { id, error: unreachable("Not sent: the app is closing the connection") })
+    } else {
+        b.waiting.push(protocol.Request { id, command: command.clone() })
+        b.wake()
+    }
+    id
+}
+
+fn Inbox.wake(b: Inbox) { if b.waker is .Some(w) { w.wake() } }
+fn Inbox.set_waker(mut b: Inbox, move waker: Option<std.sys.Waker>) { if std.mem.replace(mut b.waker, move waker) is .Some(w) { w.release() } }
+
+fn Inbox.close(move b: Inbox) {
+    let Inbox { waker, .. } = move b
+    if move waker is .Some(w) { w.release() }
+}
+
+fn Inbox.take(mut b: Inbox) -> Vec<protocol.Incoming> {
+    b.event_bytes = 0
+    std.mem.take(mut b.items)
+}
+
+/// The next command to give to the server.
+fn Inbox.next_request(mut b: Inbox) -> Option<protocol.Request> {
+    let request = b.waiting.try_remove(0)
+    if request is .Some(r) {
+        b.unanswered.push(r.id)
+        if r.command is .Shutdown { b.shutdown = .Some(r.id) }
+    }
+    request
+}
+
+/// True the first time `id` is answered. A server can't answer twice or answer what wasn't asked.
+priv fn Inbox.settle(mut b: Inbox, id: u64) -> bool {
+    let .Some(i) = b.unanswered.find_index({ u => u == id }) else { return false }
+    b.unanswered.try_remove(i).is_some()
+}
+
+fn Inbox.reply(mut b: Inbox, id: u64, move reply: protocol.Reply) {
+    if !b.settle(id) { return }
+    if b.shutdown == .Some(id) { b.server_stopped = true }
+    b.items.push(.Reply { id, reply: move reply })
+}
+
+fn Inbox.fail_command(mut b: Inbox, id: u64, move error: protocol.Error) { if b.settle(id) { b.items.push(.Failed { id, error: move error }) } }
+
+/// Adds an event that took `size` bytes to send.
+fn Inbox.event(mut b: Inbox, move notice: protocol.Notice, size: u64) {
+    b.seq = notice.seq
+    b.add(.Event { notice: move notice }, size)
+}
+
+/// Tells the app that it missed something. One such event is enough until the app has seen it.
+fn Inbox.reload(mut b: Inbox) {
+    let last = b.items.len().saturating_sub(1)
+    if b.items.get_view(last) is .Some(.Event { notice }) && notice.event is .Reload { return }
+    b.add(.Event { notice: protocol.Notice { seq: b.seq, event: .Reload } }, 0)
+}
+
+fn Inbox.connection(mut b: Inbox, move state: protocol.Connection) {
+    let size = if state is .Lost { reason } { reason.len() } else { 0 }
+    b.add(.Connection { state: move state }, size)
+}
+
+/// Adds an event or a connection state. When too much has piled up, all events go and one `Reload`
+/// takes their place. Of the connection states only the newest stays. Answers always stay.
+priv fn Inbox.add(mut b: Inbox, move item: protocol.Incoming, size: u64) {
+    b.items.push(move item)
+    b.event_bytes += size + ITEM_BYTES
+    if b.event_bytes <= MAX_EVENT_BYTES { return }
+    let newest: Option<protocol.Connection> = .None
+    for i in b.items { if i is .Connection { state } { newest = .Some(state.clone()) } }
+    b.items.retain({ i => i is .Reply { .. } | .Failed { .. } })
+    b.event_bytes = 0
+    if move newest is .Some(state) { b.items.push(.Connection { state }) }
+    b.items.push(.Event { notice: protocol.Notice { seq: b.seq, event: .Reload } })
+}
+
+/// The connection is gone or couldn't be made. Every command so far fails, and none is sent again:
+/// the server may have carried out those it was given.
+fn Inbox.lose(mut b: Inbox, reason: str) {
+    b.fail_all(reason)
+    b.shutdown = .None
+    b.connection(.Lost { reason: if b.server_stopped { "The server was stopped" } else { reason.clone() } })
+}
+
+fn Inbox.finish(mut b: Inbox) {
+    b.fail_all("the app closed the connection")
+    b.finished = true
+    b.set_waker(.None)
+}
+
+priv fn Inbox.fail_all(mut b: Inbox, reason: str) {
+    for id in std.mem.take(mut b.unanswered) {
+        b.items.push(.Failed { id, error: unreachable("The connection was lost before the answer came, so this may or may not have been done: $reason") })
+    }
+    for request in std.mem.take(mut b.waiting) {
+        b.items.push(.Failed { id: request.id, error: unreachable("Not sent: $reason") })
+    }
+}

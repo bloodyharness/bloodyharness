@@ -1,0 +1,600 @@
+/// The core without sockets, over the stand-in store and provider.
+namespace server
+
+/// A core, and the job the connection loop normally does for it.
+struct Bench {
+    core: Core
+    poller: std.sys.Poller
+    begun: std.sync.Atomic<u64>
+}
+
+/// A made-up client that keeps everything it was sent.
+struct Tester {
+    client: u64
+    next_id: u64 = 1
+    log: Vec<Outgoing> = []
+}
+
+priv fn Bench.new() -> Bench needs { protocol.Store, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: 0 })?
+    Bench { core: Core.new(move waker), poller, begun: std.sync.Atomic.new(0) }
+}
+
+priv fn Bench.close(move b: Bench) needs { std.sys.Poll } {
+    let Bench { core, poller, .. } = move b
+    core.release()
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Runs commands and sends gathered text until the test's scope ends.
+priv fn Bench.pump(b: Bench) needs { protocol.Store, protocol.Provider, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let started = 0u64
+        let running = true
+        while running {
+            while started < b.begun.load(.Acquire) { tasks.push_linear(fork { b.core.run_next() }); started += 1 }
+            b.core.flush(std.sys.Clock.now())
+            running = try { std.tasks.sleep(std.time.millis(1))?; !b.core.is_stopping() } catch { _ => false }
+        }
+        b.core.stop()
+        b.core.end_all()
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+}
+
+priv fn Bench.join(b: Bench, client: u64) -> Tester {
+    b.core.add_client(client)
+    b.core.welcome(client, 0)
+    Tester { client }
+}
+
+priv fn Tester.send(mut t: Tester, b: Bench, command: protocol.Command) -> u64 {
+    let id = t.next_id
+    t.next_id += 1
+    if b.core.begin(t.client, id, command.clone()) { let _ = b.begun.fetch_add(1, .AcqRel) }
+    id
+}
+
+/// Reads until `done` accepts something, old or new, and answers whether that happened within five seconds.
+priv fn Tester.wait(mut t: Tester, b: Bench, done: |Outgoing| -> bool) -> bool needs { std.tasks.Tasks } {
+    let seen = 0u64
+    for _i in 0..5000 {
+        t.log.append_move(b.core.take(t.client))
+        while seen < t.log.len() { if done(t.log[seen]) { return true }; seen += 1 }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => return false }
+    }
+    false
+}
+
+priv fn Tester.ask(mut t: Tester, b: Bench, command: protocol.Command) -> Outgoing needs { std.tasks.Tasks } {
+    let id = t.send(b, command)
+    let found: Outgoing = .Failed { id: .None, error: error(.TimedOut, "no answer") }
+    let _ = t.wait(b, { o =>
+        let mine = match o { .Reply { id: i, .. } => i == id, .Failed { id: i, .. } => i == .Some(id), .Event { .. } => false }
+        if mine { found = o.clone() }
+        mine
+    })
+    found
+}
+
+priv fn Tester.wait_finished(mut t: Tester, b: Bench, thread_id: str) -> bool needs { std.tasks.Tasks } {
+    t.wait(b, { o => o is .Event { notice } && notice.event is .ReplyFinished { thread_id: id, .. } && id == thread_id })
+}
+
+priv fn refused_with(o: Outgoing) -> Option<protocol.ErrorKind> { if o is .Failed { error, .. } { .Some(error.kind) } else { .None } }
+priv fn is_done(o: Outgoing) -> bool { o is .Reply { reply: .Done, .. } }
+
+priv fn Tester.account(mut t: Tester, b: Bench, label: str) -> str needs { std.tasks.Tasks } {
+    let o = t.ask(b, .SaveAccount { account: protocol.Account { label: label.clone(), api: .Ollama } })
+    if o is .Reply { reply: .Account { account }, .. } { account.account.id.clone() } else { "" }
+}
+
+priv fn Tester.thread(mut t: Tester, b: Bench, account_id: str, model: str) -> str needs { std.tasks.Tasks } {
+    let o = t.ask(b, .CreateThread { account_id: account_id.clone(), model: model.clone() })
+    if o is .Reply { reply: .Thread { thread, .. }, .. } { thread.id.clone() } else { "" }
+}
+
+priv fn Tester.say(mut t: Tester, b: Bench, id: str, text: str) -> Outgoing needs { std.tasks.Tasks } {
+    t.ask(b, .SendMessage { thread_id: id.clone(), text: text.clone() })
+}
+
+priv fn Tester.open(mut t: Tester, b: Bench, id: str) -> (protocol.Thread, u64) needs { std.tasks.Tasks } {
+    let o = t.ask(b, .OpenThread { thread_id: id.clone() })
+    if o is .Reply { reply: .Thread { thread, seq }, .. } { (thread.clone(), seq) } else { (protocol.Thread { id: "" }, 0) }
+}
+
+/// The text of a thread's last message, from a snapshot and only the events after it. Anything
+/// lost, doubled or out of order shows up as `<gap>`.
+priv fn follow(log: Vec<Outgoing>, thread_id: str) -> str {
+    let text = "<never opened>"
+    let from = 0u64
+    let last = 0u64
+    for o in log {
+        match o {
+            .Reply { reply: .Thread { thread, seq }, .. } => if thread.id == thread_id {
+                text = if thread.messages.is_empty() { "" } else { thread.messages[thread.messages.len() - 1].text.clone() }
+                from = seq
+            }
+            .Event { notice } => {
+                if notice.seq != last + 1 && last > 0 { text = "<gap>" }
+                last = notice.seq
+                if notice.seq > from {
+                    match notice.event {
+                        .ReplyStarted { thread_id: id, .. } => if id == thread_id { text = "" }
+                        .TextAdded { thread_id: id, at, text: piece, .. } => if id == thread_id { if at == text.len() { text.push(piece) } else { text = "<gap>" } }
+                        _ => ()
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    text
+}
+
+priv fn letters(n: u64) -> Vec<str> { ["$i," for i in 0..n] }
+
+/// Fails to save threads by model: `disk-full` always, `disk-dies` once a reply has ended.
+layer FlakyStore: protocol.Store needs { protocol.Store } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        let ended = thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].status != .Streaming
+        if (thread.model == "disk-full" && thread.messages.len() > 0) || (thread.model == "disk-dies" && ended) { fail error(.Storage, "Disk full") }
+        protocol.Store.save_thread(thread)?
+    }
+    ..
+}
+
+/// Model lists take half a second.
+layer SlowLists: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn list_models(account: protocol.Account, key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } {
+        std.tasks.sleep(std.time.millis(500)) catch { _ => () }
+        protocol.Provider.list_models(account, key)?
+    }
+    ..
+}
+
+/// Never notices a cancel, and says something late.
+layer DeafProvider: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, _cancel: std.tasks.CancelToken, on_text: |str| -> ()) -> protocol.Finish fails { protocol.Error } {
+        on_text("early")
+        std.tasks.sleep(std.time.millis(600)) catch { _ => () }
+        on_text("late")
+        fail error(.Unreachable, "cut off")
+    }
+    ..
+}
+
+test "a message is answered, streamed in order, titled and saved" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(50), 2) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let other = b.join(2)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert is_done(t.say(b, id, "  Hello\nthere  "))
+            assert t.wait_finished(b, id)
+            assert other.wait_finished(b, id)
+            let want = std.text.join(letters(50), "")
+            let (thread, _) = t.open(b, id)
+            assert thread.title == "Hello there"
+            assert [m.role for m in thread.messages] == [protocol.Role.User, protocol.Role.Assistant]
+            assert thread.messages[0].text == "  Hello\nthere  "
+            assert thread.messages[1].text == want
+            assert thread.messages[1].status == protocol.MessageStatus.Complete
+            assert thread.messages[1].model == "ok"
+            assert protocol.Store.thread(id)? == thread
+            // Both clients saw the same events, in the same order, in far fewer pieces than 50.
+            let mine = [n.clone() for o in t.log if o is .Event { notice: n }]
+            let theirs = [n.clone() for o in other.log if o is .Event { notice: n }]
+            assert mine == theirs
+            assert follow(t.log, id) == want
+            assert mine.count({ n => n.event is .TextAdded { .. } }) < 15
+        }
+    }
+}
+
+test "a busy thread refuses a second message and Stop keeps the text so far" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert is_done(t.say(b, id, "one"))
+            assert refused_with(t.say(b, id, "two")) == .Some(.Busy)
+            assert refused_with(t.ask(b, .RetryReply { thread_id: id.clone() })) == .Some(.Busy)
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .TextAdded { .. } })
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert t.wait_finished(b, id)
+            let (thread, _) = t.open(b, id)
+            assert thread.messages.len() == 2
+            assert thread.messages[1].status == protocol.MessageStatus.Stopped
+            assert thread.messages[1].text.starts_with("0,1,2,")
+            assert follow(t.log, id) == thread.messages[1].text
+            // Stopping again is harmless, and the thread can be used again.
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert is_done(t.say(b, id, "three"))
+        }
+    }
+}
+
+test "retry replaces the last reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(3), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert refused_with(t.ask(b, .RetryReply { thread_id: id.clone() })) == .Some(.Invalid)
+            assert is_done(t.say(b, id, "one"))
+            assert t.wait_finished(b, id)
+            let (first, _) = t.open(b, id)
+            t.log.clear()
+            assert is_done(t.ask(b, .RetryReply { thread_id: id.clone() }))
+            assert t.wait_finished(b, id)
+            let (second, _) = t.open(b, id)
+            assert second.messages.len() == 2
+            assert second.messages[0] == first.messages[0]
+            assert second.messages[1].id != first.messages[1].id
+            assert second.messages[1].text == "0,1,2,"
+        }
+    }
+}
+
+test "a failing provider or disk affects only its own thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(100), 2), FlakyStore } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let good = t.thread(b, account, "ok")
+            let bad = t.thread(b, account, "fail")
+            let worse = t.thread(b, account, "fail-first")
+            let full = t.thread(b, account, "disk-full")
+            let dies = t.thread(b, account, "disk-dies")
+            for id in [good.clone(), bad.clone(), worse.clone(), dies.clone()] { assert is_done(t.say(b, id, "hi")) }
+            assert refused_with(t.say(b, full, "hi")) == .Some(.Storage)
+            assert t.wait_finished(b, good)
+            assert follow(t.log, good) == std.text.join(letters(100), "")
+            let (thread, _) = t.open(b, good)
+            assert thread.messages[1].text == std.text.join(letters(100), "")
+            let (thread, _) = t.open(b, bad)
+            assert thread.messages[1].status == protocol.MessageStatus.Failed
+            assert thread.messages[1].error == Option.Some("Scripted failure")
+            assert thread.messages[1].text == "0,"
+            let (thread, _) = t.open(b, worse)
+            assert thread.messages[1].status == protocol.MessageStatus.Failed
+            let (thread, _) = t.open(b, full)
+            assert thread.messages.is_empty()
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ReplyFinished { thread_id, status, error: .Some(e), .. } && thread_id == dies && status == .Failed && e.contains("Disk full") })
+        }
+    }
+}
+
+test "no more than 64 replies at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let ids: Vec<str> = []
+            for _i in 0..65 { ids.push(t.thread(b, account, "ok")) }
+            for i in 0..64 { assert is_done(t.say(b, ids[i], "hi")) }
+            assert refused_with(t.say(b, ids[64], "hi")) == .Some(.Busy)
+            let status = t.ask(b, .Status)
+            assert status is .Reply { reply: .Status { active_replies, clients, .. }, .. } && active_replies == 64 && clients == 1
+            let first = ids[0].clone()
+            assert is_done(t.ask(b, .StopReply { thread_id: first.clone() }))
+            assert t.wait_finished(b, first)
+            assert is_done(t.say(b, ids[64], "hi"))
+        }
+    }
+}
+
+test "ten threads stream at once without mixing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(100), 3) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let ids: Vec<str> = []
+            for _i in 0..10 { ids.push(t.thread(b, account, "ok")) }
+            let from = std.sys.Clock.now()
+            for id in ids { assert is_done(t.say(b, id, "hi")) }
+            let finished = 0u64
+            assert t.wait(b, { o => if o is .Event { notice } && notice.event is .ReplyFinished { .. } { finished += 1 }; finished == 10 })
+            // One after another they would take over three seconds.
+            assert std.sys.Clock.now() - from < 2000000000
+            for id in ids {
+                let (thread, _) = t.open(b, id)
+                assert thread.messages[1].text == std.text.join(letters(100), "")
+            }
+        }
+    }
+}
+
+test "opening a thread again and again never loses or doubles text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(400), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.thread(b, t.account(b, "Work"), "ok")
+            assert is_done(t.say(b, id, "hi"))
+            let opened = 0u64
+            let working = true
+            while working {
+                let (thread, seq) = t.open(b, id)
+                opened += 1
+                working = thread.messages[1].status == .Streaming
+                // A client that joins right now ends up with the same text.
+                if opened == 10 {
+                    let late = b.join(9)
+                    let (start, _) = late.open(b, id)
+                    assert start.messages[1].text.len() >= thread.messages[1].text.len()
+                    assert late.wait_finished(b, id)
+                    assert follow(late.log, id) == std.text.join(letters(400), "")
+                }
+                assert seq > 0
+            }
+            assert opened > 10
+            assert follow(t.log, id) == std.text.join(letters(400), "")
+        }
+    }
+}
+
+test "deleting a working thread stops it and it stays deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "ok")
+            let other = t.thread(b, account, "ok")
+            assert is_done(t.say(b, id, "hi"))
+            assert is_done(t.say(b, other, "hi"))
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() }))
+            assert refused_with(t.ask(b, .OpenThread { thread_id: id.clone() })) == .Some(.NotFound)
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ThreadDeleted { .. } })
+            let (thread, _) = t.open(b, other)
+            assert thread.messages[1].status == protocol.MessageStatus.Streaming
+            assert refused_with(t.ask(b, .DeleteThread { thread_id: "../x" })) == .Some(.NotFound)
+        }
+    }
+}
+
+test "renaming and changing the model work while a reply is active" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(200), 2) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "ok")
+            assert is_done(t.say(b, id, "hi"))
+            assert is_done(t.ask(b, .RenameThread { thread_id: id.clone(), title: " New\nname " }))
+            assert is_done(t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account, model: "next" }))
+            let list = t.ask(b, .ListThreads)
+            assert list is .Reply { reply: .Threads { threads, .. }, .. } && threads[0].title == "New name" && threads[0].state == .Working
+            assert t.wait_finished(b, id)
+            let saved = protocol.Store.thread(id)?
+            assert saved.title == "New name"
+            assert saved.model == "next"
+            assert saved.messages[1].model == "ok"
+            assert saved.messages[1].text == std.text.join(letters(200), "")
+            assert refused_with(t.ask(b, .RenameThread { thread_id: id.clone(), title: " " })) == .Some(.Invalid)
+        }
+    }
+}
+
+test "stopping the server saves every partial reply" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(5000), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let ids: Vec<str> = []
+            for _i in 0..5 { ids.push(t.thread(b, account, "ok")) }
+            for id in ids { assert is_done(t.say(b, id, "hi")) }
+            std.tasks.sleep(std.time.millis(1200)) catch { _ => () }
+            // Saved along the way, about once a second.
+            assert protocol.Store.thread(ids[0])?.messages[1].text.len() > 100
+            assert is_done(t.ask(b, .Shutdown))
+            let finished = 0u64
+            assert t.wait(b, { o => if o is .Event { notice } && notice.event is .ReplyFinished { .. } { finished += 1 }; finished == 5 })
+            for id in ids {
+                let saved = protocol.Store.thread(id)?
+                assert saved.messages[1].status == protocol.MessageStatus.Stopped
+                assert saved.messages[1].text.len() > 500
+            }
+        }
+    }
+}
+
+test "accounts are checked, copied without their key and deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.account(b, "Work")
+            assert refused_with(t.ask(b, .SaveAccount { account: protocol.Account { label: " work ", api: .OpenAI } })) == .Some(.Invalid)
+            assert refused_with(t.ask(b, .SaveAccount { account: protocol.Account { label: " ", api: .OpenAI } })) == .Some(.Invalid)
+            assert refused_with(t.ask(b, .SaveAccount { account: protocol.Account { label: "Mine", api: .Custom } })) == .Some(.Invalid)
+            assert refused_with(t.ask(b, .SaveAccount { account: protocol.Account { id: "nope", label: "Mine", api: .OpenAI } })) == .Some(.NotFound)
+            assert is_done(t.ask(b, .SetKey { account_id: id.clone(), key: .Some(" secret ") }))
+            assert protocol.Store.key(id)? == Option.Some("secret")
+            assert refused_with(t.ask(b, .SetKey { account_id: "nope", key: .Some("x") })) == .Some(.NotFound)
+            for label in ["Work copy", "Work copy 2"] {
+                let copy = t.ask(b, .DuplicateAccount { account_id: id.clone() })
+                assert copy is .Reply { reply: .Account { account }, .. } && account.account.label == label && !account.has_key && account.account.id != id
+            }
+            let list = t.ask(b, .ListAccounts)
+            assert list is .Reply { reply: .Accounts { accounts }, .. } && accounts.len() == 3 && accounts[0].has_key
+            assert is_done(t.ask(b, .DeleteAccount { account_id: id.clone() }))
+            assert refused_with(t.ask(b, .DeleteAccount { account_id: id.clone() })) == .Some(.NotFound)
+            assert t.log.count({ o => o is .Event { notice } && notice.event is .AccountsChanged }) == 5
+        }
+    }
+}
+
+test "a test remembers a custom server's API and a failed sync keeps the old list" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let made = t.ask(b, .SaveAccount { account: protocol.Account { label: "Local", api: .Custom, base_url: .Some("http://x") } })
+            let id = if made is .Reply { reply: .Account { account }, .. } { account.account.id.clone() } else { "" }
+            let tested = t.ask(b, .TestAccount { account_id: id.clone() })
+            assert tested is .Reply { reply: .Tested { chat_api, .. }, .. } && chat_api == .Responses
+            assert find_account(id)?.chat_api == protocol.ChatApi.Responses
+            let synced = t.ask(b, .SyncModels { account_id: id.clone() })
+            assert synced is .Reply { reply: .Account { account }, .. } && account.models.models.len() == 2 && account.models.synced_at.is_some()
+            let account = find_account(id)?
+            account.label = "broken"
+            assert t.ask(b, .SaveAccount { account }) is .Reply { .. }
+            assert refused_with(t.ask(b, .SyncModels { account_id: id.clone() })) == .Some(.Unreachable)
+            assert refused_with(t.ask(b, .TestAccount { account_id: id.clone() })) == .Some(.BadKey)
+            let models = protocol.Store.models(id)?
+            assert models.models.len() == 2
+            assert models.synced_at.is_some()
+            assert models.error == Option.Some("Scripted failure")
+        }
+    }
+}
+
+test "a slow sync holds up nothing else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), SlowLists } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.account(b, "Work")
+            let from = std.sys.Clock.now()
+            let sync = t.send(b, .SyncModels { account_id: id.clone() })
+            assert b.core.is_ready(1)
+            for _i in 0..20 { assert t.ask(b, .ListAccounts) is .Reply { .. } }
+            assert std.sys.Clock.now() - from < 400000000
+            assert t.wait(b, { o => o is .Reply { id, .. } && id == sync })
+        }
+    }
+}
+
+test "vanished models are kept but no longer listed" {
+    let old: Vec<protocol.ModelInfo> = [protocol.ModelInfo { id: "a" }, protocol.ModelInfo { id: "b" }, protocol.ModelInfo { id: "c", listed: false }]
+    let new: Vec<protocol.ModelInfo> = [protocol.ModelInfo { id: "c", name: "C" }, protocol.ModelInfo { id: "a" }, protocol.ModelInfo { id: "a" }]
+    let merged = merge_models(old, new)
+    assert [m.id.clone() for m in merged] == ["c", "a", "b"]
+    assert [m.listed for m in merged] == [true, true, false]
+}
+
+test "a client that falls behind keeps its answers and gets one reload" {
+    let box = Outbox { client: 1, listening: true }
+    box.items.push(.Reply { id: 7, reply: .Done })
+    let big = std.text.repeat("x", 100000)
+    for seq in 1..30u64 { box.add_event(protocol.Notice { seq, event: .TextAdded { thread_id: "t", message_id: "m", at: 0, text: big.clone() } }) }
+    assert box.items[0] is .Reply { id: 7, .. }
+    assert box.items.count({ o => o is .Event { notice } && notice.event is .Reload }) == 1
+    assert box.items[1] is .Event { notice: protocol.Notice { event: .Reload, .. } }
+    assert box.event_bytes <= MAX_EVENT_BYTES
+}
+
+test "titles are one short line" {
+    assert tidy("  a\n\tb  c\r\n", 60) == "a b c"
+    assert tidy("ééééé", 3) == "ééé…"
+    assert tidy(" \n ", 3) == ""
+}
+
+test "Stop, delete and shutdown don't wait for a provider that won't let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), DeafProvider } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let account = t.account(b, "Work")
+            let id = t.thread(b, account, "ok")
+            let gone = t.thread(b, account, "ok")
+            let from = std.sys.Clock.now()
+            assert is_done(t.say(b, id, "one"))
+            assert is_done(t.say(b, gone, "one"))
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .TextAdded { thread_id, .. } && thread_id == id })
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert t.wait_finished(b, id)
+            assert is_done(t.ask(b, .DeleteThread { thread_id: gone.clone() }))
+            // The thread is free at once, and the old reply's late words don't end up in the new one.
+            assert is_done(t.ask(b, .RetryReply { thread_id: id.clone() }))
+            assert std.sys.Clock.now() - from < 400000000
+            std.tasks.sleep(std.time.millis(620)) catch { _ => () }
+            let (thread, _) = t.open(b, id)
+            assert thread.messages.len() == 2
+            assert thread.messages[1].text == "earlylate" || thread.messages[1].text == "early"
+            assert follow(t.log, id) == thread.messages[1].text
+            assert protocol.Store.thread_summaries()?.len() == 1
+            assert is_done(t.say(b, t.thread(b, account, "ok"), "two"))
+            let stopping = std.sys.Clock.now()
+            b.core.stop()
+            b.core.end_all()
+            assert std.sys.Clock.now() - stopping < 200000000
+            assert protocol.Store.thread_summaries()?.len() == 2
+            assert (try protocol.Store.thread(gone)).is_err()
+        }
+    }
+}
+
+/// Has no model list to give, like hosted Claude.
+layer NoLists: protocol.Provider needs { protocol.Provider } {
+    fn list_models(_account: protocol.Account, _key: Option<str>) -> Vec<protocol.ModelInfo> fails { protocol.Error } { fail error(.Invalid, "Type the names") }
+    ..
+}
+
+test "an account whose models can't be listed isn't marked as failing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.ScriptedProvider(letters(1), 1), NoLists } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let id = t.account(b, "Hosted")
+            assert refused_with(t.ask(b, .SyncModels { account_id: id.clone() })) == .Some(.Invalid)
+            assert protocol.Store.models(id)?.error is .None
+        }
+    }
+}
