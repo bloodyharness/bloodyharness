@@ -79,7 +79,7 @@ OpenAI and Google can store conversations on their side. We send `store: false` 
 - **Ollama:** Responses needs version 0.13.3 or newer, and Ollama calls its OpenAI support experimental. Its default context window can be far smaller than the model allows, which silently cuts long chats. Show a hint.
 - **Anthropic:** `max_tokens` is required: the model's settings, else what the provider reported, else 32,000. The reason for stopping comes in `message_delta`, so the reply ends there. Text arrives in `content_block_delta`. Ignore `ping`, and handle an `error` event in the middle of a stream.
 - **Google Interactions:** text arrives in `step.delta`, and the end is `interaction.completed`, whose status can also say it failed or was cut short. Google asks for its thought steps to be sent back in later turns. See [reasoning](#reasoning).
-- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones. A refusal is shown as text and marked as one. A limit is first sent as `max_tokens`, which most custom servers know. If the server answers with the code `unsupported_parameter` for `max_tokens`, the request is sent once more with `max_completion_tokens`, which OpenAI's reasoning models want. Nothing is remembered, so such a model costs one refused request per reply.
+- **Chat Completions:** text is in `choices[0].delta.content`, and the stream ends with `data: [DONE]`. Ignore unknown fields and accept missing ones. The counts of tokens come after the reason for stopping, so the reply ends with them, with `[DONE]` or when the connection closes. A refusal is shown as text and marked as one. A limit is first sent as `max_tokens`, which most custom servers know. If the server answers with the code `unsupported_parameter` for `max_tokens`, the request is sent once more with `max_completion_tokens`, which OpenAI's reasoning models want. Nothing is remembered, so such a model costs one refused request per reply.
 - **Smallest limit:** the Responses API takes no output limit below 16. Saving one is refused for OpenAI accounts and for custom ones known to use that API.
 - **Errors:** map to a small set (bad key, unknown model, rate limited, out of credit, unreachable, timed out, provider error) and show the provider's own message.
 - **Out of credit** means that waiting doesn't help. It is recognised by documented codes only, never by wording:
@@ -105,13 +105,59 @@ Providers hand us a model's reasoning in sealed form and want it back in later t
 | OpenAI, and others with Responses | The whole `reasoning` item when it has `encrypted_content`, and the `phase` and ID of the message after it |
 | Anthropic | `thinking` blocks with their signature, and `redacted_thinking` blocks |
 | Google | `thought` steps with their signature |
-| Chat Completions | Nothing. Its format has none |
+| Chat Completions | Nothing, as OpenAI's format has none. Only a note when the text came as `reasoning_content`, see below |
 
 - It goes back only for the latest unbroken run of replies with the same `setup`: a hash of the account, model, address, system prompt and extra fields ([decision 0011](../decisions/0011-history-only-grows.md)). Other replies go back as plain text.
 - Reasoning without its seal, or from a reply that was cut off before the text it belongs to, isn't sent.
 - If Anthropic says that a block is "bound to a different conversation", the request goes out once more without reasoning. Anthropic documents that sentence as the only sign.
 - Searches and other tools that a provider runs itself aren't stored, so reasoning after one isn't sent back either.
-- The app doesn't show reasoning yet.
+
+### While it arrives
+
+- An adapter announces reasoning as soon as it starts, even without text, and passes each piece on. The complete part always follows and replaces the pieces, also when it is empty.
+- If one reasoning part follows another, or a call, that still waits for what comes next, it arrives only as a whole. Otherwise the parts would change places.
+- If the reply is stopped, fails or reaches its limit in the middle, the text so far is kept as a part without `extra`. It is never sent back.
+- **Providers give a summary only if the request asks for it, and we don't ask.** Without it there is only "Thinking". Models that don't reason refuse the question, and we can't tell them apart yet. Until then, use a model's extra fields:
+
+| Provider | Extra fields |
+|---|---|
+| OpenAI | `{"reasoning": {"summary": "auto"}}` |
+| Google | `{"generation_config": {"thinking_summaries": "auto"}}` |
+
+### Custom servers
+
+Chat Completions servers that show reasoning use different names:
+
+| Server | Field in the stream | Must it go back? |
+|---|---|---|
+| [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode) | `reasoning_content` | Yes, with every request that offers tools, or it answers 400 |
+| [Moonshot (Kimi)](https://platform.moonshot.ai/docs/guide/use-kimi-k2-thinking-model) | `reasoning_content` | Yes, for its newer models |
+| [vLLM](https://docs.vllm.ai/en/latest/features/reasoning_outputs.html) | `reasoning`, earlier `reasoning_content` | Not mentioned |
+| [OpenRouter](https://openrouter.ai/docs/use-cases/reasoning-tokens) | `reasoning_details`, and `reasoning` in whole replies | Recommended with tools, not required |
+| Ollama | `reasoning`, only seen in its [source code](https://github.com/ollama/ollama/blob/main/openai/openai.go) | Not mentioned |
+
+We send it back only to addresses under `deepseek.com`, `moonshot.ai` and `moonshot.cn`, and to any server whose refusal mentions `reasoning_content`, in a second request. A reply without reasoning that may go back gets an empty text there. Whether these servers accept that isn't documented.
+
+## Counting tokens
+
+`Usage` means the same for every provider: cached and cache-write tokens are part of the input, reasoning is part of the output.
+
+| Provider | What its API does | What we do |
+|---|---|---|
+| OpenAI Responses | Counts the same way | Copy |
+| Chat Completions | Counts the same way. DeepSeek also says `prompt_cache_hit_tokens`, and vLLM calls cache writes `created_cache_tokens` | Copy |
+| Anthropic | `input_tokens` leaves out what was read from or written to the cache. `output_tokens` includes thinking | Add the three inputs |
+| Google | Thinking and what Google's own tools read are counted apart. Cached tokens are part of the input | Add thinking to the output and tool use to the input |
+
+Doubts that matter for costs:
+
+- **Anthropic and OpenAI** charge cache writes by how long they last. Both report the split, but we keep only the sum.
+- **Google** doesn't report cache writes. It will charge for them on Gemini 4 from 12 January 2027. Its documents don't say whether `total_tool_use_tokens` is charged like other input.
+- **vLLM** reports cached tokens only when started with `--enable-prompt-tokens-details`. **Ollama** reports no reasoning tokens.
+- A server that counts reasoning outside of `completion_tokens` can't be recognised. We only make sure that no part is bigger than its whole.
+- A reply that is stopped or breaks off has no counts, though it is charged. Anthropic's count of the input arrives at the start, but isn't used then.
+
+Chat Completions gives counts in a stream only when asked with `stream_options: {"include_usage": true}`. OpenAI, Ollama, vLLM, DeepSeek, Moonshot and Groq document it, and OpenRouter ignores it, so we always send it. If a refusal mentions `stream_options`, the request goes out once more without it. We found no document of a server that refuses it.
 
 Tested with recorded replies only.
 

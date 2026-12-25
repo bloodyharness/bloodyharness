@@ -124,10 +124,15 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
         "content_block_delta" => {
             let .Some(delta) = v.get_view("delta") else { return Step {} }
             let index = hosted_count(v, "index")
+            let step = Step {}
             match hosted_text(delta, "type") {
                 "text_delta" => return released_text(mut reader, hosted_text(delta, "text"))
-                "thinking_delta" => reader.more(index, false, hosted_text(delta, "thinking"))?
-                "input_json_delta" => reader.more(index, true, hosted_text(delta, "partial_json"))?
+                "thinking_delta" => {
+                    let text = hosted_text(delta, "thinking")
+                    reader.gather(text.len())?
+                    reader.think(mut step, index, text)
+                }
+                "input_json_delta" => reader.more(index, hosted_text(delta, "partial_json"))?
                 "signature_delta" => {
                     let signature = hosted_text(delta, "signature")
                     reader.gather(signature.len())?
@@ -135,24 +140,25 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
                 }
                 _ => ()
             }
-            Step {}
+            step
         }
         "content_block_start" => {
             let .Some(block) = v.get_view("content_block") else { return Step {} }
             let index = hosted_count(v, "index")
+            let step = Step {}
             match hosted_text(block, "type") {
                 "text" => return released_text(mut reader, hosted_text(block, "text"))
                 "thinking" | "redacted_thinking" => {
                     reader.gather(event.data.len())?
-                    reader.start(Block { index, start: block.to_owned(), text: hosted_text(block, "thinking"), signature: hosted_text(block, "signature") })
+                    reader.start(mut step, Block { index, start: block.to_owned(), text: hosted_text(block, "thinking"), signature: hosted_text(block, "signature") })
                 }
                 "tool_use" => {
                     reader.gather(event.data.len())?
-                    reader.start(Block { index, is_call: true, start: block.to_owned() })
+                    reader.start(mut step, Block { index, is_call: true, start: block.to_owned() })
                 }
                 _ => reader.incomplete = true
             }
-            Step {}
+            step
         }
         "content_block_stop" => {
             let index = hosted_count(v, "index")
@@ -164,27 +170,29 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
                 if cut { reader.incomplete = true } else { reader.hold(index, anthropic_call(b)) }
                 return step
             }
+            if b.given { return step }
             let part = anthropic_reasoning(b)
             if cut { part.extra = .None }
             let first = reader.held.is_empty()
-            reader.hold(index, move part)
+            reader.hold(index, move part, b.live)
             // Only calls have to wait, and what comes after them.
             if first { reader.release(mut step, true) }
             step
         }
         "message_start" => {
-            if v.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { reader.input_tokens = hosted_count(u, "input_tokens") }
+            if v.get_view("message") is .Some(m) && m.get_view("usage") is .Some(u) { reader.usage = .Some(anthropic_usage(u, protocol.Usage {})) }
             Step {}
         }
         "message_delta" => {
             let reason = hosted_text_in(v, "delta", "stop_reason")
             if reason.is_empty() { return Step {} }
             let step = Step {}
-            // Anthropic says that no call is safe to run after any other reason.
+            // Anthropic says that no call is safe to run after any other reason. A failure comes before
+            // anything is taken out of the reader, so that nothing is lost.
+            let finish: protocol.Finish = if reason == "tool_use" && reader.has_calls() { .ToolCalls } else { anthropic_stop(reason)? }
             reader.finish(mut step, reason == "tool_use")
-            let finish: protocol.Finish = if reason == "tool_use" && reader.called { .ToolCalls } else { anthropic_stop(reason)? }
             // These counts are totals, not additions.
-            let usage: Option<protocol.Usage> = if v.get_view("usage") is .Some(u) { .Some(protocol.Usage { input_tokens: hosted_limit(u, "input_tokens") ?? reader.input_tokens, output_tokens: hosted_count(u, "output_tokens") }) } else { .None }
+            let usage: Option<protocol.Usage> = if v.get_view("usage") is .Some(u) { .Some(anthropic_usage(u, reader.usage ?? protocol.Usage {})) } else { .None }
             step.ending = .Some(protocol.Ending { finish, usage })
             step
         }
@@ -196,6 +204,15 @@ pub fn anthropic_step(mut reader: Reader, event: http.SseEvent) -> Step fails { 
         }
         _ => Step {}
     }
+}
+
+/// Anthropic counts cached tokens outside of `input_tokens`, and thinking inside of `output_tokens`.
+/// `before` is what the start of the reply said. The end repeats only some of it.
+priv fn anthropic_usage(u: std.json.Value, before: protocol.Usage) -> protocol.Usage {
+    let cached = hosted_limit(u, "cache_read_input_tokens") ?? before.cached_tokens
+    let written = hosted_limit(u, "cache_creation_input_tokens") ?? before.cache_write_tokens
+    let fresh = hosted_limit(u, "input_tokens") ?? before.input_tokens.saturating_sub(before.cached_tokens.saturating_add(before.cache_write_tokens))
+    made_usage(fresh.saturating_add(cached).saturating_add(written), hosted_count(u, "output_tokens"), cached, written, hosted_count_in(u, "output_tokens_details", "thinking_tokens"))
 }
 
 priv fn anthropic_call(b: Block) -> protocol.Part {
