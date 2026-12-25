@@ -1,0 +1,136 @@
+/// Records of tool calls.
+namespace store
+
+priv fn a_record(output: str) -> protocol.ToolRecord {
+    protocol.ToolRecord { detail: protocol.ToolDetail { question: "ls", reason: "r", diff: "-a", output: output.clone(), can_undo: true }, change: .Some(protocol.FileChange { path: "/p/a", before: .Some("old"), after_hash: "h" }) }
+}
+
+priv fn kind_of<T>(r: Result<T, protocol.Error>) -> str { if r is .Err(e) { "${e.kind}".replace("ErrorKind.", "") } else { "fine" } }
+
+test "records of tool calls are kept privately and go with their thread" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = under(d, "base/data/calls/t")
+        provide { Files(at(d)) } {
+            // Nothing is kept for a thread that is gone, or was never there.
+            assert kind_of(try protocol.Store.save_tool_record("t", "c", a_record("x"))) == "NotFound" && !std.sys.Fs.exists(folder)?
+            protocol.Store.save_thread(a_thread("t", "", 1))?
+            protocol.Store.save_thread(a_thread("tt", "", 1))?
+            assert kind_of(try protocol.Store.tool_record("t", "c")) == "NotFound"
+            for out in ["x", "\u{0}é\"\\\n🙂"] { protocol.Store.save_tool_record("t", "c", a_record(out))? }
+            protocol.Store.save_tool_record("t", "c2", protocol.ToolRecord {})?
+            protocol.Store.save_tool_record("tt", "c", a_record("other"))?
+        }
+        provide { Files(at(d)) } {
+            assert protocol.Store.tool_record("t", "c")? == a_record("\u{0}é\"\\\n🙂")
+            assert protocol.Store.tool_record("t", "c2")? == protocol.ToolRecord {}
+            assert mode_of(folder)? == 0o700 && mode_of("$folder/c.json")? == 0o600
+            assert [e.name.clone() for e in std.sys.Fs.list(folder)?].len() == 2
+            // Half a record from a killed server goes with the next save.
+            put("$folder/.c.json.blood-tmp-1-1", "{")?
+            protocol.Store.save_tool_record("t", "c2", protocol.ToolRecord {})?
+            assert std.sys.Fs.list(folder)?.len() == 2
+            protocol.Store.delete_thread("t")?
+            assert !std.sys.Fs.exists(folder)?
+            assert kind_of(try protocol.Store.tool_record("t", "c")) == "NotFound" && kind_of(try protocol.Store.save_tool_record("t", "c", a_record("late"))) == "NotFound"
+            assert !std.sys.Fs.exists(folder)? && protocol.Store.tool_record("tt", "c")? == a_record("other")
+            assert protocol.Store.problems().is_empty()
+        }
+    }
+}
+
+test "hostile IDs reach no project and no record" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let long = ""
+        for _ in 0..65 { long.push("a") }
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(a_thread("t", "", 1))?
+            for id in ["", ".", "..", "../t", "a/b", "/etc/passwd", "a\u{0}b", "a.json", "Abc", "é", "index", long] {
+                for kind in [
+                    kind_of(try protocol.Store.save_project(protocol.Project { id: id.clone(), name: "", path: "/p" })), kind_of(try protocol.Store.delete_project(id)),
+                    kind_of(try protocol.Store.save_tool_record("t", id, a_record(""))), kind_of(try protocol.Store.save_tool_record(id, "c", a_record(""))),
+                    kind_of(try protocol.Store.tool_record("t", id)), kind_of(try protocol.Store.tool_record(id, "c")),
+                ] { assert kind == "Invalid" }
+            }
+            assert std.sys.Fs.list(under(d, "base/data/calls"))?.is_empty()
+        }
+    }
+}
+
+test "a damaged record costs only itself" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let file = under(d, "base/data/calls/t/c.json")
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(a_thread("t", "", 1))?
+            for id in ["c", "fine"] { protocol.Store.save_tool_record("t", id, a_record("x"))? }
+            let good = std.sys.Fs.read_text(file)?
+            for text in ["", "{", "[]", good[0..good.len() / 2].clone()] {
+                put(file, text)?
+                assert (try protocol.Store.tool_record("t", "c")) is .Err(e) && e.kind == .Storage && e.message.contains(file)
+                assert protocol.Store.problems().len() == 1 && protocol.Store.tool_record("t", "fine")? == a_record("x")
+            }
+            // Without the file as it was, there is nothing to undo.
+            put(file, good.replace("\"before\":\"old\"", "\"before\":5"))?
+            let r = protocol.Store.tool_record("t", "c")?
+            assert r.change is .None && !r.detail.can_undo && r.detail.output == "x" && protocol.Store.problems()[0].message.contains("change")
+            put(file, good.replace("\"output\":\"x\"", "\"output\":5"))?
+            assert protocol.Store.tool_record("t", "c")? == a_record("")
+            put(file, "{}")?
+            assert protocol.Store.tool_record("t", "c")? == protocol.ToolRecord {}
+            protocol.Store.save_tool_record("t", "c", a_record("x"))?
+            assert protocol.Store.tool_record("t", "c")? == a_record("x") && protocol.Store.problems().is_empty()
+        }
+    }
+}
+
+/// A disk on which nothing in `calls` can be removed.
+layer StuckRecords: std.sys.Fs needs { std.sys.Fs } {
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.contains("/calls/") { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "records left by an interrupted deletion are removed at the next start" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let calls = under(d, "base/data/calls")
+        let threads = under(d, "base/data/threads")
+        provide { StuckRecords, Files(at(d)) } {
+            for id in ["gone", "broken", "locked", "fine"] {
+                protocol.Store.save_thread(a_thread(id, "", 1))?
+                protocol.Store.save_tool_record(id, "c", a_record("x"))?
+            }
+            // The thread is gone, and the user hears about what is left.
+            protocol.Store.delete_thread("gone")?
+            assert protocol.Store.thread_summaries()?.len() == 3 && protocol.Store.problems().any({ p => p.path == "$calls/gone" })
+        }
+        // Damaged without a good copy, and not readable at all: these threads are still there.
+        put("$threads/broken.json", "{")?
+        std.sys.Fs.remove("$threads/broken.json.bak")?
+        set_mode("$threads/locked.json", 0o000)?
+        std.sys.Fs.create_dir("$calls/Not ours")?
+        std.sys.Fs.make_dir_all(under(d, "elsewhere/keep"))?
+        std.sys.Fs.symlink(under(d, "elsewhere"), "$calls/link")?
+        provide { StuckRecords, Files(at(d)) } { assert protocol.Store.problems().any({ p => p.path == "$calls/gone" }) }
+        assert std.sys.Fs.exists("$calls/gone/c.json")?
+        provide { Files(at(d)) } {
+            let left = [e.name.clone() for e in std.sys.Fs.list(calls)?]
+            left.sort()
+            assert left == ["Not ours", "broken", "fine", "locked"]
+            // A link is removed without touching what it points to.
+            assert std.sys.Fs.exists(under(d, "elsewhere/keep"))?
+            assert protocol.Store.tool_record("broken", "c")? == a_record("x")
+        }
+        // An empty or missing folder of threads is more likely a mistake than a deletion.
+        std.sys.Fs.rename(threads, under(d, "moved"))?
+        for _ in 0..2 { provide { Files(at(d)) } { assert protocol.Store.tool_record("fine", "c")? == a_record("x") } }
+    }
+}

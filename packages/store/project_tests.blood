@@ -1,0 +1,290 @@
+/// Projects, permissions, tool settings, and tool calls in threads.
+namespace store
+
+priv const TOP: str = "base/config.json"
+
+priv fn a_project(id: str) -> protocol.Project {
+    protocol.Project { id: id.clone(), name: "Shop", path: "/work/$id", created_at: 7,
+        permissions: protocol.Permissions { mode: .Some(.Custom), read: .Some(.Allow), run: .Some(.Never), commands: ["make test"] } }
+}
+
+test "projects survive a restart and are deleted with their copies" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let file = under(d, "base/data/projects/p.json")
+        let t = a_thread("t", "T", 1)
+        t.project_id = .Some("p")
+        t.permissions = protocol.Permissions { mode: .Some(.NeverAsk), commands: ["ls"] }
+        t.seen = [protocol.SeenFile { path: "/work/p/a", hash: "h" }]
+        provide { Files(at(d)) } {
+            assert protocol.Store.projects()?.is_empty()
+            protocol.Store.save_project(a_project("q"))?
+            protocol.Store.save_project(a_project("p"))?
+            protocol.Store.save_thread(t)?
+            for path in ["", "work", "./x", "/a\u{0}b"] {
+                assert (try protocol.Store.save_project(protocol.Project { id: "x", name: "", path: path.clone() })) is .Err(e) && e.kind == .Invalid
+            }
+        }
+        provide { Files(at(d)) } {
+            assert protocol.Store.projects()? == [a_project("p"), a_project("q")]
+            assert protocol.Store.thread("t")? == t && protocol.Store.thread_summaries()?[0].project_id == Option.Some("p")
+            for f in [file.clone(), "$file.bak"] { assert mode_of(f)? == 0o600 }
+            put(file, std.sys.Fs.read_text(file)?.replace("\"name\"", "\"colour\": 3, \"name\"").replace("\"mode\"", "\"since\": 4, \"mode\""))?
+            protocol.Store.save_project(protocol.Project { name: "New", ..a_project("p") })?
+            let saved = std.sys.Fs.read_text(file)?
+            assert saved.contains("\"colour\": 3") && saved.contains("\"since\": 4") && saved.contains("New")
+
+            put(file, "{broken")?
+            assert protocol.Store.problems().any({ p => p.path == file && p.using_backup })
+            protocol.Store.restore(file)?
+            assert std.sys.Fs.read_text(file)? == saved && std.sys.Fs.read_text("$file.broken-1")? == "{broken"
+            protocol.Store.delete_project("p")?
+            protocol.Store.delete_project("p")?
+            for e in std.sys.Fs.list(under(d, "base/data/projects"))? { assert e.name.starts_with("q.") }
+            // Its threads stay, still naming it.
+            assert protocol.Store.thread("t")?.project_id == Option.Some("p")
+            // No folder, no project: a guess could give tools the wrong one.
+            for text in ["{\"name\":\"x\"}", "{\"path\":5}", "{\"path\":\"work\"}"] {
+                put(file, text)?
+                assert protocol.Store.projects()?.len() == 1
+                assert protocol.Store.problems()[0].path == file && protocol.Store.problems()[0].message.contains("path")
+            }
+        }
+    }
+}
+
+test "the list doesn't trust an index from before projects" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let index = under(d, "base/data/threads/index.json")
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(protocol.Thread { id: "t", project_id: .Some("p") })?
+            let _ = protocol.Store.thread_summaries()?
+        }
+        // What an older program would write for that same file.
+        put(index, std.sys.Fs.read_text(index)?.replace("\"version\":2", "\"version\":1").replace("\"project_id\":\"p\",", ""))?
+        provide { Files(at(d)) } { assert protocol.Store.thread_summaries()?[0].project_id == Option.Some("p") }
+    }
+}
+
+/// Permissions as they are read from `json`, which is put in a thread, a project and the settings.
+priv fn read_everywhere(d: std.r#test.TempDir, json: str) -> Vec<protocol.Permissions> needs { std.sys.Fs, protocol.Store } fails { std.sys.IoError, protocol.Error } {
+    put(under(d, "base/data/threads/t.json"), "{\"title\":\"T\",\"permissions\":$json}")?
+    put(under(d, "base/data/projects/p.json"), "{\"path\":\"/p\",\"permissions\":$json}")?
+    put(under(d, TOP), "{\"tools\":{\"permissions\":$json}}")?
+    [protocol.Store.thread("t")?.permissions, protocol.Store.projects()?[0].permissions.clone(), protocol.Store.settings()?.tools.permissions]
+}
+
+priv const ASKS: protocol.Permissions = protocol.Permissions { mode: .Some(.Custom), read: .Some(.Ask), read_secret: .Some(.Ask), edit: .Some(.Ask), edit_hidden: .Some(.Ask), run: .Some(.Ask), outside: .Some(.Never) }
+
+test "permissions that can't be read never allow more" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            // Nothing written means that the next level decides, which is no mistake.
+            for p in read_everywhere(d, "{\"mode\":null}")? { assert p == protocol.Permissions {} }
+            assert protocol.Store.problems().is_empty()
+            // The whole value, or its mode. What was written may have been the strictest rules.
+            for json in ["5", "null", "[]", "\"Ask\"", "{\"mode\":\"Akk\"}", "{\"mode\":7}", "{\"mode\":{\"Ask\":1}}", "{\"mode\":\"custom\",\"read\":\"Allow\",\"run\":\"Allow\",\"outside\":\"Allow\"}"] {
+                for p in read_everywhere(d, json)? { assert p == ASKS }
+                assert protocol.Store.problems().len() == 3
+            }
+            for p in read_everywhere(d, "{\"mode\":\"Custum\",\"read\":\"Never\",\"edit\":\"Never\",\"commands\":[\"ls\"]}")? {
+                assert p == protocol.Permissions { read: .Some(.Never), edit: .Some(.Never), commands: ["ls"], ..ASKS }
+            }
+            // One rule costs only itself.
+            for name in ["read", "read_secret", "edit", "edit_hidden", "run", "outside"] {
+                for value in ["\"Nevr\"", "false", "0", "{}"] {
+                    for p in read_everywhere(d, "{\"mode\":\"Custom\",\"$name\":$value}")? {
+                        assert p.mode == .Some(.Custom)
+                        let rules = [p.read, p.read_secret, p.edit, p.edit_hidden, p.run, p.outside]
+                        let set = [r for r in rules if r.is_some()]
+                        assert set == [if name == "outside" { Option.Some(protocol.Rule.Never) } else { .Some(.Ask) }]
+                    }
+                    assert protocol.Store.problems().len() == 3 && protocol.Store.problems()[0].message.contains("permissions.$name")
+                }
+            }
+            // An allowed command that can't be read isn't allowed.
+            for p in read_everywhere(d, "{\"mode\":\"Ask\",\"commands\":[\"ls\",5,\"pwd\"]}")? { assert p == protocol.Permissions { mode: .Some(.Ask), commands: ["ls", "pwd"] } }
+            for p in read_everywhere(d, "{\"mode\":\"Ask\",\"commands\":\"ls\"}")? { assert p == protocol.Permissions { mode: .Some(.Ask) } }
+        }
+    }
+}
+
+test "a last good copy never allows more than the damaged file did" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let free = protocol.Permissions { mode: .Some(.NeverAsk), edit: .Some(.Never), commands: ["rm -rf x"] }
+        let files = [under(d, "base/data/threads/t.json"), under(d, "base/data/projects/p.json"), under(d, TOP)]
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(protocol.Thread { id: "t", title: "T", project_id: .Some("p"), permissions: free.clone() })?
+            protocol.Store.save_project(protocol.Project { id: "p", name: "P", path: "/p", permissions: free.clone() })?
+            protocol.Store.save_settings(protocol.Settings { idle_minutes: 3, tools: protocol.ToolSettings { permissions: free.clone(), max_steps: 9, secret_files: .Some(["x"]) } })?
+            // The user makes all of them strict by hand, with a mistake at the end.
+            for f in files { put(f, std.sys.Fs.read_text(f)?.replace("NeverAsk", "Ask").replace("rm -rf x", "").trim().strip_suffix("}") ?? "")? }
+            let strictly = protocol.Permissions { edit: .Some(.Never), ..ASKS }
+            assert protocol.Store.thread("t")?.permissions == strictly && protocol.Store.thread("t")?.title == "T"
+            assert protocol.Store.projects()?[0].permissions == strictly
+            let s = protocol.Store.settings()?
+            assert s.idle_minutes == 3 && s.tools.max_steps == 9 && s.tools.permissions == strictly
+            assert s.tools.secret_files == .Some(["*"]) && s.tools.secret_variables == .Some(["*"])
+            assert protocol.Store.problems().len() == 3
+            // Without any copy too.
+            std.sys.Fs.remove("${files[2]}.bak")?
+            assert protocol.Store.settings()?.tools.permissions == ASKS
+        }
+    }
+}
+
+test "tool settings that make no sense are replaced, and refused when saving" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let config = under(d, TOP)
+        let usual = protocol.ToolSettings {}
+        provide { Files(at(d)) } {
+            let mine = protocol.ToolSettings { max_steps: 0, limits: protocol.ToolLimits { output: 5, grace_ms: 0 }, secret_files: .Some([]), secret_variables: .Some(["A*"]) }
+            protocol.Store.save_settings(protocol.Settings { tools: mine.clone() })?
+            assert protocol.Store.settings()?.tools == mine && protocol.Store.problems().is_empty()
+            // Fields of a later version stay, however deep.
+            put(config, std.sys.Fs.read_text(config)?.replace("\"output\"", "\"later\": 1, \"output\"").replace("\"max_steps\"", "\"also\": 2, \"max_steps\""))?
+            protocol.Store.save_settings(protocol.Settings { tools: mine.clone() })?
+            for part in ["\"later\": 1", "\"also\": 2"] { assert std.sys.Fs.read_text(config)?.contains(part) }
+
+            put(config, r#"{"tools":{"max_steps":-1,"limits":{"output":0,"file":99999999999,"diff":"x","read_lines":7,"command_seconds":18446744073709551615}}}"#)?
+            assert protocol.Store.settings()?.tools == protocol.ToolSettings { limits: protocol.ToolLimits { read_lines: 7 } }
+            put(config, "{\"tools\":{\"limits\":7}}")?
+            assert protocol.Store.settings()?.tools == usual && protocol.Store.problems()[0].message.contains("tools.limits")
+            for bad in ["5", "null", "[]"] {
+                put(config, "{\"tools\":$bad}")?
+                assert protocol.Store.settings()?.tools == outdated_tools(usual)
+            }
+            // A name we can't read may protect anything.
+            put(config, r#"{"tools":{"secret_files":["*.pem",5],"secret_variables":"KEY"}}"#)?
+            let s = protocol.Store.settings()?.tools
+            assert s.secret_files == .Some(["*.pem", "*"]) && s.secret_variables == .Some(["*"]) && protocol.Store.problems().len() == 1
+            put(config, "{}")?
+            assert protocol.Store.settings()?.tools == usual && protocol.Store.problems().is_empty()
+
+            for l in [protocol.ToolLimits { file: 0 }, protocol.ToolLimits { command_seconds: 9999999999 }] {
+                assert (try protocol.Store.save_settings(protocol.Settings { tools: protocol.ToolSettings { limits: l } })) is .Err(e) && e.kind == .Invalid && e.message.contains("tools.limits.")
+            }
+        }
+    }
+}
+
+/// As really written by the last version without projects, and by the first one that had the types but
+/// didn't read them yet.
+priv const VERSION_2_START: str = r#"{"version":2,"id":"t0b1c2d3","title":"Fix \"it\" hé 🙂","#
+priv const VERSION_2_REST: str = r#""account_id":"a1","model":"m","messages":[{"id":"m1","role":"User","parts":[{"body":{"Text":{"text":"Look\nat it"}},"extra":null}],"status":"Complete","error":null,"finish":null,"setup":"","account_id":"","model":"","created_at":2},{"id":"m2","role":"Assistant","parts":[{"body":{"Reasoning":{"text":"hm"}},"extra":"{\"signature\":\"a/b\"}"},{"body":{"Text":{"text":"Done"}},"extra":null}],"status":"Complete","error":null,"finish":"Complete","setup":"s1","account_id":"a1","model":"m","created_at":3},{"id":"m3","role":"User","parts":[{"body":{"Text":{"text":"more"}},"extra":null}],"status":"Complete","error":null,"finish":null,"setup":"","account_id":"","model":"","created_at":4},{"id":"m4","role":"Assistant","parts":[],"status":"Failed","error":{"kind":"RateLimited","message":"Slow down","retry_after":5},"finish":null,"setup":"s1","account_id":"a1","model":"m","created_at":5}],"created_at":1,"updated_at":9}"#
+priv const VERSION_2_NEW: str = r#""project_id":null,"permissions":{"mode":null,"read":null,"read_secret":null,"edit":null,"edit_hidden":null,"run":null,"outside":null,"commands":[]},"seen":[],"#
+
+test "files from before projects open unchanged" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let file = under(d, "base/data/threads/t0b1c2d3.json")
+        let expected = protocol.Thread { id: "t0b1c2d3", title: "Fix \"it\" hé 🙂", account_id: "a1", model: "m", created_at: 1, updated_at: 9, messages: [
+            protocol.Message { id: "m1", role: .User, parts: [protocol.text_part("Look\nat it")], created_at: 2 },
+            protocol.Message { id: "m2", role: .Assistant, parts: [protocol.Part { body: .Reasoning { text: "hm" }, extra: .Some("{\"signature\":\"a/b\"}") }, protocol.text_part("Done")], finish: .Some(.Complete), setup: "s1", account_id: "a1", model: "m", created_at: 3 },
+            protocol.Message { id: "m3", role: .User, parts: [protocol.text_part("more")], created_at: 4 },
+            protocol.Message { id: "m4", role: .Assistant, status: .Failed, error: .Some(protocol.Error { kind: .RateLimited, message: "Slow down", retry_after: .Some(5) }), setup: "s1", account_id: "a1", model: "m", created_at: 5 },
+        ] }
+        provide { Files(at(d)) } {
+            put(under(d, TOP), "{\n  \"version\": 2,\n  \"when_idle\": \"AfterIdle\",\n  \"idle_minutes\": 3,\n  \"data_dir\": null\n}")?
+            for text in ["$VERSION_2_START$VERSION_2_REST", "$VERSION_2_START$VERSION_2_NEW$VERSION_2_REST"] {
+                put(file, text)?
+                assert protocol.Store.thread("t0b1c2d3")? == expected && protocol.Store.thread_summaries()?.len() == 1
+                assert protocol.Store.settings()? == protocol.Settings { idle_minutes: 3 }
+                assert protocol.Store.problems().is_empty() && std.sys.Fs.read_text(file)? == text
+                protocol.Store.save_thread(expected)?
+                assert protocol.Store.thread("t0b1c2d3")? == expected && !std.sys.Fs.exists("$file.broken-1")?
+            }
+        }
+    }
+}
+
+priv fn call(id: str) -> protocol.Part { protocol.Part { body: .ToolCall { id: id.clone(), tool: "read", arguments: "{\"path\":\"$id\"}", state: .Finished }, extra: .Some("{\"id\":\"p-$id\"}") } }
+
+priv fn result(id: str, output: str, outcome: protocol.ToolOutcome) -> protocol.Part { protocol.Part { body: .ToolResult { id: id.clone(), output: output.clone(), outcome, cut: false } } }
+
+test "a call and its result stay together when one is damaged" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let file = under(d, "base/data/threads/t.json")
+        let text = protocol.text_part("then")
+        let all: Vec<protocol.Part> = [text.clone(), call("a"), call("b"), result("a", "A", .Done), result("b", "B", .Refused), text.clone(), call("c")]
+        let t = protocol.Thread { id: "t", messages: [protocol.Message { id: "m", role: .Assistant, parts: all.clone() }] }
+        provide { Files(at(d)) } {
+            // The last call has no result yet, which is for the server to deal with.
+            protocol.Store.save_thread(t)?
+            assert protocol.Store.thread("t")? == t && protocol.Store.problems().is_empty()
+            let good = std.sys.Fs.read_text(file)?
+            let result_a = std.json.encode(result("a", "A", .Done))
+            let call_a = std.json.encode(call("a"))
+            assert good.contains(result_a) && good.contains(call_a)
+            let without_a = [p.clone() for p in all if !(p.body is .ToolCall { id, .. } && id == "a") && !(p.body is .ToolResult { id, .. } && id == "a")]
+            // What becomes of result a. `.None`: the call is gone too.
+            let cases: Vec<(str, str, Option<protocol.Part>)> = [
+                (result_a.clone(), "7", .Some(result("a", LOST_RESULT, .Failed))),
+                (result_a.clone(), result_a.replace("\"id\":\"a\"", "\"id\":5"), .Some(result("a", LOST_RESULT, .Failed))),
+                (result_a.clone(), result_a.replace("\"A\"", "null"), .Some(result("a", LOST_RESULT, .Done))),
+                (result_a.clone(), result_a.replace("\"Done\"", "\"Odd\""), .Some(result("a", "A", .Failed))),
+                (call_a.clone(), "{}", .None),
+                (call_a.clone(), call_a.replace("\"read\"", "null"), .None),
+                (call_a.clone(), call_a.replace("Finished", "Odd"), .None),
+            ]
+            for (from, to, left) in cases {
+                assert from != to
+                put(file, good.replace(from, to))?
+                let expected = without_a.clone()
+                if left is .Some(p) { expected = all.clone(); expected[3] = p.clone() }
+                assert protocol.Store.thread("t")?.messages[0].parts == expected
+                assert protocol.Store.problems().len() == 1
+            }
+            // Saving keeps the damaged file, and nothing of a lost part moves to its neighbour.
+            let damaged = good.replace(call_a, "{\"mark\":1,\"body\":{\"ToolCall\":{\"id\":\"a\"}}}")
+            put(file, damaged)?
+            protocol.Store.save_thread(protocol.Store.thread("t")?)?
+            assert std.sys.Fs.read_text("$file.broken-1")? == damaged && !std.sys.Fs.read_text(file)?.contains("mark")
+            assert protocol.Store.thread("t")?.messages[0].parts.len() == 5
+            // Other new fields cost only themselves too.
+            put(file, r#"{"project_id":"../x","seen":[{"path":"/a","hash":"h"},{"path":"/b"},4],"messages":[]}"#)?
+            let odd = protocol.Store.thread("t")?
+            assert odd.project_id is .None && odd.seen == [protocol.SeenFile { path: "/a", hash: "h" }]
+        }
+    }
+}
+
+priv fn long_text(size: u64, seed: u64) -> str {
+    let out = ""
+    while out.len() < size { out.push("    if name == \"item $seed\" { total = total + price(name) }\n") }
+    out
+}
+
+test "a thread of 200 tool calls opens and saves quickly" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("store")?
+        defer std.r#test.TempDir.close(move d)?
+        let parts: Vec<protocol.Part> = []
+        for i in 0..200 {
+            parts.push(call("c$i"))
+            parts.push(result("c$i", long_text(32768, i), .Done))
+        }
+        let t = protocol.Thread { id: "t", messages: [protocol.Message { id: "m", role: .Assistant, parts, status: .Complete }] }
+        provide { Files(at(d)) } {
+            protocol.Store.save_thread(t)?
+            let from = std.sys.Clock.now()
+            protocol.Store.save_thread(t)?
+            let saved = std.sys.Clock.now()
+            assert protocol.Store.thread("t")? == t
+            // About 0.07 and 0.03 seconds in a release build on a Mac. This leaves room for a busy machine.
+            assert saved - from < 2000000000 && std.sys.Clock.now() - saved < 1000000000
+        }
+    }
+}
