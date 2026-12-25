@@ -1,12 +1,13 @@
 /// Programs that run for a long time and are talked to, such as other harnesses. They are started and ended
-/// like commands: in a session of their own, noted before they run, and with everything they started.
+/// like commands: in a session of their own, noted before they run, and with everything they started. Unlike
+/// those of a command, also what left for a session of its own is ended, which is what programs for Node usually do.
 namespace tools
 
 /// The most of what a program prints to its error output that is kept.
 priv const ERRORS_KEPT: u64 = 8192
 
-/// The most processes that a record names. One is enough.
-priv const MAX_KNOWN: u64 = 100
+/// The most processes that a record names, those with a session of their own first.
+priv const MAX_KNOWN: u64 = 400
 
 /// Like [[GATE]], but the program keeps the input.
 priv const PROGRAM_GATE: str = "read -r BLOODYHARNESS_GO && exec \"$$0\" \"$$@\""
@@ -16,6 +17,7 @@ pub linear struct Program {
     priv id: i32
     priv record: protocol.CommandRecord
     priv errors: std.bytes.Bytes
+    priv family: Family
 }
 
 /// What came of reading from a program.
@@ -31,7 +33,8 @@ pub fn start_program(program: str, args: Vec<str>, folder: str, environment: Vec
     let command = std.sys.Command { program: "/bin/sh", args: all, cwd: folder.clone(), env: .Some(environment.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })?
     let id = child.pid().to_i32()
-    let p = Program { id, record: record_of(id), child: move child, errors: std.bytes.Bytes.new() }
+    let p = Program { id, record: protocol.CommandRecord { whole: true, ..record_of(id) }, child: move child, errors: std.bytes.Bytes.new(), family: Family { known: Map.new() } }
+    // Nothing runs in it yet but our own shell.
     if !started(p.record) { let _ = p.end(0); return .None }
     // If this fails, someone killed it, which reading notices.
     p.child.write_all(b"go\n") ?? ()
@@ -41,12 +44,9 @@ pub fn start_program(program: str, args: Vec<str>, folder: str, environment: Vec
 /// The record of it with everything that it started, if that has changed since the last call. Without that, a
 /// program that ends together with a killed server would leave nothing to know the rest by.
 pub fn Program.changed_record(mut p: Program) -> Option<protocol.CommandRecord> needs { SystemCalls, std.sys.Fs } {
-    let gone: Set<i32> = Set.new()
-    let others: Vec<protocol.KnownProcess> = []
-    provide { System } {
-        let seen = try { look(p.id, mut gone)?.alive } catch { _ => return .None }
-        for id in seen { if id != p.id && others.len() < MAX_KNOWN && Processes.about(id) is .Some(a) { others.push(protocol.KnownProcess { id: id.to_u32(), started: a.started.clone() }) } }
-    }
+    let seen = try find_family(mut p.family, p.id)
+    let .Ok(there) = seen else { return .None }
+    let others = named_in(p.family, there, p.id)
     if others == p.record.others { return .None }
     p.record.others = others
     .Some(p.record.clone())
@@ -80,23 +80,45 @@ pub fn Program.outcome(p: Program) -> Option<Outcome> needs { SystemCalls } {
     match exit_of(p.id) { .Some(.Code { code }) => .Some(.Exited { code }), .Some(.Signal { number }) => .Some(.Killed { signal: number }), .Some(.Unknown) => .Some(.Unknown), .None => .None }
 }
 
-/// Ends it and everything it started, and returns when they are gone. After `grace_ns` it insists. False when
-/// something is left that the system doesn't let us end.
-pub fn Program.end(move p: Program, grace_ns: u64) -> bool needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let Program { child, id, .. } = move p
+/// For a record, all but `leader`.
+priv fn named_in(f: Family, there: Vec<(i32, i32)>, leader: i32) -> Vec<protocol.KnownProcess> {
+    let others: Vec<protocol.KnownProcess> = []
+    for of_leader in [false, true] {
+        for (id, session) in there {
+            if id == leader || (session == leader) != of_leader || others.len() >= MAX_KNOWN { continue }
+            if f.known.get_cloned(id) is .Some(started) { others.push(protocol.KnownProcess { id: id.to_u32(), started }) }
+        }
+    }
+    others
+}
+
+/// Ends it and everything it started, and returns when they are gone. After `grace_ns` it insists. Answers a record
+/// of what is left, if the system didn't let us end all.
+pub fn Program.end(move p: Program, grace_ns: u64) -> Option<protocol.CommandRecord> needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let Program { child, id, family, record, .. } = move p
     let printed = no_output()
     child.close_stdin()
     let limit = grace_ns + 2000000000
+    // Before those are gone that started the others.
+    let _ = try find_family(mut family, id)
     let ending = provide { System } { try end_session(id, .None, grace_ns, limit, { ns => read_for(mut child, mut printed, ns) }) }
     let clean = match move ending {
-        .Ok(e) => e.left.is_empty()
+        .Ok(e) => { add_known(mut family, e.away); e.left.is_empty() }
         .Err(_) => { end_blindly(id, limit, { ns => read_for(mut child, mut printed, ns) }); has_ended(id) }
     }
-    if has_ended(id) { std.sys.IoChild.abort(move child); return clean }
+    let others = provide { System } { try end_family(mut family, id, grace_ns, limit, { ns => read_for(mut child, mut printed, ns) }) }
+    if !(others is .Ok(ids) && ids.is_empty()) { clean = false }
+    let rest: Option<protocol.CommandRecord> = .None
+    if !clean {
+        let there = try find_family(mut family, id)
+        if there is .Ok(all) { record.others = named_in(family, all, id) }
+        rest = .Some(record)
+    }
+    if has_ended(id) { std.sys.IoChild.abort(move child); return rest }
     // We may not signal it, so waiting for it could take forever.
     let let_go = std.sys.IoChild.detach(move child)
     if move let_go is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; std.sys.IoChild.abort(move child) }
-    false
+    rest
 }
 
 /// What of `variables` may be passed on, as `NAME=value`: not our own, and none with a name that matches one of

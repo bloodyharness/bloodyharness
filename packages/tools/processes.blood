@@ -176,6 +176,8 @@ pub struct Ended {
     /// Programs that the command started and that run on, because they left for a session of their own.
     /// Only those that we saw leaving.
     pub escaped: Vec<i32>
+    /// The same, with when each started.
+    pub away: Map<i32, str> = Map.new()
     /// False when the system didn't let us look. Then `left` says nothing.
     pub checked: bool
     /// How many processes other than the leader had to be ended.
@@ -266,9 +268,9 @@ priv fn end_session(leader: i32, started: Option<Map<i32, str>>, grace_ns: u64, 
     let pause: u64 = 200000
     loop {
         let seen = look(leader, mut gone)?
-        if seen.alive.is_empty() && seen.sure { break Ended { left: [], escaped: still_running(escaped), checked: true, others } }
+        if seen.alive.is_empty() && seen.sure { break Ended { left: [], escaped: still_running(escaped), away: escaped.clone(), checked: true, others } }
         let past = std.sys.Clock.now() - begun
-        if past >= limit_ns { break Ended { left: seen.alive.clone(), escaped: still_running(escaped), checked: true, others } }
+        if past >= limit_ns { break Ended { left: seen.alive.clone(), escaped: still_running(escaped), away: escaped.clone(), checked: true, others } }
         if seen.alive.is_empty() { continue }
         if !insisted { find_escaped(leader, seen.alive, mut escaped) }
         others = std.num.max(others, others_in(seen.alive, leader))
@@ -319,9 +321,9 @@ priv fn end_holding(leader: i32, started: Map<i32, str>, grace_ns: u64, limit_ns
     let pause: u64 = 200000
     loop {
         let seen = look(leader, mut gone)?
-        if seen.alive.is_empty() && seen.sure { break Ended { left: [], escaped: still_running(escaped), checked: true, others } }
+        if seen.alive.is_empty() && seen.sure { break Ended { left: [], escaped: still_running(escaped), away: escaped.clone(), checked: true, others } }
         let now = std.sys.Clock.now()
-        if now - begun >= limit_ns { break Ended { left: seen.alive.clone(), escaped: still_running(escaped), checked: true, others } }
+        if now - begun >= limit_ns { break Ended { left: seen.alive.clone(), escaped: still_running(escaped), away: escaped.clone(), checked: true, others } }
         if seen.alive.is_empty() { continue }
         let there = abouts_of(seen.alive, leader)
         // The system says nothing about a process that is just ending, so look again.
@@ -388,17 +390,103 @@ priv fn let_go(mut held: Map<i32, str>) needs { Processes } {
 /// Signals one process straight after checking that it is still in the session.
 priv fn signal_one(leader: i32, id: i32, number: i32) needs { Processes } { if (Processes.session_of(id, leader) ?? 0) == leader { Processes.signal(id, number) } }
 
-/// Ends what is left of a command that another process started, such as a server that was killed.
+// ------------------------------------------------------------ whole families
+
+/// A program and everything that it started, wherever that went.
+priv struct Family {
+    /// When each one started that is running.
+    known: Map<i32, str>
+    /// The numbers that macOS gave them, also to those that ended. See [[About]].
+    makers: Set<i32> = Set.new()
+}
+
+/// So many numbers are remembered at most. Those of running ones are always there.
+priv const MOST_MAKERS: u64 = 100000
+
+/// Looks for new members, and answers those that run, with their sessions. Someone belongs to it who was known
+/// before, is in the session of `leader` if that is surely ours, or was started by one who belongs to it. On Linux
+/// nobody can say who started one whose parent has ended, so such a one is found only if we saw it before that.
+priv fn Family.gather(mut f: Family, leader: Option<i32>) -> Vec<(i32, i32)> needs { Processes } fails { std.sys.IoError } {
+    let others: Vec<(i32, About)> = []
+    for id in Processes.all()? { if id > 1 && Processes.about(id) is .Some(a) { others.push((id, a)) } }
+    let known: Map<i32, str> = Map.new()
+    if f.makers.len() > MOST_MAKERS { f.makers = Set.new() }
+    let more = true
+    while more {
+        more = false
+        let rest: Vec<(i32, About)> = []
+        for (id, a) in others {
+            let is_ours = f.known.get_cloned(id) == .Some(a.started.clone()) || known.contains(a.parent) || (a.maker != 0 && f.makers.contains(a.maker)) || (leader is .Some(l) && Processes.session_of(id, l) == .Some(l))
+            if !is_ours { rest.push((id, a.clone())); continue }
+            let _ = known.insert(id, a.started.clone())
+            if a.own != 0 { let _ = f.makers.insert(a.own) }
+            more = true
+        }
+        others = rest
+    }
+    f.known = known.clone()
+    let found: Vec<(i32, i32)> = []
+    for id in still_running(known) { if Processes.session_of(id, 0) is .Some(s) { found.push((id, s)) } }
+    found
+}
+
+priv fn add_known(mut f: Family, more: Map<i32, str>) { for id in more.keys() { if more.get_cloned(id) is .Some(started) { let _ = f.known.insert(id, started) } } }
+
+/// Ends the members who are in another session than `leader`. A process gets into a session only by beginning it or
+/// by being started there, so all of such a session is ours. Answers those that are left.
+priv fn end_family(mut f: Family, leader: i32, grace_ns: u64, limit_ns: u64, wait: |u64| -> ()) -> Vec<i32> needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
+    let left: Vec<i32> = []
+    // Our own can't be among them, but a mistake there would be the end of us.
+    let mine = Processes.session_of(0, 0 - 1) ?? 0
+    let given_up: Set<i32> = Set.new()
+    for _round in 0u64..100 {
+        let sessions: Vec<i32> = []
+        for (_, s) in f.gather(.None)? { if s > 1 && s != leader && s != mine && !given_up.contains(s) && !sessions.contains(s) { sessions.push(s) } }
+        if sessions.is_empty() { break }
+        for s in sessions {
+            let e = end_known(s, f.known, grace_ns, limit_ns, wait)?
+            add_known(mut f, e.away)
+            if !e.left.is_empty() { let _ = given_up.insert(s); left.append_move(e.left.clone()) }
+        }
+    }
+    left
+}
+
+/// Ends what is left of a command that another process started, such as a server that was killed. With
+/// `record.whole`, also what left its session.
 priv fn end_leftover(record: protocol.CommandRecord, grace_ns: u64) -> protocol.Leftover needs { Processes, std.sys.Clock } {
+    if !record.whole || record.session <= 1 || record.session.to_u64() > std.sys.PID_MAX { return end_its_session(record, grace_ns) }
+    let family = Family { known: known_from(record) }
+    // While those are there that started the others.
+    let there = try family.gather(.None)
+    let of_session = end_its_session(record, grace_ns)
+    let left: Vec<u32> = if of_session is .Left { processes } { processes.clone() } else { [] }
+    let others = try end_family(mut family, record.session.to_i32(), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
+    if others is .Ok(ids) { for id in ids { left.push(id.to_u32()) } }
+    if !left.is_empty() { return .Left { processes: left } }
+    if others is .Err(_) || of_session is .Unknown { return .Unknown }
+    if of_session is .Ended || (there is .Ok(t) && !t.is_empty()) { .Ended } else { .Gone }
+}
+
+/// [[Family.gather]] for a program of our own that we haven't collected.
+priv fn find_family(mut f: Family, leader: i32) -> Vec<(i32, i32)> needs { SystemCalls, std.sys.Fs } fails { std.sys.IoError } { provide { System } { f.gather(.Some(leader))? } }
+
+/// All that a record says about who belongs to it.
+priv fn known_from(record: protocol.CommandRecord) -> Map<i32, str> {
+    let known: Map<i32, str> = Map.new()
+    for o in record.others { if o.id > 1 && o.id.to_u64() <= std.sys.PID_MAX && !o.started.is_empty() { let _ = known.insert(o.id.to_i32(), o.started.clone()) } }
+    if record.session > 1 && record.session.to_u64() <= std.sys.PID_MAX && !record.started.is_empty() { let _ = known.insert(record.session.to_i32(), record.started.clone()) }
+    known
+}
+
+/// Ends what is left in the session of the record.
+priv fn end_its_session(record: protocol.CommandRecord, grace_ns: u64) -> protocol.Leftover needs { Processes, std.sys.Clock } {
     if record.session <= 1 || record.session.to_u64() > std.sys.PID_MAX { return .Gone }
     let leader = record.session.to_i32()
     // If the number now belongs to another process, the session had ended before that.
     let now = Processes.about(leader)
     if now is .Some(a) && !record.started.is_empty() && a.started != record.started { return .Gone }
-    let known: Map<i32, str> = Map.new()
-    let _ = known.insert(leader, record.started.clone())
-    for o in record.others { if o.id > 1 && o.id.to_u64() <= std.sys.PID_MAX { let _ = known.insert(o.id.to_i32(), o.started.clone()) } }
-    let ended = try end_session(leader, .Some(known), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
+    let ended = try end_session(leader, .Some(known_from(record)), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
     match move ended {
         .Err(_) => .Unknown
         .Ok(e) => if !e.left.is_empty() { .Left { processes: [id.to_u32() for id in e.left] } } else if e.others > 0 || now.is_some() { .Ended } else { .Gone }

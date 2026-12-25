@@ -22,7 +22,7 @@ fn usable_harness(id: str) -> protocol.HarnessEntry needs { protocol.Store, prot
 fn harness_for(id: str) -> Option<protocol.ThreadHarness> needs { protocol.Store } fails { protocol.Error } {
     if !protocol.Store.harnesses()?.any({ h => h.id == id }) { return .None }
     let about = protocol.Store.harness_about(id) ?? protocol.HarnessAbout {}
-    .Some(protocol.ThreadHarness { can: about.can, modes: about.modes.clone() })
+    .Some(protocol.ThreadHarness { can: about.can, modes: about.modes.clone(), commands: about.commands.clone() })
 }
 
 priv fn view_harness(h: protocol.HarnessEntry) -> protocol.HarnessView needs { protocol.Store } {
@@ -42,6 +42,12 @@ fn hidden_values(id: str) -> Map<str, str> needs { protocol.Store } {
 }
 
 fn Core.save_harness(core: Core, work: Work, given: protocol.HarnessEntry) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
+    // Those that run have what the entry said before, also its secrets. A turn may still end.
+    if core.store_harness(work, given)? { core.close_programs_of(given.id) }
+}
+
+/// True when programs that already run no longer fit it.
+priv fn Core.store_harness(core: Core, work: Work, given: protocol.HarnessEntry) -> bool needs { protocol.Store, protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
     let h = given.clone()
     h.name = tidy(given.name, MAX_NAME_CHARS)
     h.program = given.program.trim()
@@ -71,6 +77,8 @@ fn Core.save_harness(core: Core, work: Work, given: protocol.HarnessEntry) needs
     if values.len() > 0 || known.len() > 0 { protocol.Store.set_key(h.id, if values.len() == 0 { .None } else { .Some(std.json.encode(values)) })? }
     protocol.Store.save_harness(h)?
     core.answer_and_emit(work, .Harness { harness: view_harness(h) }, .HarnessesChanged)
+    let .Some(old) = before else { return false }
+    !h.enabled || old.program != h.program || old.args != h.args || old.variables != h.variables || old.config_dir != h.config_dir || given.variables.any({ v => v.value is .Hidden { text: .Some(_) } })
 }
 
 /// What can't work, or could do something else than it shows.
@@ -97,7 +105,7 @@ priv fn is_variable_name(name: str) -> bool {
     std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '_' })
 }
 
-/// Its threads stay. A reply that it writes goes on, as with an account.
+/// Its threads stay. Replies that it writes are stopped, because it must not go on with what it was given.
 fn Core.delete_harness(core: Core, work: Work, id: str) needs { protocol.Store, protocol.OtherHarnesses, protocol.Tools, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
     {
         core.editing.acquire(1)
@@ -105,8 +113,26 @@ fn Core.delete_harness(core: Core, work: Work, id: str) needs { protocol.Store, 
         let h = find_harness(id)?
         protocol.Store.delete_harness(h.id)?
         core.answer_and_emit(work, .Done, .HarnessesChanged)
+        for thread in core.state.with({ mut s => [a.thread.id.clone() for a in s.active if a.by_harness && a.thread.account_id == id] }) { core.stop_held(thread) }
     }
-    protocol.OtherHarnesses.close_entry(id, { thread => core.forget_program(thread) })
+    core.close_programs_of(id)
+}
+
+priv fn Core.close_programs_of(core: Core, id: str) needs { protocol.Store, protocol.OtherHarnesses } { protocol.OtherHarnesses.close_entry(id, { thread, left => core.program_gone(thread, left) }) }
+
+/// The program of a thread isn't there any more, apart from what is `left`.
+fn Core.program_gone(core: Core, thread_id: str, left: Option<protocol.CommandRecord>) needs { protocol.Store } {
+    if left is .Some(record) { core.leave_program(thread_id, record) } else { core.forget_program(thread_id) }
+    core.set_loose(thread_id, false)
+}
+
+/// Whether the harness of a thread works without being asked. Then the thread shows as working, and can be stopped.
+fn Core.set_loose(core: Core, thread_id: str, on: bool) needs { protocol.Store } {
+    let has_changed = core.state.with({ mut s => if on { s.loose.insert(thread_id.clone()) } else { s.loose.remove(thread_id) } })
+    if !has_changed { return }
+    let thread = try load_thread(thread_id)
+    if thread is .Ok(t) { core.state.with({ mut s => s.emit(.ThreadChanged { thread: s.current(summary(t)) }) }) }
+    core.waker.wake()
 }
 
 /// Everything that an adapter needs to start it in `folder`.
@@ -134,8 +160,10 @@ fn Core.check_harness(core: Core, work: Work, id: str, is_sync: bool) needs { Se
     let now = find_harness(id)?
     if now.program != used.program || now.args != used.args || now.variables != used.variables || now.config_dir != used.config_dir { fail error(.Busy, "${now.name} was changed in the meantime, so the result was dropped. Try again") }
     let about = protocol.Store.harness_about(id) ?? protocol.HarnessAbout {}
+    let commands = found.about.commands.clone()
+    while json_size(commands) > MAX_OFFERED { commands.truncate(commands.len() / 2) }
     // One that didn't get that far says nothing about what it can do.
-    if found.checks.any({ c => c.step == .Models && c.state != .Failed && c.state != .Skipped }) { about = found.about.clone() } else if found.about.login != .Unknown { about.login = found.about.login }
+    if found.checks.any({ c => c.step == .Models && c.state != .Failed && c.state != .Skipped }) { about = protocol.HarnessAbout { commands, ..found.about.clone() } } else if found.about.login != .Unknown { about.login = found.about.login }
     about.checked_at = .Some(wall_ms())
     protocol.Store.save_harness_about(id, about)?
     let failed = found.checks.find({ c => c.state == .Failed })
@@ -172,8 +200,8 @@ priv fn set_options(mut t: protocol.Thread, effort: Option<str>, mode: Option<st
 
 /// Stores that a program is about to run for `owner`, which is a thread or a test, or that it is gone. False
 /// when it must not run.
-fn Core.note_program(core: Core, owner: str, program: Option<protocol.CommandRecord>) -> bool needs { protocol.Store, std.sys.Random } {
-    let .Some(p) = program else { core.forget_program(owner); return true }
+fn Core.note_program(core: Core, owner: str, program: protocol.HarnessProgram) -> bool needs { protocol.Store, std.sys.Random } {
+    let p = match program { .Runs { record } => record.clone(), .Gone => { core.program_gone(owner, .None); return true }, .Left { record } => { core.program_gone(owner, .Some(record.clone())); return true } }
     try {
         // An owner has one program at a time, so this is the same one, with more to know it by.
         let known = core.state.with({ mut s => s.programs.get_cloned(owner) })
@@ -188,12 +216,22 @@ fn Core.forget_program(core: Core, owner: str) needs { protocol.Store } {
     if core.state.with({ mut s => s.programs.remove(owner) }) is .Some(id) { let _ = try protocol.Store.note_harness_program(id, .None) }
 }
 
-/// Ends the programs that nobody has used for a while, and says when to look again.
-fn Core.close_idle(core: Core) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock } {
-    let next = protocol.OtherHarnesses.close_idle(std.sys.Clock.now(), { thread => core.forget_program(thread) })
+/// Keeps the note of what couldn't be ended for the next start, which tries again. The thread can have another
+/// program meanwhile.
+priv fn Core.leave_program(core: Core, owner: str, record: protocol.CommandRecord) needs { protocol.Store } {
+    if core.state.with({ mut s => s.programs.remove(owner) }) is .Some(id) { let _ = try protocol.Store.note_harness_program(id, .Some(record.clone())) }
+}
+
+/// Looks after the programs without a turn, ends those that nobody has used for a while, and says when to look
+/// again.
+fn Core.look_after_programs(core: Core) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } {
+    let next = protocol.OtherHarnesses.look_after(std.sys.Clock.now(), { thread, program => let _ = core.note_program(thread, program) }, { thread, on => core.set_loose(thread, on) })
     core.state.with({ mut s => s.close_at = next })
     core.waker.wake()
 }
+
+/// Ends what a harness goes on with after its reply. Its next message starts it again.
+fn Core.close_program(core: Core, thread_id: str) needs { protocol.Store, protocol.OtherHarnesses } { protocol.OtherHarnesses.close(thread_id, { id, left => core.program_gone(id, left) }) }
 
 /// Ends what a killed server left running. The note of one that can't be ended stays for the next start.
 fn Core.end_programs(core: Core, programs: Vec<(str, protocol.CommandRecord)>) needs { protocol.Store, protocol.Tools } {
