@@ -56,8 +56,8 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 
 - [x] **A real macOS app** with an icon, started from Finder instead of a script. `scripts/build-app.sh` makes `build/BloodyHarness.app`. Signing comes later.
 - [ ] **Size, place and open thread** are remembered.
-- [ ] **First start:** a short path from nothing to the first reply.
-- [ ] **About:** version, folder of the data, and a button to copy details for a problem report.
+- [x] **First start:** a short path from nothing to the first reply.
+- [x] **About:** version, folder of the data, and a button to copy details for a problem report.
 
 ## What Blood offers
 
