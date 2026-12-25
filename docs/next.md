@@ -5,7 +5,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 ## Next, in this order
 
 1. **Find out why a server sometimes dies while starting in the end-to-end tests.** See below.
-2. **An independent review of permissions, folder limits and stopping commands**, trying to break them. Until then, use tools only on a copy of a project.
+2. **Fix what the independent review found.** 14 findings, none high: nothing in mode Ask gets past the questions. The weak spots are links and git folders in the mode that allows edits, a project folder that is moved or replaced, and buttons that allow more than they say. Until this is done, use tools only on a copy of a project.
 3. **The server's side of versions, the queue, a thread's own view, and usage** ([parts 3, 4 and 7](phases/app-feedback.md)). The app hides what the server doesn't list in `Welcome.features` (`packages/protocol/features.blood`; `core.blood` builds `Welcome` in two places).
 4. **Prices in the server.** The branch `park/prices-in-server` has it for the model sync, made before the tool loop was merged. Also left: `providers.known_model` for Azure and Google Cloud, which have no model list, and `Store.add_usage` with `protocol.request_cost` after each request. `GetUsage` is answered from `Store.usage`.
 5. **The app:** selecting text and right-click menus, editing a message, numbers of a reply, the queue, effort for each model, reports, and appearance. For selecting text, `Run` and `TextLine` first need to know their place in the message. New sizes belong in `Look`.
