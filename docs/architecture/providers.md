@@ -117,12 +117,15 @@ Providers hand us a model's reasoning in sealed form and want it back in later t
 - An adapter announces reasoning as soon as it starts, even without text, and passes each piece on. The complete part always follows and replaces the pieces, also when it is empty.
 - If one reasoning part follows another, or a call, that still waits for what comes next, it arrives only as a whole. Otherwise the parts would change places.
 - If the reply is stopped, fails or reaches its limit in the middle, the text so far is kept as a part without `extra`. It is never sent back.
-- **Providers give a summary only if the request asks for it, and we don't ask.** Without it there is only "Thinking". Models that don't reason refuse the question, and we can't tell them apart yet. Until then, use a model's extra fields:
+- **OpenAI gives a summary only if the request asks for it, and we don't ask.** For Anthropic and Google it depends on the model or the settings. Without a summary there is only "Thinking". OpenAI's models that don't reason refuse the question, and we can't tell them apart yet. Until then, use a model's extra fields:
 
 | Provider | Extra fields |
 |---|---|
 | OpenAI | `{"reasoning": {"summary": "auto"}}` |
+| Anthropic | `{"thinking": {"type": "adaptive", "display": "summarized"}}`, for models with adaptive thinking |
 | Google | `{"generation_config": {"thinking_summaries": "auto"}}` |
+
+- On Claude Opus 5.6 and Sonnet 5.6 a block's summary arrives only [after its thinking ends](https://platform.claude.com/docs/en/build-with-claude/thinking/reference/blocks#summaries-that-dont-stream), and no setting changes that.
 
 ### Custom servers
 
