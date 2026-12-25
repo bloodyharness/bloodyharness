@@ -1,0 +1,105 @@
+/// Costs and sums. The prices are from the providers' own pages, read on 2026-12-25, and the results are
+/// worked out by hand.
+namespace protocol
+
+/// https://developers.openai.com/api/docs/pricing: GPT-5.6 Sol, standard. Above 272,000 input tokens the
+/// long rates "apply to all input and output tokens in that request".
+priv fn sol() -> Price {
+    Price { rates: Rates { input: 5.0, output: 30.0, cached: .Some(0.5), cache_write: .Some(6.25) }, long: [LongRates { above_tokens: 272000, rates: Rates { input: 10.0, output: 45.0, cached: .Some(1.0), cache_write: .Some(12.5) } }] }
+}
+
+/// https://platform.claude.com/docs/en/about-claude/pricing: Claude Opus 5.6.
+priv fn opus() -> Price { Price { rates: Rates { input: 4.0, output: 20.0, cached: .Some(0.2), cache_write: .Some(5.0) } } }
+
+/// https://ai.google.dev/gemini-api/docs/pricing: Gemini 3.1 Pro Preview.
+priv fn gemini() -> Price { Price { rates: Rates { input: 2.0, output: 12.0, cached: .Some(0.2) }, long: [LongRates { above_tokens: 200000, rates: Rates { input: 4.0, output: 18.0, cached: .Some(0.4) } }] } }
+
+priv fn is_cost(p: Price, u: Usage, want: f64) -> bool {
+    let got = request_cost(.Some(p.clone()), .Some(u)) ?? -1.0
+    got > want - 0.0000000001 && got < want + 0.0000000001
+}
+
+test "costs are those of the providers' own examples and prices" {
+    // Anthropic's worked example, without its session time: 0.20 + 0.30, and with a cache 0.04 + 0.008 + 0.30.
+    assert is_cost(opus(), Usage { input_tokens: 50000, output_tokens: 15000 }, 0.5)
+    assert is_cost(opus(), Usage { input_tokens: 50000, output_tokens: 15000, cached_tokens: 40000 }, 0.348)
+    // OpenAI's example of a request with a cache: 1,000 ordinary, 4,000 cached and 7,000 written tokens.
+    // 0.005 + 0.002 + 0.04375, and 100 tokens of output for 0.003. Reasoning is part of the output.
+    assert is_cost(sol(), Usage { input_tokens: 12000, cached_tokens: 4000, cache_write_tokens: 7000, output_tokens: 100, reasoning_tokens: 90 }, 0.05375)
+    // At the limit 1.36 + 0.03, and one token more makes everything cost more: 2.72001 + 0.045.
+    assert is_cost(sol(), Usage { input_tokens: 272000, output_tokens: 1000 }, 1.39)
+    assert is_cost(sol(), Usage { input_tokens: 272001, output_tokens: 1000 }, 2.76501)
+    // Cached tokens count towards the limit: 100,000 at 4 and 200,000 at 0.40, then 1,000 at 18.
+    assert is_cost(gemini(), Usage { input_tokens: 300000, cached_tokens: 200000, output_tokens: 1000 }, 0.498)
+    assert is_cost(gemini(), Usage { input_tokens: 200000, cached_tokens: 200000 }, 0.04)
+}
+
+test "a cost is never negative, endless or made up" {
+    // Without a price of its own, a cached token costs as much as any other.
+    assert is_cost(Price { rates: Rates { input: 1.0 } }, Usage { input_tokens: 3000000, cached_tokens: 1000000, cache_write_tokens: 1000000 }, 3.0)
+    // The longest limit that was passed counts, in any order.
+    let steps = Price { rates: Rates { input: 1.0 }, long: [LongRates { above_tokens: 200, rates: Rates { input: 3.0 } }, LongRates { above_tokens: 100, rates: Rates { input: 2.0 } }] }
+    for (n, rate) in [(100u64, 1.0f64), (101u64, 2.0f64), (200u64, 2.0f64), (201u64, 3.0f64)] { assert is_cost(steps, Usage { input_tokens: n }, n.to_f64() * rate / 1000000.0) }
+    // More cached tokens than there are at all.
+    assert is_cost(Price { rates: Rates { input: 1.0, cached: .Some(0.0) } }, Usage { input_tokens: 5, cached_tokens: 9 }, 0.0)
+    let most: u64 = 18446744073709551615
+    assert request_cost(.Some(sol()), .Some(Usage { input_tokens: most, output_tokens: most })) is .None
+    assert request_cost(.None, .Some(Usage {})) is .None && request_cost(.Some(sol()), .None) is .None
+    // Free is free, even if nobody counted.
+    assert request_cost(.Some(Price {}), .None) == .Some(0.0)
+    assert request_cost(.Some(Price { long: [LongRates { above_tokens: 5, rates: Rates { input: 1.0 } }] }), .None) is .None
+}
+
+test "the user's own price counts before the list's" {
+    let listed = ModelInfo { id: "m", price: .Some(sol()) }
+    assert price_in_use(ModelSettings { price: .Some(opus()) }, .Some(listed.clone())) == .Some(opus())
+    assert price_in_use(ModelSettings {}, .Some(listed)) == .Some(sol())
+    assert price_in_use(ModelSettings {}, .None) is .None && price_in_use(ModelSettings {}, .Some(ModelInfo { id: "m" })) is .None
+}
+
+priv fn used(at: i64, model: str) -> UsageRecord { UsageRecord { at, account_id: "a", account_label: "Work", api: .OpenAI, model: model.clone(), usage: .Some(Usage { input_tokens: 10, output_tokens: 2 }), cost: .Some(0.25), total_ms: 100, writing_ms: 40 } }
+
+priv fn summed(records: Vec<UsageRecord>, range: UsageRange) -> Vec<UsageRow> {
+    let table = UsageTable.new(range)
+    for r in records { table.add(r) }
+    table.finish()
+}
+
+test "records add up by day, account, model and project" {
+    let day: i64 = 86400000
+    let records: Vec<UsageRecord> = [
+        used(day, "m"), used(2 * day - 1, "m"), used(2 * day, "m"),
+        UsageRecord { failed: true, usage: .None, cost: .None, account_label: "Renamed", ..used(day + 5, "m") },
+        UsageRecord { project_id: .Some("p"), ..used(day, "m") }, UsageRecord { account_id: "b", account_label: "Home", ..used(day, "m") }, used(day, "l"),
+        used(day - 1, "early"), used(3 * day, "late"),
+    ]
+    let rows = summed(records, UsageRange { from_day: 1, to_day: 2 })
+    assert ["${r.day} ${r.account_label} ${r.model} ${if r.project_id.is_some() { "p" } else { "-" }} ${r.requests}" for r in rows] == ["1 Home m - 1", "1 Renamed m - 3", "1 Work l - 1", "1 Work m p 1", "2 Work m - 1"]
+    assert rows[1] == UsageRow { day: 1, account_id: "a", account_label: "Renamed", api: .OpenAI, model: "m", requests: 3, failed: 1, usage: Usage { input_tokens: 20, output_tokens: 4 }, cost: 0.5, without_cost: 1, total_ms: 300, writing_ms: 120 }
+}
+
+test "days are those of the time zone that was asked for" {
+    let hour: i64 = 3600000
+    // 22:30 in UTC on 1970-01-02.
+    let late: Vec<UsageRecord> = [used(46 * hour + hour / 2, "m")]
+    for (offset, day) in [(0i64, 1i64), (120, 2), (89, 1), (90, 2), (-720, 1), (-1380, 0)] {
+        assert [r.day for r in summed(late, UsageRange { from_day: -5, to_day: 5, offset_minutes: offset })] == [day]
+        assert summed(late, UsageRange { from_day: day, to_day: day, offset_minutes: offset }).len() == 1
+        assert summed(late, UsageRange { from_day: day + 1, to_day: 9, offset_minutes: offset }).is_empty()
+    }
+    assert summed([used(0, "m")], UsageRange { from_day: -1, to_day: -1, offset_minutes: -60 })[0].day == -1
+    // Any numbers from a client are safe.
+    let (low, high): (i64, i64) = (-9223372036854775808, 9223372036854775807)
+    assert summed(late, UsageRange { from_day: low, to_day: high, offset_minutes: high }).len() == 1
+    assert summed(late, UsageRange { from_day: high, to_day: low, offset_minutes: low }).is_empty()
+}
+
+test "a table for spreadsheets runs nothing" {
+    let r = UsageRecord { project_id: .Some("p1"), thread_id: "t1", message_id: "m1", model: "gpt \"x\", 5", ..used(1798200000123, "m") }
+    assert usage_csv_line(r, UsageRange { from_day: 0, to_day: 0, offset_minutes: 90 }) == "2026-12-25 13:30:00,\"Work\",\"OpenAI\",\"gpt \"\"x\"\", 5\",no,10,0,0,2,0,0.25,100,40,\"p1\",\"t1\",\"m1\"\r\n"
+    let unknown = usage_csv_line(UsageRecord { usage: .None, cost: .None, failed: true, ..used(0, "m") }, UsageRange { from_day: 0, to_day: 0 })
+    assert unknown == "1970-01-01 00:00:00,\"Work\",\"OpenAI\",\"m\",yes,,,,,,,100,40,\"\",\"\",\"\"\r\n"
+    assert USAGE_CSV_HEAD.split(",").len() == 16 && unknown.split(",").len() == 16
+    for text in ["=1+1", "+1", "-1", "@cf/meta", "  =1", "\t=1", "\n=1", "\r\n@x", ";=1", "\u{FF1D}1"] { assert csv_text(text).starts_with("\"'") }
+    for (text, cell) in [("a;=1", "\"a =1\""), ("a\t=1\n=2", "\"a =1 =2\""), ("", "\"\""), ("caf\u{e9} -1", "\"caf\u{e9} -1\""), ("=\"", "\"'=\"\"\"")] { assert csv_text(text) == cell }
+}

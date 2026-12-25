@@ -1,0 +1,153 @@
+/// Records of requests on disk.
+namespace store
+
+/// 2026-12-25 12:00 UTC.
+priv const NOON: i64 = 1798200000000
+priv const TODAY: i64 = 20812
+
+priv fn usage_record(at: i64, model: str) -> protocol.UsageRecord {
+    protocol.UsageRecord { at, account_id: "acc", account_label: "Work", api: .Anthropic, model: model.clone(), project_id: .Some("p"), thread_id: "t", message_id: "m", usage: .Some(protocol.Usage { input_tokens: 5, output_tokens: 7, cached_tokens: 3 }), cost: .Some(0.5), total_ms: 9, writing_ms: 4 }
+}
+
+priv fn all_days() -> protocol.UsageRange { protocol.UsageRange { from_day: 0, to_day: 100000 } }
+
+/// The models of all records and how often each appears.
+priv fn all_models() -> Vec<str> needs { protocol.Store } fails { protocol.Error } { ["${r.model} ${r.requests}" for r in protocol.Store.usage(all_days())?] }
+
+test "records survive a restart, each month in a private file of its own" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("usage")?
+        defer std.r#test.TempDir.close(move d)?
+        let next_month = NOON + 7 * 86400000
+        provide { Files(at(d)) } {
+            assert protocol.Store.usage(all_days())?.is_empty()
+            for r in [usage_record(NOON, "a"), usage_record(NOON + 1, "a"), usage_record(next_month, "b")] { protocol.Store.add_usage(r)? }
+        }
+        provide { Files(at(d)) } {
+            let rows = protocol.Store.usage(all_days())?
+            assert rows.len() == 2 && rows[0] == protocol.UsageRow { day: TODAY, account_id: "acc", account_label: "Work", api: .Anthropic, model: "a", project_id: .Some("p"), requests: 2, usage: protocol.Usage { input_tokens: 10, output_tokens: 14, cached_tokens: 6 }, cost: 1.0, total_ms: 18, writing_ms: 8 }
+            assert protocol.Store.usage(protocol.UsageRange { from_day: TODAY + 1, to_day: TODAY + 7 })?.len() == 1
+            assert [e.name.clone() for e in std.sys.Fs.list(under(d, "base/data/usage"))?] == ["2026-12.jsonl", "2027-01.jsonl"]
+            assert mode_of(under(d, "base/data/usage/2026-12.jsonl"))? == 0o600 && mode_of(under(d, "base/data/usage"))? == 0o700
+            // They aren't part of a thread or an account.
+            protocol.Store.delete_thread("t")?
+            protocol.Store.delete_account("acc")?
+            assert protocol.Store.usage(all_days())? == rows
+            for at in [-1i64, protocol.LAST_USAGE_TIME + 1] { assert (try protocol.Store.add_usage(usage_record(at, "x"))) is .Err(e) && e.kind == .Invalid }
+            assert (try protocol.Store.add_usage(usage_record(NOON, std.text.repeat("x", 70000)))).is_err() && protocol.Store.usage(all_days())? == rows
+        }
+    }
+}
+
+test "many tasks add records at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("usage")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+                for n in 0..40u64 { tasks.push_linear(fork { add_some(n) }) }
+                for t in move tasks { assert std.tasks.Task.join_ok(move t) }
+            }
+            let rows = protocol.Store.usage(all_days())?
+            assert rows.len() == 40 && rows.all({ r => r.requests == 25 })
+        }
+    }
+}
+
+priv fn add_some(n: u64) -> bool needs { protocol.Store } {
+    for _ in 0..25 { protocol.Store.add_usage(usage_record(NOON, "m$n")) ?? return false }
+    true
+}
+
+test "a damaged line costs only itself" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("usage")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = under(d, "base/data/usage/2026-12.jsonl")
+        provide { Files(at(d)) } {
+            for name in ["a", "b", "c"] { protocol.Store.add_usage(usage_record(NOON, name))? }
+            let lines = std.sys.Fs.read_text(path)?.trim().split("\n")
+            assert lines.len() == 3
+            // A crash can end a file anywhere in its last line. The next record isn't harmed by it.
+            let whole = "${lines[0]}\n${lines[1]}\n"
+            for cut in [1u64, 2, 50, lines[2].len() - 1] {
+                put(path, "$whole${lines[2][0..cut]}")?
+                assert all_models()? == ["a 1", "b 1"]
+                protocol.Store.add_usage(usage_record(NOON, "d"))?
+                assert all_models()? == ["a 1", "b 1", "d 1"]
+                assert std.sys.Fs.read_text(path)?.split("\n").len() == 4
+            }
+            // Only its line break is missing.
+            put(path, "$whole${lines[2]}")?
+            protocol.Store.add_usage(usage_record(NOON, "d"))?
+            assert all_models()? == ["a 1", "b 1", "c 1", "d 1"]
+            // Anything else in between, also longer than what is read at once.
+            let long = std.text.repeat("x", 400000)
+            put(path, "\n{}\n${lines[0]}\n$long\n${lines[1].replace("\"at\":1", "\"at\":-1")}\n[1,2\n\u{0}\u{0}\n${lines[1]}\n$long")?
+            assert all_models()? == ["a 1", "b 1"]
+            protocol.Store.add_usage(usage_record(NOON, "e"))?
+            assert all_models()? == ["a 1", "b 1", "e 1"]
+            // The end of a line that is too long isn't a record of its own.
+            put(path, "${std.text.repeat("x", READ_BYTES)}${lines[0]}\n${lines[1]}\n")?
+            assert all_models()? == ["b 1"]
+            std.sys.Fs.write_atomic(path, [255u8, 254, 10])?
+            assert all_models()?.is_empty()
+            // Other files aren't ours.
+            for name in ["2026-13.jsonl", "2026--1.jsonl", "2026-1\u{e9}jsonl", "notes.txt", "2026-12.jsonl.bak"] { put(under(d, "base/data/usage/$name"), "${lines[0]}\n")? }
+            assert all_models()?.is_empty()
+            protocol.Store.delete_usage(all_days())?
+            assert std.sys.Fs.list(under(d, "base/data/usage"))?.len() == 5
+        }
+    }
+}
+
+test "records of some days can be deleted" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("usage")?
+        defer std.r#test.TempDir.close(move d)?
+        let path = under(d, "base/data/usage/2026-12.jsonl")
+        provide { Files(at(d)) } {
+            for n in 0..3i64 { protocol.Store.add_usage(usage_record(NOON + n * 86400000, "day$n"))? }
+            protocol.Store.add_usage(usage_record(NOON + 10 * 86400000, "january"))?
+            // The month begins in this range, but doesn't end in it.
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: 0, to_day: TODAY - 1 })?
+            assert all_models()?.len() == 4
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: TODAY + 1, to_day: TODAY + 1 })?
+            assert all_models()? == ["day0 1", "day2 1", "january 1"] && mode_of(path)? == 0o600
+            // In a zone 13 hours ahead, noon of the 25th is on the 26th.
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: TODAY, to_day: TODAY, offset_minutes: 780 })?
+            assert all_models()?.len() == 3
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: TODAY + 1, to_day: TODAY + 1, offset_minutes: 780 })?
+            assert all_models()? == ["day2 1", "january 1"]
+            // A whole month goes with everything in it, and the next one stays.
+            put(path, "${std.sys.Fs.read_text(path)?}damage\n")?
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: 0, to_day: TODAY + 6 })?
+            assert !std.sys.Fs.exists(path)? && all_models()? == ["january 1"]
+            protocol.Store.add_usage(usage_record(NOON, "again"))?
+            assert all_models()? == ["again 1", "january 1"]
+            protocol.Store.delete_usage(protocol.UsageRange { from_day: TODAY, to_day: TODAY })?
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
+}
+
+test "records are exported in pieces" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("usage")?
+        defer std.r#test.TempDir.close(move d)?
+        provide { Files(at(d)) } {
+            protocol.Store.add_usage(usage_record(NOON, "=cmd"))?
+            let path = under(d, "base/data/usage/2026-12.jsonl")
+            put(path, std.text.repeat(std.sys.Fs.read_text(path)?, 5000))?
+            let (all, pieces) = ("", 0u64)
+            protocol.Store.usage_csv(all_days(), { more => all.push(more); pieces += 1; assert more.len() < 300000 })?
+            let lines = all.trim().split("\r\n")
+            assert pieces > 2 && lines.len() == 5001 && "${lines[0]}\r\n" == protocol.USAGE_CSV_HEAD
+            assert lines[1] == "2026-12-25 12:00:00,\"Work\",\"Anthropic\",\"'=cmd\",no,5,3,0,7,0,0.5,9,4,\"p\",\"t\",\"m\"" && lines[5000] == lines[1]
+            let none = ""
+            protocol.Store.usage_csv(protocol.UsageRange { from_day: 0, to_day: 1 }, { more => none.push(more) })?
+            assert none == protocol.USAGE_CSV_HEAD
+        }
+    }
+}

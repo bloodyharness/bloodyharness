@@ -1,0 +1,409 @@
+/// Prices, limits and other facts about models from a public list, models.dev by default. All of it is
+/// pure. `live.blood` downloads the list and gives it to a [[PriceReader]] piece by piece.
+///
+/// A wrong price is worse than none. So whatever isn't clear, such as a model that two providers at one
+/// address offer at different prices, counts as unknown.
+namespace providers
+
+// ------------------------------------------------- where an account's models are
+
+/// Where to look for the models of an account.
+@derive(Eq, Show)
+priv enum PricePlace {
+    /// On the user's own computer or network.
+    Local,
+    /// The provider with this name in the list.
+    Listed { id: str },
+    /// Any provider at this address.
+    Address { url: str },
+    Unknown,
+}
+
+/// Kept whatever accounts there are, so that a new account seldom needs another download.
+priv const PRICE_PROVIDERS: [str; 7] = ["openai", "anthropic", "google", "azure", "google-vertex", "google-vertex-anthropic", "ollama-cloud"]
+
+priv fn price_is_kept(id: str) -> bool {
+    for p in PRICE_PROVIDERS { if p == id { return true } }
+    false
+}
+
+/// Providers whose address the list leaves out. Checked against its second version, which has them.
+priv const PRICE_HOSTS: [(str, str); 9] = [
+    ("api.openai.com", "openai"), ("api.anthropic.com", "anthropic"), ("generativelanguage.googleapis.com", "google"), ("api.mistral.ai", "mistral"), ("api.groq.com", "groq"),
+    ("api.x.ai", "xai"), ("api.cerebras.ai", "cerebras"), ("api.together.xyz", "togetherai"), ("api.deepinfra.com", "deepinfra"),
+]
+
+/// The host of a web address in lower case, with its port if it has one, or empty.
+priv fn price_host(address: str) -> str {
+    let url = try { std.url.parse_view(address.trim())? } catch { std.Malformed { .. } => return "" }
+    let host = std.text.lower(url.host)
+    if url.port is .Some(port) { "$host:$port" } else { host }
+}
+
+/// An address without what may differ in how it is written.
+priv fn price_address(address: str) -> str {
+    let url = try { std.url.parse_view(address.trim())? } catch { std.Malformed { .. } => return "" }
+    let path = url.path.clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    "${price_host(address)}$path"
+}
+
+/// Whether a host is this computer or in a private network.
+priv fn price_is_local(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host.starts_with("[") {
+        let inside = host[1..host.len()]
+        return inside.starts_with("::1]") || inside.starts_with("fc") || inside.starts_with("fd") || inside.starts_with("fe80:")
+    }
+    let name = host.split(":")[0].clone()
+    let parts = name.split(".")
+    let numbers: Vec<u64> = []
+    for p in parts { numbers.push(std.num.parse_u64(p) ?? 256) }
+    if parts.len() == 4 && numbers.all({ n => n < 256 }) {
+        let (a, b) = (numbers[0], numbers[1])
+        return a == 127 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b < 32) || (a == 169 && b == 254)
+    }
+    parts.len() == 1 || name.ends_with(".local") || name.ends_with(".localhost")
+}
+
+priv fn price_place(a: protocol.Account) -> PricePlace {
+    let base = (a.base_url ?? "").trim()
+    if !base.is_empty() {
+        let host = price_host(base)
+        if host.is_empty() { return .Unknown }
+        // Only these two kinds run models themselves. Another at such an address passes requests on, and
+        // who gets paid for them we can't know.
+        if price_is_local(host) { return if a.api is .Ollama | .Custom { .Local } else { .Unknown } }
+        let own_cloud = (a.hosting is .Azure { .. } && host.ends_with(".azure.com")) || (a.hosting is .GoogleCloud { .. } && host.ends_with(".googleapis.com"))
+        if !own_cloud {
+            for (known, id) in PRICE_HOSTS { if host == known { return .Listed { id: id.clone() } } }
+            return .Address { url: base }
+        }
+    }
+    match a.hosting {
+        .Azure { .. } => .Listed { id: "azure" }
+        .GoogleCloud { .. } => .Listed { id: if a.api is .Anthropic { "google-vertex-anthropic" } else { "google-vertex" } }
+        .Direct => match a.api {
+            .OpenAI => .Listed { id: "openai" }
+            .Anthropic => .Listed { id: "anthropic" }
+            .Google => .Listed { id: "google" }
+            .Ollama => .Local
+            .Custom => .Unknown
+        }
+    }
+}
+
+/// The hosts to look for in the list, apart from [[PRICE_PROVIDERS]]. Only providers have them, never the
+/// user's own servers.
+priv fn price_hosts(accounts: Vec<protocol.Account>) -> Vec<str> {
+    let hosts: Vec<str> = []
+    for a in accounts {
+        let host = match price_place(a) {
+            .Address { url } => price_host(url)
+            .Listed { id } => if price_is_kept(id) { "" } else { price_provider_host(id, "") }
+            _ => ""
+        }
+        if !host.is_empty() && !hosts.contains(host) { hosts.push(host) }
+    }
+    hosts.sort()
+    hosts
+}
+
+/// The host by which to find a provider: the one of its address, or the one we know.
+priv fn price_provider_host(id: str, url: str) -> str {
+    if !url.is_empty() { return price_host(url) }
+    for (host, known) in PRICE_HOSTS { if known == id { return host.clone() } }
+    ""
+}
+
+// ------------------------------------------------------------- finding a model
+
+/// A model's name without a date at its end, as in `-2026-08-06`, `-20260806` or `@20260806`, or `@default`.
+priv fn price_undated(id: str) -> str {
+    if id.ends_with("@default") { return id[0..id.len() - 8].clone() }
+    for form in ["-0000-00-00", "-00000000", "@00000000"] {
+        if id.len() <= form.len() { continue }
+        let start = id.len() - form.len()
+        let fits = true
+        for i in 0..form.len() {
+            let b = id.byte(start + i)
+            fits = fits && if form.byte(i) == '0' { b >= '0' && b <= '9' } else { b == form.byte(i) }
+        }
+        // Another number of eight digits is no date.
+        if fits && id.byte(start + 1) == '2' && id.byte(start + 2) == '0' { return id[0..start].clone() }
+    }
+    id.clone()
+}
+
+/// The model by its exact name, or else the one that differs only by a date, if there is just one and it
+/// isn't from another date.
+priv fn price_model(models: Vec<protocol.ModelInfo>, id: str) -> Option<protocol.ModelInfo> {
+    if models.find({ m => m.id == id }) is .Some(m) { return .Some(m) }
+    let base = price_undated(id)
+    let close = [m.clone() for m in models if price_undated(m.id) == base]
+    if close.len() == 1 && (base == id || close[0].id == base || close[0].id == "$base@default") { .Some(close[0].clone()) } else { .None }
+}
+
+/// The name in Ollama's cloud of a model that a local Ollama only passes on, such as `gpt-oss:120b-cloud`.
+priv fn price_cloud_name(id: str) -> Option<str> {
+    for end in ["-cloud", ":cloud"] { if id.len() > end.len() && id.ends_with(end) { return .Some(id[0..id.len() - end.len()].clone()) } }
+    .None
+}
+
+/// What `list` knows about a model, with the name that the account uses. Also for models that the user
+/// typed, as on Azure and Google Cloud.
+pub fn known_model(account: protocol.Account, list: protocol.PriceList, id: str) -> Option<protocol.ModelInfo> {
+    let place = price_place(account)
+    let name = id.clone()
+    if place is .Local {
+        let .Some(cloud) = price_cloud_name(id) else { return .Some(protocol.ModelInfo { id: id.clone(), price: .Some(protocol.Price {}) }) }
+        name = cloud
+        place = .Listed { id: "ollama-cloud" }
+    }
+    let offers: Vec<protocol.ListedProvider> = match place {
+        .Listed { id: listed } => [p.clone() for p in list.providers if p.id == listed]
+        .Address { url } => {
+            let exact = [p.clone() for p in list.providers if !p.url.is_empty() && price_address(p.url) == price_address(url)]
+            if !exact.is_empty() { exact } else { [p.clone() for p in list.providers if price_provider_host(p.id, p.url) == price_host(url)] }
+        }
+        _ => []
+    }
+    let found: Option<protocol.ModelInfo> = .None
+    for p in offers {
+        let m = price_model(p.models, name) ?? return .None
+        m.id = id.clone()
+        if found is .Some(other) && other != m { return .None }
+        found = .Some(m)
+    }
+    // Many models cost a tenth more in a single region, and the list doesn't say which.
+    if found is .Some(m) && account.hosting is .GoogleCloud { location, .. } && location != "global" { return .Some(protocol.ModelInfo { price: .None, ..m.clone() }) }
+    found
+}
+
+/// Adds what `list` knows to models of an account. What the provider said itself stays.
+pub fn with_prices(account: protocol.Account, list: protocol.PriceList, models: Vec<protocol.ModelInfo>) -> Vec<protocol.ModelInfo> {
+    let out: Vec<protocol.ModelInfo> = []
+    for m in models {
+        let .Some(known) = known_model(account, list, m.id) else { out.push(protocol.ModelInfo { price: .None, ..m.clone() }); continue }
+        out.push(protocol.ModelInfo { price: known.price.clone(), context_tokens: if m.context_tokens.is_some() { m.context_tokens } else { known.context_tokens }, max_output_tokens: if m.max_output_tokens.is_some() { m.max_output_tokens } else { known.max_output_tokens }, thinks: if m.thinks.is_some() { m.thinks } else { known.thinks }, efforts: if m.efforts.is_empty() { known.efforts.clone() } else { m.efforts.clone() }, ..m.clone() })
+    }
+    out
+}
+
+/// The current prices for `accounts`, downloading and saving them when the list has changed. If that
+/// fails, the last ones, and a sentence for the user. Never fails, because models can be synced without.
+pub fn current_prices(source: protocol.PriceSource, accounts: Vec<protocol.Account>, cancel: std.tasks.CancelToken) -> (protocol.PriceList, Option<str>) needs { protocol.Store, protocol.Provider } {
+    if !source.enabled { return (protocol.PriceList {}, .None) }
+    let old = protocol.Store.price_list()
+    try {
+        let .Some(new) = protocol.Provider.price_list(source.url, accounts, old, cancel)? else { return (old, .None) }
+        protocol.Store.save_price_list(new)?
+        (new, .None)
+    } catch {
+        e => (old, .Some("The prices could not be updated. ${e.message}${if old.providers.is_empty() { "" } else { ". The last ones are still used" }}"))
+    }
+}
+
+// ------------------------------------------------------------- reading the list
+
+/// The longest value we look at. A model takes less than two thousand bytes.
+priv const MAX_PRICE_VALUE: u64 = 65536u64
+/// The most models kept of a list.
+priv const MAX_PRICED_MODELS: u64 = 20000u64
+
+/// What a [[PriceReader]] expects next.
+@derive(Copy, Eq)
+priv enum PriceNext { Start, FirstKey, Key, Colon, Value, Comma, End }
+
+/// Reads the list while it arrives and keeps only what is needed, so that its millions of bytes are never
+/// in memory together. It has this form:
+///
+///     {"openai": {"id": "openai", "api": "https://..", .., "models": {"gpt-6": {..}, ..}}, ..}
+///
+/// A provider's address must come before its models, which it does. Otherwise it isn't found.
+struct PriceReader {
+    hosts: Vec<str>
+    found: Vec<protocol.ListedProvider> = []
+    count: u64 = 0
+    next: PriceNext = .Start
+    /// How many objects we are in: the list, a provider, and its models.
+    level: u64 = 0
+    provider: str = ""
+    url: str = ""
+    field: str = ""
+    /// The current provider is needed.
+    wanted: bool = false
+    /// Inside a key or a value.
+    open: bool = false
+    is_key: bool = false
+    keep: bool = false
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    depth: u64 = 0
+    quoted: bool = false
+    escaped: bool = false
+}
+
+priv fn price_damaged() -> protocol.Error { hosted_error(.Provider, "The list of prices can't be read") }
+
+fn PriceReader.take_in(mut r: PriceReader, bytes: [u8]) fails { protocol.Error } {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if r.open {
+            // A number or word ends before the byte that shows it.
+            if !r.inside(b)? { continue }
+        } else if b == ' ' || b == '\n' || b == '\r' || b == '\t' { () } else { r.between(b)? }
+        i = i + 1
+    }
+}
+
+/// Takes the next byte of a key or value. False when it isn't part of it any more.
+priv fn PriceReader.inside(mut r: PriceReader, b: u8) -> bool fails { protocol.Error } {
+    if r.quoted {
+        r.add(b)?
+        if r.escaped { r.escaped = false } else if b == '\\' { r.escaped = true } else if b == '"' {
+            r.quoted = false
+            if r.depth == 0 { r.close()? }
+        }
+        return true
+    }
+    if r.depth == 0 && (b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r' || b == '\t') { r.close()?; return false }
+    r.add(b)?
+    if b == '"' { r.quoted = true }
+    if b == '{' || b == '[' { r.depth += 1 }
+    if b == '}' || b == ']' { r.depth -= 1; if r.depth == 0 { r.close()? } }
+    true
+}
+
+priv fn PriceReader.add(mut r: PriceReader, b: u8) fails { protocol.Error } {
+    if !r.keep { return }
+    if r.text.len() >= MAX_PRICE_VALUE { fail price_damaged() }
+    r.text.push_byte(b)
+}
+
+/// Takes a byte that isn't in a key or value.
+priv fn PriceReader.between(mut r: PriceReader, b: u8) fails { protocol.Error } {
+    match r.next {
+        .Start => if b == '{' { r.level = 1; r.next = .FirstKey } else { fail price_damaged() }
+        .FirstKey | .Key => {
+            if b == '}' && r.next is .FirstKey { r.leave(); return }
+            if b != '"' { fail price_damaged() }
+            r.start(b, true, true)?
+        }
+        .Colon => if b == ':' { r.next = .Value } else { fail price_damaged() }
+        .Value => {
+            if b == ',' || b == '}' || b == ']' || b == ':' { fail price_damaged() }
+            if b == '{' && r.level == 1 {
+                r.level = 2
+                r.next = .FirstKey
+                r.provider = r.field.clone()
+                r.url = ""
+            } else if b == '{' && r.level == 2 && r.field == "models" {
+                r.level = 3
+                r.next = .FirstKey
+                r.wanted = price_is_kept(r.provider) || r.hosts.contains(price_provider_host(r.provider, r.url))
+                if r.wanted { r.found.push(protocol.ListedProvider { id: r.provider.clone(), url: r.url.clone() }) }
+            } else { r.start(b, false, (r.level == 2 && r.field == "api") || (r.level == 3 && r.wanted))? }
+        }
+        .Comma => if b == ',' { r.next = .Key } else if b == '}' { r.leave() } else { fail price_damaged() }
+        .End => fail price_damaged()
+    }
+}
+
+priv fn PriceReader.leave(mut r: PriceReader) {
+    r.level -= 1
+    r.next = if r.level == 0 { .End } else { .Comma }
+}
+
+priv fn PriceReader.start(mut r: PriceReader, b: u8, is_key: bool, keep: bool) fails { protocol.Error } {
+    r.open = true
+    r.is_key = is_key
+    r.keep = keep
+    r.text.clear()
+    r.depth = 0
+    let _ = r.inside(b)?
+}
+
+/// A key or value is complete.
+priv fn PriceReader.close(mut r: PriceReader) fails { protocol.Error } {
+    r.open = false
+    r.next = if r.is_key { .Colon } else { .Comma }
+    if !r.keep { return }
+    let value = std.json.Value.parse(r.text.to_str() ?? "") ?? fail price_damaged()
+    if r.is_key { r.field = value.as_str() ?? ""; return }
+    if r.level == 2 { r.url = value.as_str() ?? ""; return }
+    if r.field.is_empty() || r.field.len() > 200 || !value.is_object() { return }
+    r.count += 1
+    if r.count > MAX_PRICED_MODELS { fail price_damaged() }
+    let last = r.found.len() - 1
+    r.found[last].models.push(price_info(r.field, value))
+}
+
+/// The providers found, once everything has arrived. None at all means that this is something else.
+fn PriceReader.finish(move r: PriceReader) -> Vec<protocol.ListedProvider> fails { protocol.Error } {
+    if r.next != .End || r.found.is_empty() { fail price_damaged() }
+    std.mem.take(mut r.found)
+}
+
+/// What we use of a model in the list.
+priv fn price_info(id: str, v: std.json.Value) -> protocol.ModelInfo {
+    protocol.ModelInfo {
+        id: id.clone(),
+        context_tokens: if v.get_view("limit") is .Some(l) { hosted_limit(l, "context") } else { .None },
+        max_output_tokens: if v.get_view("limit") is .Some(l) { hosted_limit(l, "output") } else { .None },
+        thinks: if v.get_view("reasoning") is .Some(b) { b.as_bool() } else { .None },
+        efforts: price_efforts(v),
+        price: if v.get_view("cost") is .Some(c) { price_of(c) } else { .None },
+    }
+}
+
+priv fn price_efforts(v: std.json.Value) -> Vec<str> {
+    let efforts: Vec<str> = []
+    let .Some(options) = v.get_view("reasoning_options") else { return efforts }
+    for i in 0..options.len() {
+        let .Some(option) = options.at_view(i) else { break }
+        if hosted_text(option, "type") != "effort" { continue }
+        let .Some(values) = option.get_view("values") else { continue }
+        for j in 0..values.len() {
+            let name = if values.at_view(j) is .Some(value) { value.as_str() ?? "" } else { "" }
+            // Some lists have null for "leave it out".
+            if hosted_is_name(name, 20, "-_") && !efforts.contains(name) { efforts.push(name) }
+        }
+    }
+    efforts
+}
+
+/// `.None` unless we understand all of it.
+priv fn price_of(cost: std.json.Value) -> Option<protocol.Price> {
+    let rates = price_rates(cost) ?? return .None
+    let long: Vec<protocol.LongRates> = []
+    if cost.get_view("tiers") is .Some(tiers) {
+        for i in 0..tiers.len() {
+            let tier = tiers.at_view(i) ?? return .None
+            let when = tier.get_view("tier") ?? return .None
+            if hosted_text(when, "type") != "context" { return .None }
+            let more = price_rates(tier) ?? return .None
+            // Unknown, not equal to the price of other input.
+            if (rates.cached.is_some() && more.cached is .None) || (rates.cache_write.is_some() && more.cache_write is .None) { return .None }
+            long.push(protocol.LongRates { above_tokens: hosted_limit(when, "size") ?? return .None, rates: more })
+        }
+    } else if cost.get_view("context_over_200k").is_some() { return .None }
+    .Some(protocol.Price { rates, long })
+}
+
+priv fn price_rates(v: std.json.Value) -> Option<protocol.Rates> {
+    let input = price_rate(v, "input") ?? return .None
+    let output = price_rate(v, "output") ?? return .None
+    let cached = price_rate(v, "cache_read")
+    let cache_write = price_rate(v, "cache_write")
+    if (cached is .None && v.get_view("cache_read").is_some()) || (cache_write is .None && v.get_view("cache_write").is_some()) { return .None }
+    // We have one price for all output.
+    if v.get_view("reasoning").is_some() && price_rate(v, "reasoning") != .Some(output) { return .None }
+    .Some(protocol.Rates { input, output, cached, cache_write })
+}
+
+priv fn price_rate(v: std.json.Value, name: str) -> Option<f64> {
+    let .Some(found) = v.get_view(name) else { return .None }
+    let .Some(x) = found.as_f64() else { return .None }
+    if x >= 0.0 && x <= 100000.0 { .Some(x) } else { .None }
+}
