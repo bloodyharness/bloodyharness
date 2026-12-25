@@ -1,0 +1,62 @@
+# Small features
+
+Status: proposed, 2026-12-25. The user said after testing by hand that the app needs many small features to feel complete. Group 1 is what they asked for. The other groups are our proposals, in the order we recommend.
+
+Not repeated here: what is already in [app feedback](app-feedback.md), [remote servers](phase-2.md) and [later](later.md).
+
+## 1. From the user's test
+
+- [ ] The app's name in the header of the sidebar.
+- [ ] The button that hides the sidebar reacts to the pointer exactly like "Open a folder". Checked in the real window, since a simulated pointer doesn't prove it.
+- [ ] "Never asks" looks like every other permission mode, without red.
+- [ ] The thread's menu opens from a sign at the end of its title in the header, shown on hover.
+- [ ] `⋯` shows on hover for every thread and project in the sidebar. Clicking it doesn't open the thread, and nothing moves.
+
+## 2. Finding things
+
+- [ ] **Filter the thread list** by title while typing.
+- [ ] **Search in all threads**, as planned under [later](later.md#search-over-threads).
+- [ ] **Find in this thread** with ⌘F: count, next, previous.
+- [ ] **Command palette** with ⌘K: threads, projects, models and every action, with its shortcut.
+- [ ] **List of shortcuts** with ⌘/.
+
+## 3. Keeping the list tidy
+
+- [ ] **Pin** threads to the top.
+- [ ] **Archive** threads instead of deleting them, and show the archive.
+- [ ] **Group by time:** today, yesterday, last 7 days, older.
+- [ ] **Select several** threads to archive or delete.
+- [ ] **Titles written by a model**, off by default because it costs a request. You choose the model.
+- [ ] **Previous and next thread** by keyboard.
+
+## 4. Writing
+
+- [ ] **Drafts stay** for each thread, also after quitting.
+- [ ] **↑ in an empty message box** edits your last message.
+- [ ] **Saved prompts**, inserted by typing `/`.
+- [ ] **Name a file** of the project by typing `@`, with a list to choose from.
+- [ ] **Attach files and images** by dropping or pasting, as planned under [later](later.md#attachments-and-images).
+- [ ] **Your own instructions** for everything, for a project and for a thread.
+
+## 5. While it works
+
+- [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off.
+- [ ] **The number of waiting questions** on the Dock icon.
+- [ ] **How full the context is**, before the model refuses a message.
+
+## 6. Taking things out
+
+- [ ] **Export a thread** as Markdown or JSON.
+- [ ] **Show a file in Finder**, or open it in your editor, from a tool card.
+- [ ] **All changes of a thread** in one list.
+
+## 7. The app itself
+
+- [ ] **A real macOS app** with an icon, started from Finder instead of a script. Signing comes later.
+- [ ] **Size, place and open thread** are remembered.
+- [ ] **First start:** a short path from nothing to the first reply.
+- [ ] **About:** version, folder of the data, and a button to copy details for a problem report.
+
+## What Blood offers
+
+Its desktop package has notifications, clicks on them, the Dock badge, showing a file, and dialogs for opening and saving. Whether they work in our window, and on Linux, has not been tried.
