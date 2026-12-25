@@ -11,13 +11,13 @@ Status: building.
 - Sync each provider's models, add custom ones, and configure any of them. See [providers and models](../architecture/providers.md#model-sync).
 - Create, open, rename and delete threads. They survive a restart.
 - Send a message and see the reply stream in. Stop or retry a reply.
-- A plain chat UI.
+- A plain chat UI, with Markdown in replies.
 - A headless server as its own program, which the app starts and connects to. See [client and server](../architecture/client-server.md).
 - Several threads working at once. Switching threads never affects them. See [concurrency](../architecture/concurrency.md).
 
 **Out**
 
-Remote machines, browsers, SDKs, AWS hosting, start at login, projects, tools, attachments, Markdown rendering, search, installers, Windows.
+Remote machines, browsers, SDKs, AWS hosting, start at login, projects, tools, attachments, search, installers, Windows.
 
 ## Done when
 
@@ -73,14 +73,14 @@ Each one ends with `blood check` and `blood test` passing.
 **1. Core and storage**
 
 - [x] Workspace with the packages in the [overview](../architecture/overview.md#packages).
-- [ ] Data folder rules, providers, secrets and threads on disk, with the lock and recovery from bad files.
+- [x] Data folder rules, providers, secrets and threads on disk, with the lock and recovery from bad files.
 
 **2. Providers**
 
-- [ ] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
-- [ ] Azure and Google Cloud hosting, with sign-in by command.
+- [x] `openai_responses`, `anthropic`, `google_interactions`, then `openai_chat`.
+- [x] Azure and Google Cloud hosting, with sign-in by command.
 - [ ] Model sync, custom models and model settings.
-- [ ] Tests from recorded streams, including errors and streams cut off midway.
+- [x] Tests from recorded streams, including errors and streams cut off midway.
 
 **3. Headless server**
 
@@ -92,8 +92,8 @@ Each one ends with `blood check` and `blood test` passing.
 
 **4. Chat UI**
 
-- [ ] Thread list with status, conversation, composer, streaming, stop and retry.
-- [ ] Switching threads while several are working.
+- [x] Thread list with status, conversation, composer, streaming, stop and retry.
+- [x] Switching threads while several are working (on the in-memory stand-in, not yet the real server).
 
 **5. Settings UI**
 

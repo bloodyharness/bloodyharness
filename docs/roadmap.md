@@ -10,4 +10,4 @@
 
 Phases 2 to 5 aren't planned in detail, and their order can change. Phase 1 only has to avoid blocking them. How it does that is in [client and server](architecture/client-server.md).
 
-Unscheduled ideas: start the server at login, AWS (Bedrock) hosting, Markdown and code highlighting, attachments, search, token and cost tracking, MCP, installers.
+Unscheduled ideas: start the server at login, AWS (Bedrock) hosting, code highlighting, attachments, search, token and cost tracking, MCP, installers.
