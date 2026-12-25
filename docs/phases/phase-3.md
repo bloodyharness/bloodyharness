@@ -267,7 +267,7 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 | Provider details we only read about | Test each with a real account early, starting with reasoning during tool calls |
 | Too many questions, so people stop reading them | Reads are free, and edits can be allowed per thread. Count questions in our own use |
 | Custom and Ollama models handle tools badly | A per-model switch to turn tools off. Such a model gets earlier calls as plain text |
-| The new packages make the server bigger | `regex` added 0.7 MB in a test. The server is at 2.6 of 5 MB |
+| The new packages make the server bigger | `regex` added 0.7 MB in a test. The server is at 4.9 of 10 MB |
 
 ## Decided by the user
 

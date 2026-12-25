@@ -13,9 +13,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 ## Open problems
 
 - **A crash loses the usage record** of the request that was under way.
-- **Syncing models waits for the price list**, a download of 7.5 MB, for up to 60 seconds. The models should be answered first.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
-- **The server's program** is 4.8 MB, close to the limit of 5 MB. Built with `--opt s` it is 3.95 MB and passes all tests. Whether it is slower wasn't measured on a quiet machine.
 
 ## Never tried
 
