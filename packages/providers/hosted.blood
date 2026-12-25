@@ -1,0 +1,196 @@
+/// Helpers shared by the Anthropic and Google adapters: safe addresses and headers, request
+/// bodies, and reading untrusted replies. Nothing here traps on bad input.
+namespace providers
+
+/// Longest provider message passed on to people, in bytes.
+priv const HOSTED_MESSAGE_MAX: u64 = 500u64
+
+priv fn hosted_error(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
+
+// --------------------------------------------------------- addresses and headers
+
+/// Whether every byte is visible ASCII, so the text can't break out of a header or URL.
+priv fn hosted_is_visible(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
+}
+
+priv fn hosted_is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Letters, digits and the bytes in `also`, starting and ending with a letter or digit.
+priv fn hosted_is_name(text: str, max: u64, also: str) -> bool {
+    let n = text.len()
+    if n == 0 || n > max || !hosted_is_alnum(text.byte(0)) || !hosted_is_alnum(text.byte(n - 1)) { return false }
+    for i in 0..n {
+        let ok = hosted_is_alnum(text.byte(i))
+        for j in 0..also.len() { if text.byte(i) == also.byte(j) { ok = true } }
+        if !ok { return false }
+    }
+    true
+}
+
+/// Checks a value that becomes part of a host name or path. `what` names the field for people.
+priv fn hosted_check_name(what: str, text: str, max: u64, also: str) fails { protocol.Error } {
+    if !hosted_is_name(text, max, also) { fail hosted_error(.Invalid, "The $what is missing or has characters that are not allowed") }
+}
+
+/// The user's own base URL without trailing slashes, or `.None` to use the provider's address.
+priv fn hosted_base_url(a: protocol.Account) -> Option<str> fails { protocol.Error } {
+    let .Some(raw) = a.base_url else { return .None }
+    let url = raw.trim()
+    if url.is_empty() { return .None }
+    let start: u64 = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    let bad = start == 0 || !hosted_is_visible(url) || url.contains("?") || url.contains("#") || url.contains("\\")
+    if bad { fail hosted_error(.Invalid, "The base URL must start with https:// or http:// and have no spaces, ? or #") }
+    let end = url.len()
+    while end > start && url.byte(end - 1) == '/' { end = end - 1 }
+    let slash = url.find_from("/", start) ?? url.len()
+    let host = url[start..slash].clone()
+    if host.is_empty() { fail hosted_error(.Invalid, "The base URL has no host name") }
+    if host.contains("@") { fail hosted_error(.Invalid, "The base URL must not contain a user name or password") }
+    .Some(url[0..end].clone())
+}
+
+/// `{base}/projects/{project}/locations/{location}` on Google Cloud. `global`, and the `us` and
+/// `eu` multi-regions, have host names of their own.
+priv fn hosted_cloud_url(a: protocol.Account, project: str, location: str) -> str fails { protocol.Error } {
+    hosted_check_name("Google Cloud project", project, 100, "-.:")?
+    hosted_check_name("Google Cloud location", location, 40, "-")?
+    let host = if location == "global" { "aiplatform.googleapis.com" } else if location == "us" || location == "eu" { "aiplatform.$location.rep.googleapis.com" } else { "$location-aiplatform.googleapis.com" }
+    let base = hosted_base_url(a)? ?? "https://$host/v1"
+    "$base/projects/$project/locations/$location"
+}
+
+/// The header that carries `c`. A key goes in `key_header`; a token is always a Bearer token.
+/// `.None` as `key_header` means this hosting accepts only tokens.
+priv fn hosted_auth(c: Credential, key_header: Option<str>) -> Vec<Header> fails { protocol.Error } {
+    match c {
+        .None => [],
+        .Key { value } => {
+            let .Some(name) = key_header else { fail hosted_error(.BadKey, "Google Cloud needs a token, not a key. Set sign-in to a command such as gcloud auth print-access-token") }
+            if !hosted_is_visible(value) || value.is_empty() { fail hosted_error(.BadKey, "The key is empty or has characters that are not allowed") }
+            [Header { name: name.clone(), value: value.clone() }]
+        },
+        .Token { value } => {
+            if !hosted_is_visible(value) || value.is_empty() { fail hosted_error(.BadKey, "The token is empty or has characters that are not allowed") }
+            [Header { name: "authorization", value: "Bearer $value" }]
+        },
+    }
+}
+
+// ---------------------------------------------------------------- request bodies
+
+/// The messages to send. Blank ones, such as a reply that failed before any text, are left out
+/// because providers refuse them.
+priv fn hosted_history(r: protocol.ChatRequest) -> Vec<protocol.ChatMessage> fails { protocol.Error } {
+    let sent = [m.clone() for m in r.messages if !m.text.trim().is_empty()]
+    let ends_with_user = sent.len() > 0 && sent[sent.len() - 1].role == protocol.Role.User
+    if !ends_with_user { fail hosted_error(.Invalid, "There is no message to send") }
+    sent
+}
+
+priv fn hosted_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for v in items { out.push(v.clone()) }
+    .List { items: out }
+}
+
+/// `base` with the members of `extra` added or replaced. Objects in both are merged.
+priv fn hosted_merge(base: std.json.Value, extra: std.json.Value, locked: Vec<str>) -> std.json.Value {
+    if !(base is .Object { .. }) || !(extra is .Object { .. }) { return extra.clone() }
+    let out = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let change: Option<view std.json.Value> = if locked.contains(key) { .None } else { extra.get_view(key) }
+            if change is .Some(v) { out.push(key, hosted_merge(values.get(i), v, [])) } else { out.push(key, values.get(i)) }
+        }
+    }
+    if extra is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !locked.contains(keys.get(i)) && base.get_view(keys.get(i)) is .None { out.push(keys.get(i), values.get(i)) }
+        }
+    }
+    out.finish()
+}
+
+/// Adds the user's extra request fields. Those in `locked` are ignored: changing them would break
+/// streaming or lose the conversation.
+priv fn hosted_with_extra(body: std.json.Value, settings: protocol.ModelSettings, locked: Vec<str>) -> std.json.Value fails { protocol.Error } {
+    let .Some(text) = settings.extra_json else { return body.clone() }
+    if text.trim().is_empty() { return body.clone() }
+    let extra = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    if !extra.is_object() { fail hosted_error(.Invalid, "The extra request fields for this model must be a JSON object") }
+    hosted_merge(body, extra, locked)
+}
+
+// --------------------------------------------------------------- untrusted replies
+
+priv fn hosted_parse(text: str, provider: str) -> std.json.Value fails { protocol.Error } {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail hosted_error(.Provider, "$provider sent a reply that could not be read") }
+    if !v.is_object() { fail hosted_error(.Provider, "$provider sent a reply that could not be read") }
+    v
+}
+
+/// The text at `key`, or empty when it is missing or not text.
+priv fn hosted_text(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(found) { found.as_str() ?? "" } else { "" }
+}
+
+/// The text at `outer.key`, or empty.
+priv fn hosted_text_in(v: std.json.Value, outer: str, key: str) -> str {
+    if v.get_view(outer) is .Some(found) { hosted_text(found, key) } else { "" }
+}
+
+/// A positive whole number at `key`. Providers use null or 0 for "unknown".
+priv fn hosted_limit(v: std.json.Value, key: str) -> Option<u64> {
+    let .Some(found) = v.get_view(key) else { return .None }
+    let .Some(n) = found.as_u64() else { return .None }
+    if n > 0 { .Some(n) } else { .None }
+}
+
+/// Whether `word` looks like a key or token. Model names and request IDs must not match.
+priv fn hosted_is_secret(word: str) -> bool {
+    if word.len() < 16 { return false }
+    for start in ["sk-", "AIza", "AQ.", "ya29.", "eyJ"] { if word.starts_with(start) { return true } }
+    if word.len() < 32 { return false }
+    let digits = false
+    for i in 0..word.len() {
+        if !hosted_is_alnum(word.byte(i)) { return false }
+        if word.byte(i) <= '9' { digits = true }
+    }
+    digits
+}
+
+/// A provider's message made safe to show: one line, limited in length, with anything that looks
+/// like a key hidden. `fallback` is used when there is no message.
+priv fn hosted_message(raw: str, provider: str, fallback: str) -> str {
+    let cut = raw.len() > HOSTED_MESSAGE_MAX
+    // Reads a little past the limit, so a key across it is still recognised.
+    let text: view str = raw[0..raw.floor_char_boundary(std.num.min(raw.len(), HOSTED_MESSAGE_MAX * 4))]
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && (hosted_is_alnum(text.byte(end)) || text.byte(end) == '-' || text.byte(end) == '_' || text.byte(end) == '.') { end = end + 1 }
+        if end > i {
+            let word: view str = text[i..end]
+            if hosted_is_secret(word) { out.push_str("[hidden]") } else { out.push_str(word) }
+            i = end
+        } else {
+            let b = text.byte(i)
+            out.push_byte(if b < 32 || b == 127 { ' ' } else { b })
+            i = i + 1
+        }
+    }
+    let clean = (out.to_str() ?? "").trim()
+    if clean.is_empty() { return "$provider: $fallback" }
+    if clean.len() > HOSTED_MESSAGE_MAX || cut {
+        let short = clean[0..clean.floor_char_boundary(std.num.min(clean.len(), HOSTED_MESSAGE_MAX))].clone()
+        return "$provider: $short..."
+    }
+    "$provider: $clean"
+}
