@@ -1,0 +1,169 @@
+/// Running one shell command: its output, its time limit and stopping it.
+namespace tools
+
+/// The longest pause before looking again whether a command ended or should stop.
+priv const LOOK_NS: u64 = 20000000
+/// How long to go on reading what a command left in its pipe. Only a program that escaped with
+/// `setsid` can still be writing then.
+priv const DRAIN_NS: u64 = 50000000
+
+/// How to run commands. Everything here can be configured.
+@derive(Copy)
+pub struct CommandLimits {
+    pub time_ns: u64 = 120000000000
+    /// The most output to keep, in bytes. Of more, the start and the end are kept.
+    pub output: u64 = 10485760
+    /// How long a command may take to clean up when it is stopped, before it is killed.
+    pub grace_ns: u64 = 200000000
+    /// How long to keep trying to kill it.
+    pub kill_ns: u64 = 2000000000
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome {
+    /// It ended by itself.
+    Exited { code: u8 },
+    Killed { signal: u8 },
+    /// It ended, but the system can't say how.
+    Unknown,
+    TimedOut,
+    Stopped,
+}
+
+pub struct Finished {
+    pub outcome: Outcome
+    /// Standard output and errors together, in the order they were written.
+    pub output: Output
+    pub ended: Ended
+    /// The shell's process ID, which was also its session's. It may belong to another program now.
+    pub id: i32
+}
+
+/// Keeps the start and the end of a stream of any length.
+pub struct Output {
+    priv head: std.bytes.Bytes
+    priv tail: std.bytes.Bytes
+    priv half: u64
+    /// Bytes left out between the start and the end.
+    priv cut: u64
+}
+
+priv fn Output.new(limit: u64) -> Output { Output { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), half: limit / 2, cut: 0 } }
+
+priv fn Output.add(mut o: Output, bytes: [u8]) {
+    let room = std.num.min(o.half - o.head.len(), bytes.len())
+    o.head.push_bytes(bytes[0..room])
+    o.tail.push_bytes(bytes[room..bytes.len()])
+    // Only now and then, so that each byte is moved about once.
+    if o.tail.len() > o.half * 2 + 65536 { o.trim() }
+}
+
+priv fn Output.trim(mut o: Output) {
+    if o.tail.len() > o.half {
+        let extra = o.tail.len() - o.half
+        o.tail.consume(extra)
+        o.cut = o.cut + extra
+    }
+}
+
+/// The output as text, with a note where something was left out.
+pub fn Output.text(mut o: Output) -> str {
+    o.trim()
+    if o.cut == 0 {
+        o.head.push_bytes(o.tail.view_of())
+        o.tail.clear()
+        return std.text.from_utf8_lossy(o.head.view_of())
+    }
+    "${std.text.from_utf8_lossy(o.head.view_of())}\n[${o.cut} bytes left out]\n${std.text.from_utf8_lossy(o.tail.view_of())}"
+}
+
+/// Runs `command` with `/bin/sh` in `folder` and waits until it and everything it started has ended.
+/// It gets no input. Cancelling `cancel`, or the scope this runs in, stops it.
+pub fn run_command(command: str, folder: str, limits: CommandLimits, cancel: std.tasks.CancelToken) -> Finished
+    needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let program = std.sys.Command { program: "/bin/sh", args: ["-c", "--", command.clone()], cwd: folder.clone(), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
+    let begun = std.sys.Clock.now()
+    // `detached` gives it a session, and so no terminal to ask questions on.
+    let child = std.sys.spawn_io(program, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
+    let id = child.pid().to_i32()
+    let output = Output.new(limits.output)
+    let outcome = watch(mut child, id, begun, limits, cancel, mut output)
+    // Also after an ordinary end, because the command may have left something running.
+    let ended = end_session(id, limits.grace_ns, limits.kill_ns)
+    drain(mut child, mut output)
+    if ended.left.contains(id) || !ended.checked && !has_ended(id) {
+        // We may not signal it, so waiting for it could take forever.
+        let let_go = std.sys.IoChild.detach(move child)
+        if move let_go is .Err(e) {
+            let std.sys.IoDetachError { child, .. } = move e
+            std.sys.IoChild.abort(move child)
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+    Finished { outcome, output, ended, id }
+}
+
+/// How process `id`, a child of ours, ended. Doesn't collect it, so its number stays taken.
+///
+/// `std.sys.peek_child_exit` almost does this, but macOS also reports a child that is only paused
+/// (`kill -STOP`), and that function takes it for an end.
+priv fn exit_of(id: i32) -> Option<std.sys.Exit> needs { std.sys.ProcSys } {
+    let info = std.sys.WaitSigInfo.zero()
+    let asked = try std.sys.ProcSys.waitid(std.sys.P_PID, id.to_u32(), mut info, std.sys.WEXITED | std.sys.WNOHANG | std.sys.WNOWAIT)
+    if asked is .Err(e) { return if e.code == std.os.EINTR { .None } else { .Some(.Unknown) } }
+    if !(info.code == std.sys.CLD_EXITED || info.code == std.sys.CLD_KILLED || info.code == std.sys.CLD_DUMPED) { return .None }
+    let .Some(found) = std.sys.decode_waitid_siginfo(std.os.linux(), info) else { return .None }
+    .Some(found.exit)
+}
+
+priv fn has_ended(id: i32) -> bool needs { std.sys.ProcSys } { exit_of(id).is_some() }
+
+/// Collects output until the command ends, or has to be ended.
+priv fn watch(mut child: std.sys.IoChild, id: i32, begun: u64, limits: CommandLimits, cancel: std.tasks.CancelToken, mut output: Output) -> Outcome
+    needs { std.sys.ProcSys, std.sys.Clock, std.tasks.Tasks } {
+    let chunk = std.bytes.Bytes.new()
+    let open = true
+    let pause: u64 = 500000
+    loop {
+        if cancel.is_cancelled() || std.tasks.scope_cancelled() { break .Stopped }
+        // The shell counts, not the end of its output: a background program can keep that open.
+        if exit_of(id) is .Some(exit) {
+            break match exit {
+                .Code { code } => .Exited { code }
+                .Signal { number } => .Killed { signal: number }
+                .Unknown => .Unknown
+            }
+        }
+        let past = std.sys.Clock.now() - begun
+        if past >= limits.time_ns { break .TimedOut }
+        let wait = std.num.min(pause, limits.time_ns - past)
+        pause = std.num.min(pause * 2, LOOK_NS)
+        if !open {
+            let _ = cancel.wait_timeout(wait)
+            continue
+        }
+        chunk.clear()
+        try {
+            if child.read_stdout_within(mut chunk, wait)? == 0 { open = false } else { output.add(chunk.view_of()) }
+            pause = 500000
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                // A cancelled scope also ends up here. The loop notices that by itself.
+                if kind != .TimedOut && !std.tasks.scope_cancelled() { open = false }
+            }
+        }
+    }
+}
+
+/// Takes what is still in the pipe.
+priv fn drain(mut child: std.sys.IoChild, mut output: Output) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + DRAIN_NS
+    let chunk = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        chunk.clear()
+        let count = child.read_stdout_within(mut chunk, 0) ?? 0
+        if count == 0 { break }
+        output.add(chunk.view_of())
+    }
+}
