@@ -3,8 +3,8 @@
 | Phase | Goal | Status |
 |---|---|---|
 | [1. Chat](phases/phase-1.md) | Headless server and desktop app. Set up providers, run several threads at once, streaming replies | Building |
-| [3. Projects and tools](phases/phase-3.md) | Open a folder as a project, and let the model read, edit and run things in it | Next |
-| [App after the first test](phases/app-feedback.md) | Sidebar, message layout, queue, versions, thinking, appearance | Planned, beside phase 3 |
+| [3. Projects and tools](phases/phase-3.md) | Open a folder as a project, and let the model read, edit and run things in it | Built, needs its review and tests by hand |
+| [App after the first test](phases/app-feedback.md) | Sidebar, message layout, queue, versions, thinking, appearance | Partly built |
 | [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Proposed, after that |
 | [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, MCP, browser, AWS | Notes |
 

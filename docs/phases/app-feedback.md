@@ -1,21 +1,21 @@
 # The app after the first test by hand
 
-Status: planned. From the user's test on 2026-12-25. It is built beside [projects and tools](phase-3.md), in the order below.
+Status: parts 1, 5 and most of the screens for 2 and 3 are built. What is left is in [where we stopped](../next.md). From the user's test on 2026-12-25. It is built beside [projects and tools](phase-3.md), in the order below.
 
 Numbers in brackets are the user's points.
 
 ## 1. Window and sidebar
 
-- [ ] **Window buttons (1).** On macOS the close, minimise and maximise buttons lie over our content, and Blood expects the app to leave room. Leave a strip at the top of the sidebar, and of the main area while the sidebar is collapsed. The strip moves the window. Not needed in full screen or on Linux.
-- [ ] **Collapsing the sidebar (2).** A button in the top strip, and ⌘B, or Ctrl+B on Linux. The app remembers it.
-- [ ] **Shortcuts are shown on hover (2)**, on every button that has one, written the way the system does. The usual ones: ⌘N new thread, ⌘, settings.
-- [ ] **Order at the bottom (3).** The connection status first, then later buttons, then Settings at the very bottom.
-- [ ] **Thread options (4)** open as a dropdown over the list, so that nothing moves. The same for projects, and for a right-click.
-- [ ] **New threads keep the model (8).** The first that exists counts: the open thread's model, the model of the newest thread, the default in Settings, the first model in the list.
+- [x] **Window buttons (1).** On macOS the close, minimise and maximise buttons lie over our content, and Blood expects the app to leave room. Leave a strip at the top of the sidebar, and of the main area while the sidebar is collapsed. The strip moves the window. Not needed in full screen or on Linux.
+- [x] **Collapsing the sidebar (2).** A button in the top strip, and ⌘B, or Ctrl+B on Linux. The app remembers it.
+- [x] **Shortcuts are shown on hover (2)**, on every button that has one, written the way the system does. The usual ones: ⌘N new thread, ⌘, settings.
+- [x] **Order at the bottom (3).** The connection status first, then later buttons, then Settings at the very bottom.
+- [x] **Thread options (4)** open as a dropdown over the list, so that nothing moves. The same for projects, and for a right-click.
+- [x] **New threads keep the model (8).** The first that exists counts: the open thread's model, the model of the newest thread, the default in Settings, the first model in the list.
 
 ## 2. Messages
 
-- [ ] **Your messages are on the right (7)**, in a bubble with room to its left. Replies use the full width.
+- [x] **Your messages are on the right (7)**, in a bubble with room to its left. Replies use the full width.
 - [ ] **Buttons below a message (6)**, not above: copy, regenerate, versions, like, dislike, fork, numbers. For your own messages: copy and edit. They show on hover, and always under the last reply. They never move the text.
 - [ ] **Selecting text (5)** with the mouse, across paragraphs, code and tables of one message. Copy with ⌘C.
 - [ ] **Right-click (5)** on text: copy, copy as Markdown, quote in reply, select all. On a link: open, copy address. On code: copy code.
@@ -54,7 +54,7 @@ On Linux it is Ctrl instead of ⌘. Decided by the user on 2026-12-25.
 
 ## 5. Thinking and how much is shown
 
-- [ ] **Thinking (10)** has one line that stays: "Thinking…" with the time while it runs, "Thought for 12 s" afterwards. It opens to show the text, also while it is being written. It never appears and disappears.
+- [x] **Thinking (10)** has one line that stays: "Thinking…" with the time while it runs, "Thought for 12 s" afterwards. It opens to show the text, also while it is being written. It never appears and disappears.
 - [ ] **View (10)**, for everything in Settings and for one thread from its header:
 
 | View | Thinking | Tool calls |

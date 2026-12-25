@@ -17,11 +17,11 @@ bloodyharness is a native AI harness for macOS and Linux, written in Blood. You 
 
 ## Start here
 
-1. [Roadmap](roadmap.md)
-2. [Architecture overview](architecture/overview.md)
-3. [Phase 1](phases/phase-1.md), the current phase
+1. [Where we stopped](next.md), and what comes next
+2. [Roadmap](roadmap.md)
+3. [Architecture overview](architecture/overview.md)
 
-Proposed next: [projects and tools](phases/phase-3.md), then [remote servers](phases/phase-2.md). Ideas after that: [later](phases/later.md).
+Being built: [projects and tools](phases/phase-3.md), and [changes after the first test](phases/app-feedback.md). Then [remote servers](phases/phase-2.md). Ideas after that: [later](phases/later.md).
 
 Architecture topics: [overview](architecture/overview.md), [client and server](architecture/client-server.md), [concurrency](architecture/concurrency.md), [storage](architecture/storage.md), [providers](architecture/providers.md).
 

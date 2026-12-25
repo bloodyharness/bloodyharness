@@ -143,6 +143,10 @@ The protocol and bridge come in phase 1, so this phase adds:
 - Reconnecting after sleep or a network change, with clear status.
 - Clear errors for SSH problems. Login prompts can't be answered inside the bridge, so rely on SSH keys and an agent.
 
+## What a server can do
+
+`Welcome.features` lists what a server can do beyond the basics. The names are in `packages/protocol/features.blood`. The app hides what isn't listed, and ignores names it doesn't know. So a new group of commands gets a name there, and doesn't need a new protocol version.
+
 ## Later: browsers
 
 Blood's `ui.web` package can run our interface in a browser. A browser can't open a Unix socket or run SSH, so it needs a web connection.

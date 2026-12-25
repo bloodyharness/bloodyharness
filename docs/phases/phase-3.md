@@ -214,7 +214,7 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 - [x] Everything under [change now](#change-now).
 - [x] The tool types, `Tools` and the new commands in `protocol`.
 - [x] In `testkit`: a scripted provider that makes tool calls.
-- [ ] In `testkit`: pretend tools.
+- [x] In `testkit`: pretend tools.
 - [x] Prove that a command and everything it started can be stopped. 2,800 stopped commands left nothing running on macOS. Programs that start their own session (`setsid`) still escape. Not tried on Linux.
 
 **1. Build the parts**, at the same time:
@@ -231,8 +231,8 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 
 **2. Connect them**
 
-- [ ] Real server, real tools and scripted provider: whole replies, Stop, kill and restart.
-- [ ] Ten threads, some in one folder. The size, memory and 200-call tests.
+- [x] Real server, real tools and scripted provider: whole replies, Stop, kill and restart.
+- [x] Ten threads, some in one folder. The size, memory and 200-call tests.
 
 **3. Review**
 
@@ -247,6 +247,11 @@ The provider reports how many tokens it read. Above 80% of a known limit, the th
 - A hard link to a secret file, or a copy under another name, isn't recognised as secret. `list` shows names in secret folders, not contents.
 - Replacing a file loses its extended attributes and breaks hard links. Undoing a new file leaves the folders made for it.
 - Only the first 64 KB of a line is searched, or 2,000 bytes for patterns that need Blood's slower engine. Ignore files that are links or very large aren't used. The model is told.
+
+- If the server is killed in the moment between starting a command and noting it down, that command goes on and the next start doesn't know of it.
+- A diff over 1 MB is cut, and can only be refused.
+
+**What "allow in this thread" or "in this project" allows:** for a command, exactly that command. For anything else, only the rules that asked. A hidden file allows edits of all hidden files, a secret file reading all files that may hold secrets, and a path outside the project allows file tools anywhere outside.
 
 ## Risks
 

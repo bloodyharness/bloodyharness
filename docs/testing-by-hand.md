@@ -36,9 +36,35 @@ These are the things automated tests can't judge, or that nobody has tried in a 
 - [ ] Models: search, favourite, hide, add by name, set a system prompt.
 - [ ] Break a file in `.bloodyharness/data/` on purpose. The rest still works, and Settings names the file.
 
+## New: the window and the sidebar
+
+- [ ] The close, minimise and maximise buttons cover nothing. The strip beside them moves the window, and a double-click on it zooms. No test could check these two.
+- [ ] ⌘B and the button collapse the sidebar. It stays that way after a restart.
+- [ ] ⌘N, ⌘O and ⌘, work, and pointing at the buttons shows them.
+- [ ] ⋯ or a right-click on a thread opens a menu, and nothing moves. Near the bottom it opens upwards.
+- [ ] A new thread has the model of the open one. Settings > General has a default for the first.
+
+## New: messages
+
+- [ ] Your messages are on the right. Copy is below a message and shows when you point at it.
+- [ ] `mock-thinking`: one line shows that it is thinking. It opens while the text arrives, and stays.
+- [ ] The four views in Settings > General.
+
+## New: projects and tools
+
+Use a copy of a project. The permissions haven't had their independent review yet.
+
+- [ ] Open a folder, and start a thread in it.
+- [ ] `mock-tool`, `mock-tool-several` and `mock-tool-steps`: the cards say what was done. The [mock server's page](reference/mock-openai.md#models) says what each model does.
+- [ ] A question shows the whole command or change. Allow, allow in this thread, and refuse with a note.
+- [ ] The modes: ask, allow edits, never ask. Try them for a thread, a project and in Settings.
+- [ ] Undo an edit. Change the file yourself first, and it must refuse.
+- [ ] Stop during a command.
+- [ ] `mock-tool-forever` pauses and can go on. `mock-tool-hostile` gets nothing without your answer.
+
 ## Not in this version
 
-Projects, file tools and commands, remote servers, showing the model's reasoning, and following the system's dark or light setting.
+Editing and regenerating messages, versions, the queue, selecting text, right-click menus in the chat, prices, reports, appearance, and remote servers. Some of it can be seen with pretend data: `build/latest/bloodyharness --demo`.
 
 ## Reporting a problem
 
