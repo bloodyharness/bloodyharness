@@ -1,0 +1,373 @@
+/// Files for a message: how they get from this computer to the server, a piece at a time, and which wait.
+///
+/// One that is there is part of an [[Editor]], and so of a draft. What is still on its way, needs an answer or
+/// failed is an [[AddedFile]]. Files are added one after the other, so they keep the order the user chose.
+namespace app
+
+/// What a message says.
+@derive(Eq, Show)
+pub struct Packet { pub text: str, pub files: Vec<protocol.Attachment> = [] }
+
+pub fn Packet.ids(p: Packet) -> Vec<str> { [f.id.clone() for f in p.files] }
+pub fn Editor.packet(e: Editor) -> Packet { Packet { text: e.text.clone(), files: e.files.clone() } }
+/// Whether this is what message `m` says.
+pub fn Packet.is_in(p: Packet, m: protocol.Message) -> bool { m.role == .User && protocol.joined_text(m.parts) == p.text && same_files(m.attachments, p.files) }
+pub fn same_files(a: Vec<protocol.Attachment>, b: Vec<protocol.Attachment>) -> bool { a.len() == b.len() && a.all({ x => b.any({ y => y.id == x.id }) }) }
+
+/// The message that a file is for: the one in the message box, by [[State.draft_key]], or one being edited.
+@derive(Eq, Show)
+pub enum Into { Box { key: str }, Edit { message_id: str } }
+
+@derive(Eq, Show)
+pub enum AddStep {
+    Waiting, Reading, Starting
+    /// It may hold keys, so nothing of it was sent. The user has to say yes first.
+    Asking
+    Moving, Ending
+    Failed { why: str }
+}
+
+/// A file on its way to the server.
+pub struct AddedFile {
+    at: u64
+    into: Into
+    path: str
+    name: str
+    step: AddStep = .Waiting
+    /// All of it, once it was read. Kept until the server has it, to go on after a lost connection.
+    content: Vec<u8> = []
+    /// The server's ID for it, and how much of it is there.
+    id: str = ""
+    have: u64 = 0
+    allowed: bool = false
+    /// How often the server had forgotten it.
+    again: u64 = 0
+}
+
+/// A path as it stands in a text, and where it leads.
+@derive(Eq, Show)
+pub struct FoundFile { pub written: str, pub path: str }
+
+/// A sent file that is being fetched, to copy or save its text.
+pub struct Fetching { ask: u64, thread_id: str, file: protocol.Attachment, content: Vec<u8> = [], save: bool }
+
+pub struct Attaching {
+    pub all: Vec<AddedFile> = []
+    count: u64 = 0
+    /// Where the files go that the user is choosing.
+    chosen_for: Into = .Box { key: "" }
+    /// The paths that were looked for last.
+    looked: Vec<FoundFile> = []
+    /// A path in the message box that is a file of this computer.
+    offer: Option<FoundFile> = .None
+    /// All tiles are shown, not only the first rows.
+    show_all: bool = false
+    fetching: Option<Fetching> = .None
+}
+
+pub enum AttachMsg {
+    /// `to_edit` is the message being edited, if it is for that one.
+    Choose { to_edit: Option<str> }
+    Chosen { paths: Vec<str> }
+    Read { at: u64, content: Vec<u8> }
+    Unread { at: u64, why: str }
+    Found { file: FoundFile }
+    TakeOffer
+    RefuseOffer
+    /// Send it, although it may hold keys.
+    Allow { at: u64 }
+    /// Not this one after all.
+    Drop { at: u64 }
+    Remove { into: Into, id: str }
+    ShowAll
+    OpenMenu { id: str, x: f32, y: f32 }
+    Fetch { id: str, save: bool }
+}
+
+/// How long the user has to pause before a path is looked for.
+priv const LOOK_PAUSE_MS: i64 = 400
+priv const LONGEST_PATH: u64 = 1024
+
+/// The message in the message box.
+pub fn State.box(s: State) -> Into { .Box { key: s.draft_key() } }
+
+/// Why the message can't take files at all, if it can't.
+priv fn State.no_files(s: State) -> Option<str> {
+    if !s.can(protocol.CAN_ATTACHMENTS) { return .Some("This server can't take files") }
+    if (s.thread is .Some(t) && t.harness.is_some()) || s.harness_of(s.current_model().account_id).is_some() { return .Some("This harness can't be sent files yet") }
+    .None
+}
+pub fn State.takes_files(s: State) -> bool { s.no_files().is_none() }
+
+pub fn State.files_in(s: State, into: Into) -> Vec<protocol.Attachment> {
+    match into {
+        .Box { key } => if key == s.draft_key() { s.composer.files.clone() } else if s.drafts.get_view(key) is .Some(e) { e.files.clone() } else { [] }
+        .Edit { message_id } => if s.edits.find({ e => e.message_id == message_id }) is .Some(e) { e.editor.files.clone() } else { [] }
+    }
+}
+
+/// Why a message can't be sent yet because of its files, in words for the user.
+pub fn State.waits_for_files(s: State, into: Into) -> Option<str> {
+    if !s.files_in(into).is_empty() && s.no_files() is .Some(why) { return .Some("$why. Take the files away first.") }
+    for a in s.attaching.all {
+        if a.into != into { continue }
+        return .Some(match a.step {
+            .Asking => "Say first whether to add ${told(a.name, 40)}"
+            .Failed { .. } => "Take away first what couldn't be added"
+            _ => "The files are on their way"
+        })
+    }
+    .None
+}
+
+/// An answer of the server is still to come. The others wait for the user, the platform or one before them.
+pub fn Attaching.is_moving(t: Attaching) -> bool { t.fetching.is_some() || t.all.any({ a => a.step is .Starting | .Moving | .Ending }) }
+
+priv fn State.change_files(mut s: State, into: Into, files: Vec<protocol.Attachment>) {
+    match into {
+        .Box { key } => {
+            if key == s.draft_key() { s.composer.files = files.clone(); return }
+            let e = s.drafts.remove(key) ?? Editor {}
+            e.files = files.clone()
+            if !e.text.is_empty() || !e.files.is_empty() { s.drafts.insert(key.clone(), move e) }
+        }
+        .Edit { message_id } => { for e in mut s.edits { if e.message_id == message_id && !e.saving { e.editor.files = files.clone() } } }
+    }
+}
+
+priv fn State.add_files(mut s: State, into: Into, paths: Vec<str>) {
+    if s.no_files() is .Some(why) { s.notice = .Some("$why."); return }
+    let count = s.files_in(into).len()
+    for a in s.attaching.all { if a.into == into { count += 1 } }
+    for path in paths {
+        if s.attaching.all.any({ a => a.into == into && a.path == path && !(a.step is .Failed { .. }) }) { continue }
+        if count >= protocol.MAX_ATTACHMENTS { s.notice = .Some("A message can have ${protocol.MAX_ATTACHMENTS} files, so not all were added."); return }
+        s.attaching.count += 1
+        count += 1
+        s.attaching.all.push(AddedFile { at: s.attaching.count, into: into.clone(), path: path.clone(), name: protocol.attachment_name(path) })
+    }
+}
+
+/// Files from the clipboard go where the user is typing. Answers false where only their names can go.
+pub fn State.paste_files(mut s: State, paths: Vec<str>) -> bool {
+    if !s.takes_files() || (s.queue.edit is .Some(e) && e.focused) { return false }
+    s.add_files(if s.focused_edit() is .Some(i) { .Edit { message_id: s.edits[i].message_id.clone() } } else { s.box() }, paths)
+    true
+}
+
+pub fn State.update_attaching(mut s: State, move msg: AttachMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move msg {
+        .Choose { to_edit } => {
+            if !s.takes_files() || !s.chooses_files { return }
+            s.attaching.chosen_for = if to_edit is .Some(message_id) { .Edit { message_id: message_id.clone() } } else { s.box() }
+            s.wants.push(.ChooseFiles)
+            if to_edit.is_none() { cmds.focus(composer_id()) }
+        }
+        .Chosen { paths } => { let into = s.attaching.chosen_for.clone(); s.add_files(into, paths) }
+        .Read { at, content } => {
+            let i = s.attaching.all.find_index({ a => a.at == at }) ?? return
+            if content.is_empty() { s.fail_adding(at, "It is empty"); return }
+            if !protocol.is_plain_text(content) { s.fail_adding(at, "Only text files, for now"); return }
+            s.attaching.all[i].content = move content
+            s.attaching.all[i].step = .Waiting
+        }
+        .Unread { at, why } => s.fail_adding(at, why)
+        .Found { file } => { if s.takes_files() && s.attaching.looked.any({ f => f.written == file.written }) && s.composer.text.contains(file.written) { s.attaching.offer = .Some(move file) } }
+        .TakeOffer => {
+            let .Some(f) = std.mem.take(mut s.attaching.offer) else { return }
+            if last_place(s.composer.text, f.written) is .Some(from) {
+                s.composer.select(from, from + f.written.len())
+                s.composer.delete(true, .Grapheme)
+                s.drafting.typed_at = .Some(s.now_ms)
+            }
+            let into = s.box()
+            s.add_files(into, [f.path])
+            cmds.focus(composer_id())
+        }
+        // It isn't looked for again while it stands there.
+        .RefuseOffer => { s.attaching.offer = .None; cmds.focus(composer_id()) }
+        .Allow { at } => { for a in mut s.attaching.all { if a.at == at { a.allowed = true; a.step = .Waiting } }; s.focus_typing(mut cmds) }
+        .Drop { at } => {
+            let i = s.attaching.all.find_index({ a => a.at == at }) ?? return
+            let a = s.attaching.all.remove(i) ?? return
+            if !a.id.is_empty() && s.connection is .Connected { let _ = s.ask(.DropAttachment { attachment_id: a.id.clone() }, .Draft) }
+            s.focus_typing(mut cmds)
+        }
+        .Remove { into, id } => {
+            let left = [f.clone() for f in s.files_in(into) if f.id != id]
+            s.change_files(into, left)
+            s.focus_typing(mut cmds)
+        }
+        .ShowAll => { s.attaching.show_all = !s.attaching.show_all; s.focus_typing(mut cmds) }
+        .OpenMenu { id, x, y } => { s.menu_x = x; s.menu_y = y; s.menu = .File { id }; cmds.focus(menu_item_id("copy file")) }
+        .Fetch { id, save } => { s.menu = .None; s.fetch_file(id, save); cmds.focus(composer_id()) }
+    }
+}
+
+/// The keyboard goes back to the text that the files belong to.
+priv fn State.focus_typing(s: State, mut cmds: ui.Cmds<Msg>) { if s.focused_edit().is_none() { cmds.focus(composer_id()) } }
+
+priv fn State.fail_adding(mut s: State, at: u64, why: str) { for a in mut s.attaching.all { if a.at == at { a.step = .Failed { why: why.clone() }; a.content = [] } } }
+
+/// Starts what can start, and looks for paths in the message box.
+pub fn State.follow_attaching(mut s: State) needs { protocol.Harness } {
+    s.follow_offer()
+    if s.attaching.all.is_empty() || !(s.connection is .Connected) || !s.can(protocol.CAN_ATTACHMENTS) { return }
+    let begun: Vec<Into> = []
+    for i in 0..s.attaching.all.len() {
+        let a = s.attaching.all[i].clone()
+        if a.step is .Asking | .Failed { .. } || begun.contains(a.into) { continue }
+        begun.push(a.into.clone())
+        if a.step != .Waiting { continue }
+        if a.content.is_empty() {
+            s.wants.push(.ReadFile { at: a.at, path: a.path.clone(), most: s.prefs.attaching().text_kb * 1024 })
+            s.attaching.all[i].step = .Reading
+        } else {
+            let _ = s.ask(.StartAttachment { path: a.path.clone(), bytes: a.content.len(), hash: protocol.attachment_hash(a.content), writer: s.writer.clone() }, .Attach { at: a.at })
+            s.attaching.all[i].step = .Starting
+        }
+    }
+}
+
+/// The server took a step. Then comes the next.
+pub fn State.adding_answered(mut s: State, at: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    let i = s.attaching.all.find_index({ a => a.at == at }) ?? {
+        // Dropped before the server had told its ID.
+        if reply is .AttachmentStarted { attachment_id, .. } { let _ = s.ask(.DropAttachment { attachment_id: attachment_id.clone() }, .Draft) }
+        return
+    }
+    let a = s.attaching.all[i].clone()
+    match reply {
+        .AttachmentStarted { attachment_id, have, is_secret } => {
+            a.id = attachment_id.clone()
+            a.have = std.num.min(have, a.content.len())
+            if is_secret && !a.allowed { a.step = .Asking; s.attaching.all[i] = move a; return }
+        }
+        .Done => { a.have = std.num.min(a.have + protocol.ATTACHMENT_PIECE, a.content.len()) }
+        .AttachmentReady { attachment } => {
+            let _ = s.attaching.all.remove(i) ?? return
+            let files = s.files_in(a.into)
+            if !files.any({ f => f.id == attachment.id }) { files.push(attachment.clone()) }
+            s.change_files(a.into, files)
+            return
+        }
+        _ => { s.fail_adding(at, "The server sent an unexpected answer"); return }
+    }
+    let command = if a.have < a.content.len() {
+        a.step = .Moving
+        let end = std.num.min(a.have + protocol.ATTACHMENT_PIECE, a.content.len())
+        protocol.Command.AttachmentPiece { attachment_id: a.id.clone(), at: a.have, data: std.enc.base64_str(a.content[a.have..end], .Standard) }
+    } else { a.step = .Ending; protocol.Command.EndAttachment { attachment_id: a.id.clone() } }
+    let _ = s.ask(command, .Attach { at })
+    s.attaching.all[i] = move a
+}
+
+pub fn State.adding_failed(mut s: State, at: u64, error: protocol.Error) {
+    for a in mut s.attaching.all {
+        // The server was started again since, and doesn't know its half of it any more.
+        if a.at == at && error.kind == .NotFound && a.again < 2 { a.again += 1; a.id = ""; a.have = 0; a.step = .Waiting; return }
+    }
+    s.fail_adding(at, printable(error_words(error)))
+}
+
+/// What was sent stays sent: the server says how much it has when we ask again.
+pub fn State.attaching_lost(mut s: State) {
+    for a in mut s.attaching.all { if a.step is .Starting | .Moving | .Ending { a.step = .Waiting } }
+    if std.mem.take(mut s.attaching.fetching).is_some() { s.notice = .Some("The connection was lost, so the file wasn't fetched") }
+}
+
+// ----------------------------------------------------------- paths in the text
+
+/// What could be a path at the line with `at`: all of it, or its end. As it is written in a terminal, too.
+pub fn paths_in(text: str, at: u64) -> Vec<FoundFile> {
+    let to = std.num.min(at, text.len())
+    let from = if last_place(text[0..to], "\n") is .Some(i) { i + 1 } else { 0 }
+    let end = text.find_from("\n", to) ?? text.len()
+    if end - from > LONGEST_PATH { return [] }
+    let whole = text[from..end].trim()
+    let out: Vec<FoundFile> = []
+    if meant_path(whole) is .Some(path) { out.push(FoundFile { written: whole.clone(), path }) }
+    for start in [" /", " ~/", " file:///", " '/", " \"/"] {
+        if last_place(whole, start) is .Some(i) {
+            let last = whole[i + 1..whole.len()].clone()
+            if meant_path(last) is .Some(path) && !out.any({ f => f.written == last }) { out.push(FoundFile { written: last, path }) }
+        }
+    }
+    out
+}
+
+priv fn last_place(text: str, what: str) -> Option<u64> { try { .Some(text.rfind(what)?) } catch { std.NotFound { .. } => .None } }
+
+priv fn meant_path(written: str) -> Option<str> {
+    for q in ["'", "\""] { if written.len() > 2 && written.starts_with(q) && written.ends_with(q) { return meant_path(written[1..written.len() - 1].clone()) } }
+    let path = if written.starts_with("file:///") { std.text.from_utf8(unescaped(written[7..written.len()], '%')) ?? return .None } else if written.contains("\\ ") { written.replace("\\ ", " ") } else { written.clone() }
+    if path.len() < 3 || path.ends_with("/") || !(path.starts_with("/") || path.starts_with("~/")) { return .None }
+    .Some(path)
+}
+
+/// The bytes that an address means by `%41` and so on.
+priv fn unescaped(text: str, sign: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == sign && i + 2 < text.len() && digit_of(text.byte(i + 1)) is .Some(a) && digit_of(text.byte(i + 2)) is .Some(b) { out.push(a * 16 + b); i += 3; continue }
+        out.push(text.byte(i))
+        i += 1
+    }
+    out
+}
+priv fn digit_of(c: u8) -> Option<u8> { if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None } }
+
+/// Offers a file whose path the user has typed or pasted.
+priv fn State.follow_offer(mut s: State) {
+    if s.attaching.offer is .Some(f) && !(s.takes_files() && s.composer.text.contains(f.written)) { s.attaching.offer = .None }
+    if s.page != Page.Chat || !s.takes_files() || s.typed_within(LOOK_PAUSE_MS) { return }
+    let all = paths_in(s.composer.text, s.composer.caret)
+    if all == s.attaching.looked { return }
+    s.attaching.looked = all.clone()
+    if all.is_empty() { return }
+    s.attaching.offer = .None
+    s.wants.push(.FindFile { all })
+}
+
+// ------------------------------------------------------------------ sent files
+
+priv fn State.fetch_file(mut s: State, id: str, save: bool) needs { protocol.Harness } {
+    let .Some(t) = s.thread else { return }
+    if s.attaching.fetching.is_some() || !(s.connection is .Connected) { return }
+    let thread_id = t.id.clone()
+    for m in t.messages {
+        let file = m.attachments.find({ f => f.id == id }) ?? continue
+        let copy = file.clone()
+        let ask = s.ask(.GetAttachment { thread_id: thread_id.clone(), attachment_id: id.clone(), from: 0 }, .FilePiece)
+        s.attaching.fetching = .Some(Fetching { ask, thread_id, file: copy, save })
+        return
+    }
+}
+
+pub fn State.attachment_came(mut s: State, id: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    let .Some(f) = std.mem.take(mut s.attaching.fetching) else { return }
+    if f.ask != id { s.attaching.fetching = .Some(move f); return }
+    let bad = "The file couldn't be read"
+    let .AttachmentData { data, next } = move reply else { s.notice = .Some(bad); return }
+    f.content.append_move(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? { s.notice = .Some(bad); return })
+    if next is .Some(from) {
+        // A server that never ends must not fill our memory.
+        if from != f.content.len() || from >= f.file.bytes { s.notice = .Some(bad); return }
+        f.ask = s.ask(.GetAttachment { thread_id: f.thread_id.clone(), attachment_id: f.file.id.clone(), from }, .FilePiece)
+        s.attaching.fetching = .Some(move f)
+        return
+    }
+    let text = std.text.from_utf8(f.content) ?? { s.notice = .Some(bad); return }
+    if f.save { s.wants.push(.SaveFile { name: name_of_file(f.file.name), text, of: .Attachment }); return }
+    s.wants.push(.WriteClipboard { text })
+    s.saved = .Some("Copied the text of ${told(f.file.name, 80)}")
+}
+
+pub fn State.file_menu(s: State) -> Vec<MenuItem> {
+    let .File { id } = s.menu else { return [] }
+    [
+        MenuItem { key: "copy file", label: "Copy its text", msg: .Attach { msg: .Fetch { id: id.clone(), save: false } } }
+        MenuItem { key: "save file", label: "Save as…", msg: .Attach { msg: .Fetch { id: id.clone(), save: true } } }
+    ]
+}

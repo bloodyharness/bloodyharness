@@ -40,6 +40,8 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     projects/<id>.json   one per project: name, folder, permissions
     prompts/<id>.json    one per saved prompt
     calls/<thread>/<call>.json  what a tool call did: question, diff, full output, and the file before an edit
+    files/<thread>/<id>.txt  the files you put in messages
+    files/new/           those that aren't in a message or a thread's draft yet
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
     prices.json          the synced price list, safe to delete
     drafts.json          what you typed under New thread, by project
@@ -126,6 +128,10 @@ Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list. With
 An entry also says whether the thread is pinned or archived, and whether another harness writes it. When its version is raised, the first start after an update rebuilds the list once.
 
 **Drafts** are written about 2 seconds after the last change, and when the server stops. A crash can lose those 2 seconds. A thread's draft is in its own file.
+
+## Files in messages
+
+A thread names its files in `attachments` of a message, a queued message or its draft, and their content is in its folder below `data/files/`. A file never changes once it is there, and has no `.bak`. If it is gone, the model gets a line that says so. The rules for deleting are in [the design](../phases/attachments.md#text-files-as-built).
 
 ## Saved prompts
 

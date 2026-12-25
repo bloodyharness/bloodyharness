@@ -1,0 +1,76 @@
+/// Files in messages with a real server: what a provider gets of them, and what is left on the disk.
+namespace e2e
+
+/// Everything of a file but its end.
+priv fn Client.begin_file(mut c: Client, text: str) -> (str, u64) needs { Wire } fails { protocol.Error } {
+    let bytes = std.bytes.of_str(text)
+    let .AttachmentStarted { attachment_id, have, .. } = c.ask(.StartAttachment { path: "/tmp/notes.txt", bytes: bytes.len(), hash: protocol.attachment_hash(bytes), writer: "w" })? else { return ("", 0) }
+    if have < bytes.len() { let _ = c.ask(.AttachmentPiece { attachment_id: attachment_id.clone(), at: have, data: std.enc.base64_str(bytes[have..bytes.len()], .Standard) })? }
+    (attachment_id, have)
+}
+priv fn Client.end_file(mut c: Client, id: str) -> protocol.Attachment needs { Wire } fails { protocol.Error } {
+    let .AttachmentReady { attachment } = c.ask(.EndAttachment { attachment_id: id.clone() })? else { return protocol.Attachment { id: "none", name: "none" } }
+    attachment
+}
+priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false } }
+
+@tag("e2e")
+test "a file goes to the provider, outlives kill -9 and a lost connection, and is deleted with its thread" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let (id, file, waiting) = {
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let (id, started) = {
+                    let c = home.join()?
+                    defer c.close()
+                    let id = c.add_thread(c.add_account("Work", provider.url, "key-1")?, "say-3")?
+                    let (started, _) = c.begin_file("what is in it")?
+                    (id, started)
+                }
+                // Another connection of the same window goes on where that one was.
+                let d = home.join()?
+                defer d.close()
+                let (same, have) = d.begin_file("what is in it")?
+                assert same == started && have == 13
+                let file = d.end_file(same)?
+                assert file.name == "notes.txt" && file.bytes == 13
+                assert d.ask(.SendMessage { thread_id: id.clone(), text: "Read this", attachments: [file.id.clone()] })? is .Started { .. }
+                d.wait_finished(id)?
+                let calls = provider.calls()
+                assert calls[calls.len() - 1].messages.any({ m => m.contains("notes.txt") && m.contains("what is in it") })
+                let (next, _) = d.begin_file("for later")?
+                let waiting = d.end_file(next)?
+                assert d.ask(.SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some([waiting.id.clone()]) })? is .Done
+                // Drafts are written a moment later.
+                std.tasks.sleep(std.time.millis(2500)) catch { _ => () }
+                signal(server, 9)
+                let _ = ending(mut server)
+                (id, file, waiting)
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            assert c.open_thread(id)?.messages[0].attachments == [file.clone()]
+            let .AttachmentData { data, next } = c.ask(.GetAttachment { thread_id: id.clone(), attachment_id: file.id.clone(), from: 0 })? else { assert false; return }
+            assert data == std.enc.base64_str(std.bytes.of_str("what is in it"), .Standard) && next.is_none()
+            let .NewDrafts { drafts } = c.ask(.ListNewDrafts)? else { assert false; return }
+            assert drafts.len() == 1 && drafts[0].attachments == [waiting.clone()]
+            // The next question sends it again.
+            let _ = c.chat(id, "And now?")?
+            let calls = provider.calls()
+            assert calls[calls.len() - 1].messages.any({ m => m.contains("what is in it") })
+            assert on_disk(home.file("data/files/$id/${file.id}.txt")) && on_disk(home.file("data/files/new/${waiting.id}"))
+            assert c.ask(.DeleteThread { thread_id: id.clone() })? is .Done
+            assert !on_disk(home.file("data/files/$id"))
+            assert c.is_unbroken()
+        }
+    }
+}
