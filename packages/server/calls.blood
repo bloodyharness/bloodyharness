@@ -125,33 +125,46 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
             .Ask => {
                 detail.reason = if plan.notice.is_empty() { reason_for(decision) } else { "${reason_for(decision)} ${plan.notice}." }
                 detail.asks = rules_that_ask(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
-                core.ask(reply_id, thread.id, call, plan, detail)
+                let asked = core.ask(reply_id, thread, call, plan, detail, before)
+                if asked is .Some(j) { j } else { continue }
             }
         }
     }
 }
 
-/// Shows the question and lets the reply wait. The caller holds `editing`, so that no answer or change of
-/// permissions comes between deciding and waiting.
-priv fn Core.ask(core: Core, reply_id: str, thread_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail) -> Judgement needs { protocol.Store, std.sys.Clock } {
+/// Shows the question and lets the reply wait, unless the permissions aren't `judged_by` any more: then it answers
+/// `.None`. The caller holds `editing`, so that no answer and no change of the thread comes between deciding and
+/// waiting.
+priv fn Core.ask(core: Core, reply_id: str, thread: protocol.Thread, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail, judged_by: Levels) -> Option<Judgement> needs { protocol.Store, std.sys.Clock } {
     // Before anyone can see that it waits, so that they find what to answer.
-    try { protocol.Store.save_tool_record(thread_id, call.id, protocol.ToolRecord { detail: detail.clone() })? } catch {
-        e => return .Tell { output: "Nothing was done, because the question for the user couldn't be stored: ${e.message}", outcome: .Failed }
+    try { protocol.Store.save_tool_record(thread.id, call.id, protocol.ToolRecord { detail: detail.clone() })? } catch {
+        e => return .Some(.Tell { output: "Nothing was done, because the question for the user couldn't be stored: ${e.message}", outcome: .Failed })
     }
     let now = std.sys.Clock.now()
-    core.state.with({ mut s =>
-        let .Some(i) = s.find_reply(reply_id) else { return }
-        s.active[i].asking = .Some(Asking { call: call.id.clone(), plan: plan.clone(), detail: detail.clone() })
-        s.active[i].stage = .Waiting
-        s.active[i].clock.waits_since = .Some(now)
-        s.set_call(i, call.id, .Waiting)
-        let thread = s.active[i].summary()
-        s.emit(.ThreadChanged { thread })
+    let is_shown = core.with_projects({ =>
+        // Whoever changes the project from here on finds the question. See [[Core.answer_tool]].
+        let levels = try core.levels(thread)
+        if !(levels is .Ok(l) && l == judged_by) { return false }
+        core.wait_for_answer(reply_id, call.id, plan, detail, now)
+        true
     })
+    if !is_shown { return .None }
     core.waker.wake()
     let _ = try core.save_reply(reply_id)
     core.stop_if_quiet()
-    .Leave
+    .Some(.Leave)
+}
+
+priv fn Core.wait_for_answer(core: Core, reply_id: str, call_id: str, plan: protocol.ToolPlan, detail: protocol.ToolDetail, now: u64) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        s.active[i].asking = .Some(Asking { call: call_id.clone(), plan: plan.clone(), detail: detail.clone() })
+        s.active[i].stage = .Waiting
+        s.active[i].clock.waits_since = .Some(now)
+        s.set_call(i, call_id, .Waiting)
+        let thread = s.active[i].summary()
+        s.emit(.ThreadChanged { thread })
+    })
 }
 
 /// Where a call happens and what is secret there. In the mode that never asks, the user has chosen that
@@ -256,6 +269,8 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
         .Choose { .. } => fail error(.Invalid, "This question has no such answer")
         .Refuse { note } => { let short = note.trim(); verdict = .No { note: short[0..short.floor_char_boundary(std.num.min(short.len(), MAX_NOTE))].clone() } }
         .AllowInThread | .AllowInProject => {
+            core.projects.acquire(1)
+            defer core.projects.release(1)
             let levels = core.levels(thread)?
             let own = levels.thread.clone()
             if answer is .AllowInProject {
