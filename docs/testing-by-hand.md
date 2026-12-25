@@ -115,9 +115,22 @@ Use `mock-slow` to have time.
 - [ ] ⌘/ lists all shortcuts.
 - [ ] Typing Nepali in the filter, in ⌘K and in ⌘F. Shortcuts could still disturb it there.
 
+## New: a real macOS app
+
+`scripts/build-app.sh` makes `build/BloodyHarness.app`. It keeps its data in `~/.bloodyharness`, like the finished program will, so your test accounts and threads aren't in it.
+
+- [ ] Start it from Finder. The icon looks right in Finder and in the Dock.
+- [ ] A command from Homebrew works through a tool. Finder gives programs only a short list of folders, so the app asks your shell for the full one.
+
+## New: while it works
+
+- [ ] The number of threads with a waiting question stands on the Dock icon.
+- [ ] "Context 21% · 26.9K of 128K tokens" in the message box, once the model's limit is known.
+- [ ] Settings > General > Notifications has the switches. Notifications themselves haven't been seen working yet.
+
 ## Not in this version
 
-Drafts and export in the app, your own instructions, notifications, a real macOS app, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
+Drafts and export in the app, your own instructions, and remote servers. The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 

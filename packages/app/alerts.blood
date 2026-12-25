@@ -1,0 +1,124 @@
+/// Telling the user what happens while another app is in front: notifications, and the number on the
+/// app's icon. The platform shows them.
+namespace app
+
+@derive(Copy, Eq, Show)
+priv enum News { Ended, Failed, Asks }
+
+pub struct Alerts {
+    /// The threads that were busy or asked something when we last looked. `.None` before the first look.
+    known: Option<Map<str, protocol.ThreadState>> = .None
+    /// The threads whose notification may still be on screen.
+    shown: Map<str, News> = Map.new()
+    /// The list of threads that we last looked at.
+    rev: u64 = 0
+}
+
+const MAX_BODY: u64 = 200
+
+/// Looks for replies that have ended and questions that came since the last time.
+pub fn State.watch_threads(mut s: State) needs { protocol.Harness } {
+    if !s.threads_loaded || s.alerts.rev == s.sidebar_rev && s.alerts.known is .Some(_) { return }
+    s.alerts.rev = s.sidebar_rev
+    let now: Map<str, protocol.ThreadState> = Map.new()
+    let news: Vec<(str, News)> = []
+    for t in s.threads {
+        if is_busy(t.state) { now.insert(t.id.clone(), t.state) }
+        let .Some(known) = s.alerts.known else { continue }
+        let before = known.lookup(t.id) ?? protocol.ThreadState.Idle
+        if t.state is .Waiting && !(before is .Waiting) { news.push((t.id.clone(), .Asks)) }
+        if is_busy(before) && !is_busy(t.state) { news.push((t.id.clone(), if t.state is .Failed { .Failed } else { .Ended })) }
+    }
+    s.alerts.known = .Some(move now)
+    if s.in_front { return }
+    for (id, what) in move news {
+        if !(if what is .Asks { s.settings.local.tell_questions } else { s.settings.local.tell_replies }) { continue }
+        s.alerts.shown.insert(id.clone(), what)
+        if !s.settings.local.tell_text { s.wants.push(.Alert { thread_id: id, title: "BloodyHarness", body: news_words(what) }) }
+        else if s.open == .Some(id.clone()) && s.thread is .Some(t) { s.wants.push(alert_about(t, what)) }
+        else { let _ = s.ask(.OpenThread { thread_id: id.clone() }, .Alert { thread_id: id, what }) }
+    }
+}
+
+priv fn news_words(what: News) -> str { match what { .Ended => "A reply is ready.", .Failed => "A reply failed.", .Asks => "A tool waits for your answer." } }
+
+/// With words from the thread, which the user has allowed.
+fn alert_about(t: protocol.Thread, what: News) -> Want {
+    let body = ""
+    if t.messages.len() > 0 {
+        let m = t.messages[t.messages.len() - 1]
+        if what is .Ended { body = protocol.joined_text(m.parts) }
+        if what is .Failed && m.error is .Some(e) { body = e.message.clone() }
+        if what is .Asks { for p in m.parts { if p.body is .ToolCall { tool, arguments, state: .Waiting, .. } { let words = CallWords.of(tool, arguments); body = "${words.wish()}: ${words.subject}" } } }
+    }
+    let line = std.text.join([w.clone() for w in body.replace("\n", " ").replace("\t", " ").split(" ") if !w.trim().is_empty()], " ")
+    if line.is_empty() { line = news_words(what) }
+    if line.len() > MAX_BODY { line = "${line[0..line.floor_char_boundary(MAX_BODY)]}…" }
+    let title = t.title.trim()
+    .Alert { thread_id: t.id.clone(), title: if title.is_empty() { "New thread" } else { revealed(title) }, body: revealed(line) }
+}
+
+/// The thread's words came, or didn't.
+pub fn State.alert_answered(mut s: State, thread_id: str, what: News, reply: Option<protocol.Reply>) {
+    // The user is back, so there is nothing to tell.
+    if s.in_front || !s.alerts.shown.contains_str(thread_id) { return }
+    if reply is .Some(.Thread { thread, .. }) { s.wants.push(alert_about(thread, what)); return }
+    s.wants.push(.Alert { thread_id: thread_id.clone(), title: "BloodyHarness", body: news_words(what) })
+}
+
+/// Takes back the notifications that the user has no more use for.
+pub fn State.clear_alerts(mut s: State) {
+    if s.alerts.shown.is_empty() { return }
+    let done: Vec<str> = []
+    for id in s.alerts.shown.keys_view() {
+        let what = s.alerts.shown.lookup(id) ?? News.Ended
+        let seen = s.in_front && s.is_shown() && s.page == Page.Chat && s.open == .Some(id.clone())
+        if seen || (what is .Asks && !s.asks_user(id)) || s.summary(id) is .None { done.push(id.clone()) }
+    }
+    for id in move done { let _ = s.alerts.shown.remove(id); s.wants.push(.ClearAlert { thread_id: id }) }
+}
+
+/// How many threads have a question, for the app's icon.
+pub fn State.icon_count(s: State) -> u64 { if s.settings.local.count_on_icon { s.threads.count({ t => t.state is .Waiting }) } else { 0 } }
+
+// ------------------------------------------------------------ the context
+
+/// How much of what the model can take in is used, from 0 to 1, and the two numbers behind it. `.None`
+/// unless both are known.
+pub fn State.context_use(s: State) -> Option<(f64, u64, u64)> {
+    let .Some(t) = s.thread else { return .None }
+    let used: Option<u64> = .None
+    for i in 0..t.messages.len() {
+        let m = t.messages[t.messages.len() - 1 - i]
+        if m.role != .Assistant || m.status == .Streaming { continue }
+        let .Some(x) = m.stats else { return .None }
+        used = x.context_tokens
+        // From before each reply said it itself. One request says the same.
+        if used is .None && x.steps <= 1 && x.usage is .Some(u) { used = .Some(u.input_tokens.saturating_add(u.output_tokens)) }
+        break
+    }
+    let limit = context_limit(s.accounts, s.current_model())
+    if used is .Some(n) && limit is .Some(max) && max > 0 { .Some((n.to_f64() / max.to_f64(), n, max)) } else { .None }
+}
+
+/// The user's own number, or else the provider's.
+priv fn context_limit(accounts: Vec<protocol.AccountView>, m: ModelRef) -> Option<u64> {
+    let .Some(a) = accounts.find({ a => a.account.id == m.account_id }) else { return .None }
+    let own = app.settings.settings_of(a.account, m.model).context_tokens
+    if own.is_some() { return own }
+    if a.models.models.find({ x => x.id == m.model }) is .Some(info) { info.context_tokens } else { .None }
+}
+
+/// From here on it is time to think of a new thread.
+const NEARLY_FULL: f64 = 0.8
+
+/// At the message box, for the space of `width`.
+pub fn draw_context(s: State, shared: Look, width: f32, mut v: ui.View<Msg>) {
+    let .Some((share, used, max)) = s.context_use() else { return }
+    let look = shared.clone()
+    let percent = "${fixed(share * 100.0, 0)}%"
+    let words = if share > 1.0 { "Context is over its limit" } else if share >= NEARLY_FULL { "Context $percent full" } else { "Context $percent" }
+    let all = "$words · ${short_count(used)} of ${short_count(max)} tokens"
+    look.small.learn(mut v, all)
+    line(mut v, "context", if look.small.width(all) <= width { all } else { look.small.fit(words, width) }, look.small.font, if share >= NEARLY_FULL { look.warning() } else { look.c.muted }, look.small.line_h)
+}
