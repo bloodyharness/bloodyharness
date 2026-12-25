@@ -1,0 +1,36 @@
+# bloodyharness
+
+A native app for chatting with AI models, written in [Blood](docs/reference/blood-capabilities.md). A small background server does the work, so replies carry on when you switch threads or close the window.
+
+**Status:** early. It works on macOS with stand-in providers. Real provider accounts and Linux haven't been tried yet.
+
+## Run it
+
+You need Blood 0.0.22.
+
+```sh
+scripts/build.sh
+BLOODYHARNESS_DEV=1 build/bloodyharness
+```
+
+With `BLOODYHARNESS_DEV=1`, everything is kept in `.bloodyharness/` in the current folder. Without it, `~/.bloodyharness/` is used.
+
+To try the interface with pretend accounts and replies, without a server:
+
+```sh
+build/bloodyharness --demo
+```
+
+API keys are stored unencrypted in `secrets.json`, in a file only you can read. See [why](docs/decisions/0003-api-keys-in-a-file.md).
+
+## Use the server without the app
+
+```sh
+build/bloodyharness-server --help
+```
+
+`bloodyharness-server connect` accepts one JSON command per line and starts the server if needed. See [client and server](docs/architecture/client-server.md).
+
+## Work on it
+
+Start at [docs/README.md](docs/README.md). Run `blood check` and `blood test` after every change.

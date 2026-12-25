@@ -93,7 +93,7 @@ Each one ends with `blood check` and `blood test` passing.
 **4. Chat UI**
 
 - [x] Thread list with status, conversation, composer, streaming, stop and retry.
-- [x] Switching threads while several are working (on the in-memory stand-in, not yet the real server).
+- [x] Switching threads while several are working (tested on the in-memory stand-in).
 
 **5. Settings UI**
 
@@ -103,7 +103,7 @@ Each one ends with `blood check` and `blood test` passing.
 
 - [ ] Run "Done when" on macOS with real providers.
 - [ ] On a Linux machine, run the server tests, then the app.
-- [ ] Project README with setup steps.
+- [x] Project README with setup steps.
 
 ## Risks
 
