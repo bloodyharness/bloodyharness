@@ -24,6 +24,11 @@ These are the things automated tests can't judge, or that nobody has tried in a 
 - [ ] Stop and Retry do what you expect.
 - [ ] `mock-drop`, `mock-500` and the account without credit: the message says clearly what went wrong.
 
+- [ ] Your threads from the version before still open and look the same.
+- [ ] `mock-cutoff` and `mock-refusal`: a short note under the reply says why it ended.
+- [ ] The account without credit says that waiting won't help. The other limits say when to try again.
+- [ ] Open two windows on the same thread. A message or a retry in one shows correctly in the other.
+
 ## Settings
 
 - [ ] Add, edit, duplicate, turn off and delete an account.
