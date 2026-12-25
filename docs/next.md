@@ -8,7 +8,8 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 2. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
 3. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 4. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
-5. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
+5. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. The terminal needs experiments first.
+6. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
 
 ## Open problems
 
