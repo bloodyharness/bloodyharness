@@ -14,20 +14,22 @@ Not repeated here: what is already in [app feedback](app-feedback.md), [remote s
 
 ## 2. Finding things
 
-- [ ] **Filter the thread list** by title while typing.
-- [ ] **Search in all threads**, as planned under [later](later.md#search-over-threads).
-- [ ] **Find in this thread** with ⌘F: count, next, previous.
-- [ ] **Command palette** with ⌘K: threads, projects, models and every action, with its shortcut.
-- [ ] **List of shortcuts** with ⌘/.
+- [x] **Filter the thread list** by title while typing.
+- [x] **Search in all threads**, as planned under [later](later.md#search-over-threads).
+- [x] **Find in this thread** with ⌘F: count, next, previous.
+- [x] **Command palette** with ⌘K: threads, projects, models and every action, with its shortcut.
+- [x] **List of shortcuts** with ⌘/. On keyboards where `/` needs Shift, it opens from the palette.
+
+Every action and its shortcut is in one table, `packages/app/actions.blood`. The palette, the list, the tips and the key bindings read it. New ones go only there.
 
 ## 3. Keeping the list tidy
 
-- [ ] **Pin** threads to the top.
-- [ ] **Archive** threads instead of deleting them, and show the archive.
-- [ ] **Group by time:** today, yesterday, last 7 days, older.
+- [x] **Pin** threads to the top.
+- [x] **Archive** threads instead of deleting them, and show the archive.
+- [x] **Group by time:** today, yesterday, last 7 days, older.
 - [ ] **Select several** threads to archive or delete.
 - [ ] **Titles written by a model**, off by default because it costs a request. You choose the model.
-- [ ] **Previous and next thread** by keyboard.
+- [x] **Previous and next thread** by keyboard.
 
 ## 4. Writing
 

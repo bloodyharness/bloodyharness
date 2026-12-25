@@ -4,7 +4,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-1. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, search, export, instructions and drafts are being built.
+1. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving and finding are built. Drafts, export, instructions, notifications and a real macOS app are being built.
 2. **[Remote servers](phases/phase-2.md):** connecting and installing first, then the screens.
 3. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 4. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
@@ -13,6 +13,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Open problems
 
+- **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
 
