@@ -1,6 +1,6 @@
 # Phase 2: remote servers
 
-Status: being built since 2026-12-25. Connecting, installing and updating work and were tested with temporary SSH servers on one Mac. The screens are next. A real network, real sleep, a full disk and Linux are untested.
+Status: built on 2026-12-25, except for the [parts left out](#left-out-for-now). Connecting, installing, updating and the screens were tested with temporary SSH servers on one Mac. [Much is still untested](#not-tested-yet), above all a real network and Linux.
 
 ## Goal
 
@@ -84,7 +84,20 @@ This path was [tested over real SSH](../reference/experiments.md#the-bridge-over
 
 The app connects to the local server and the last one you used. A server you open stays connected until you disconnect it or quit, so its unread marks keep working.
 
-Each server gets its own `client.Link` and its own `app.State`. IDs and event numbers are only unique per server, so nothing is shared between them. `protocol.Harness` stays as it is: `desktop` provides the right link for the state being updated. A small new type, `app.Servers`, holds the list and which one is shown.
+Each server gets its own `client.Link` and its own `app.State`. IDs and event numbers are only unique per server, so nothing is shared between them. `protocol.Harness` stays as it is: the layer `protocol.At(id)` leads to one server. `app.servers.State` holds the list, one set of screens for each server, and which one is shown.
+
+What that means when you switch:
+
+- **Drafts** belong to their server. Leaving a server saves what you typed there, and closing the window saves the drafts of all.
+- **Forms** with unsaved text, such as instructions, are still there when you come back.
+- **An export** goes on. The question where to save it comes even if you look at another server, and "Saved as" stands where you asked for it.
+- **Notifications** come from every connected server, and a click leads to the right one. The number on the icon counts the questions of all.
+- **The thread that was open last** is remembered with its server, and opens again if that server is the one shown at the start.
+- **Files of another machine** can't be opened in Finder or in your editor.
+- **What a server can do** is asked of each one, so an older server offers less.
+- **How the app looks, and the notification settings,** belong to this computer and are the same for all servers.
+
+**A new address may be another machine.** So the app then starts afresh for that server, and sends nothing there that was meant for the old one. If something you typed isn't saved yet, the form says so before it changes the address.
 
 ### Installing and updating
 
@@ -105,7 +118,7 @@ The Linux programs are static, so they don't depend on the system's libraries.
 
 | Versions | What the app does |
 |---|---|
-| Same protocol version | Connects. A newer build is offered quietly in the server's settings |
+| Same protocol version | Connects. Offering a newer build quietly is [left out for now](#left-out-for-now) |
 | Server is older | "Update build-box?" Installs, sends `Shutdown { when: WhenQuiet }`, waits, reconnects. **Update now** stops replies, keeping their text |
 | Server is newer | "Update this app." Never installs an older server, or two computers would keep replacing each other's |
 | Installed through `Command` | Shows the versions. You update it yourself |
@@ -141,7 +154,7 @@ The app recognises these by exit status and by the text from `ssh`, which it alw
 
 Each server has its own accounts, models and keys, in its own files. Settings always names the server they belong to.
 
-- **Add my accounts from...** copies the settings of an account from another server but not its key, because keys never come back out. You enter the key again.
+- **Add my accounts from...**, which is [left out for now](#left-out-for-now), copies the settings of an account from another server but not its key, because keys never come back out. You enter the key again.
 - A key you enter goes through SSH to that machine's `secrets.json`. The app says that administrators of that machine can read it.
 - Environment variables and sign-in commands are those of the remote machine, and `localhost` means that machine too.
 
@@ -156,7 +169,9 @@ Each server has its own accounts, models and keys, in its own files. Settings al
 │ Thread A  ●    │   + Add server…
 ```
 
-The menu marks servers with unread threads. **Add server** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
+With only this computer there is no menu, just **Add a server…** at the bottom of the sidebar. With more servers, the name of the shown one stands above **New thread**, or in the top strip while the sidebar is hidden. ⌘K has an entry for the servers too.
+
+The menu marks servers with unread threads. **Add a server…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
 
 ## Security
 
@@ -165,6 +180,20 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 - Text from `ssh` and from remote machines is shown as plain text, without control characters.
 - No agent forwarding, no open ports, and no changes to your SSH files.
 - The remote socket and files stay readable only by you, as they are locally.
+
+## Left out for now
+
+- **Add my accounts from...**
+- The quiet offer of a newer build when the protocol version is the same. An update is offered only when the server is too old to talk to.
+- Hosts from your SSH config as suggestions.
+
+## Not tested yet
+
+- The programs for Linux and Intel Macs. They are built, but were never started.
+- A real network, a cloud machine and a machine on your own network. Every test ran on one Mac, with up to two jumps.
+- A laptop that sleeps during a reply. Tests only froze the connection and killed `ssh`.
+- A full disk on the other machine, and a home folder that forbids programs. Only the messages for them were tested.
+- A click on a real macOS notification with several servers.
 
 ## Milestones
 
@@ -185,8 +214,9 @@ The menu marks servers with unread threads. **Add server** asks for a name, a ho
 
 **2. Connect and test**
 
-- [ ] The real app with two temporary SSH servers and a jump.
-- [ ] A frozen network, a killed `ssh`, sleep, a full disk, a wrong version in both directions.
+- [x] The app's screens, without a window, with temporary SSH servers and a jump: add, test, install, reply, cut off, go on. Three servers at once were tested below the screens.
+- [x] A frozen network, a killed `ssh` and a wrong version in both directions.
+- [ ] Sleep and a full disk.
 - [ ] A real cloud machine and a real machine on the network. A small ARM device too, if there is one.
 
 ## Risks

@@ -210,6 +210,7 @@ Before this starts, these should be released: search and tidying, the user's own
 Built and tested against the pretend server. They stay hidden until a server announces the feature. No real harness has been tried with them yet.
 
 - **Settings > Harnesses** lists them, with a form, a test that shows each step, and their models. The welcome page mentions harnesses to a new user.
+- **A harness belongs to the server it was added on**, and runs on that server's computer. Its pages name that computer, and the login is the one it has there.
 - **Hidden variables** are never shown again. A variable that gets another name needs its value again.
 - **A form keeps what was typed** when saving fails, the connection is lost, or another window changes the harness. If the harness was deleted there, the form becomes a new one.
 - **Mode and effort** count from the next message. Chosen before the first message, they are set before it is sent. If that fails, the message stays in the box.

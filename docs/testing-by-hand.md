@@ -167,9 +167,27 @@ Sync the models of the **Mock** account first. Use a project whose permissions a
 - [ ] Reports says how much went into compacting.
 - [ ] **With a real model and a context size of 64000:** let it work on something long. After compacting, does it still know what you want and what it has done? No test can tell.
 
+## New: servers on other machines
+
+`build/latest/bloodyharness --demo` shows pretend servers without any real machine: `build-box` works, `off-pi` is turned off, and `new-box` asks to install.
+
+You need a machine that `ssh` reaches from a terminal without asking for a password. Connect once in a terminal first, so that your computer knows it. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
+
+- [ ] With only this computer, the app looks as before, apart from "Add a server…" at the bottom of the sidebar.
+- [ ] Add a server. Test shows each step. After saving, the app asks before it installs, and shows the progress.
+- [ ] Add an account there in Settings, which says whose settings they are, and get a reply.
+- [ ] A machine behind another one, with "Jumps".
+- [ ] Type on one server without sending, switch to another and come back. The text is still there, and only there.
+- [ ] Turn off Wi-Fi during a reply. Within a minute it says "Reconnecting", and you can still read and type. Turn it on again: the reply is complete.
+- [ ] Close the laptop for ten minutes during a reply. Same result.
+- [ ] Restart the other machine. The app finds it again.
+- [ ] A wrong name, a machine that is off, and one your computer doesn't know: each says what to do.
+- [ ] Change the address of a server while there is text that isn't saved. The form warns first.
+- [ ] Disconnect, connect and remove a server. Removing it from the list deletes nothing on that machine.
+
 ## Not in this version
 
-Remote servers. The rest of the [small features](phases/small-features.md) is planned.
+The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
