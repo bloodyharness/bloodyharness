@@ -35,7 +35,7 @@ if [ $built -eq 0 ]; then
     cp build/bloodyharness-server "$work/"
     # Blood remembers results, but can't know that the program was built again.
     BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
-        blood test --tag e2e --show-output >"$work/e2e.log" 2>&1
+        blood test --tag e2e --show-output --timeout 120 >"$work/e2e.log" 2>&1
     report e2e $?
     if left=$(pgrep -fl "$work/"); then
         echo "Still running after the tests:"

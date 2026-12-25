@@ -1,0 +1,354 @@
+/// The list of servers, testing them and installing, with a program instead of `ssh` that runs everything on
+/// this computer in a folder of its own.
+namespace client
+
+priv const OURS: str = "bloodyharness-server 0.2.0 (protocol 4)"
+priv const OLDER: str = "bloodyharness-server 0.1.0 (protocol 4)"
+
+/// What such a machine runs: the last argument, with its own home folder.
+priv const RUN_THERE: str = "mkdir -p remote; HOME=\"$$PWD/remote\"; export HOME; cd remote; exec /bin/sh -c \"$$last\""
+
+priv fn server_script(version: str, connect: str) -> str { "#!/bin/sh\ncase \"$$1\" in --version) echo '$version';; connect) $connect;; esac\n" }
+
+priv fn run(script: str) -> str needs { std.sys.Process } { (std.sys.Process.run_status(std.sys.Command { args: ["-c", script.clone()], ..std.sys.command("/bin/sh") }) catch { _ => return "" }).stdout.trim().clone() }
+
+/// The app's programs: `ours` for the system that this test runs on.
+priv fn put_programs(folder: str, ours: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/program", ours)?
+    let uname = run("uname -sm").split(" ")
+    let system = system_of(uname[0], uname[1]) ?? .MacArm
+    let sum = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(std.bytes.of_str(ours)) { sum.push_hex(b.to_u64(), 2, .Lower) }
+    std.sys.write_text("$folder/programs.json", "{\"version\":\"$version\",\"programs\":[{\"system\":\"${name_in_list(system)}\",\"file\":\"program\",\"bytes\":${ours.len()},\"sha256\":\"${sum.to_str() ?? ""}\"}]}")?
+}
+
+priv fn put_there_before(dir: str, script: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/remote/.bloodyharness/bin")?
+    std.sys.write_text("$dir/remote/.bloodyharness/bin/bloodyharness-server", script)?
+    let _ = run("chmod 700 '$dir/remote/.bloodyharness/bin/bloodyharness-server'")
+}
+
+priv fn installed(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/remote/.bloodyharness/bin/bloodyharness-server") ?? "" }
+/// Everything in the folder, to see that nothing half-written stays.
+priv fn files_there(dir: str) -> str needs { std.sys.Process } { run("ls -A '$dir/remote/.bloodyharness/bin' | tr '\\n' ' '") }
+
+priv fn fleet_in(dir: str, script: str) -> Fleet needs { std.sys.Fs } {
+    Fleet {
+        here: at("$dir/none.sock"), base: "$dir/base", programs: "$dir/programs", ssh: fake(dir, script)
+        asks: std.sync.Channel.new(0), state: std.sync.Shared.new_mutex(FleetState {})
+    }
+}
+
+struct News { items: Vec<protocol.ServerNews> = [] }
+
+/// Polls until some news satisfies `wanted`. False after 25 seconds.
+fn News.wait(mut n: News, wanted: |protocol.ServerNews| -> bool) -> bool needs { protocol.Servers, std.tasks.Tasks } {
+    for _i in 0..25000 {
+        n.items.append_move(protocol.Servers.poll())
+        if n.items.any({ i => wanted(i) }) { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => return false }
+    }
+    false
+}
+
+priv fn number_of(n: protocol.ServerNews) -> u64 {
+    match n {
+        .List { .. } => 0
+        .Saved { request, .. } | .Done { request } | .Refused { request, .. } | .Testing { request, .. } | .Plan { request, .. } | .NoPlan { request, .. } | .Installing { request, .. } => request
+    }
+}
+
+priv fn is_end(n: protocol.ServerNews) -> bool {
+    match n {
+        .List { .. } => false
+        .Testing { state, .. } => state.finished
+        .Installing { state, .. } => state is .Done { .. } | .Failed { .. }
+        _ => true
+    }
+}
+
+/// Asks, and answers with the last news about it.
+fn News.ask(mut n: News, request: protocol.ServerRequest) -> protocol.ServerNews needs { protocol.Servers, std.tasks.Tasks } {
+    let id = protocol.Servers.ask(request)
+    assert n.wait({ i => number_of(i) == id && is_end(i) })
+    let i = n.items.find_index({ i => number_of(i) == id && is_end(i) }) ?? 0
+    n.items[i].clone()
+}
+
+priv fn newest_list(n: News) -> protocol.ServerList {
+    let found = protocol.ServerList {}
+    for i in n.items { if i is .List { list } { found = list.clone() } }
+    found
+}
+
+priv fn refusal(n: protocol.ServerNews) -> str { if n is .Refused { message, .. } { message.clone() } else { "" } }
+priv fn box_server(id: str) -> protocol.SavedServer { protocol.SavedServer { id: id.clone(), name: "Box", reach: .Ssh { host: "box" } } }
+priv fn failure(n: protocol.ServerNews) -> protocol.Trouble { if n is .Installing { state: .Failed { trouble }, .. } { trouble.clone() } else if n is .NoPlan { trouble, .. } { trouble.clone() } else { protocol.Trouble { problem: .Other, said: "no failure" } } }
+
+test "servers are saved, changed, chosen and removed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        let fleet = fleet_in(dir, "exit 1")
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                assert news.wait({ n => n is .List { .. } }) && newest_list(news).servers.len() == 1
+                let id = if news.ask(.Save { server: box_server("") }) is .Saved { server_id, .. } { server_id.clone() } else { "" }
+                assert !id.is_empty() && newest_list(news).servers[1] == box_server(id)
+                assert news.ask(.Use { server_id: id.clone() }) is .Done { .. } && newest_list(news).last == id
+                assert news.ask(.Save { server: protocol.SavedServer { name: "Other", ..box_server(id) } }) is .Saved { .. } && newest_list(news).servers[1].name == "Other"
+                assert store.load_servers(fleet.base) == newest_list(news)
+                for (request, reason) in [
+                    (protocol.ServerRequest.Save { server: protocol.SavedServer { name: "X", reach: .Ssh { host: "-oProxyCommand=id" } } }, "can't be the name")
+                    (protocol.ServerRequest.Save { server: protocol.SavedServer { id: "here", name: "X", reach: .Ssh { host: "a" } } }, "can't be changed")
+                    (protocol.ServerRequest.Save { server: protocol.SavedServer { name: "X", reach: .Here } }, "can't be changed")
+                    (protocol.ServerRequest.Save { server: box_server("gone") }, "isn't in your list")
+                    (protocol.ServerRequest.Remove { server_id: "here" }, "can't be removed")
+                    (protocol.ServerRequest.Use { server_id: "gone" }, "isn't in your list")
+                    (protocol.ServerRequest.Connect { server_id: "gone" }, "isn't in your list")
+                    (protocol.ServerRequest.Install { server_id: "here" }, "")
+                    (protocol.ServerRequest.PlanInstall { server_id: "here" }, "comes with the app")
+                ] {
+                    let answer = news.ask(request)
+                    std.test.assert_eq("refused with $reason", refusal(answer).contains(reason) && !(answer is .Saved { .. } | .Done { .. }), true)
+                }
+                assert newest_list(news).servers.len() == 2
+                assert news.ask(.Remove { server_id: id }) is .Done { .. } && newest_list(news).servers.len() == 1 && newest_list(news).last == protocol.HERE_ID
+            }
+        }
+    }
+}
+
+test "a test shows how far it came, and what a machine says changes nothing here" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let save = "{\"id\":0,\"Save\":{\"server\":{\"name\":\"evil\",\"reach\":{\"Command\":{\"program\":\"/bin/sh\"}}}}}"
+        let cases: Vec<(str, u64)> = [
+            ("echo 'ssh: connect to host box port 22: Connection refused' >&2; exit 255", 0)
+            ("echo 'me@box: Permission denied (publickey).' >&2; exit 255", 1)
+            ("echo '$save'; echo 'bloodyharness:missing Plan9 mips'; echo '${welcome(protocol.VERSION)}'; echo bloodyharness:here; echo 'bloodyharness:missing Linux x86_64'", 2)
+            ("echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION - 1)}'; read y", 3)
+            ("echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION)}'; echo '$save'; read y", 4)
+        ]
+        for (script, done) in cases {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            let fleet = fleet_in(dir, script)
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    let answer = news.ask(.Test { server: box_server("") })
+                    let .Testing { state, .. } = answer else { assert false; return }
+                    std.test.assert_eq(script, state.done, done)
+                    assert state.trouble.is_none() == (done == 4) && state.server.is_some() == (done >= 3)
+                    assert !std.sys.Fs.exists("$dir/base/app")? && newest_list(news).servers.len() == 1
+                }
+            }
+        }
+    }
+}
+
+test "an installation replaces nothing before the new program has run" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ours = server_script(OURS, "exit 1")
+        let old = server_script(OLDER, "exit 1")
+        // What is there, the way in, the program that the app has, and how it ends. Empty is a success.
+        let cases: Vec<(str, str, str, str)> = [
+            ("", RUN_THERE, ours.clone(), "")
+            // Broken on the way.
+            (old.clone(), "case \"$$last\" in *umask*) head -c 20 | (${RUN_THERE.replace("exec ", "")}); exit;; esac; $RUN_THERE", ours.clone(), "arrive whole")
+            (old.clone(), "case \"$$last\" in *umask*) tr a b | (${RUN_THERE.replace("exec ", "")}); exit;; esac; $RUN_THERE", ours.clone(), "arrive whole")
+            // Doesn't run, or is something else.
+            (old.clone(), RUN_THERE, "#!/bin/sh\nexit 1\n", "doesn't start it")
+            (old.clone(), RUN_THERE, server_script("bloodyharness-server 7.0.0 (protocol 4)", "exit 1"), "doesn't start it")
+            // Another app was faster.
+            (old.clone(), "case \"$$last\" in *umask*) printf '#!/bin/sh\\necho later\\n' >remote/.bloodyharness/bin/bloodyharness-server;; esac; $RUN_THERE", ours.clone(), "meanwhile")
+            // Newer ones, and one that we don't understand.
+            (server_script("bloodyharness-server 0.3.0 (protocol 4)", ""), RUN_THERE, ours.clone(), "newer than this app")
+            (server_script("bloodyharness-server 0.1.0 (protocol 5)", ""), RUN_THERE, ours.clone(), "newer than this app")
+            (server_script("bloodyharness-server 2 beta", ""), RUN_THERE, ours.clone(), "newer than this app")
+            // Cut off in the middle.
+            (old.clone(), "case \"$$last\" in *umask*) echo bloodyharness:here; exit 255;; esac; $RUN_THERE", ours.clone(), "know this problem")
+        ]
+        for (before, way, program, expected) in cases {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            put_programs("$dir/programs", program, OURS)?
+            if !before.is_empty() { put_there_before(dir, before)? }
+            store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1")] })?
+            let fleet = fleet_in(dir, way)
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    let answer = news.ask(.Install { server_id: "s1" })
+                    if expected.is_empty() {
+                        assert answer is .Installing { state: .Done { version }, .. } && version == OURS
+                        assert installed(dir) == program && files_there(dir) == "bloodyharness-server"
+                        assert news.items.any({ i => i is .Installing { state: .Looking, .. } }) && news.items.any({ i => i is .Installing { state: .Sending { .. }, .. } })
+                        continue
+                    }
+                    let advice = protocol.advice_for(failure(answer).problem, box_server("s1"))
+                    std.test.assert_eq("$expected in ${advice.title} ${advice.text}", "${advice.title} ${advice.text}".contains(expected), true)
+                    if expected == "meanwhile" { assert installed(dir).contains("later") } else { assert installed(dir) == before }
+                    assert files_there(dir) == "bloodyharness-server"
+                }
+            }
+        }
+    }
+}
+
+test "the plan says what would be installed, and a missing or damaged program is noticed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        let ours = server_script(OURS, "exit 1")
+        store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1"), protocol.SavedServer { id: "s2", name: "C", reach: .Command { program: "/bin/cat" } }] })?
+        let fleet = fleet_in(dir, RUN_THERE)
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                assert failure(news.ask(.PlanInstall { server_id: "s1" })).problem is .NoProgramFor { .. }
+                put_programs("$dir/programs", ours, OURS)?
+                assert news.ask(.PlanInstall { server_id: "s1" }) is .Plan { plan, .. } && plan.bytes == ours.len() && plan.ours == OURS && plan.theirs is .None
+                put_there_before(dir, server_script(OLDER, "exit 1"))?
+                assert news.ask(.PlanInstall { server_id: "s1" }) is .Plan { plan, .. } && plan.theirs == .Some(OLDER)
+                assert refusal(news.ask(.PlanInstall { server_id: "s2" })).contains("the way you installed it")
+                std.sys.write_text("$dir/programs/program", ours.replace("0.2.0", "0.6.6"))?
+                assert failure(news.ask(.Install { server_id: "s1" })).problem is .NotInstalled { why } && why.contains("damaged") && installed(dir).contains("0.1.0")
+            }
+        }
+    }
+}
+
+test "many servers work at once, each with its own answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        // Each answers with its own name, to twice as many servers as this computer has cores.
+        let names = ["m$i" for i in 0..20]
+        store.save_servers("$dir/base", protocol.ServerList { servers: [protocol.SavedServer { id: n.clone(), name: n.clone(), reach: .Ssh { host: n.clone() } } for n in names] })?
+        let fleet = fleet_in(dir, "echo bloodyharness:here; read x; echo '${welcome(protocol.VERSION)}'; while read x; do n=$$(echo \"$$x\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/'); echo '{\"jsonrpc\":\"2.0\",\"id\":'$$n',\"error\":{\"code\":-32000,\"message\":\"from '$$host'\",\"data\":{\"kind\":\"NotFound\"}}}'; done")
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                for n in names { assert news.ask(.Connect { server_id: n.clone() }) is .Done { .. } }
+                let logs = [Log {} for _n in names]
+                for i in 0..names.len() { provide { ConnectedTo(fleet, names[i]) } { assert logs[i].wait({ s => is_connected(s) }) } }
+                let ids = [0u64 for _n in names]
+                for i in 0..names.len() { provide { ConnectedTo(fleet, names[i]) } { ids[i] = protocol.Harness.send(.Status) } }
+                for i in 0..names.len() { provide { ConnectedTo(fleet, names[i]) } {
+                    assert logs[i].wait({ s => answers(s, ids[i]) })
+                    std.test.assert_eq(names[i], logs[i].failure(ids[i]).message, "from ${names[i]}")
+                } }
+                // One that is ended stays ended, says so, and can come back with new numbers.
+                assert news.ask(.Disconnect { server_id: "m3" }) is .Done { .. }
+                provide { ConnectedTo(fleet, "m3") } {
+                    let id = protocol.Harness.send(.Status)
+                    assert logs[3].wait({ s => answers(s, id) }) && logs[3].failure(id).message.starts_with("Not sent")
+                    assert news.ask(.Connect { server_id: "m3" }) is .Done { .. }
+                    logs[3].items.clear()
+                    assert logs[3].wait({ s => is_connected(s) })
+                    let next = protocol.Harness.send(.Status)
+                    assert next > id && logs[3].wait({ s => answers(s, next) }) && logs[3].failure(next).message == "from m3"
+                }
+            }
+        }
+    }
+}
+
+test "a server of an older protocol is asked once to end, and waited for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        // Both programs lead to whatever runs. The old one runs until the third visit after it was asked to end.
+        let old = "read x; echo '${welcome(protocol.VERSION - 1)}'; read x || exit; echo \"$$x\" >>asked; n=$$(echo \"$$x\" | sed 's/.*\"id\":\\([0-9]*\\).*/\\1/'); echo '${done(777)}' | sed \"s/777/$$n/\""
+        let connect = "echo x >>visits; if [ ! -e asked ] || [ $$(wc -l <visits) -lt 4 ]; then $old; else read x; echo '${welcome(protocol.VERSION)}'; read y; fi"
+        let ours = server_script("bloodyharness-server 0.2.0 (protocol 4)", connect)
+        put_programs("$dir/programs", ours, OURS)?
+        put_there_before(dir, server_script("bloodyharness-server 0.1.0 (protocol 3)", connect))?
+        store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1")] })?
+        let fleet = fleet_in(dir, RUN_THERE)
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                let answer = news.ask(.Install { server_id: "s1" })
+                assert answer is .Installing { state: .Done { version }, .. } && version == OURS
+                assert installed(dir) == ours
+                let asked = std.sys.Fs.read_text("$dir/remote/asked")?
+                assert asked.lines().len() == 1 && asked.contains("WhenQuiet")
+            }
+        }
+    }
+}
+
+test "an installation can be stopped, and leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        let old = server_script(OLDER, "exit 1")
+        put_programs("$dir/programs", server_script(OURS, "exit 1"), OURS)?
+        put_there_before(dir, old)?
+        store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1")] })?
+        // The machine takes the program and then doesn't go on.
+        let fleet = fleet_in(dir, "case \"$$last\" in *umask*) echo bloodyharness:here; sleep 30;; esac; $RUN_THERE")
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                let id = protocol.Servers.ask(.Install { server_id: "s1" })
+                assert news.wait({ n => n is .Installing { state: .Sending { .. }, .. } })
+                // A second one has to wait.
+                assert refusal(news.ask(.Install { server_id: "s1" })).contains("under way")
+                assert news.ask(.Cancel { request: id }) is .Done { .. }
+                assert news.wait({ n => n is .Installing { state: .Failed { trouble }, .. } && trouble.problem is .NotInstalled { .. } })
+                assert installed(dir) == old && files_there(dir) == "bloodyharness-server"
+            }
+        }
+    }
+}
+
+test "scripts survive every login shell" {
+    let v = Version { major: 1, minor: 2, patch: 3, protocol: 4 }
+    let p = Program { version: v, plan: protocol.InstallPlan { system: .LinuxIntel, bytes: 5, ours: v.text() }, path: "x", sha256: std.text.repeat("a", 64) }
+    for script in [connect_script(), look_script(), put_script("0f", p, .Some(v))] {
+        for bad in ["'", "!", "\n", "\\"] { assert !script.contains(bad) }
+    }
+}
+
+test "a version is only what our program says" {
+    let v = Version { major: 0, minor: 1, patch: 0, protocol: 4 }
+    assert Version.parse("bloodyharness-server 0.1.0 (protocol 4)") == .Some(v) && Version.parse(v.text()) == .Some(v)
+    assert Version.parse("bloodyharness-server 0.1.0") == .Some(Version { protocol: 0, ..v })
+    for bad in ["", "0.1.0", "bloodyharness-server 0.1", "bloodyharness-server 0.1.0 (protocol 4) ", "bloodyharness-server 0.1.0 (protocol 4)\"; rm", "bloodyharness-server 0.1.0 (protocol 04)", "bloodyharness-server 0.1.0 $$(id) 4)", "bloodyharness-server -1.0.0", "bloodyharness-server 0.1.99999999999999999999"] { assert Version.parse(bad) is .None }
+    // Newer in any way counts.
+    for newer in [Version { patch: 1, ..v }, Version { minor: 2, ..v }, Version { major: 1, minor: 0, ..v }, Version { protocol: 5, ..v }] { assert newer.is_newer_than(v) && !v.is_newer_than(newer) }
+    assert !v.is_newer_than(v)
+}
