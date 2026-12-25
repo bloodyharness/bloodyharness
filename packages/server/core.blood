@@ -39,6 +39,8 @@ enum Job {
     SaveTerminals,
     /// End what a killed server left running.
     CleanUp { calls: Vec<protocol.RunningCall> },
+    LookAtFiles,
+    DropNames,
 }
 
 /// Folders that the server has to know about.
@@ -206,6 +208,7 @@ struct State {
     quiet: bool = false
     /// Every reply has been saved after `stopping`, and no more will start.
     all_ended: bool = false
+    panels: Panels = Panels {}
 }
 
 pub struct Core {
@@ -219,6 +222,8 @@ pub struct Core {
     slow_cancel: std.tasks.CancelSource
     started_at: u64
     folders: Folders
+    /// The last list of a project's files, for finding one by its name.
+    names: std.sync.Mutex<Option<files.Names>>
 }
 
 pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { protocol.Store, std.sys.Clock } {
@@ -233,6 +238,7 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
         state: std.sync.Mutex.new(move state)
         editing: std.sync.Semaphore.new(1)
         noting_terminals: std.sync.Semaphore.new(1)
+        names: std.sync.Mutex.new(.None)
         waker: move waker
         slow_cancel: std.tasks.CancelSource.new()
         started_at: std.sys.Clock.now()
@@ -240,7 +246,8 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
 }
 
 pub fn Core.release(move core: Core) {
-    let Core { state, waker, slow_cancel, .. } = move core
+    let Core { state, waker, slow_cancel, names, .. } = move core
+    let _ = std.sync.Mutex.into_inner(move names)
     slow_cancel.close()
     let State { active, idle, terminals: open, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
@@ -347,6 +354,7 @@ pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Comma
     core.state.with({ mut s =>
         let .Some(i) = s.outbox(client) else { return }
         if s.begin_in_terminal(i, id, command) { return }
+        if command is .Files { .. } { s.outboxes[i].unanswered += 1; s.begin_files(Work { client, id, command: move command }); return }
         let slow = is_slow(command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
             s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
@@ -373,6 +381,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
     match job {
         .Run { work } => {
             core.run(work)
+            if work.command is .Files { .. } { core.state.with({ mut s => s.end_files() }) }
             if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
         }
         .GoOn { reply_id } => core.work_on(reply_id)
@@ -380,6 +389,8 @@ pub fn Core.run_next(core: Core) needs { Services } {
         .SaveDrafts => core.save_drafts(true)
         .SaveTerminals => core.save_terminals()
         .CleanUp { calls } => core.clean_up(calls)
+        .LookAtFiles => core.look_at_files()
+        .DropNames => core.drop_names(std.sys.Clock.now())
     }
 }
 
@@ -446,6 +457,7 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .CloseTerminal { terminal_id } => core.close_terminal(work, terminal_id)?
             // See [[State.begin_in_terminal]].
             .LookAtTerminal { .. } | .TypeInTerminal { .. } => fail error(.Internal, "This doesn't get here")
+            .Files { project_id, ask } => core.show_files(work, project_id, ask)?
             .ListPrompts => core.list_prompts(work)?
             .SavePrompt { prompt } => core.save_prompt(work, prompt)?
             .DeletePrompt { prompt_id } => core.delete_prompt(work, prompt_id)?
@@ -540,12 +552,12 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
 /// `editing`.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_PROMPTS, protocol.CAN_TERMINAL] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_FILES, protocol.CAN_PROMPTS, protocol.CAN_TERMINAL] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => if s.flush_at is .Some(a) && s.drafts_at is .Some(b) { .Some(std.num.min(a, b)) } else if s.flush_at.is_some() { s.flush_at } else { s.drafts_at } }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), s.panels_at()) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -555,6 +567,7 @@ pub fn Core.flush(core: Core, now: u64) {
             for i in 0..s.active.len() { s.send_text(i) }
         }
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
+        s.look_if_due(now)
     })
 }
 

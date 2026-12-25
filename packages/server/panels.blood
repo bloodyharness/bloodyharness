@@ -1,0 +1,137 @@
+/// What the user sees of a project's files. See [[protocol.FilesAsk]].
+///
+/// This never waits for a reply, nor a reply for it: these commands run beside all others of their client,
+/// a few at a time, so a disk that doesn't answer holds up nothing else. What the user looks at is told to
+/// nobody, and doesn't count as read by a model.
+namespace server
+
+/// The most of these commands at work, and waiting for that.
+priv const MAX_FILE_WORK: u64 = 8u64
+priv const MAX_FILE_QUEUE: u64 = 256u64
+/// How often what is watched is looked at.
+priv const LOOK_NS: u64 = 1000000000u64
+/// How old a list of names may be for the next letter that is typed, and when it is dropped.
+priv const NAMES_FRESH_NS: u64 = 10000000000u64
+priv const NAMES_KEPT_NS: u64 = 60000000000u64
+
+/// Part of [[State]].
+struct Panels {
+    at_work: u64 = 0
+    queue: Vec<Work> = []
+    /// One command about a huge folder is at work, and those that wait for it without taking a place.
+    /// See [[files.is_heavy]].
+    is_heavy_at_work: bool = false
+    heavy: Vec<Work> = []
+    watched: Vec<PanelWatch> = []
+    /// When to look next, on the monotonic clock. `.None` also while a task does it.
+    look_at: Option<u64> = .None
+    is_looking: bool = false
+    /// When to let go of the names of a project's files.
+    drop_names_at: Option<u64> = .None
+}
+
+struct PanelWatch { client: u64, project_id: str, items: Vec<files.Watched> }
+
+/// The caller has counted the command as unanswered.
+fn State.begin_files(mut s: State, move work: Work) {
+    if s.panels.at_work < MAX_FILE_WORK { s.panels.at_work += 1; s.add_job(.Run { work: move work }) }
+    else if s.panels.queue.len() + s.panels.heavy.len() < MAX_FILE_QUEUE { s.panels.queue.push(move work) }
+    else { s.settle(work, .Failed { id: .Some(work.id), error: error(.Busy, "Too much is being read. Try again soon") }) }
+}
+
+fn State.end_files(mut s: State) {
+    // Nobody waits for the answers of a client that has gone.
+    while !s.panels.queue.is_empty() && s.outbox(s.panels.queue[0].client).is_none() { let _ = s.panels.queue.try_remove(0) }
+    if s.panels.queue.try_remove(0) is .Some(next) { s.add_job(.Run { work: move next }) } else { s.panels.at_work -= 1 }
+}
+
+/// Lets the next huge folder have its turn.
+priv fn State.end_heavy(mut s: State) {
+    s.panels.is_heavy_at_work = false
+    while s.panels.heavy.try_remove(0) is .Some(next) { if s.outbox(next.client).is_some() { s.begin_files(move next); return } }
+}
+
+priv fn Core.files_of(core: Core, project_id: str) -> files.Place needs { protocol.Store } fails { protocol.Error } {
+    let p = find_project(project_id)?
+    let patterns = core.settings().tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec()
+    files.Place { root: p.path.clone(), folder: p.folder.clone(), secret_patterns: patterns, own: core.folders.own.clone() }
+}
+
+fn Core.show_files(core: Core, work: Work, project_id: str, ask: protocol.FilesAsk) needs { protocol.Store, std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    let place = core.files_of(project_id)?
+    let heavy = match ask { .List { folder, .. } => files.is_heavy(place, folder), .Read { path, from, .. } => from == 0 && files.is_heavy(place, path), .Find { .. } => true, .Watch { .. } => false }
+    if heavy {
+        // Its place goes to another, so that small folders never wait behind huge ones.
+        let waits = core.state.with({ mut s => let busy = s.panels.is_heavy_at_work; if busy { s.panels.heavy.push(work.clone()) } else { s.panels.is_heavy_at_work = true }; busy })
+        if waits { return }
+    }
+    defer { if heavy { core.state.with({ mut s => s.end_heavy() }) } }
+    core.answer(work, .Files { answer: match ask {
+        .List { folder, skip } => files.list(place, folder, skip)?
+        .Read { path, from, version } => files.read(place, path, from, version)?
+        .Find { text } => core.find_names(place, text)?
+        .Watch { folders, files: paths } => {
+            let items = files.watch(place, folders, paths)?
+            let now = std.sys.Clock.now()
+            core.state.with({ mut s =>
+                s.panels.watched.retain({ w => !(w.client == work.client && w.project_id == project_id) })
+                if !items.is_empty() && s.outbox(work.client).is_some() { s.panels.watched.push(PanelWatch { client: work.client, project_id: project_id.clone(), items: items.clone() }) }
+                s.look_soon(now)
+            })
+            .Watching
+        }
+    } })
+}
+
+priv fn Core.find_names(core: Core, place: files.Place, text: str) -> protocol.FilesAnswer needs { std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+    let now = std.sys.Clock.now()
+    let found: Result<protocol.FilesAnswer, protocol.Error> = .Err(error(.Internal, "No names"))
+    core.names.with({ mut kept =>
+        let fresh = kept is .Some(n) && n.root == place.root && now < n.made_at.saturating_add(NAMES_FRESH_NS)
+        // The old ones go first, so that there is never room for two.
+        if !fresh { kept = .None; kept = .Some(files.Names.of(place.root)) }
+        if kept is .Some(n) { found = try n.find(text) }
+    })
+    let again = std.sys.Clock.now() + NAMES_KEPT_NS
+    core.state.with({ mut s => s.panels.drop_names_at = .Some(again) })
+    (move found)?
+}
+
+/// Has the next look planned, if anything is watched and none is under way.
+priv fn State.look_soon(mut s: State, now: u64) { if !s.panels.is_looking { s.panels.look_at = if s.panels.watched.is_empty() { .None } else { .Some(now + LOOK_NS) } } }
+
+/// When [[State.look_if_due]] has something to do.
+fn State.panels_at(s: State) -> Option<u64> { earliest(s.panels.look_at, s.panels.drop_names_at) }
+
+/// From [[Core.flush]]. See also [[State.panels_at]].
+fn State.look_if_due(mut s: State, now: u64) {
+    if s.panels.look_at is .Some(at) && now >= at { s.panels.look_at = .None; s.panels.is_looking = true; s.add_job(.LookAtFiles) }
+    if s.panels.drop_names_at is .Some(at) && now >= at { s.panels.drop_names_at = .None; s.add_job(.DropNames) }
+}
+
+/// Looks at everything that is watched, and tells the clients what changed.
+fn Core.look_at_files(core: Core) needs { std.sys.Fs, std.sys.Clock } {
+    let changed: Map<str, (Vec<str>, Vec<str>)> = Map.new()
+    for w in core.state.with({ mut s => [PanelWatch { client: w.client, project_id: w.project_id.clone(), items: w.items.clone() } for w in s.panels.watched if s.outbox(w.client).is_some()] }) {
+        let items = w.items.clone()
+        for item in mut items {
+            if !item.look() { continue }
+            if !changed.contains(w.project_id) { changed.insert(w.project_id.clone(), ([], [])) }
+            let _ = changed.modify(w.project_id, { mut c => let list = if item.is_folder { c.0.clone() } else { c.1.clone() }; if !list.contains(item.path) { list.push(item.path.clone()) }; if item.is_folder { c.0 = list } else { c.1 = list } })
+        }
+        // Unless the client has asked for something else meanwhile.
+        core.state.with({ mut s => for old in mut s.panels.watched { if old.client == w.client && old.project_id == w.project_id && files.are_same(old.items, items) { old.items = items.clone() } } })
+    }
+    let now = std.sys.Clock.now()
+    core.state.with({ mut s =>
+        for (project_id, (folders, paths)) in (move changed).into_entries() { s.emit(.FilesChanged { project_id: project_id.clone(), folders: folders.clone(), files: paths.clone() }) }
+        let open = [b.client for b in s.outboxes]
+        s.panels.watched.retain({ w => open.contains(w.client) })
+        s.panels.is_looking = false
+        s.look_soon(now)
+    })
+}
+
+/// Lets go of the names of a project's files once nobody has asked for a while. A task does it, because another
+/// may hold them for as long as a slow disk takes.
+fn Core.drop_names(core: Core, now: u64) { core.names.with({ mut kept => if kept is .Some(n) && now >= n.made_at.saturating_add(NAMES_KEPT_NS) { kept = .None } }) }
