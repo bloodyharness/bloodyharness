@@ -35,22 +35,35 @@ To reach another machine you use that machine's server in the app, or type `ssh`
 - Nothing from a terminal is stored in threads, reports or logs. Its past output is kept only in memory.
 - Files that usually hold secrets can be opened by you, but never appear in a message by themselves.
 
+## What Blood has for this
+
+Read in the descriptions of version 0.0.22. None of it has been tried in our app yet.
+
+| Package | What it does |
+|---|---|
+| `pty` | Runs a program in a real terminal, sets its size, sends signals |
+| `vt` | Understands what a program prints and keeps the terminal's screen, with colours, links and wide characters |
+| `ui.terminal` | Draws such a screen in our kind of window, with mouse and selection |
+| `watch` | Notices changed files |
+| `git` | Reads a repository's state and differences |
+| `syntax` | Colours for Blood, Rust, Swift, web scripts, Python, shell, JSON, C, SQL and differences |
+| `tree_sitter` | Reads code by a language's grammar, for more languages |
+| `fuzzy` | Finds a file by a few letters of its name |
+
 ## To try first
 
-| Question | Why |
-|---|---|
-| Starting a program in a pseudo-terminal from Blood | We found nothing ready-made for it. The system's own functions can be called, as `packages/system` does |
-| Showing a terminal's screen | Blood has a package for escape sequences, but we found no finished terminal screen. Either we write one, tested with a public set of cases, or use a proven library such as libvterm. Its size, licence and safety decide |
-| Drawing it fast enough | Output such as `yes` or a large build must not slow the app or a reply. The server sends the newest screen, not every byte |
-| Editing long files | Our message box was built for short text. An editor needs another way to hold and draw 100,000 lines |
+- **A small terminal** in a test window, with `vim`, `top` and a password question. This decides whether these packages are good enough.
+- **Where the screen is kept.** If the server keeps it with `vt`, a new or reconnected app gets the screen at once, and fast output such as `yes` can't flood the connection. It makes the server larger, so measure.
+- **Nothing is left behind** when the server is stopped or killed. Commands already have a way for this.
+- **Editing long files.** Our message box was built for short text. An editor needs another way to hold and draw 100,000 lines.
+- **Linux**, by the user.
 
 A terminal prints text from anywhere, so escape sequences count as hostile: no writing to the clipboard, no opening of links and no answers typed back without you.
 
 ## Order
 
 1. Seeing files, then changing them. It needs little that is new.
-2. The experiments for the terminal.
-3. The terminal.
-4. A better editor, as far as you miss it. For large changes, "Open in editor" stays the way.
+2. The small terminal as an experiment, then the real one.
+3. A better editor, as far as you miss it. For large changes, "Open in editor" stays the way.
 
 It comes after the [small features](small-features.md) and the screens for [remote servers](phase-2.md). Seeing files can be built at the same time as [other harnesses](harnesses.md), since it touches other code. The [sandbox](later.md#a-sandbox-for-commands) doesn't apply to your own terminal.
