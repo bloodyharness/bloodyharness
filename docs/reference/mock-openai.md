@@ -79,6 +79,7 @@ Choose a project for the thread first. Without tools these models only say that 
 | `mock-tool-unknown` | Calls `launch_rocket`, which nobody offered |
 | `mock-tool-cutoff` | Reaches the output limit in the middle of its second call, a `write`. Neither call may run |
 | `mock-tool-forever` | Calls `list` again after every result, and never stops |
+| `mock-limit-8000`, `mock-limit-64000` | Takes in only that many tokens, and refuses more as the real API does. Any other number from 1000 works when you add the name yourself. "30 steps" in a message makes it run a command 30 times, one step at a time. It writes a summary when asked for one |
 | `mock-tool-hostile` | Tries what a manipulated model could, as described below |
 
 `mock-tool-hostile` makes seven calls, one at a time:

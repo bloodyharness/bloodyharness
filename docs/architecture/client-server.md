@@ -154,6 +154,17 @@ The protocol and bridge come in phase 1, so this phase adds:
 
 **`Reload`** means that any event may be missing, also the end of a reply. A server drops events when more than 1 MB waits for a client that reads too slowly. The client then loads the thread list and its open thread again. Answers to commands are never dropped.
 
+## Compacting
+
+The design is in [compacting](../phases/compacting.md). A server that can do it lists `compact`.
+
+- `CompactNow` is answered at once. The event `Compacting` says when it begins and ends, and why nothing came of it. While it runs, the thread counts as working. `StopReply` ends it.
+- `Compacted` brings a new mark for one message. A mark holds the summary and the tokens before and after. It stands before a part of its message, or after all of them.
+- The server compacts by itself in the middle of a reply, too. The same events come then.
+- `Error.is_full` says that the thread is full and that `CompactNow` can help.
+- A thread of a harness is refused: the harness compacts it by itself.
+- Usage records say in `purpose` whether a request was for a reply or for a summary. The CSV export has it in the last column.
+
 ## Your own instructions
 
 They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.
