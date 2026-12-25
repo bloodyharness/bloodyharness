@@ -60,6 +60,10 @@ Read in the descriptions of version 0.0.22. None of it has been tried in our app
 
 A terminal prints text from anywhere, so escape sequences count as hostile: no writing to the clipboard, no opening of links and no answers typed back without you.
 
+## Later
+
+- **Pictures** are decoded in the window's own task, which stops the window meanwhile: 0.14 s for 15 megapixels, with about 200 MB of memory at the peak. Decoding should move to a task of its own, and scale down to what is shown.
+
 ## Order
 
 1. Seeing files, then changing them. It needs little that is new.
