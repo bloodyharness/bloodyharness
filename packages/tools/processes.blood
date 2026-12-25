@@ -20,10 +20,125 @@ pub shareable extern service SystemCalls {
     /// Writes process IDs into `ids`, which holds `bytes` bytes, and returns the bytes written.
     @target(os = "macos")
     fn proc_listpids(kind: u32, info: u32, @ptr mut ids: [i32], bytes: i32) -> i32 = "proc_listpids";
+    /// Writes what `kind` asks about process `id` into `into`, and returns the bytes written.
+    @target(os = "macos")
+    fn proc_pidinfo(id: i32, kind: i32, argument: u64, @ptr mut into: [i32], bytes: i32) -> i32 = "proc_pidinfo";
 }
 
 priv const PROC_ALL_PIDS: u32 = 1
+priv const PROC_PIDTBSDINFO: i32 = 3
+/// The size of `struct proc_bsdinfo`, in 32-bit numbers, and where the ones we need are in it.
+priv const INFO_SIZE: u64 = 34
+priv const INFO_PARENT: u64 = 4
+priv const INFO_STARTED: u64 = 30
 priv const SIGTERM: i32 = 15
+
+/// The processes on this machine. Everything that differs between macOS and Linux is in [[System]].
+/// Processes that ended but weren't collected by their parent don't count as running.
+priv service Processes {
+    /// All process IDs, possibly also of some that ended.
+    fn all() -> Vec<i32> fails { std.sys.IoError }
+    /// The session of a process. `.None` when it isn't running. For speed, a process of another session
+    /// than `wanted` may be reported although it ended.
+    fn session_of(id: i32, wanted: i32) -> Option<i32>
+    fn group_of(id: i32) -> Option<i32>
+    /// `.None` when it isn't running or belongs to someone else.
+    fn about(id: i32) -> Option<About>
+    /// Signals process `id`, or with `-id` the group that it leads.
+    fn signal(id: i32, number: i32)
+}
+
+priv struct About {
+    parent: i32
+    /// When it started, in the system's own notation. No two processes with the same ID ever have the
+    /// same, also after the computer was started again.
+    started: str
+}
+
+priv layer System: Processes needs { SystemCalls, std.sys.Fs } {
+    fn all() -> Vec<i32> fails { std.sys.IoError } {
+        if std.os.target() is .MacOs {
+            let room: u64 = 4096
+            loop {
+                let ids = Vec.filled<i32>(room, 0)
+                let bytes = SystemCalls.proc_listpids(PROC_ALL_PIDS, 0, mut ids.items.slice_mut(0, room), (room * 4).to_i32())
+                if bytes <= 0 { fail std.sys.io(.Denied, "process list") }
+                let count = bytes.to_u64() / 4
+                // A full list may be missing some.
+                if count < room { ids.truncate(count); break ids }
+                room = room * 2
+            }
+        } else {
+            let ids: Vec<i32> = []
+            for entry in std.sys.Fs.list("/proc")? {
+                let id = std.num.parse_u64(entry.name) ?? 0
+                if id > 0 && id <= std.sys.PID_MAX { ids.push(id.to_i32()) }
+            }
+            if ids.is_empty() { fail std.sys.io(.Denied, "/proc") }
+            ids
+        }
+    }
+    fn session_of(id: i32, wanted: i32) -> Option<i32> {
+        // On macOS this already fails for a process that ended.
+        let session = SystemCalls.getsid(id) ?? 0
+        if session <= 0 || (session == wanted && !(std.os.target() is .MacOs) && says_ended(stat_of(id))) { return .None }
+        .Some(session)
+    }
+    fn group_of(id: i32) -> Option<i32> {
+        let group = SystemCalls.getpgid(id) ?? 0
+        if group > 0 { .Some(group) } else { .None }
+    }
+    fn about(id: i32) -> Option<About> {
+        if std.os.target() is .MacOs {
+            let info = Vec.filled<i32>(INFO_SIZE, 0)
+            let bytes = SystemCalls.proc_pidinfo(id, PROC_PIDTBSDINFO, 0, mut info.items.slice_mut(0, INFO_SIZE), (INFO_SIZE * 4).to_i32())
+            if bytes != (INFO_SIZE * 4).to_i32() { return .None }
+            // Seconds and microseconds, each in two halves.
+            let parts = [std.text.show(info[INFO_STARTED + i]) for i in 0u64..4]
+            return .Some(About { parent: info[INFO_PARENT], started: std.text.join(parts, ".") })
+        }
+        let text = stat_of(id)
+        if says_ended(text) { return .None }
+        let .Some((parent, ticks)) = parent_and_start(text) else { return .None }
+        // The ticks count from the start of the computer, so say which start.
+        let boot = (std.sys.Fs.read_text("/proc/sys/kernel/random/boot_id") ?? "").trim().clone()
+        if boot.is_empty() { return .None }
+        .Some(About { parent, started: "$boot.$ticks" })
+    }
+    fn signal(id: i32, number: i32) { let _ = SystemCalls.kill(id, number) }
+}
+
+/// Linux's `/proc/<id>/stat`, or nothing.
+priv fn stat_of(id: i32) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let text = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_into("/proc/$id/stat", mut text)
+    text
+}
+
+/// Where the text of `/proc/<id>/stat` goes on after the name: "12 (name) Z 1 ...". The name may hold
+/// anything, also brackets.
+priv fn after_name(bytes: [u8]) -> u64 {
+    let at = bytes.len()
+    while at > 0 && bytes[at - 1] != ')' { at = at - 1 }
+    std.num.min(at + 1, bytes.len())
+}
+
+/// Whether the text of `/proc/<id>/stat` is about a process that ended. So is no text at all.
+priv fn says_ended(bytes: [u8]) -> bool {
+    let at = after_name(bytes)
+    at >= bytes.len() || bytes[at] == 'Z' || bytes[at] == 'X'
+}
+
+/// The parent, and the ticks between the start of the computer and that of the process.
+priv fn parent_and_start(bytes: [u8]) -> Option<(i32, u64)> {
+    let words = std.text.split(std.text.from_utf8_lossy(bytes[after_name(bytes)..bytes.len()]), " ")
+    let parent = std.num.parse_u64(words.get_cloned(1) ?? "") ?? std.sys.PID_MAX + 1
+    let .Some(ticks) = words.get_cloned(19) else { return .None }
+    let .Some(start) = number_in(ticks) else { return .None }
+    if parent > std.sys.PID_MAX { .None } else { .Some((parent.to_i32(), start)) }
+}
+
+priv fn number_in(text: str) -> Option<u64> { (try std.num.parse_u64(text)).ok() }
 
 /// What is left of a session.
 priv struct Look {
@@ -37,61 +152,21 @@ priv struct Look {
 pub struct Ended {
     /// Processes still running when we gave up, for example because they belong to another user.
     pub left: Vec<i32>
+    /// Programs that the command started and that run on, because they left for a session of their own.
+    /// Only those that we saw leaving.
+    pub escaped: Vec<i32>
     /// False when the system didn't let us look. Then `left` says nothing.
     pub checked: bool
     /// How many processes other than the leader had to be ended.
     pub others: u64
 }
 
-/// Every process on this machine.
-priv fn all_processes() -> Vec<i32> needs { std.sys.Fs, SystemCalls } fails { std.sys.IoError } {
-    if std.os.target() is .MacOs {
-        let room: u64 = 4096
-        loop {
-            let ids = Vec.filled<i32>(room, 0)
-            let bytes = SystemCalls.proc_listpids(PROC_ALL_PIDS, 0, mut ids.items.slice_mut(0, room), (room * 4).to_i32())
-            if bytes <= 0 { fail std.sys.io(.Denied, "process list") }
-            let count = bytes.to_u64() / 4
-            // A full list may be missing some.
-            if count < room { ids.truncate(count); break ids }
-            room = room * 2
-        }
-    } else {
-        let ids: Vec<i32> = []
-        for entry in std.sys.Fs.list("/proc")? {
-            let id = std.num.parse_u64(entry.name) ?? 0
-            if id > 0 && id <= std.sys.PID_MAX { ids.push(id.to_i32()) }
-        }
-        if ids.is_empty() { fail std.sys.io(.Denied, "/proc") }
-        ids
-    }
-}
-
-/// Whether `id` ended and only waits for its parent to notice. On macOS `getsid` already fails for
-/// such a process.
-priv fn is_zombie(id: i32) -> bool needs { std.sys.Fs } {
-    if std.os.target() is .MacOs { return false }
-    let text = std.bytes.Bytes.new()
-    let read = try std.sys.Fs.read_into("/proc/$id/stat", mut text)
-    if read is .Err(_) { return true }
-    says_ended(text)
-}
-
-/// Whether the text of `/proc/<id>/stat` is about a process that ended.
-priv fn says_ended(bytes: [u8]) -> bool {
-    // "12 (name) Z ...", where the name may hold anything, also brackets.
-    let at = bytes.len()
-    while at > 0 && bytes[at - 1] != ')' { at = at - 1 }
-    at + 1 < bytes.len() && (bytes[at + 1] == 'Z' || bytes[at + 1] == 'X')
-}
-
 /// Finds the living processes of session `leader`. `gone` remembers which processes had ended.
-priv fn look(leader: i32, mut gone: Set<i32>) -> Look needs { std.sys.Fs, SystemCalls } fails { std.sys.IoError } {
+priv fn look(leader: i32, mut gone: Set<i32>) -> Look needs { Processes } fails { std.sys.IoError } {
     let found = Look { alive: [], sure: true }
     let now_gone: Set<i32> = Set.new()
-    for id in all_processes()? {
-        let session = SystemCalls.getsid(id) ?? 0
-        if session > 0 && (session != leader || !is_zombie(id)) {
+    for id in Processes.all()? {
+        if Processes.session_of(id, leader) is .Some(session) {
             if session == leader { found.alive.push(id) }
             continue
         }
@@ -103,57 +178,117 @@ priv fn look(leader: i32, mut gone: Set<i32>) -> Look needs { std.sys.Fs, System
     found
 }
 
-/// Signals the processes in `alive`. The leader hasn't been collected yet, so the system can't have
-/// given its number to another process or group. Processes that left its group are signalled one by
-/// one, each straight after checking that it is still in the session.
-priv fn signal(leader: i32, alive: Vec<i32>, number: i32) needs { SystemCalls } {
-    let _ = SystemCalls.kill(0 - leader, number)
+/// Signals the processes in `alive`. The session exists, so the system can't have given its number to
+/// another process or group. Processes that left its group are signalled one by one, each straight after
+/// checking that it is still in the session.
+priv fn signal(leader: i32, alive: Vec<i32>, number: i32) needs { Processes } {
+    Processes.signal(0 - leader, number)
     for id in alive {
-        if (SystemCalls.getpgid(id) ?? leader) != leader && (SystemCalls.getsid(id) ?? 0) == leader {
-            let _ = SystemCalls.kill(id, number)
+        if (Processes.group_of(id) ?? leader) != leader && (Processes.session_of(id, leader) ?? 0) == leader { Processes.signal(id, number) }
+    }
+}
+
+/// Adds to `escaped` the processes started by one in `alive`, or by one that escaped before, that are in
+/// another session. Keeps when each started, to know it again.
+priv fn find_escaped(leader: i32, alive: Vec<i32>, mut escaped: Map<i32, str>) needs { Processes } {
+    let abouts: Vec<(i32, About)> = []
+    for id in Processes.all() ?? [] { if Processes.about(id) is .Some(a) { abouts.push((id, a)) } }
+    let more = true
+    while more {
+        more = false
+        for (id, about) in abouts {
+            let ours = alive.contains(about.parent) || escaped.contains(about.parent)
+            if ours && !escaped.contains(id) && (Processes.session_of(id, leader) ?? leader) != leader {
+                let _ = escaped.insert(id, about.started.clone())
+                more = true
+            }
         }
     }
 }
 
+/// Those of `known` that still run and are the same processes.
+priv fn still_running(known: Map<i32, str>) -> Vec<i32> needs { Processes } {
+    let found: Vec<i32> = []
+    for id in known.keys() { if Processes.about(id) is .Some(a) && known.get_cloned(id) == .Some(a.started.clone()) { found.push(id) } }
+    found.sort()
+    found
+}
+
 /// The best we can do when the system doesn't list its processes, as in a Linux container without
 /// `/proc`: signal the group a few more times than one race should need.
-priv fn end_blindly(leader: i32, limit_ns: u64) needs { SystemCalls, std.sys.Clock } {
+priv fn end_blindly(leader: i32, limit_ns: u64, wait: |u64| -> ()) needs { SystemCalls, std.sys.Clock } {
     let until = std.sys.Clock.now() + limit_ns
     let after = 0u64
     while after < 10 && std.sys.Clock.now() < until {
         let _ = SystemCalls.kill(0 - leader, std.sys.SIGKILL)
         if has_ended(leader) { after = after + 1 }
-        std.sys.Clock.sleep(std.time.millis(1))
+        wait(1000000)
     }
 }
 
-/// Ends every process in the session that `leader` started, and returns once they are gone. First
-/// asks with `SIGTERM`, then after `grace_ns` insists with `SIGKILL`. Gives up after `limit_ns`.
+/// Ends every process in the session of `leader`, and returns once they are gone. First asks with
+/// `SIGTERM`, then after `grace_ns` insists with `SIGKILL`. Gives up after `limit_ns`. Calls `wait` to
+/// wait for some nanoseconds.
 ///
-/// `leader` must be our own child and must not have been collected with `waitpid`.
-priv fn end_session(leader: i32, grace_ns: u64, limit_ns: u64) -> Ended needs { SystemCalls, std.sys.Fs, std.sys.Clock } {
+/// `started` is `.None` when `leader` is our own child and hasn't been collected with `waitpid`, because
+/// then its number can't mean another process. Otherwise it says when the leader started, and nothing is
+/// signalled unless we recognise the session by a process that we already knew.
+priv fn end_session(leader: i32, started: Option<str>, grace_ns: u64, limit_ns: u64, wait: |u64| -> ()) -> Ended
+    needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
     let begun = std.sys.Clock.now()
     let gone: Set<i32> = Set.new()
+    let known: Map<i32, str> = Map.new()
+    if started is .Some(s) { let _ = known.insert(leader, s.clone()) }
+    let escaped: Map<i32, str> = Map.new()
     let others = 0u64
     let asked = grace_ns == 0
+    let insisted = false
     let pause: u64 = 200000
     loop {
-        let seen = try { look(leader, mut gone)? } catch {
-            std.sys.IoError { .. } => {
-                end_blindly(leader, limit_ns)
-                break Ended { left: [], checked: false, others }
-            }
-        }
-        if seen.alive.is_empty() && seen.sure { break Ended { left: [], checked: true, others } }
+        let seen = look(leader, mut gone)?
+        if seen.alive.is_empty() && seen.sure { break Ended { left: [], escaped: still_running(escaped), checked: true, others } }
         let past = std.sys.Clock.now() - begun
-        if past >= limit_ns { break Ended { left: seen.alive.clone(), checked: true, others } }
+        if past >= limit_ns { break Ended { left: seen.alive.clone(), escaped: still_running(escaped), checked: true, others } }
         if seen.alive.is_empty() { continue }
+        // A session keeps its number as long as one process is in it. So one that we knew makes all of
+        // them ours.
+        if started.is_some() {
+            let familiar = [id for id in still_running(known) if seen.alive.contains(id)]
+            let now = started_of(seen.alive)
+            if familiar.is_empty() {
+                // The system says nothing about a process that is just ending, so look again.
+                if now.is_empty() { wait(1000000); continue }
+                break Ended { left: seen.alive.clone(), escaped: [], checked: true, others }
+            }
+            known = move now
+        }
+        if !insisted { find_escaped(leader, seen.alive, mut escaped) }
         others = std.num.max(others, seen.alive.len() - (if seen.alive.contains(leader) { 1u64 } else { 0u64 }))
-        if past >= grace_ns { signal(leader, seen.alive, std.sys.SIGKILL) } else if !asked {
+        if past >= grace_ns { signal(leader, seen.alive, std.sys.SIGKILL); insisted = true } else if !asked {
             asked = true
             signal(leader, seen.alive, SIGTERM)
         }
-        std.sys.Clock.sleep(std.time.nanos(pause))
+        wait(pause)
         pause = std.num.min(pause * 2, 5000000)
+    }
+}
+
+priv fn started_of(ids: Vec<i32>) -> Map<i32, str> needs { Processes } {
+    let found: Map<i32, str> = Map.new()
+    for id in ids { if Processes.about(id) is .Some(a) { let _ = found.insert(id, a.started.clone()) } }
+    found
+}
+
+/// Ends what is left of a command that another process started, such as a server that was killed.
+priv fn end_leftover(record: protocol.CommandRecord, grace_ns: u64) -> protocol.Leftover needs { Processes, std.sys.Clock } {
+    if record.session <= 1 || record.session.to_u64() > std.sys.PID_MAX { return .Gone }
+    let leader = record.session.to_i32()
+    // If the number now belongs to another process, the session had ended before that.
+    let now = Processes.about(leader)
+    if now is .Some(a) && !record.started.is_empty() && a.started != record.started { return .Gone }
+    let ended = try end_session(leader, .Some(record.started.clone()), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
+    match move ended {
+        .Err(_) => .Unknown
+        .Ok(e) => if !e.left.is_empty() { .Left { processes: [id.to_u32() for id in e.left] } } else if e.others > 0 || now.is_some() { .Ended } else { .Gone }
     }
 }
