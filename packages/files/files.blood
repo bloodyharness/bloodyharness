@@ -1,0 +1,203 @@
+/// A project's files as the user sees them in the app: folders, contents and names. The user needs no
+/// permission, but nothing leads out of the project.
+///
+/// A program may swap a folder for a link at any moment. An opened file is therefore compared with what is
+/// at its path afterwards. A folder can't be listed through an open handle, so it is looked at before and
+/// after, which leaves a moment in which names from elsewhere could be shown to the user.
+namespace files
+
+/// The most entries in one answer.
+pub const PAGE: u64 = 1000
+/// The most bytes of a file in one answer.
+pub const PIECE: u64 = 262144
+/// Larger images aren't sent.
+pub const MAX_IMAGE: u64 = 20971520
+/// How much of a file decides whether it is text.
+priv const SAMPLE: u64 = 65536
+/// A folder whose own size is larger has thousands of entries. Listing 100,000 takes 10 MB for a moment.
+priv const LARGE_FOLDER: u64 = 262144
+
+/// The files of one project.
+pub struct Place {
+    /// See [[protocol.ToolPlace]].
+    pub root: str
+    pub folder: str
+    pub secret_patterns: Vec<str> = usual_secrets()
+    /// Our own data, with the keys in it. It can't be opened here.
+    pub own: Vec<str> = []
+}
+
+fn usual_secrets() -> Vec<str> { protocol.SECRET_PATTERNS.to_vec() }
+
+priv fn failure(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
+
+priv fn problem(what: str, name: str, kind: std.sys.IoKind) -> protocol.Error {
+    failure(if kind is .NotFound { .NotFound } else { .Storage }, "$what ${shown_name(name)}: ${kind.message()}")
+}
+
+priv fn shown_name(path: str) -> str { if path.is_empty() || path == "." { "the project folder" } else { tools.visible_name(path) } }
+
+priv fn Place.locate(p: Place, path: str) -> tools.Found needs { std.sys.Fs } fails { protocol.Error } {
+    if path.starts_with("/") { fail failure(.Invalid, "Give a path in the project") }
+    let place = protocol.ToolPlace { root: p.root.clone(), folder: p.folder.clone(), secret_patterns: p.secret_patterns.clone(), secret_folders: [] }
+    let found = try { tools.locate(place, if path.is_empty() { "." } else { path })? } catch {
+        // Its words are meant for a model.
+        e => fail if e.message.contains("is outside the project") { failure(.NotFound, "${shown_name(path)} isn't in the project, or can't be found") } else { e }
+    }
+    if !p.own.is_empty() && tools.is_in_one_of(p.own, found.path) { fail failure(.Invalid, "BloodyHarness keeps its own data and keys there, so it can't be opened here") }
+    found
+}
+
+/// The same for a later piece, whose path is as [[locate]] spelled it. That reads every folder on the way, which
+/// takes long in a large one.
+priv fn Place.locate_again(p: Place, path: str) -> tools.Found needs { std.sys.Fs } fails { protocol.Error } {
+    let full = std.path.join(p.root, path)
+    if path.is_empty() || (std.sys.Fs.resolve(full) ?? "") != full { return p.locate(path)? }
+    // The project's folder itself is still the right one.
+    let _ = p.locate("")?
+    if !p.own.is_empty() && tools.is_in_one_of(p.own, full) { return p.locate(path)? }
+    tools.Found { path: full, shown: path.clone(), secret: false }
+}
+
+/// Whether a command about `path` has to list a folder with very many entries. Such commands should take turns,
+/// or they take a lot of memory together.
+pub fn is_heavy(p: Place, path: str) -> bool needs { std.sys.Fs } {
+    let at = std.sys.Fs.resolve(std.path.join(p.root, path)) ?? return false
+    while at.len() >= p.root.len() && at.len() > 1 {
+        if (try { std.sys.Fs.stat(at)? }) is .Ok(st) && st.kind is .Dir && st.len > LARGE_FOLDER { return true }
+        at = std.path.parent(at) ?? ""
+    }
+    false
+}
+
+/// Changes with every change of a file, also when its size and time stay the same.
+priv fn version_of(st: std.sys.Stat) -> str { "${st.inode}.${st.len}.${st.modified.ns}.${st.changed.ns}" }
+
+priv fn relative(found: tools.Found) -> str { if found.shown == "." { "" } else { found.shown.clone() } }
+
+// -------------------------------------------------------------------- folders
+
+/// Folders first, then by name, whatever the capitals.
+priv fn comes_before(a: std.sys.DirEntry, b: std.sys.DirEntry) -> std.Ordering {
+    let (x, y) = (a.kind is .Dir, b.kind is .Dir)
+    if x != y { return if x { .Less } else { .Greater } }
+    let (m, n) = (a.name.len(), b.name.len())
+    for i in 0..std.num.min(m, n) {
+        let (p, q) = (small(a.name.byte(i)), small(b.name.byte(i)))
+        if p != q { return std.Ord.cmp(p, q) }
+    }
+    if m != n { return std.Ord.cmp(m, n) }
+    std.Ord.cmp(a.name, b.name)
+}
+
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+pub fn list(p: Place, folder: str, skip: u64) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    let found = p.locate(folder)?
+    let all = try { std.sys.Fs.list(found.path)? } catch { e => fail if e.kind is .NotDir { failure(.Invalid, "${shown_name(folder)} isn't a folder") } else { problem("Can't open", folder, e.kind) } }
+    let rules = tools.rules_in(p.root, found.path, all)
+    if !tools.is_same_place(found.path) { fail failure(.Busy, "${shown_name(folder)} was replaced just now. Try again") }
+    all.sort_by({ a, b => comes_before(a, b) })
+    let total = all.len()
+    let shown = relative(found)
+    let names: Vec<str> = if shown.is_empty() { [] } else { shown.split("/") }
+    let entries: Vec<protocol.FileEntry> = []
+    let end = std.num.min(total, skip.saturating_add(PAGE))
+    for i in std.num.min(skip, total)..end {
+        let e = all[i]
+        let entry = protocol.FileEntry { name: e.name.clone(), kind: .Other }
+        // It may be gone by now, which the next look at the folder shows.
+        if (try { std.sys.Fs.stat(std.path.join(found.path, e.name))? }) is .Ok(st) {
+            entry.size = if st.kind is .File { st.len } else { 0 }
+            entry.modified_ms = st.modified.ns / 1000000
+            entry.kind = match st.kind { .File => .File, .Dir => .Folder, .Symlink => .LinkAway, _ => .Other }
+        }
+        if entry.kind == .LinkAway && p.leads_inside(std.path.join(found.path, e.name)) is .Some(is_folder) { entry.kind = .Link; entry.leads_to_folder = is_folder }
+        entry.ignored = rules.ignores(e.name, entry.kind == .Folder)
+        entry.hidden = e.hidden || e.name.starts_with(".")
+        names.push(e.name.clone())
+        entry.secret = found.secret || tools.is_secret_name(names, p.secret_patterns)
+        let _ = names.pop() ?? ""
+        entries.push(entry)
+    }
+    .Listing { folder: shown, entries, total, next: if end < total { .Some(end) } else { .None } }
+}
+
+/// Whether the link at `path` leads to a folder, or `.None` if it leads out of the project or nowhere.
+priv fn Place.leads_inside(p: Place, path: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let real = std.sys.Fs.resolve(path)?
+        if !real.starts_with("${p.root}/") && p.root != "/" { return .None }
+        match std.sys.Fs.stat(real)?.kind { .Dir => .Some(true), .File => .Some(false), _ => .None }
+    } catch { _ => .None }
+}
+
+// ---------------------------------------------------------------------- files
+
+pub fn read(p: Place, path: str, from: u64, version: str) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    let found = if from > 0 && !version.is_empty() { p.locate_again(path)? } else { p.locate(path)? }
+    let opened = try std.sys.Fs.open(found.path, .ReadNonBlockNoFollow)
+    let fd = match move opened { .Ok(fd) => fd, .Err(e) => fail problem("Can't open", path, e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let changed = failure(.Busy, "${shown_name(path)} changed just now")
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind is .Dir { fail failure(.Invalid, "${shown_name(path)} is a folder") }
+        if !(st.kind is .File) { fail failure(.Invalid, "${shown_name(path)} isn't an ordinary file") }
+        // The path may have led elsewhere for a moment, just when it was opened.
+        if !tools.is_same_place(found.path) || std.sys.Fs.stat(found.path)?.file_id() != st.file_id() { fail changed }
+        let now = version_of(st)
+        if !version.is_empty() && version != now { fail changed }
+        let bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, SAMPLE, mut bytes)?
+        let content = content_of(bytes)
+        let piece = protocol.FilePiece { path: relative(found), version: now.clone(), size: st.len, modified_ms: st.modified.ns / 1000000, content: content.clone(), secret: found.secret }
+        if content == .Binary || (content is .Image { .. } && st.len > MAX_IMAGE) { return .Piece { piece } }
+        bytes.clear()
+        let got = std.sys.Fs.read_at(fd, from, PIECE, mut bytes)?
+        let is_end = got < PIECE
+        if content is .Image { .. } { piece.data = base64(bytes) } else {
+            if !is_end { got = whole_part(bytes) }
+            let all = bytes.view_of()
+            piece.damaged = !std.bytes.is_valid_utf8(all[0..got])
+            piece.text = std.text.from_utf8_lossy(all[0..got])
+        }
+        if !is_end { piece.next = .Some(from + got) }
+        // Pieces of two versions don't go together.
+        if version_of(std.sys.Fs.stat_fd(fd)?) != now { fail changed }
+        .Piece { piece }
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("Can't read", path, kind)
+        protocol.Error { kind, message, retry_after } => fail protocol.Error { kind, message, retry_after }
+    }
+}
+
+/// How much of `bytes` ends after a line, or at least not inside a character.
+priv fn whole_part(bytes: [u8]) -> u64 {
+    let at = bytes.len()
+    while at > 0 && bytes[at - 1] != '\n' { at -= 1 }
+    if at > 0 { return at }
+    at = bytes.len()
+    // At most three bytes follow the first one of a character.
+    for back in 1u64..5 {
+        if back > bytes.len() { break }
+        let b = bytes[bytes.len() - back]
+        if b < 0x80 { break }
+        if b >= 0xC0 { let long: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else { 2 }; if long > back { at = bytes.len() - back }; break }
+    }
+    std.num.max(at, 1)
+}
+
+/// Going by the first bytes. A name can say anything.
+priv fn content_of(bytes: [u8]) -> protocol.FileContent {
+    let images = [(b"\x89PNG\r\n\x1A\n".to_vec(), "image/png"), (b"\xFF\xD8\xFF".to_vec(), "image/jpeg"), (b"GIF87a".to_vec(), "image/gif"), (b"GIF89a".to_vec(), "image/gif")]
+    for (start, name) in images { if bytes.starts_with(start) { return .Image { media_type: name.clone() } } }
+    if bytes.len() > 12 && bytes.starts_with(b"RIFF") && bytes[8..12].starts_with(b"WEBP") { return .Image { media_type: "image/webp" } }
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 0) < bytes.len() { .Binary } else { .Text }
+}
+
+priv fn base64(bytes: [u8]) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0u8)
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut out)
+    std.text.from_utf8_lossy(out)
+}

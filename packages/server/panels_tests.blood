@@ -1,0 +1,88 @@
+namespace server
+
+/// Folders named `slow` take three seconds to list.
+layer SlowFolder: std.sys.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if dir.ends_with("/slow") { std.time.sleep(std.time.millis(3000)) }
+        std.sys.Fs.list(dir)?
+    }
+    ..
+}
+
+priv fn asking(project: str, a: protocol.FilesAsk) -> protocol.Command { .Files { project_id: project.clone(), ask: a.clone() } }
+priv fn listing(folder: str) -> protocol.FilesAsk { .List { folder: folder.clone(), skip: 0 } }
+
+test "a disk that doesn't answer holds up neither a reply nor other commands" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, SlowFolder, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, account, project =>
+            std.sys.Fs.make_dir_all("${find_project(project)?.path}/slow")?
+            let from = std.sys.Clock.now()
+            for _ in 0..12u64 { let _ = t.send(b, .Files { project_id: project.clone(), ask: listing("slow") }) }
+            let id = t.project_thread(b, account, project, "m")
+            assert is_started(t.say(b, id, "hello")) && t.wait_finished(b, id)
+            assert std.sys.Clock.now() - from < 2500000000
+            // They still come, also those that had to wait for their turn.
+            for _ in 0..1000u64 { if owed(b) == 0 { break }; std.time.sleep(std.time.millis(10)) }
+            assert owed(b) == 0
+        }?
+    }
+}
+
+/// Answers owed to the first client.
+priv fn owed(b: Bench) -> u64 { b.core.state.with({ mut s => if s.outboxes.is_empty() { 0 } else { s.outboxes[0].unanswered } }) }
+
+test "files are shown, found and watched, and a model learns nothing of it" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Spy } {
+        with_tools { b, mut t, account, project =>
+            let root = find_project(project)?.path
+            std.sys.Fs.make_dir_all("$root/src")?
+            std.sys.Fs.write("$root/src/looked-at.c", std.bytes.of_str("int x;\n"))?
+            assert t.ask(b, asking(project, listing(""))) is .Reply { reply: .Files { answer: .Listing { entries, .. } }, .. } && entries[0].name == "src"
+            assert t.ask(b, asking(project, .Read { path: "src/looked-at.c" })) is .Reply { reply: .Files { answer: .Piece { piece } }, .. } && piece.text == "int x;\n"
+            assert t.ask(b, asking(project, .Find { text: "looked" })) is .Reply { reply: .Files { answer: .Names { found, .. } }, .. } && found[0].path == "src/looked-at.c"
+            // A minute after the last search, the names are let go.
+            let now = std.sys.Clock.now()
+            b.core.drop_names(now)
+            assert has_names(b) && b.core.flush_at() is .Some(at) && at <= now + NAMES_KEPT_NS
+            b.core.flush(now + 2 * NAMES_KEPT_NS)
+            b.core.drop_names(now + 2 * NAMES_KEPT_NS)
+            assert !has_names(b) && b.core.flush_at().is_none()
+            assert refused_with(t.ask(b, asking(project, .Read { path: "../x" }))) == .Some(.NotFound)
+            assert refused_with(t.ask(b, .Files { project_id: "none", ask: listing("") })) == .Some(.NotFound)
+
+            assert t.ask(b, asking(project, .Watch { folders: ["src"], files: ["src/looked-at.c"] })) is .Reply { reply: .Files { answer: .Watching }, .. }
+            std.sys.Fs.write("$root/src/looked-at.c", std.bytes.of_str("int longer;\n"))?
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .FilesChanged { project_id, files: paths, .. } && project_id == project && paths == ["src/looked-at.c"] })
+            std.sys.Fs.write("$root/src/new.c", std.bytes.of_str(""))?
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .FilesChanged { folders, .. } && folders == ["src"] })
+            assert is_watching(b, true) && t.ask(b, asking(project, .Watch { folders: [], files: [] })) is .Reply { .. } && is_watching(b, false)
+
+            let id = t.project_thread(b, account, project, "m")
+            assert is_started(t.say(b, id, "hello")) && t.wait_finished(b, id)
+            let request = protocol.Store.key("request")? ?? ""
+            assert request.contains("hello") && !request.contains("looked") && !"${protocol.Store.thread(id)?}".contains("looked")
+        }?
+    }
+}
+
+priv fn has_names(b: Bench) -> bool { b.core.names.with({ mut n => n.is_some() }) }
+priv fn is_watching(b: Bench, wanted: bool) -> bool { b.core.state.with({ mut s => s.panels.watched.is_empty() != wanted && (wanted || s.panels.look_at.is_none()) }) }
+
+test "a client that goes takes what it watched with it" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        with_tools { b, mut t, _, project =>
+            let other = b.join(2)
+            assert other.ask(b, .Files { project_id: project.clone(), ask: .Watch { folders: [""], files: [] } }) is .Reply { .. } && is_watching(b, true)
+            b.core.remove_client(2)
+            let gone = false
+            for _ in 0..500u64 { if is_watching(b, false) { gone = true; break }; std.time.sleep(std.time.millis(10)) }
+            assert gone && is_done(t.ask(b, .Shutdown { when: .WhenQuiet }))
+        }?
+    }
+}
