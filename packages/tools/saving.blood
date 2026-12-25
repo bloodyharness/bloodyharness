@@ -1,0 +1,231 @@
+/// Saving what the user wrote. It never replaces a text that the user hasn't seen, even one that another
+/// program writes at the same moment, and the answer comes only once the text is on the disk.
+///
+/// Usually a new file takes the place of the old one in one step. Where that would lose something that belongs
+/// to the old one, such as its other names or its owner, the text is written into it instead, which a crash can
+/// cut. The app keeps its own copy until the answer.
+namespace tools
+
+/// What Blood's `Fs` can't do.
+priv service Belongings {
+    /// Gives the open file `new` the owner, group, access list and extended attributes of `old`. False if
+    /// anything of that can't be kept.
+    fn copy(old: std.os.Fd, new: std.os.Fd) -> bool
+}
+
+priv const COPYFILE_XATTR: u32 = 4
+/// The size of `struct stat` and `struct statx`, in 32-bit numbers.
+priv const STAT_SIZE: u64 = 64
+priv const AT_EMPTY_PATH: i32 = 0x1000
+priv const STATX_OWNERS: u32 = 0x18
+
+priv layer SystemBelongings: Belongings needs { SystemCalls } {
+    fn copy(old: std.os.Fd, new: std.os.Fd) -> bool {
+        let (from, to) = (old.borrow().raw_fd(), new.borrow().raw_fd())
+        let .Some(wanted) = owners_of(from) else { return false }
+        let .Some(now) = owners_of(to) else { return false }
+        // Asked only if needed: without special rights nobody can give a file away.
+        if wanted != now && (SystemCalls.fchown(to, wanted.0, wanted.1) != 0 || owners_of(to) != Option.Some(wanted)) { return false }
+        if std.os.target() is .MacOs { !has_access_list(from) && SystemCalls.fcopyfile(from, to, 0, COPYFILE_XATTR) == 0 } else { copy_attributes(from, to) }
+    }
+}
+
+/// On a Mac it can forbid to delete the file, and so also our temporary one once that has it. So such a file is
+/// better written into.
+priv fn has_access_list(file: i32) -> bool needs { SystemCalls } {
+    let list = SystemCalls.acl_get_fd(file)
+    if list != 0 { let _ = SystemCalls.acl_free(list) }
+    list != 0
+}
+
+/// User and group.
+priv fn owners_of(file: i32) -> Option<(u32, u32)> needs { SystemCalls } {
+    let info = Vec.filled<u32>(STAT_SIZE, 0)
+    if std.os.target() is .MacOs {
+        if SystemCalls.fstat(file, mut info.items.slice_mut(0, STAT_SIZE)) != 0 { return .None }
+        return .Some((info[4], info[5]))
+    }
+    if SystemCalls.statx(file, c"", AT_EMPTY_PATH, STATX_OWNERS, mut info.items.slice_mut(0, STAT_SIZE)) != 0 || info[0] & STATX_OWNERS != STATX_OWNERS { return .None }
+    .Some((info[5], info[6]))
+}
+
+/// On Linux access lists are attributes too.
+priv fn copy_attributes(from: i32, to: i32) -> bool needs { SystemCalls } {
+    // The kernel allows no more than this for either.
+    let names = Vec.filled<u8>(65536, 0)
+    let long = SystemCalls.flistxattr(from, mut names.items.slice_mut(0, 65536))
+    // A file system without attributes has none to lose.
+    if long < 0 { return !can_have_attributes(to) }
+    let value = Vec.filled<u8>(65536, 0)
+    let (at, all) = (0u64, names[0..long.to_u64()])
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        if end >= all.len() { return false }
+        // With the zero that ends it.
+        let name = all[at..end + 1]
+        let n = SystemCalls.fgetxattr(from, name, mut value.items.slice_mut(0, 65536))
+        if n < 0 || SystemCalls.fsetxattr(to, name, value[0..n.to_u64()], 0) != 0 { return false }
+        at = end + 1
+    }
+    true
+}
+
+priv fn can_have_attributes(file: i32) -> bool needs { SystemCalls } { let room = Vec.filled<u8>(65536, 0); SystemCalls.flistxattr(file, mut room.items.slice_mut(0, 65536)) >= 0 }
+
+// ------------------------------------------------------------------- saving
+
+priv fn save_file(locks: FileLocks, place: protocol.ToolPlace, file: protocol.FileToSave) -> protocol.FilesAnswer needs { SystemCalls, std.sys.Fs } fails { protocol.Error } {
+    let target = find_target(protocol.ToolPlace { outside: false, ..place.clone() }, file.path)?
+    provide { SystemBelongings } { with_lock(locks, target.path, { => save_held(target, file)? })? }
+}
+
+priv fn not_saved(why: protocol.NotSaved) -> protocol.FilesAnswer { .NotSaved { why } }
+
+/// The caller holds the file's lock.
+priv fn save_held(target: Target, file: protocol.FileToSave) -> protocol.FilesAnswer needs { Belongings, std.sys.Fs } fails { protocol.Error } {
+    let (path, name) = (target.path.clone(), visible_name(target.shown))
+    if target.shown == "." { fail wrong("The project folder isn't a file") }
+    let moved = protocol.Error { kind: .Busy, message: "The folder of $name was replaced just now. Try again" }
+    if !is_unmoved(path) { fail moved }
+    let now = try { std.sys.Fs.stat(path)? }
+    let old: Option<std.sys.Stat> = match now { .Ok(st) => .Some(st), .Err(e) => if e.kind is .NotFound { .None } else { fail problem("Can't save", target.shown, e.kind) } }
+    let .Some(based_on) = file.end.based_on else {
+        if old.is_some() { return not_saved(.Exists) }
+        return save_new(target, file.text_in)?
+    }
+    let .Some(st) = old else { return not_saved(.Gone) }
+    if !(st.kind is .File) { fail wrong("$name isn't an ordinary file") }
+    if version_of(st) != based_on && content_hash(path, target.shown)? != file.end.hash { return not_saved(.Changed) }
+    try {
+        // Replacing a file needs no permission for the file itself, so ask for it here.
+        let before = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move before)
+        // This is the file that was compared, and not one that took its place just now.
+        if !is_same(std.sys.Fs.stat_fd(before)?, st) || !is_unmoved(path) { return not_saved(.Changed) }
+        if st.nlink <= 1 { if replace_file(target, before, st, file.text_in)? is .Some(answer) { return answer } }
+        write_into(target, before, st, file.text_in)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail problem("Can't save", target.shown, kind)
+    }
+}
+
+/// Whether nobody wrote into it since. Exchanging names changes the time of the last change of anything, so that
+/// doesn't count.
+priv fn is_same(a: std.sys.Stat, b: std.sys.Stat) -> bool { a.inode == b.inode && a.dev == b.dev && a.len == b.len && a.modified.ns == b.modified.ns }
+
+priv fn content_hash(path: str, shown: str) -> str needs { std.sys.Fs } fails { protocol.Error } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let sum = std.crypto.Sha256.new()
+        let piece = std.bytes.Bytes.new()
+        loop {
+            piece.clear()
+            if std.sys.Fs.read_some(fd, mut piece)? == 0 { break }
+            sum.update(piece)
+        }
+        std.enc.hex_32(sum.finish())
+    } catch { e => fail problem("Can't read", shown, e.kind) }
+}
+
+priv fn copy_text(from: str, to: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(from, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let piece = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        piece.clear()
+        let n = std.sys.Fs.read_some(fd, mut piece)?
+        if n == 0 { return total }
+        std.sys.Fs.write_all(to, piece)?
+        total += n
+    }
+}
+
+/// So that a power cut can't bring back the old name. Not every file system can.
+priv fn sync_folder(path: str) needs { std.sys.Fs } { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "/")) ?? () }
+
+/// `.None` if a new file can't take its place without losing something. Then nothing has happened yet.
+priv fn replace_file(target: Target, before: std.os.Fd, st: std.sys.Stat, text_in: str) -> Option<protocol.FilesAnswer> needs { Belongings, std.sys.Fs } fails { std.sys.IoError } {
+    let path = target.path
+    let created = try std.sys.AtomicFile.create(path, 0o600)
+    let .Ok(file) = move created else { return .None }
+    let (temporary, fd) = std.sys.AtomicFile.into_parts(move file)
+    defer std.sys.Fs.close_quiet(move fd)
+    let ours = temporary.to_str() ?? ""
+    let ready = try {
+        let _ = copy_text(text_in, fd)?
+        if !Belongings.copy(before, fd) { std.sys.Fs.remove_os(temporary) ?? (); return .None }
+        // Last, because a new owner takes some of them away.
+        std.sys.set_file_mode(fd, st.mode.to_u32() & 0o7777)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.stat_fd(fd)?
+    }
+    let new = match move ready { .Ok(s) => s, .Err(e) => { std.sys.Fs.remove_os(temporary) ?? (); fail e } }
+    let exchanged = try std.sys.Fs.exchange(ours, path)
+    if exchanged is .Err(e) {
+        // Memory cards can't. Then only as little as possible lies between looking and replacing.
+        let still = (try std.sys.Fs.stat(path)) is .Ok(s) && is_same(s, st)
+        if !still { std.sys.Fs.remove_os(temporary) ?? (); return .Some(not_saved(if e.kind is .NotFound { .Gone } else { .Changed })) }
+        let renamed = try std.sys.Fs.rename(ours, path)
+        // Maybe it may be changed but not replaced.
+        if renamed is .Err(e) { std.sys.Fs.remove_os(temporary) ?? (); if e.kind is .Denied { return .None }; fail e }
+    } else {
+        // Now the old file has our temporary name. Is it still what was compared?
+        if !((try std.sys.Fs.stat(ours)) is .Ok(out) && is_same(out, st)) { return .Some(put_back_newer(target, ours, new)) }
+        std.sys.Fs.remove(ours) ?? ()
+    }
+    sync_folder(path)
+    .Some(.Saved { version: version_of(std.sys.Fs.stat_fd(fd)?) })
+}
+
+/// Somebody wrote in the last moment, and that has our temporary name now. Gives it its own name again.
+priv fn put_back_newer(target: Target, ours: str, new: std.sys.Stat) -> protocol.FilesAnswer needs { std.sys.Fs } {
+    let back = try std.sys.Fs.exchange(ours, target.path)
+    if back.is_ok() && (try std.sys.Fs.stat(ours)) is .Ok(s) && is_same(s, new) { std.sys.Fs.remove(ours) ?? (); return not_saved(.Changed) }
+    // Yet another one took the place of ours, or it can't be given back. Neither is thrown away.
+    let kept = aside_name(target.path)
+    let is_kept = (try std.sys.Fs.rename(ours, kept)).is_ok()
+    .NotSaved { why: .Changed, kept: .Some(std.path.file_name(if is_kept { kept } else { ours }) ?? "") }
+}
+
+priv fn aside_name(path: str) -> str needs { std.sys.Fs } {
+    let n: u64 = 1
+    while std.sys.Fs.exists("$path.other-$n") ?? false { n += 1 }
+    "$path.other-$n"
+}
+
+/// Into the file that is there, which keeps all that belongs to it. Not one step: a crash can cut it.
+priv fn write_into(target: Target, fd: std.os.Fd, st: std.sys.Stat, text_in: str) -> protocol.FilesAnswer needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !((try std.sys.Fs.stat(target.path)) is .Ok(now) && is_same(now, st)) { return not_saved(.Changed) }
+    let long = copy_text(text_in, fd)?
+    std.sys.Fs.truncate(fd, long)?
+    std.sys.Fs.sync(fd, .Stable)?
+    let new = std.sys.Fs.stat_fd(fd)?
+    // Meanwhile another file may have got the name, and ours went nowhere.
+    if !((try std.sys.Fs.stat(target.path)) is .Ok(now) && now.inode == new.inode && now.dev == new.dev) { return not_saved(.Changed) }
+    .Saved { version: version_of(new) }
+}
+
+priv fn save_new(target: Target, text_in: str) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(target.path) ?? "/")?
+        let (temporary, fd) = std.sys.AtomicFile.into_parts(std.sys.AtomicFile.create(target.path, 0o666)?)
+        defer std.sys.Fs.close_quiet(move fd)
+        let real = std.path.OsPath.from_str(target.path)
+        let done = try { let _ = copy_text(text_in, fd)?; std.sys.Fs.sync(fd, .Stable)?; std.sys.Fs.link_os(temporary, real)? }
+        std.sys.Fs.remove_os(temporary) ?? ()
+        if done is .Err(e) {
+            if e.kind is .Exists { return not_saved(.Exists) }
+            // Memory cards have no second names.
+            let direct = try std.sys.Fs.open(target.path, .CreateNew)
+            let made = match move direct { .Ok(f) => f, .Err(e) => { if e.kind is .Exists { return not_saved(.Exists) }; fail e } }
+            defer std.sys.Fs.close_quiet(move made)
+            let written = try { let _ = copy_text(text_in, made)?; std.sys.Fs.sync(made, .Stable)? }
+            if written is .Err(e) { std.sys.Fs.remove(target.path) ?? (); fail e }
+            return .Saved { version: version_of(std.sys.Fs.stat_fd(made)?) }
+        }
+        sync_folder(target.path)
+        .Saved { version: version_of(std.sys.Fs.stat_fd(fd)?) }
+    } catch { std.sys.IoError { kind, .. } => fail problem("Can't save", target.shown, kind) }
+}

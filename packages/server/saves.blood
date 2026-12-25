@@ -1,0 +1,72 @@
+/// Texts of files on their way from a client. They are collected in files of our own, not in memory, until the
+/// last piece is here. See [[protocol.FilesAsk.Save]].
+namespace server
+
+/// The most that one text may have, and how many of a client may be under way.
+priv const MAX_SAVED_BYTES: u64 = 67108864u64
+priv const MAX_SAVES: u64 = 8u64
+
+/// Part of [[Panels]].
+struct ComingText { client: u64, project_id: str, path: str, save: str, at: str, bytes: u64 = 0 }
+
+/// Takes it out, so that no other task works on it as well.
+priv fn State.pick_save(mut s: State, client: u64, project_id: str, path: str, save: str) -> Option<ComingText> {
+    let i = s.panels.coming.find_index({ c => c.client == client && c.save == save && c.project_id == project_id && c.path == path }) ?? return .None
+    s.panels.coming.try_remove(i)
+}
+
+/// Removes what a client that has gone was sending.
+fn State.drop_saves(mut s: State, client: u64) {
+    let left = [c.at.clone() for c in s.panels.coming if c.client == client]
+    if left.is_empty() { return }
+    s.panels.coming.retain({ c => c.client != client })
+    s.add_job(.DropTexts { files: left })
+}
+
+/// Empties the folder that a killed server may have left something in.
+fn Core.clean_saves(core: Core) needs { std.sys.Fs } { if !core.folders.saving.is_empty() { std.sys.Fs.remove_tree(core.folders.saving) ?? () } }
+
+fn Core.take_text(core: Core, work: Work, project_id: str, place: files.Place, ask: protocol.FilesAsk) -> protocol.FilesAnswer needs { protocol.Tools, std.sys.Fs, std.sys.Random } fails { protocol.Error } {
+    let .Save { path, save, from, text, end } = ask else { fail error(.Internal, "Not a save") }
+    let tool_place = files.saving_in(place, path)?
+    let found = core.state.with({ mut s =>
+        let old = s.pick_save(work.client, project_id, path, save)
+        if from > 0 { old } else {
+            if old is .Some(o) { s.add_job(.DropTexts { files: [o.at.clone()] }) }
+            Option.None
+        }
+    })
+    let c = found ?? {
+        if from > 0 { fail error(.Invalid, "The pieces of this text don't fit together. Save it again") }
+        if core.folders.saving.is_empty() { fail error(.UnknownMethod, "This server can't save files") }
+        let id = new_id("s")?
+        try { if !std.sys.Fs.exists(core.folders.saving)? { std.sys.Fs.create_dir_mode(core.folders.saving, 0o700)? } } catch { e => if !(e.kind is .Exists) { fail cant_collect(e.kind) } }
+        ComingText { client: work.client, project_id: project_id.clone(), path: path.clone(), save: save.clone(), at: "${core.folders.saving}/$id" }
+    }
+    // Whatever goes wrong from here on, nothing stays behind.
+    let is_kept = false
+    defer { if !is_kept { std.sys.Fs.remove(c.at) ?? () } }
+    if from != c.bytes { fail error(.Invalid, "The pieces of this text don't fit together. Save it again") }
+    if from + text.len() > MAX_SAVED_BYTES { fail error(.Invalid, "This text is too long to save") }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(c.at), if from == 0 { .CreateNew } else { .Append }, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    } catch { e => fail cant_collect(e.kind) }
+    c.bytes += text.len()
+    let .Some(last) = end else {
+        let bytes = c.bytes
+        is_kept = core.state.with({ mut s =>
+            if s.outbox(work.client).is_none() { return false }
+            // The oldest makes room: it was given up, or the client would have gone on with it.
+            let mine = [i for i in 0..s.panels.coming.len() if s.panels.coming[i].client == work.client]
+            if mine.len() >= MAX_SAVES { if s.panels.coming.try_remove(mine[0]) is .Some(o) { s.add_job(.DropTexts { files: [o.at.clone()] }) } }
+            s.panels.coming.push(c.clone())
+            true
+        })
+        return .Taken { bytes }
+    }
+    protocol.Tools.save(tool_place, protocol.FileToSave { path: path.clone(), text_in: c.at.clone(), end: last.clone() })?
+}
+
+priv fn cant_collect(kind: std.sys.IoKind) -> protocol.Error { error(.Storage, "The server can't keep this text while it comes: ${kind.message()}") }
