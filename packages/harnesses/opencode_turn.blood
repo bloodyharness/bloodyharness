@@ -17,6 +17,8 @@ priv const OC_QUIET_NS: u64 = 5 * SECOND
 priv const OC_TEND_NS: u64 = 3 * SECOND
 /// How many of the newest messages to read after a lost connection.
 priv const OC_MISSED: u64 = 200
+/// How many parts of 200 of the user's messages to look through for one of them.
+priv const OC_PARTS: u64 = 50
 
 bundle OcNeeds = { AgentNeeds, Request, std.sys.Random }
 
@@ -227,22 +229,52 @@ priv fn OpenCode.read_lists(mut c: OpenCode, cancel: std.tasks.CancelToken) need
     match commands { .Ok(text) => c.commands = read_oc_commands(text), .Err(.Refused { .. }) => (), .Err(t) => fail t.clone() }
 }
 
-/// Begins a new conversation, or goes on with `session`.
-priv fn OpenCode.open(mut c: OpenCode, session: str, instructions: Option<str>, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+/// Finds a conversation from before.
+priv fn OpenCode.find(mut c: OpenCode, session: str, cancel: std.tasks.CancelToken) -> OcSession needs { OcNeeds } fails { Trouble } {
+    if !is_oc_id(session) { fail .Refused { code: NOT_FOUND, message: "" } }
+    let .Some(found) = read_oc_session(c.get("/api/session/$session", cancel)?) else { fail .Broken { message: "It has a conversation without an ID" } }
+    // Two threads of ours would write to one conversation.
+    if found.id != session { fail .Broken { message: "It went on with another conversation than the one it was asked for" } }
+    // It would work in that folder.
+    if !found.folder.is_empty() && !is_same_folder(found.folder, c.start.folder) { fail .Refused { code: 0, message: "This conversation belongs to the folder ${tools.visible_name(found.folder)}. Start a new thread" } }
+    found
+}
+
+/// Copies the beginning of a conversation, and answers the ID of the copy. The first one stays as it is.
+priv fn OpenCode.copy(mut c: OpenCode, from: protocol.HarnessFrom, cancel: std.tasks.CancelToken) -> str needs { OcNeeds } fails { Trouble } {
+    let old = c.find(from.session_id, cancel)?
+    let before = match from.until { .Before { message_id } => message_id.clone(), .Through { message_id } => c.next_own(old.id, message_id, cancel)? }
+    let (status, text) = c.ask(.Post, "/api/session/${old.id}/fork", oc_fork(before), 1, cancel)?
+    if status >= 300 { fail .Refused { code: 0, message: if read_oc_fault(text) == "MessageNotFoundError" { OC_NO_MESSAGE.clone() } else { read_oc_error(text, "It copied no conversation, and answered with status $status") } } }
+    let .Some(new) = read_oc_session(text) else { fail .Broken { message: "It copied a conversation, but didn't say its ID" } }
+    if new.id == old.id { fail .Broken { message: "It didn't copy the conversation" } }
+    new.id.clone()
+}
+
+priv const OC_NO_MESSAGE: str = "It doesn't have that message any more. Start a new thread"
+
+/// The user's message that came after `id`. Empty when that was the last one.
+priv fn OpenCode.next_own(mut c: OpenCode, session: str, id: str, cancel: std.tasks.CancelToken) -> str needs { OcNeeds } fails { Trouble } {
+    let base = "/api/session/$session/message?type=user&limit=200"
+    let path = "$base&order=desc"
+    let newer = ""
+    for _ in 0..OC_PARTS {
+        let .Some((ids, next)) = read_oc_ids(c.get(path, cancel)?) else { break }
+        for x in ids { if x == id { return newer }; newer = x.clone() }
+        if ids.is_empty() || next.is_empty() { break }
+        path = "$base&cursor=${oc_escaped(next)}"
+    }
+    fail .Refused { code: 0, message: OC_NO_MESSAGE.clone() }
+}
+
+/// Begins a new conversation, or goes on with `session`, which may be a copy that was just made.
+priv fn OpenCode.open(mut c: OpenCode, session: str, is_copy: bool, instructions: Option<str>, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
     c.read_lists(cancel)?
-    let text = if session.is_empty() {
+    let found = if session.is_empty() {
         let (status, text) = c.ask(.Post, "/api/session", oc_new_session(c.start.folder), 1, cancel)?
         if status >= 300 { fail .Refused { code: 0, message: read_oc_error(text, "It began no conversation, and answered with status $status") } }
-        text
-    } else {
-        if !is_oc_id(session) { fail .Refused { code: NOT_FOUND, message: "" } }
-        c.get("/api/session/$session", cancel)?
-    }
-    let .Some(found) = read_oc_session(text) else { fail .Broken { message: "It began a conversation without an ID" } }
-    // Two threads of ours would write to one conversation.
-    if !session.is_empty() && found.id != session { fail .Broken { message: "It went on with another conversation than the one it was asked for" } }
-    // It would work in that folder.
-    if !session.is_empty() && !found.folder.is_empty() && !is_same_folder(found.folder, c.start.folder) { fail .Refused { code: 0, message: "This conversation belongs to the folder ${tools.visible_name(found.folder)}. Start a new thread" } }
+        read_oc_session(text) ?? fail .Broken { message: "It began a conversation without an ID" }
+    } else { c.find(session, cancel)? }
     let path = "/api/experimental/session/${found.id}/instructions/entries/$OC_OURS"
     // Those of an earlier turn stay in the conversation otherwise.
     let kept = if instructions is .Some(words) && !words.trim().is_empty() { c.put(.Put, path, "{\"value\":${std.json.encode(words)}}", 3, cancel)? } else {
@@ -253,13 +285,13 @@ priv fn OpenCode.open(mut c: OpenCode, session: str, instructions: Option<str>, 
     c.effort = found.effort.clone()
     c.mode = found.mode.clone()
     c.session = found.id.clone()
-    if session.is_empty() { on_event(.Session { id: found.id.clone() }) }
+    if session.is_empty() || is_copy { on_event(.Session { id: found.id.clone() }) }
     if kept is .Some(why) { fail .Refused { code: 0, message: "It didn't take your instructions. Remove them, or use \"Connect through: ACP\". It said: $why" } }
 }
 
 priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } { a == b || (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone()) }
 
-priv fn OpenCode.can(c: OpenCode) -> protocol.HarnessCan { protocol.HarnessCan { models: true, efforts: true, modes: true, commands: !c.commands.is_empty(), resume: true, instructions: true } }
+priv fn OpenCode.can(c: OpenCode) -> protocol.HarnessCan { protocol.HarnessCan { fork_at_message: true, fork_at_end: true, models: true, efforts: true, modes: true, commands: !c.commands.is_empty(), resume: true, instructions: true } }
 
 priv fn OpenCode.efforts(c: OpenCode) -> Vec<str> { if c.models.find({ m => m.info.id == c.model }) is .Some(m) { m.info.efforts.clone() } else { [] } }
 
@@ -295,9 +327,6 @@ priv fn OpenCode.set_up(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std
 
 // -------------------------------------------------------------------- a turn
 
-/// Whether this program has the conversation of `turn`, or none yet.
-fn OpenCode.is_fit_for(c: OpenCode, turn: protocol.HarnessTurn) -> bool { c.session.is_empty() || c.session == turn.session_id }
-
 /// Makes it ready, if it isn't, and has it answer.
 fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds, Wire } fails { Trouble } {
     provide { http.tls.Live, http.DnsLookup } {
@@ -325,7 +354,16 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
         if has_been_lost(feed) { fail .Broken { message: "It gives no news" } }
         c.wait(LOOK_NS)?
     }
-    if c.session.is_empty() { c.open(turn.session_id, turn.instructions, cancel, on_event)? }
+    // Another version of the thread has another conversation. What still works in this one belongs to no reply.
+    if !c.session.is_empty() && (turn.from.is_some() || c.session != turn.session_id) {
+        c.stop()?
+        c.session = ""
+        c.context = .None
+    }
+    if c.session.is_empty() {
+        let copy = if turn.from is .Some(from) { c.copy(from, cancel)? } else { "" }
+        c.open(if copy.is_empty() { turn.session_id.clone() } else { copy.clone() }, !copy.is_empty(), turn.instructions, cancel, on_event)?
+    }
     c.set_up(turn, cancel)?
     // What was said until now belongs to no turn of ours.
     let _ = take_heard(feed)
@@ -333,6 +371,7 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
     if c.context is .Some(context) { on_event(.Context { context }) }
     let g = OcTurn {}
     c.send_text(mut g, turn.text, cancel)?
+    if !g.ours.is_empty() { on_event(.Placed { message_id: g.ours.clone() }) }
     let sent_at = std.sys.Clock.now()
     let quiet_since = sent_at
     let noted_at = sent_at
@@ -462,7 +501,7 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .Created { title, .. } => { if g.names.len() < MAX_CALLS { g.names.insert(said.session.clone(), title.clone()) }; return .None }
         .Notice { message, child } => { if ours { let _ = g.children.remove(child); let _ = g.came_back.insert(child.clone()); let _ = g.notices.insert(message.clone()) }; return .None }
         .Delivered { message } => {
-            if ours && !g.notices.remove(message) && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true }
+            if ours && !g.notices.remove(message) && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true; on_event(.Placed { message_id: message.clone() }) }
             return .None
         }
         .Call { call, .. } => if !ours { c.show_call(mut g, said.session, call, now, on_event)?; return .None }

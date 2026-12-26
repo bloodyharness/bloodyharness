@@ -221,7 +221,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Parts 2 to 4 aren't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
+Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message (the first half of part 2) is written, and not yet compiled or tested. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -255,8 +255,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 - **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
 - **Stop** is `POST …/interrupt`. It is repeated until `/api/session/active` is empty twice, because the first one can come before the turn has begun. If that takes more than 5 seconds, the program is ended.
 - **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our protocol still needs a command for it. Our own queue stays, and OpenCode's isn't used.
-- **Editing and trying again** is `POST …/fork` with `before`, the ID of the message. The old session stays, so switching between versions means switching between sessions. For this we have to store which message of ours has which ID there, and which session belongs to which version.
-- **Undo** is `revert/stage` with `files: true` and then `revert/commit`. `DELETE …/revert` takes the first step back, so the user can see the files before deciding. It only works while nothing runs.
+- **Going back** is described [below](#going-back-in-opencode), with undo and sending during a turn.
 - **Modes** are OpenCode's agents that aren't hidden and not only subagents, such as `build` and `plan`. **Efforts** are the variants of a model. Our "Never asks" answers its questions with yes and changes no rule in OpenCode.
 - **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
 - **Test** asks `/api/info` (version), `/api/provider`, `/api/integration` (what is logged in), `/api/model` and `/api/agent`. None of them asks a model. A request for a login is never sent: that stays with `opencode auth login`.
@@ -301,7 +300,46 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 3. Sending during a turn, together with the same for Codex.
 4. Sharing one program, as a setting.
 
-**To be found out with the real program:** whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
+**To be found out with the real program:** how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
+
+### Going back in OpenCode
+
+**Editing, another reply, and a copy in a new thread.** Each version of a thread gets a conversation of its own in OpenCode, so that no version changes what another remembers. `POST …/fork` makes it, with `before`, the ID of one of the user's messages. The first conversation stays as it is.
+
+- **Each reply knows its place:** the conversation, and OpenCode's IDs of the first and the last message of the user that it answers (`Message.place`). It belongs to the reply and not to the message, because another reply to the same message is in another conversation. Clients don't get it.
+- **The copy is made with the next message,** not before. Until then the thread keeps what to copy (`ThreadHarness.from`). So a failed start can be tried again, and nothing needs OpenCode to run.
+- **Editing the message X** copies everything before X. **Another reply** does the same, and sends X once more. For the first message there is nothing to copy, and a new conversation begins.
+- **Choosing a version** goes on in the conversation of its last reply. If that one went on in another version, or belongs to another thread, it is copied up to there.
+- **A copy in a new thread** never writes to the conversations of the first one. It has to end with a reply.
+- **The program stays,** with what earlier replies left running. What it still works on in the old conversation is stopped.
+- **Files stay as they are,** as with our own models.
+
+What went through ACP has no place. So an earlier message of that time can't be edited, apart from the first one, and the app says why. The code is `packages/server/harness_versions.blood` and `OpenCode.copy`.
+
+**Undo with the files,** not built. `revert/stage` with `files: true` puts the files back to before a message, `DELETE …/revert` takes that back, and `revert/commit` makes it last. The plan:
+
+1. "Go back to here, with the files" on one of the user's messages. The server asks `GET …/diff` for that message up to the last one, which changes nothing, and the app shows the files.
+2. After a yes, the files are put back, and the thread goes on as after editing, with the text of the message in the input.
+3. The version that is left behind stays. Choosing it doesn't bring its files back, and the app says so.
+
+It is refused while anything works. It is only offered if the user's OpenCode keeps snapshots: with `"snapshots": false` there is nothing to go back to.
+
+**Sending during a reply,** not built. `POST …/prompt` with `delivery: "steer"` and `resume: false`. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply". Only for a harness that can `steer`.
+
+- The message is shown in the reply, at the place where OpenCode took it in. If the reply ends first, it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
+- Codex has the same with `turn/steer`, so the command in our protocol is for both.
+
+**To be found out with the real program,** all in one run:
+
+| Question | It decides |
+|---|---|
+| Does a copy have new message IDs, and the instructions, model and mode of the first? | Nothing in our plan needs the old IDs. The others are set again anyway |
+| Can a conversation be copied while it works? | Whether a copy in a new thread has to wait |
+| Does undo work without git, and with files that a command made? | What the app may promise |
+| Does it overwrite what the user changed in a file since? | Which warning the app shows |
+| Does a copy know the files' earlier states? | Whether undo works in the copy, or has to be done in the first conversation and taken back there |
+| Does a message without `resume` wait after the reply has ended? | Whether it can be taken back |
+| How much memory do 1, 3 and 6 threads take, in one program and in one each? | Whether sharing is worth it |
 
 ## Codex
 
