@@ -234,10 +234,15 @@ Not installed here. Version 0.180.0, Apache 2.0. [Documentation](https://learn.c
 
 ### How we will connect
 
-Designed on 26 December 2026 from the [documentation](https://learn.chatgpt.com/docs/app-server) and the [schema](https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/json) that Codex generates from its own code. Nothing of it was tried with the real program yet.
+Built on 26 December 2026 from the [documentation](https://learn.chatgpt.com/docs/app-server) and the [schema](https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/json) that Codex generates from its own code, and tested with a pretend one (`mock-harness codex`). **The real program was never started.** What to look at first with it:
+
+1. Whether `thread/resume` takes the user's sandbox and approval settings again, or keeps those of the last turn. Nobody says. So after each resume we ask for a new conversation that is never saved (`ephemeral`), read what the user's own settings allow, and send exactly that if the old conversation has other rights. If Codex doesn't say it, "Default" is refused in that conversation. Within a running program, a mode counts "for this turn and subsequent turns", as the schema says, and "Default" sends the first rights back, with every message from then on, because Codex can refuse a message and then nothing of it counts.
+2. The words of the error for a conversation that is gone. We look for "no rollout" and "not found".
+3. Whether `item/started` always comes before the question about a change of files. Without it, the change can only be refused.
+4. What a new file's `diff` holds. We take it for the whole text of the file.
 
 - **One `codex app-server` for each thread,** as with ACP, with JSON lines over its input and output. We say `initialize` as `bloodyharness`, without the experimental parts, so that only what OpenAI calls stable is used.
-- **A conversation** begins with `thread/start` and goes on with `thread/resume` and `excludeTurns`, because we have our own copy. A message is `turn/start` with its text, model and effort. The user's instructions go into `developerInstructions`, which adds to Codex's own instead of replacing them.
+- **A conversation** begins with `thread/start` and goes on with `thread/resume` and `excludeTurns`, because we have our own copy. A message is `turn/start` with its text, model and effort. The user's instructions go into `developerInstructions`, which adds to Codex's own instead of replacing them. It takes the place of a `developer_instructions` in the user's Codex settings, so it is only sent when there are any here.
 
 | Codex says | We show |
 |---|---|
@@ -247,12 +252,13 @@ Designed on 26 December 2026 from the [documentation](https://learn.chatgpt.com/
 | `turn/completed` | The end: `completed`, `interrupted`, or `failed` with its message. `usageLimitExceeded` and `unauthorized` get words of their own |
 | `error` with `willRetry` | Nothing. The turn goes on |
 
-- **Questions** are requests for a command, for a change, or for more rights. The choices are "Allow", "Allow for this session" and "Refuse", which are `accept`, `acceptForSession` and `decline`. Offers to change Codex's own rules aren't shown, because we never change its configuration. A question about the network shows the host. A change is shown with the diff of its item, and if there is none, nobody can agree to it. Every other request, also a form of an MCP server, is refused, and the card says so.
+- **Questions** are requests for a command, for a change, or for more rights. The choices are "Allow", "Allow for this session" and "Refuse", which are `accept`, `acceptForSession` and `decline`. Offers to change Codex's own rules aren't shown, because we never change its configuration. A question about the network shows the host. A change is shown with the diff of its item, and if there is none, nobody can agree to it. If the change becomes another one while the question waits, the answer counts as a no. Every other request, also a form of an MCP server, is refused, and the card says so.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
 - **Later:** steering, forking (`thread/fork`, `lastTurnId`), usage limits, and the login with a link and a code.
-- **Entries of today:** one with `known: "codex"` and the adapter `codex-acp` goes on as it is. Its page offers to change over, once `codex` itself is there. Its old threads keep the adapter, if their sessions can't be taken up by `codex app-server`. That has to be tried.
+- **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
+- **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 
 ## ACP and the others
 
@@ -265,7 +271,7 @@ Read again on 26 December 2026, on the vendors' own pages and in the [registry](
 | Harness | Command | Install command that we show | Login or plan | Rule for other programs | Pages |
 |---|---|---|---|---|---|
 | OpenCode | `opencode acp` | `curl -fsSL https://opencode.ai/v2/install \| bash` | Your own providers | None found | [ACP](https://opencode.ai/docs/acp/) |
-| Codex | `codex-acp`, an adapter that brings its own Codex | `npm install -g @agentclientprotocol/codex-acp @openai/codex`, the second one for its login | ChatGPT plan or OpenAI key | See [Codex](#codex). Shown in the app | [Adapter](https://github.com/agentclientprotocol/codex-acp) |
+| Codex | `codex app-server`, not ACP | `npm install -g @openai/codex` | ChatGPT plan or OpenAI key | See [Codex](#codex). Shown in the app | [Repository](https://github.com/openai/codex) |
 | Antigravity, which replaced Gemini CLI for private users | `agy acp` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | Google account, also a free one | Allowed: "wrapping it with a third-party user interface (e.g., via agent client protocol)". Using its login directly in other software isn't. An answer in Google's forum says no to a commercial plugin | [Terms](https://antigravity.google/terms), [install](https://antigravity.google/docs/cli/install) |
 | Gemini CLI | `gemini --acp` | `npm install -g @google/gemini-cli` | Company plans (Code Assist) and paid keys, since 18 June 2026 | Other software must not use its login by itself. We run the program, and its ACP mode is documented | [ACP](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/acp-mode.md), [terms](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md) |
 | GitHub Copilot | `copilot --acp` | `npm install -g @github/copilot` | Copilot plan. A preview | The docs name "custom frontends" as a use | [ACP](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) |
@@ -296,8 +302,8 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 - [x] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness, and with the real OpenCode 2.6.3 and pretend models.
 - [ ] **2. Claude Code.** Built, with our server program as its permission hook, and tested with a pretend one. Missing: an independent review, and [the first real try](#the-first-real-try).
 - [ ] **3. OpenCode** through its own server, with steering, undo and versions.
-- [ ] **4. Codex.** Needs its installation on this Mac.
-- [x] **The others by name,** through ACP, in "Add a harness". Codex needs an adapter from npm until step 4 is done.
+- [ ] **4. Codex.** Built, and tested with a pretend one. Missing: a first real try, which needs its installation and the user's login.
+- [x] **The others by name,** through ACP, in "Add a harness".
 - [ ] **5. The others,** tested with the real programs, one after the other, as far as the user has them.
 - [ ] An independent review of permissions and of what a hostile harness or project can do, before release.
 
