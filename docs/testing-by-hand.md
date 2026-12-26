@@ -281,6 +281,8 @@ You need a thread in a project with Git. On Linux the key is Ctrl+Shift+D.
 - [ ] **This thread** has only what this thread changed, and says how many commands ran. "Undo" there takes back a change of our own tools.
 - [ ] Click a file name in the line of a card that changed it. The change opens. A click beside the name still opens the card.
 - [ ] A picture, a deleted file and a file kept by Git LFS say what they are instead of showing lines.
+- [ ] Right-click a changed file, then "Undo this file…". The difference shows, and the question says what is lost. After "Undo", the file is as in the last commit, and what it was is in the Trash. Try a new file and a deleted one, too.
+- [ ] On a machine without a Trash, or in a project on a disk without one, a second question says that nothing brings it back.
 - [ ] A project without Git has only "This thread", and a line says why.
 - [ ] A project on another machine works the same once its server is updated.
 - [ ] Settings > General > On this computer > What has changed: try each.

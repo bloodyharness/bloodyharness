@@ -1,6 +1,6 @@
 # Changes
 
-Status: steps 1 to 4 are built, 2026-12-26. "Undo this file" (step 5) isn't.
+Status: all steps are built, 2026-12-26.
 
 ## Goal
 
@@ -81,11 +81,13 @@ One look runs at a time on a server, in a second process that ends after at most
 
 ## Undo this file
 
-The last step. It is in the menu of a row and always asks, with what will be lost: "Put parser.c back as in the last commit? 12 lines of yours or the agent's go." Nothing does this by itself, and no model can.
+"Undo this file…" is in the menu of a row and of the open file. It first shows the difference, and then always asks "Undo the changes to this file?", with what will be lost: "12 lines that were added go, and 3 that were removed come back." Nothing does this by itself, and no model can.
 
-- It applies only to the version that you see. If the file has changed since, it does nothing and shows the new difference.
-- The present version goes into the Trash first. If the machine has none, the question says that nothing brings it back.
-- A new file goes into the Trash. A deleted file comes back.
+- It applies only to the version that you see. If the file has changed since, it does nothing, says so and shows the new difference.
+- A copy of the present version goes into the Trash first. If that can't be done, nothing happens, and a second question says that nothing brings it back. The Trash doesn't know where the file was, so "Put Back" in the Finder doesn't lead there. Drag it out instead.
+- A new file goes into the Trash. A deleted file comes back, with its folders.
+- The text of the commit replaces the file in one step, as when a file is saved. The right to run it is set as Git has it. A file with CR LF keeps those where Git converts them.
+- It isn't offered for links, conflicts, repositories, files that are too large to compare, and those that Git LFS or another program makes. Only Git can put these back.
 - What is staged stays staged, since we don't write into `.git`.
 - A file with unsaved text in the app is refused until you save or discard that.
 
@@ -117,7 +119,9 @@ A server with this names the feature `changes`. An app that doesn't find it hide
 - `Changes { new_files, again }` answers with the list or with why there is none. `again` asks for a new look.
 - `Change { path, around }` answers with one difference and the version it is of.
 - `Watch` can also name the changes. `FilesChanged` then says that they are different.
-- `PutBack { path, version }` will be the undo.
+- `PutBack { path, version, for_good }` is the undo, for a server that names the feature `put-back`. It answers `Done`, or `NotDone` with `Changed` or `NoTrash`. Then nothing has happened. Only an error can mean that it isn't clear, and then says so.
+
+The tools' part, `Tools.put_back`, is shared with the undo of what a harness changed. It can also keep the copy in a file of ours, from which the same call takes it back.
 
 ## Steps
 
