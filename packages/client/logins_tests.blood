@@ -177,7 +177,7 @@ priv fn begin_with(logins: std.sync.Shared<std.sync.Mutex<Logins>>, secret: str,
 priv fn stop_login(logins: std.sync.Shared<std.sync.Mutex<Logins>>, number: u64) { std.sync.Shared.with_mutex(logins, { mut l => l.stop(number) }) }
 
 test "the socket answers only what the ssh of a running login started" {
-    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
         let logins = std.sync.Shared.new_mutex(Logins {})
         defer release_logins(move logins)
         let folder = make_login_folder()?
@@ -185,7 +185,7 @@ test "the socket answers only what the ssh of a running login started" {
         let above = tools.parent_of(std.sys.Process.pid().to_i32()) ?? 0
         assert above > 1
         scope {
-            let work = fork { answer_ssh(logins, folder) }
+            let work = fork { answer_ssh(logins, folder, folder, "/") }
             defer { stop_answering(logins); std.tasks.Task.join_ok(move work) }
             // Nothing logs in.
             assert visit(folder, "").is_none() && visit(folder, "one").is_none()
@@ -208,5 +208,276 @@ test "the socket answers only what the ssh of a running login started" {
             stop_login(logins, third)
         }
         assert !(std.sys.Fs.exists(folder) ?? true)
+    }
+}
+
+// ------------------------------------------------------------ the keychain
+
+/// What was asked of it, and what is in it.
+priv struct Drawer { inside: Vec<(KeyName, str)> = [], is_closed: bool = false, refuses: bool = false, asked: Vec<bool> = [] }
+
+priv layer PretendKeychain(drawer: std.sync.Shared<std.sync.Mutex<Drawer>>): Keychain {
+    fn is_there() -> bool { true }
+    fn find(name: KeyName, asks: bool) -> KeyFound {
+        std.sync.Shared.with_mutex(drawer, { mut d =>
+            d.asked.push(asks)
+            // Closed until someone is there to open it.
+            if d.is_closed && !asks { return .Closed }
+            for x in d.inside { if x.0 == name { return .Text { text: protocol.Secret { value: x.1.clone() } } } }
+            .Nothing
+        })
+    }
+    fn keep(name: KeyName, text: protocol.Secret) -> bool {
+        std.sync.Shared.with_mutex(drawer, { mut d => if d.refuses { return false }; d.inside.retain({ x => x.0 != name }); d.inside.push((name.clone(), text.value.clone())); true })
+    }
+    fn forget(name: KeyName) -> bool { std.sync.Shared.with_mutex(drawer, { mut d => if d.refuses { return false }; d.inside.retain({ x => x.0 != name }); true }) }
+}
+
+/// Does what is waiting for the keychain, as the task would.
+priv fn work(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str) needs { Keychain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.new<KeyJob>(0)
+    // One job can lead to another.
+    for _ in 0..3u64 { hand_out(logins, jobs); std.sync.Channel.close(jobs); keep_keys(logins, jobs, base, "/h"); std.sync.Channel.release(move jobs); jobs = std.sync.Channel.new<KeyJob>(0) }
+    std.sync.Channel.release(move jobs)
+}
+priv const WAY: str = "me@box "
+priv const KEY_ASKS: str = "Enter passphrase for key '/k': "
+
+/// Logs in on `way`, where everything works that is typed. Answers what `ssh` got, and whether the user was asked.
+priv fn pass(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str, way: str, prompt: str, typing: Option<(str, bool)>, works: bool = true) -> (Option<str>, bool) needs { Keychain, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (n, first) = std.sync.Shared.with_mutex(logins, { mut l =>
+        l.news.clear()
+        let n = l.begin(Login { number: 0, secret: "s${l.next}", process: 5, server_id: "s1", request: 0, way: way.clone(), machine: "box", may_ask: typing.is_some() })
+        (n, ask_for(mut l, n, 5, prompt))
+    })
+    work(logins, base)
+    std.sync.Shared.with_mutex(logins, { mut l =>
+        let was_asked = l.open.len() == 1
+        if was_asked && typing is .Some((text, remember)) { l.answer(l.open[0].id, .Text { text: protocol.Secret { value: text.clone() }, remember }) }
+        let said = l.take_answers(0)
+        let got: Option<str> = if first is .Some(f) { .Some(f.clone()) } else if said.len() == 1 { .Some(said[0].1.clone()) } else { .None }
+        let _ = l.end(n, works && got.is_some(), !works)
+        (got, was_asked)
+    })
+}
+
+/// The app was closed and starts again.
+priv fn restart(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str) needs { std.sys.Fs } {
+    let there = store.load_logins(base)
+    std.sync.Shared.with_mutex(logins, { mut l => l.kept.clear(); l.has_chain = true; l.remembered = there.clone() })
+}
+priv fn inside(drawer: std.sync.Shared<std.sync.Mutex<Drawer>>) -> Vec<(KeyName, str)> { std.sync.Shared.with_mutex(drawer, { mut d => d.inside.clone() }) }
+/// For which servers something is kept, and whether anything went wrong, since the last [[pass]].
+priv fn kept_for(logins: std.sync.Shared<std.sync.Mutex<Logins>>) -> Option<(Vec<str>, bool)> {
+    std.sync.Shared.with_mutex(logins, { mut l =>
+        let found: Option<(Vec<str>, bool)> = .None
+        let trouble = false
+        for n in l.news { if n is .KeptLogins { server_ids, problem } { trouble = trouble || problem.is_some(); found = .Some((server_ids.clone(), trouble)) } }
+        found
+    })
+}
+priv fn box_at(id: str, host: str) -> protocol.SavedServer { protocol.SavedServer { id: id.clone(), name: id.clone(), reach: .Ssh { host: host.clone() } } }
+priv fn settle_now(logins: std.sync.Shared<std.sync.Mutex<Logins>>) { std.sync.Shared.with_mutex(logins, { mut l => l.settle() }) }
+
+/// What a test of the keychain needs. `me@box` is in the list of servers.
+priv linear struct Kit { dir: std.r#test.TempDir, logins: std.sync.Shared<std.sync.Mutex<Logins>>, drawer: std.sync.Shared<std.sync.Mutex<Drawer>> }
+priv fn Kit.open() -> Kit needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, protocol.Error } {
+    let dir = std.r#test.TempDir.with_prefix("bh-keys")?
+    errdefer { std.r#test.TempDir.close(move dir) ?? () }
+    store.save_servers(dir.path(), protocol.ServerList { servers: [box_at("s1", "me@box")] })?
+    Kit { dir: move dir, logins: std.sync.Shared.new_mutex(Logins { has_chain: true }), drawer: std.sync.Shared.new_mutex(Drawer {}) }
+}
+priv fn Kit.close(move k: Kit) needs { std.sys.Fs } {
+    let Kit { dir, logins, drawer } = move k
+    release_logins(move logins)
+    std.sync.Shared.release_mutex(move drawer)
+    std.r#test.TempDir.close(move dir) ?? ()
+}
+
+test "a password goes into the keychain only if the user wants it and it worked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Kit.open()?
+        defer k.close()
+        let base = k.dir.path().clone()
+        provide { PretendKeychain(k.drawer) } {
+            // Without the tick, and with a wrong one.
+            assert pass(k.logins, base, WAY, ASKS, .Some(("tea", false))) == (.Some("tea"), true)
+            work(k.logins, base)
+            restart(k.logins, base)
+            assert pass(k.logins, base, WAY, ASKS, .Some(("milk", true)), false).1
+            work(k.logins, base)
+            assert inside(k.drawer).is_empty() && store.load_logins(base).is_empty()
+            assert pass(k.logins, base, WAY, ASKS, .Some(("tea", true))) == (.Some("tea"), true)
+            work(k.logins, base)
+            assert inside(k.drawer) == [(KeyName { way: WAY.clone(), prompt: ASKS.clone() }, "tea")] && kept_for(k.logins) == .Some((["s1"], false))
+            // The password isn't in any file of ours.
+            for e in std.sys.Fs.list("$base/app")? { assert !std.sys.Fs.read_text("$base/app/${e.name}")?.contains("tea") }
+            // After a new start, nobody is asked, also when nobody is there.
+            restart(k.logins, base)
+            assert pass(k.logins, base, WAY, ASKS, .None) == (.Some("tea"), false)
+            // Another machine doesn't get it.
+            restart(k.logins, base)
+            assert pass(k.logins, base, "me@other ", ASKS, .None) == (.None, false)
+        }
+    }
+}
+
+test "a wrong password leaves the keychain, and one that may not be read stays there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Kit.open()?
+        defer k.close()
+        let base = k.dir.path().clone()
+        provide { PretendKeychain(k.drawer) } {
+            let _ = pass(k.logins, base, WAY, ASKS, .Some(("tea", true)))
+            work(k.logins, base)
+            // As after an update of the app, while it connects by itself: the system isn't let ask, and the user neither.
+            restart(k.logins, base)
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.is_closed = true; d.asked.clear() })
+            assert pass(k.logins, base, WAY, ASKS, .None) == (.None, false) && inside(k.drawer).len() == 1
+            // Once the user waits, the system may ask.
+            assert pass(k.logins, base, WAY, ASKS, .Some(("", false))) == (.Some("tea"), false)
+            assert std.sync.Shared.with_mutex(k.drawer, { mut d => d.asked.clone() }) == [false, true]
+            // It was changed on the machine.
+            restart(k.logins, base)
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.is_closed = false })
+            assert pass(k.logins, base, WAY, ASKS, .None, false).0 == .Some("tea")
+            work(k.logins, base)
+            assert inside(k.drawer).is_empty() && store.load_logins(base).is_empty() && kept_for(k.logins) == .Some(([], false))
+            // Someone took it out in another program.
+            let _ = pass(k.logins, base, WAY, ASKS, .Some(("tea", true)))
+            work(k.logins, base)
+            restart(k.logins, base)
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.inside.clear() })
+            assert pass(k.logins, base, WAY, ASKS, .Some(("coffee", false))) == (.Some("coffee"), true)
+            work(k.logins, base)
+            assert store.load_logins(base).is_empty()
+        }
+    }
+}
+
+test "what no saved server needs any more leaves the keychain" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Kit.open()?
+        defer k.close()
+        let base = k.dir.path().clone()
+        provide { PretendKeychain(k.drawer) } {
+            // A test of a server that isn't saved keeps nothing there, until it is.
+            let _ = pass(k.logins, base, "you@new ", "you@new's password: ", .Some(("tea", true)))
+            work(k.logins, base)
+            assert inside(k.drawer).is_empty()
+            store.save_servers(base, protocol.ServerList { servers: [box_at("s1", "me@box"), box_at("s2", "you@new")] })?
+            settle_now(k.logins)
+            work(k.logins, base)
+            assert inside(k.drawer).len() == 1 && kept_for(k.logins) == .Some((["s2"], false))
+            // A key of both.
+            let _ = pass(k.logins, base, WAY, KEY_ASKS, .Some(("key", true)))
+            work(k.logins, base)
+            let _ = pass(k.logins, base, "you@new ", KEY_ASKS, .None)
+            work(k.logins, base)
+            assert inside(k.drawer).len() == 2 && kept_for(k.logins) == .Some((["s1", "s2"], false))
+            store.save_servers(base, protocol.ServerList { servers: [box_at("s1", "me@box")] })?
+            settle_now(k.logins)
+            work(k.logins, base)
+            assert inside(k.drawer) == [(KeyName { way: "", prompt: KEY_ASKS.clone() }, "key")] && kept_for(k.logins) == .Some((["s1"], false))
+            // The system says no: it stays in our list, and the user is told.
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.refuses = true })
+            std.sync.Shared.with_mutex(k.logins, { mut l => l.forget_everywhere(WAY) })
+            work(k.logins, base)
+            assert store.load_logins(base).len() == 1 && kept_for(k.logins) == .Some((["s1"], true))
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.refuses = false })
+            std.sync.Shared.with_mutex(k.logins, { mut l => l.forget_everywhere(WAY) })
+            work(k.logins, base)
+            assert inside(k.drawer).is_empty() && store.load_logins(base).is_empty()
+            // Nor does it take one.
+            std.sync.Shared.with_mutex(k.drawer, { mut d => d.refuses = true })
+            let _ = pass(k.logins, base, WAY, ASKS, .Some(("tea", true)))
+            work(k.logins, base)
+            assert store.load_logins(base).is_empty() && kept_for(k.logins) == .Some(([], true))
+        }
+    }
+}
+
+/// `secret-tool` as a script that keeps one file for each entry, and notes its arguments.
+priv const PRETEND_TOOL: str = r#"#!/bin/sh
+D=$(dirname "$0")
+echo "$@" >>"$D/said"
+[ -f "$D/off" ] && { echo "No one keeps secrets here" >&2; exit 1; }
+what=$1; shift
+[ "$what" = store ] && shift 2
+f="$D/$(echo "$@" | cksum | tr ' ' -)"
+case $what in store) cat >"$f" ;; lookup) [ -f "$f" ] || exit 1; cat "$f" ;; clear) [ -f "$f" ] || exit 1; mv "$f" "$D/gone" ;; esac
+"#
+
+test "secret-tool gets a password through its input only" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let k = Kit.open()?
+        defer k.close()
+        let tool = "${k.dir.path()}/secret-tool"
+        std.sys.write_text(tool, PRETEND_TOOL)?
+        assert !has_secret_tool("${k.dir.path()}/none") && (try std.sys.Process.run_status(std.sys.Command { args: ["700", tool.clone()], ..std.sys.command("/bin/chmod") })).is_ok()
+        let name = KeyName { way: WAY.clone(), prompt: ASKS.clone() }
+        assert has_secret_tool(tool) && find_secret(tool, name) == .Nothing && forget_secret(tool, name)
+        // Exactly as it was typed.
+        assert keep_secret(tool, name, " tea  ") && find_secret(tool, name) == (KeyFound.Text { text: protocol.Secret { value: " tea  " } })
+        assert find_secret(tool, KeyName { way: "other ", prompt: ASKS.clone() }) == .Nothing
+        assert forget_secret(tool, name) && find_secret(tool, name) == .Nothing
+        assert !std.sys.Fs.read_text("${k.dir.path()}/said")?.contains("tea")
+        std.sys.write_text("${k.dir.path()}/off", "")?
+        assert !has_secret_tool(tool) && find_secret(tool, name) == .Closed && !keep_secret(tool, name, "tea") && !forget_secret(tool, name)
+    }
+}
+
+test "the way to a saved server is the one that its login has" {
+    let settings = SshSettings { program: "ssh", env: [], home: "/h", asks: false }
+    for (host, jumps, key) in [("me@box", Vec.new<str>(), ""), ("me@box", ["a", "b@c"], "~/k.pem"), ("box", [], "/k")] {
+        let target = through_ssh(settings, Way { host: host.clone(), jumps: jumps.clone(), key: key.clone() })?
+        std.test.assert_eq(host, way_to("/h", .Ssh { host: host.clone(), jumps: jumps.clone(), key: key.clone() }), target.way())
+    }
+}
+
+/// What the ssh of a login that nobody watches gets on [[WAY]]. If it can't have an answer, it is ended, as whoever
+/// started it would do.
+priv fn ask_as(logins: std.sync.Shared<std.sync.Mutex<Logins>>, folder: str, secret: str) -> Option<str> needs { tools.SystemCalls, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.tasks.Tasks } {
+    // It plays the `ssh`, because it started this process.
+    let above = tools.parent_of(std.sys.Process.pid().to_i32()) ?? 0
+    let n = std.sync.Shared.with_mutex(logins, { mut l => l.kept.clear(); l.begin(Login { number: 0, secret: secret.clone(), process: above, server_id: "s1", request: 0, way: WAY.clone(), machine: "box", may_ask: false }) })
+    let got: Option<str> = .None
+    scope {
+        let asking = fork { visit(folder, secret) }
+        for _ in 0..1000u64 {
+            let is_over = std.sync.Shared.with_mutex(logins, { mut l => l.look(n, "") is .Ended { .. } || l.running.any({ r => r.number == n && !r.given.is_empty() }) })
+            if is_over { break }
+            std.tasks.sleep(std.time.millis(5)) ?? ()
+        }
+        std.sync.Shared.with_mutex(logins, { mut l => if l.look(n, "") is .Ended { .. } || !l.running.any({ r => r.number == n && !r.given.is_empty() }) { l.stop(n) } })
+        got = std.tasks.Task.join_ok(move asking)
+    }
+    std.sync.Shared.with_mutex(logins, { mut l => let _ = l.end(n, got.is_some(), false) })
+    got
+}
+
+test "the ssh of a login gets a password from the keychain, and none once that has no more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        let t = std.r#test.TempDir.with_prefix("bh-keys")?
+        defer { std.r#test.TempDir.close(move t) ?? () }
+        let base = t.path().clone()
+        store.save_servers(base, protocol.ServerList { servers: [box_at("s1", "me@box")] })?
+        store.save_logins(base, [store.KeptLogin { way: WAY.clone(), prompt: ASKS.clone() }])?
+        let logins = std.sync.Shared.new_mutex(Logins {})
+        defer release_logins(move logins)
+        restart(logins, base)
+        let drawer = std.sync.Shared.new_mutex(Drawer { inside: [(KeyName { way: WAY.clone(), prompt: ASKS.clone() }, "tea")] })
+        defer std.sync.Shared.release_mutex(move drawer)
+        let folder = make_login_folder()?
+        provide { PretendKeychain(drawer) } {
+            scope {
+                let work = fork { answer_ssh(logins, folder, base, "/h") }
+                defer { stop_answering(logins); std.tasks.Task.join_ok(move work) }
+                assert ask_as(logins, folder, "one") == .Some("tea")
+                std.sync.Shared.with_mutex(drawer, { mut d => d.inside.clear() })
+                assert ask_as(logins, folder, "two").is_none()
+            }
+        }
+        assert store.load_logins(base).is_empty()
     }
 }
