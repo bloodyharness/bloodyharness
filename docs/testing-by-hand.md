@@ -264,7 +264,7 @@ Try this in a folder that you can lose.
 - [ ] Moving with the arrows, ⌥ and ⌘, selecting with ⇧, Tab and Enter feel like in your editor.
 - [ ] Accents and Nepali input work, and the input popup is at the caret.
 - [ ] Type something, don't save, and quit after two seconds. Start again: the text is there, still unsaved, and the panel lists it under **Unsaved**.
-- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back. **Compare** shows what differs, red for the one on disk and green for yours. Escape or **Back to the text** goes back, with your text as it was.
+- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back. **Compare** shows what differs, red for the one on disk and green for yours. Escape or **Back to text** goes back, with your text as it was.
 - [ ] Type something into a file such as `.env` and close the window without saving. It asks first.
 - [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
