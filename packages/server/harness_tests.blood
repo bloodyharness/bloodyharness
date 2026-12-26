@@ -5,6 +5,25 @@ namespace server
 layer PretendHarness(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.OtherHarnesses needs { protocol.Store } {
     fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible] }
     fn known() -> Vec<protocol.KnownHarness> { [protocol.KnownHarness { id: "pretend", name: "Pretend", program: "x", installed: true }] }
+    /// `x` is one program, whatever its entry says besides.
+    fn updates(starts: Vec<protocol.HarnessStart>, look: bool, _cancel: std.tasks.CancelToken) -> Vec<protocol.HarnessUpdate> {
+        if look { seen.with_mutex { mut s => s.push("looked") } }
+        if starts.is_empty() { return [] }
+        [protocol.HarnessUpdate { id: "/x", names: [s.entry.name.clone() for s in starts], harness_ids: [s.entry.id.clone() for s in starts], known: "pretend", version: if look { "1.0" } else { "" }, command: "/x update" }]
+    }
+    fn update(_start: protocol.HarnessStart, command: str, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.UpdateEnd fails { protocol.Error } {
+        if !note(.Runs { record: protocol.CommandRecord { session: 4000001, started: "then" } }) { fail error(.Storage, "not noted") }
+        seen.with_mutex { mut s => s.push("update $command") }
+        // It takes as long as the test wants.
+        while !seen.with_mutex({ mut s => s.contains("go on") }) { if cancel.wait_timeout(1000000) { let _ = note(.Gone); return protocol.UpdateEnd { problem: .Some("It was stopped") } } }
+        let _ = note(.Gone)
+        seen.with_mutex { mut s => s.push("updated") }
+        protocol.UpdateEnd { from: "1.0", to: "1.1", output: "done" }
+    }
+    fn newest(sources: protocol.UpdateSources, _cancel: std.tasks.CancelToken) -> protocol.NewestVersions {
+        seen.with_mutex { mut s => s.push("newest ${sources.npm}") }
+        protocol.NewestVersions { versions: [protocol.NewestVersion { known: "pretend", version: "1.1" }] }
+    }
     fn check(_start: protocol.HarnessStart, _cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound { protocol.HarnessFound { checks: [] } }
     fn turn(turn: protocol.HarnessTurn, _cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
         seen.with_mutex { mut s => s.push("turn ${turn.session_id} ${turn.text}") }
@@ -160,5 +179,74 @@ test "what can't be ended of a harness or a command stays shut out as long as it
         b.core.end_programs(protocol.Store.harness_programs()?)
         b.core.clean_up(protocol.Store.running_calls()?)
         assert run_for_models(b).is_empty() && protocol.Store.harness_programs()?.is_empty() && protocol.Store.running_calls()?.is_empty()
+    }
+}
+
+priv fn said(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str) -> u64 { seen.with_mutex { mut s => s.count({ x => x == what }) } }
+priv fn wait_for(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>, what: str) -> bool needs { std.tasks.Tasks } { for _ in 0..3000u64 { if said(seen, what) > 0 { return true }; std.tasks.sleep(std.time.millis(1)) ?? () }; false }
+
+test "a harness is updated with the command that was shown, and its next message waits" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let d = std.r#test.TempDir.with_prefix("harness")?
+        defer std.r#test.TempDir.close(move d)?
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            let .Reply { reply: .Updates { programs }, .. } = t.ask(b, .ListUpdates { look: true }) else { assert false; return }
+            assert programs.len() == 1 && programs[0].version == "1.0" && programs[0].state == .Resting && programs[0].last.is_none()
+            // It is remembered, and nothing is started for that.
+            assert t.ask(b, .ListUpdates { look: false }) is .Reply { reply: .Updates { programs: again }, .. } && again[0].version == "1.0" && said(seen, "looked") == 1
+
+            for picked in [[], [protocol.PickedUpdate { id: "/x", command: "/x update; more" }], [protocol.PickedUpdate { id: "/y", command: "/x update" }], [protocol.PickedUpdate { id: "/x", command: "" }]] { assert t.ask(b, .UpdateHarnesses { updates: picked }) is .Failed { .. } }
+            assert said(seen, "update /x update") == 0
+            let yes = protocol.Command.UpdateHarnesses { updates: [protocol.PickedUpdate { id: "/x", command: "/x update" }] }
+            assert t.ask(b, yes) is .Reply { reply: .Done, .. } && wait_for(seen, "update /x update")
+            assert t.ask(b, .ListUpdates { look: false }) is .Reply { reply: .Updates { programs: now }, .. } && now[0].state == .Running
+            // One at a time, and no test of half a program.
+            assert t.ask(b, yes) is .Failed { .. } && t.ask(b, .TestHarness { harness_id: harness.harness.id.clone() }) is .Failed { .. }
+            assert is_started(t.say(b, id, "wait"))
+            std.tasks.sleep(std.time.millis(200))?
+            assert said(seen, "turn  wait") == 0
+            seen.with_mutex { mut s => s.push("go on") }
+            assert t.wait_finished(b, id) && t.last(b, id).status == .Complete
+            let all = seen.with_mutex { mut s => s.clone() }
+            assert (all.find_index({ x => x == "updated" }) ?? 999) < (all.find_index({ x => x == "turn  wait" }) ?? 0)
+            for _ in 0..3000u64 { if b.core.state.with({ mut s => s.updating.is_empty() && s.update_cancels.is_empty() }) { break }; std.tasks.sleep(std.time.millis(1))? }
+            assert t.ask(b, .ListUpdates { look: false }) is .Reply { reply: .Updates { programs: after }, .. } && after[0].state == .Resting && after[0].version == "1.1" && after[0].last is .Some(l) && l.problem.is_none() && l.from == "1.0" && l.at > 0
+
+            // The newest versions are asked for once, unless the user wants them again.
+            for (again, asked) in [(false, 1u64), (false, 1), (true, 2)] {
+                assert t.ask(b, .GetNewest { again }) is .Reply { reply: .Newest { newest }, .. } && newest.versions[0].version == "1.1" && newest.looked_at > 0
+                assert said(seen, "newest https://registry.npmjs.org") == asked
+            }
+        }
+    }
+}
+
+test "an update can be stopped, and holds up a quiet end of the server" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let _ = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } })
+            assert t.ask(b, .UpdateHarnesses { updates: [protocol.PickedUpdate { id: "/x", command: "/x update" }] }) is .Reply { reply: .Done, .. } && wait_for(seen, "update /x update")
+            assert t.ask(b, .Shutdown { when: .WhenQuiet }) is .Reply { reply: .Done, .. } && !b.core.is_stopping()
+            assert t.ask(b, .StopUpdates) is .Reply { reply: .Done, .. }
+            for _ in 0..3000u64 { if b.core.is_stopping() { break }; std.tasks.sleep(std.time.millis(1))? }
+            assert b.core.is_stopping() && b.core.state.with({ mut s => s.update_ends.lookup("/x") }) is .Some(e) && e.problem == .Some("It was stopped") && said(seen, "updated") == 0
+        }
     }
 }

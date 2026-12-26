@@ -1,0 +1,139 @@
+/// Updating the programs of harnesses. Nothing runs unless an app names it with the command that the user saw, and one
+/// at a time.
+namespace server
+
+/// How long found versions are good enough, unless the user asks again.
+priv const NEWEST_MS: i64 = 86400000
+
+/// One that runs or waits.
+@derive(Eq, Show)
+struct Updating { id: str, harness_ids: Vec<str>, runs: bool = false }
+
+/// `h` as an adapter needs it to find its program. Its hidden values aren't for an installer.
+priv fn Core.start_without_secrets(core: Core, h: protocol.HarnessEntry) -> protocol.HarnessStart needs { protocol.Store } fails { protocol.Error } {
+    let start = protocol.HarnessStart { entry: protocol.without_hidden(h), folder: "/" }
+    core.name_secrets(mut start)?
+    start
+}
+
+priv fn Core.starts(core: Core) -> Vec<protocol.HarnessStart> needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+    let kinds = protocol.OtherHarnesses.kinds()
+    let starts: Vec<protocol.HarnessStart> = []
+    for h in protocol.Store.harnesses()? { if kinds.contains(h.kind) { starts.push(core.start_without_secrets(h)?) } }
+    starts
+}
+
+/// The programs, with what we know of each.
+priv fn Core.programs(core: Core, look: bool) -> Vec<protocol.HarnessUpdate> needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+    let all = protocol.OtherHarnesses.updates(core.starts()?, look, core.slow_cancel.token())
+    for p in mut all {
+        // What the last test heard, for one that wasn't asked or isn't known.
+        let tested = ""
+        for id in p.harness_ids { if tested.is_empty() { tested = (protocol.Store.harness_about(id) ?? protocol.HarnessAbout {}).program_version } }
+        core.state.with({ mut s =>
+            if !p.version.is_empty() { s.versions.insert(p.id.clone(), p.version.clone()) } else { p.version = s.versions.lookup(p.id) ?? tested }
+            if s.updating.find({ u => u.id == p.id }) is .Some(u) { p.state = if u.runs { .Running } else { .Waiting } }
+            p.last = s.update_ends.lookup(p.id)
+        })
+    }
+    all
+}
+
+fn Core.list_updates(core: Core, work: Work, look: bool) needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } { core.answer(work, .Updates { programs: core.programs(look)? }) }
+
+/// Checks all of them, says yes, and then works through them. It goes on without the app that asked.
+fn Core.update_harnesses(core: Core, work: Work, picked: Vec<protocol.PickedUpdate>) needs { Services } fails { protocol.Error } {
+    if picked.is_empty() { fail error(.Invalid, "Nothing was chosen") }
+    let known = core.programs(false)?
+    let jobs: Vec<Updating> = []
+    for p in picked {
+        let now = known.find({ k => k.id == p.id }) ?? fail error(.NotFound, "There is no program ${tidy(p.id, 200)} any more")
+        if now.command.is_empty() || now.command != p.command { fail error(.Invalid, "The command for ${tidy(p.id, 200)} has changed. Look at it again") }
+        if jobs.any({ j => j.id == p.id }) { fail error(.Invalid, "${tidy(p.id, 200)} was chosen twice") }
+        jobs.push(Updating { id: p.id.clone(), harness_ids: now.harness_ids.clone() })
+    }
+    let begun = core.state.with({ mut s =>
+        if s.stopping || !s.updating.is_empty() { return Option<std.tasks.CancelSource>.None }
+        s.updating = jobs.clone()
+        let source = std.tasks.CancelSource.new()
+        let mine = source.share()
+        s.update_cancels.push_linear(move source)
+        .Some(move mine)
+    })
+    let .Some(cancel) = move begun else { fail error(.Busy, "Another update runs already, or the server is stopping") }
+    // Nothing may fail from here on, because the answer is given.
+    core.answer_and_emit(work, .Done, .UpdatesChanged)
+    for p in picked {
+        if !cancel.token().is_cancelled() { core.update_one(p, cancel) }
+        core.state.with({ mut s => s.updating.retain({ u => u.id != p.id }); s.emit(.UpdatesChanged) })
+        core.waker.wake()
+    }
+    cancel.close()
+    core.state.with({ mut s => s.update_cancels.drain_with({ move c => c.close() }) })
+    core.stop_if_quiet()
+}
+
+priv fn Core.update_one(core: Core, picked: protocol.PickedUpdate, cancel: std.tasks.CancelSource) needs { Services } {
+    let ids = core.state.with({ mut s => match s.updating.find({ u => u.id == picked.id }) { .Some(u) => u.harness_ids.clone(), .None => [] } })
+    let ended = try {
+        core.reserve(picked.id, ids)?
+        core.state.with({ mut s => s.emit(.UpdatesChanged) })
+        core.waker.wake()
+        // Those that wait for their next message have the old program open.
+        for id in ids { core.close_programs_of(id) }
+        let start = core.start_for(ids, picked.command)?
+        let owner = new_id("u")?
+        protocol.OtherHarnesses.update(start, picked.command, cancel.token(), { program => core.note_program(owner, program) })?
+    }
+    let end = match ended { .Ok(e) => protocol.UpdateEnd { at: wall_ms(), ..e.clone() }, .Err(e) => protocol.UpdateEnd { at: wall_ms(), problem: .Some(e.message.clone()) } }
+    core.state.with({ mut s =>
+        if !end.to.is_empty() { s.versions.insert(picked.id.clone(), end.to.clone()) }
+        s.update_ends.insert(picked.id.clone(), end.clone())
+        // Its threads may go on, also while it is tested.
+        for u in mut s.updating { if u.id == picked.id { u.runs = false; u.harness_ids = [] } }
+    })
+    if cancel.token().is_cancelled() || core.is_stopping() { return }
+    // Asks no model. What it finds out is on the harness's page.
+    for id in ids { if (try usable_harness(id)) is .Ok(_) { let _ = try core.try_harness(id) } }
+}
+
+/// Keeps these harnesses from beginning a reply, if none of them writes one now.
+priv fn Core.reserve(core: Core, program: str, ids: Vec<str>) needs { protocol.Store } fails { protocol.Error } {
+    let loose = core.state.with({ mut s => [t.clone() for t in s.loose.items_view()] })
+    let works_alone = loose.any({ t => protocol.Store.thread_summary(t) is .Some(x) && ids.contains(x.account_id) })
+    let is_free = !works_alone && core.state.with({ mut s =>
+        if ids.any({ id => !s.written_by(id).is_empty() }) { return false }
+        for u in mut s.updating { if u.id == program { u.runs = true } }
+        true
+    })
+    if !is_free { fail error(.Busy, "It works in a thread. Update it when that is done") }
+}
+
+/// The entry that this command is for. Several can start one program, and one of them can have its own command.
+priv fn Core.start_for(core: Core, ids: Vec<str>, command: str) -> protocol.HarnessStart needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+    let all = [s.clone() for s in core.starts()? if ids.contains(s.entry.id)]
+    if all.find({ s => s.entry.update.trim() == command }) is .Some(s) { return s.clone() }
+    all.get_cloned(0) ?? fail error(.NotFound, "Its harness was deleted")
+}
+
+/// Whether a reply of this harness has to wait.
+fn Core.is_being_updated(core: Core, harness_id: str) -> bool { core.state.with({ mut s => s.updating.any({ u => u.runs && u.harness_ids.contains(harness_id) }) }) }
+
+fn Core.stop_updates(core: Core, work: Work) {
+    core.state.with({ mut s => for c in s.update_cancels { c.cancel() } })
+    core.answer(work, .Done)
+}
+
+fn Core.get_newest(core: Core, work: Work, again: bool) needs { protocol.OtherHarnesses, std.sys.Clock } fails { protocol.Error } {
+    let old = core.state.with({ mut s => s.newest.clone() })
+    let age = wall_ms() - old.looked_at
+    // A clock that was put back makes it look like the future.
+    if !again && old.problem.is_none() && age >= 0 && age < NEWEST_MS { core.answer(work, .Newest { newest: old }); return }
+    let found = protocol.OtherHarnesses.newest(core.settings().updates ?? protocol.UpdateSources {}, core.slow_cancel.token())
+    if core.is_stopping() { fail error(.Busy, "The server is stopping") }
+    found.looked_at = wall_ms()
+    // What a source knew before is better than nothing.
+    if found.problem.is_some() { for v in old.versions { if !found.versions.any({ f => f.known == v.known }) { found.versions.push(v.clone()) } } }
+    core.state.with({ mut s => s.newest = found.clone() })
+    core.answer(work, .Newest { newest: found })
+}

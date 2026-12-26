@@ -1,6 +1,6 @@
 # Updates
 
-Status: a proposal, 2026-12-26. Nothing of it is built. Updating our own server by itself is step 3 of the one list for all machines and is built there. This page shows it.
+Status: agreed, 2026-12-26. The part below the page (protocol, server, harnesses) is written, but was never compiled or run. The page isn't written. Updating our own server by itself is step 3 of the one list for all machines. This page shows it, in the same words as a harness.
 
 ## Goal
 
@@ -30,7 +30,7 @@ pi                        Not connected        [Connect]
 
 - **Update…** opens the question: the machine, the program's full path, both versions, and the command exactly as it will run. Only the button there starts it.
 - **Update all…** opens the same question with every command, grouped by machine, each with a check mark that can be taken away. Below it stands what is left out and why: not connected, works at the moment, needs an administrator, no known command.
-- **While it runs,** the row shows its state, and its output can be opened. Afterwards it says "2.6.3 → 2.6.7", or that it failed, with the end of the output. Test runs then by itself. It asks no model.
+- **While it runs,** the row shows its state, without its output. Afterwards it says "2.6.3 → 2.6.7", or that it failed, and the end of the output can be opened. Test runs then by itself. It asks no model.
 - **Entries that share a program** are one row. What counts is the program's real path.
 - An old server that can't do this says "Update the server first".
 
@@ -42,8 +42,10 @@ Decided by where the program really lies, after following its links. The server 
 |---|---|
 | A folder of Homebrew (`Cellar`, `Caskroom`) | `brew upgrade` with the name from that path |
 | `node_modules/<package>` | `npm install -g <package>@latest`, with the `npm` beside that folder, so that it isn't another Node's |
+| Bun's global folder | `bun add -g <package>@latest`, with the `bun` there |
+| Volta, pnpm, or a project's own `node_modules` | None. We say what it came with |
 | Anywhere else | The vendor's own update command, with the full path: `/Users/me/.local/bin/claude update` |
-| A folder that we may not write to, such as one of `apt` | None. We say which program owns it, and that an administrator has to do it |
+| A folder that we may not write to, such as one of `apt` | None. We say that only an administrator can change it |
 
 - **The vendor's own update commands** go into the table of known harnesses. Read so far:
 
@@ -70,19 +72,20 @@ Decided by where the program really lies, after following its links. The server 
 
 - **Installed:** `<program> --version`, run by **Check now** and after an update. Before that, the page shows what the last Test said. It sends nothing to a model.
 - **Newest:** two public sources, asked by this computer's server for all machines, so that no other machine has to ask:
-  - the [list of the Agent Client Protocol](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json), one file with 46 harnesses and their versions. Whether its "antigravity-acp" has the version of `agy` has to be read first
+  - the [list of the Agent Client Protocol](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json), one file with 46 harnesses and their versions. It has only an adapter for Antigravity, so the newest version of that isn't known
   - npm's public list for Claude Code, Codex and Crush, which that file doesn't have itself
 - **Nobody learns what is installed.** The requests are always the same four, whatever is there. They name no version, no machine and no user. Who runs those lists sees the network address and that somebody asks.
 - **The list can be behind.** If the installed version is newer than "newest", it is up to date. If an update changes nothing, for example because Claude Code follows its stable channel, the row says "Its own command found nothing newer", which isn't a failure.
 - **Update…** also stays reachable in the row's menu when no newer version is known.
-- **Setting "Look for new versions":** **Only when I click** (default), **When I open this page**, or **Once a day**. The last one shows a dot at Settings, and never updates.
+- **Setting "Look for new versions":** **When I open this page** (default, at most once a day unless you press **Check now**), **Only when I click**, or **Once a day**. The last one puts a small mark on Settings, never a question. None of them ever updates.
+- **The addresses of both lists** are settings, for a company with its own copy of npm's list.
 
 ## Data
 
 - A feature `updates`, so that older servers and apps go on working. Commands to look, to update and to stop, and one event for the progress.
 - The table of known harnesses gets the update command and the names in the two sources.
 - `HarnessEntry` gets the optional update command.
-- Nothing secret is involved. Output is cleaned like that of a command, and an entry's hidden values are taken out. The update command doesn't get them in its environment.
+- Nothing secret is involved. Output is cleaned like that of a command, and the update command doesn't get an entry's hidden values in its environment, so it can't print them.
 
 ## Tests
 
@@ -101,7 +104,7 @@ With pretend programs in temporary folders, never with a real update:
 2. The page with **Update…** for one machine and then all, and **Update all…**.
 3. Newest versions and the setting.
 
-## To decide
+## Decided
 
-1. **When to look.** "Only when I click" is proposed. "When I open this page" would be handier, and tells the two sources a little more often that somebody asks.
-2. **What to run for `claude` and `codex` from Homebrew or npm.** Proposed is the command of Homebrew or npm itself, because then the user sees what really runs.
+1. New versions are looked for when the page is opened. By the coordinator, 26 December 2026.
+2. A program from Homebrew or npm is updated by that command itself, so that the user sees what really runs. By the coordinator, 26 December 2026.

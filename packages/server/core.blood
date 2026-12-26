@@ -254,6 +254,13 @@ struct State {
     /// The clients wait for `ThreadsRead`, and whether one of the threads has a problem that wasn't known.
     owes_read: bool = false
     has_new_problems: bool = false
+    /// Harness programs that are updated or wait for it, and what stops that. See [[Core.update_harnesses]].
+    updating: Vec<Updating> = []
+    update_cancels: Vec<std.tasks.CancelSource> = Vec.new_linear<std.tasks.CancelSource>()
+    update_ends: Map<str, protocol.UpdateEnd> = Map.new()
+    /// What the programs said when they were asked, by their path.
+    versions: Map<str, str> = Map.new()
+    newest: protocol.NewestVersions = protocol.NewestVersions {}
     /// When to write more of the good copies that reading left out, on the monotonic clock.
     copies_at: Option<u64> = .None
     stopping: bool = false
@@ -316,9 +323,10 @@ pub fn Core.release(move core: Core) {
     let Core { state, waker, slow_cancel, names, .. } = move core
     let _ = std.sync.Mutex.into_inner(move names)
     slow_cancel.close()
-    let State { active, idle, locks, terminals: open, .. } = std.sync.Mutex.into_inner(move state)
+    let State { active, idle, locks, terminals: open, update_cancels, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
     idle.drain_with({ move i => i.close() })
+    update_cancels.drain_with({ move c => c.close() })
     locks.drain_with({ move l => l.close() })
     open.drain_with({ move t => t.close() })
     waker.release()
@@ -422,7 +430,7 @@ pub fn Core.is_settled(core: Core, client: u64) -> bool {
 
 // ----------------------------------------------------------------- commands
 
-fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } | .TestHarness { .. } | .SyncHarness { .. } }
+fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } | .SyncModels { .. } | .TestHarness { .. } | .SyncHarness { .. } | .ListUpdates { look: true } | .UpdateHarnesses { .. } | .GetNewest { .. } }
 
 /// Accepts a command. [[Core.take_starts]] then counts it.
 pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) {
@@ -552,6 +560,10 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .DeleteHarness { harness_id } => core.delete_harness(work, harness_id)?
             .TestHarness { harness_id } => core.check_harness(work, harness_id, false)?
             .SyncHarness { harness_id } => core.check_harness(work, harness_id, true)?
+            .ListUpdates { look } => core.list_updates(work, look)?
+            .UpdateHarnesses { updates } => core.update_harnesses(work, updates)?
+            .StopUpdates => core.stop_updates(work)
+            .GetNewest { again } => core.get_newest(work, again)?
             .SetHarnessOptions { thread_id, effort, mode } => core.set_harness_options(work, thread_id, effort, mode)?
             .ListPrompts => core.list_prompts(work)?
             .SavePrompt { prompt } => core.save_prompt(work, prompt)?
@@ -602,6 +614,7 @@ priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) 
     if new.terminal.is_none() { new.terminal = core.settings().terminal }
     if new.titles.is_none() { new.titles = core.settings().titles }
     if new.attachments.is_none() { new.attachments = core.settings().attachments }
+    if new.updates.is_none() { new.updates = core.settings().updates }
     protocol.Store.save_settings(new)?
     core.state.with({ mut s => s.settings = new.clone(); s.tell_terminals() })
     core.answer_and_emit(work, .Done, .SettingsChanged)
@@ -633,6 +646,7 @@ pub fn Core.stop(core: Core, reason: protocol.StopReason) {
         s.stopping = true
         for a in s.active { a.cancel.cancel() }
         for i in s.idle { i.cancel.cancel() }
+        for c in s.update_cancels { c.cancel() }
         s.end_terminals(reason)
         s.emit(.ServerStopping { reason })
     })
@@ -647,10 +661,11 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
     core.stop_if_quiet()
 }
 
-/// A reply that waits for the user doesn't hold it up, because that could take forever.
-fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
+/// A reply that waits for the user doesn't hold it up, because that could take forever. An update of a harness does,
+/// because half of one can leave it broken.
+fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 && s.updating.is_empty() }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_ARRANGE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL, protocol.CAN_ATTACHMENTS, protocol.CAN_PICTURES] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_ARRANGE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL, protocol.CAN_ATTACHMENTS, protocol.CAN_PICTURES, protocol.CAN_UPDATE_HARNESSES] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
