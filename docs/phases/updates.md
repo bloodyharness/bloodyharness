@@ -70,7 +70,7 @@ None of these was ever run by us. Without a command, there is a link to the vend
 **OpenCode,** which lies in `~/.opencode/bin` on this Mac:
 
 - It finds out by itself how it was installed. In that folder it downloads the vendor's installer and runs it with `--no-modify-path`, so no shell file changes. It needs `bash` and `curl`, asks nothing, and ends with a status other than 0 when it fails.
-- **From npm or Bun, its own command is used too, and not `npm install`.** Its command allows the package to run its own install script, which npm may otherwise block, and handles that its name has changed before. It takes the npm of the same folder, and checks afterwards that this very copy changed. From Homebrew it stays `brew upgrade`, which its own command would run as well.
+- **From npm or Bun, its own command is used too, and not `npm install`.** Its command allows the package to run its own install script, which npm may otherwise block, and handles that its name has changed before. It takes the npm of the same folder, and checks afterwards that this very copy changed. From Homebrew it stays `brew upgrade`, which its own command would run as well. The question shows the command and says "It came with npm, and its own command uses that". Agreed by the coordinator, 26 December 2026.
 - With Volta or mise it refuses, because those note the version themselves. We say so without a command.
 - It tells its vendor the installed version when it asks for the newest one. That is OpenCode's own request, and only after the click.
 - An OpenCode background server that the user started keeps the old version until OpenCode is started again.

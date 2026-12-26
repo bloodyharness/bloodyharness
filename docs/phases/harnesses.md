@@ -263,7 +263,9 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 - **What we never call:** saved permissions, integrations' keys, configuration, `shell`, terminals, and moving a session.
 - **Work in the background** can wake the session after its turn. That is treated as with the others: the thread shows as working, and what is said then isn't shown.
 
-**Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works.
+**Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works. Agreed by the coordinator, 26 December 2026.
+
+**First it has to be shown** with the real OpenCode and pretend models that a conversation begun through ACP goes on through the server and back, with its messages. If that fails, only new threads take the new way.
 
 **Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
 
@@ -282,8 +284,6 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 2. Editing, trying again and forking, then undo.
 3. Sending during a turn, together with the same for Codex.
 4. Sharing one program, as a setting.
-
-**To be decided:** whether existing entries stay with ACP until the user changes it (proposed), or change by themselves with the update.
 
 **To be found out with the real program:** whether `serve --stdio` behaves as its source says, whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
 
