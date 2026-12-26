@@ -63,7 +63,7 @@ The message stays as it is: it is a record of what you wrote. We don't check in 
 
 ## Settings
 
-Under "Messages":
+Under "General", "Files named with @":
 
 | Setting | Default |
 |---|---|

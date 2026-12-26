@@ -269,7 +269,7 @@ In a thread with a project:
 4. In a thread with Claude Code or OpenCode, the last line of the list says "reads it right away". With Codex, it gets the path.
 5. Choose `.env`: the list says "asks first", and its content doesn't go along.
 6. Queue a message with a name and change the file before it is sent: the model reads the new text.
-7. In Settings > General, under "Messages", switch the list off, or let the content go along for your own models. The message then shows the file above its text.
+7. In Settings > General > "Files named with @", switch the list off, or let the content go along for your own models. The message then shows the file above its text.
 
 ## New: changing files
 
