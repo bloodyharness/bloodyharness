@@ -28,8 +28,8 @@ test "a prompt of ssh is told apart from what a machine asks" {
 
 priv const ASKS: str = "me@box's password: "
 
-priv fn log_in(mut l: Logins, may_ask: bool) -> u64 { l.begin(Login { number: 0, process: 5, server_id: "s1", request: 0, way: "box ", machine: "box", may_ask }) }
-priv fn ask_for(mut l: Logins, login: u64, parent: i32, prompt: str) -> Option<str> { l.asked(login, 1, parent, protocol.LoginPrompt { prompt: prompt.clone() }, 0) }
+priv fn log_in(mut l: Logins, may_ask: bool) -> u64 { l.begin(Login { number: 0, secret: "s${l.next}", process: 5, server_id: "s1", request: 0, way: "box ", machine: "box", may_ask }) }
+priv fn ask_for(mut l: Logins, login: u64, parent: i32, prompt: str) -> Option<str> { l.asked(login, 1, parent, protocol.LoginPrompt { secret: "", prompt: prompt.clone() }, 0) }
 priv fn typed(text: str) -> protocol.LoginAnswer { .Text { text: protocol.Secret { value: text.clone() } } }
 /// The newest question.
 priv fn asked_now(mut l: Logins) -> Option<protocol.ServerQuestion> {
@@ -135,4 +135,78 @@ test "a question ends with its login, and one who took too long is told so" {
     assert ask_for(mut l, slow, 5, ASKS).is_none() && reply_now(mut l, typed("tea"), 200 * SECOND) == .Some("tea")
     assert l.end(slow, false, false) == .Some(protocol.Problem.NeedsAnswer { machine: "me@box", wants: .Password, late: true })
     l.close()
+}
+
+test "a password goes from memory to one question of a login only, whoever asks" {
+    let l = Logins {}
+    let n = log_in(mut l, true)
+    assert ask_for(mut l, n, 5, ASKS).is_none() && reply_now(mut l, typed("tea"), 0) == .Some("tea")
+    let _ = l.end(n, true, false)
+    let later = log_in(mut l, false)
+    // Other words are another question, and another way is another machine.
+    assert l.known(0, "box ", "me@box's  password: ").is_none() && l.known(0, "other ", ASKS).is_none()
+    assert ask_for(mut l, later, 5, ASKS) == .Some("tea")
+    // Another program that the same `ssh` started.
+    assert ask_for(mut l, later, 6, ASKS).is_none() && l.look(later, "") is .Ended { .. }
+    l.close()
+}
+
+/// Asks at the socket, from this process. `.None` when the connection ends without an answer.
+priv fn visit(folder: str, secret: str) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.tasks.Tasks } {
+    for _ in 0..200 { if std.sys.Fs.exists("$folder/s") ?? false { break }; std.tasks.sleep(std.time.millis(5)) ?? () }
+    let got = std.bytes.Bytes.new()
+    let talked = try {
+        let fd = std.sys.Unix.connect("$folder/s")?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(protocol.LoginPrompt { secret: secret.clone(), prompt: ASKS.clone() })}\n"))?
+        let _ = std.sys.Net.recv_upto(fd, mut got, 1000)?
+    }
+    if talked is .Err(_) || got.is_empty() { return .None }
+    let read = try std.json.decode_bytes<protocol.LoginReply>(got.view_of()[0..got.len() - 1])
+    match read { .Ok(r) => .Some(r.text.clone()), .Err(_) => .None }
+}
+
+/// A login that nobody watches, with a password in memory.
+priv fn begin_with(logins: std.sync.Shared<std.sync.Mutex<Logins>>, secret: str, process: i32) -> u64 {
+    std.sync.Shared.with_mutex(logins, { mut l =>
+        l.kept.clear()
+        l.kept.push(Kept { way: "box ", prompt: ASKS.clone(), text: "tea" })
+        l.begin(Login { number: 0, secret: secret.clone(), process, server_id: "s1", request: 0, way: "box ", machine: "box", may_ask: false })
+    })
+}
+priv fn stop_login(logins: std.sync.Shared<std.sync.Mutex<Logins>>, number: u64) { std.sync.Shared.with_mutex(logins, { mut l => l.stop(number) }) }
+
+test "the socket answers only what the ssh of a running login started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        let logins = std.sync.Shared.new_mutex(Logins {})
+        defer release_logins(move logins)
+        let folder = make_login_folder()?
+        // It plays the `ssh`, because it started this process.
+        let above = tools.parent_of(std.sys.Process.pid().to_i32()) ?? 0
+        assert above > 1
+        scope {
+            let work = fork { answer_ssh(logins, folder) }
+            defer { stop_answering(logins); std.tasks.Task.join_ok(move work) }
+            // Nothing logs in.
+            assert visit(folder, "").is_none() && visit(folder, "one").is_none()
+            let first = begin_with(logins, "one", above)
+            assert visit(folder, "").is_none() && visit(folder, "two").is_none()
+            assert visit(folder, "one") == .Some("tea")
+            stop_login(logins, first)
+            // It knows the right words, and the process is still there, but the login is over.
+            assert visit(folder, "one").is_none()
+            // Another `ssh` with the same number, as after the system has used it again.
+            let second = begin_with(logins, "two", above)
+            assert visit(folder, "one").is_none() && visit(folder, "two") == .Some("tea")
+            stop_login(logins, second)
+            // The right secret, read from the variables of an `ssh` that didn't start us.
+            let other = std.sys.spawn_io(std.sys.Command { args: ["30"], ..std.sys.command("/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true })?
+            let third = begin_with(logins, "three", other.pid().to_i32())
+            assert visit(folder, "three").is_none()
+            assert std.sync.Shared.with_mutex(logins, { mut l => l.running.any({ r => r.number == third && r.answered.is_empty() }) })
+            std.sys.IoChild.abort(move other)
+            stop_login(logins, third)
+        }
+        assert !(std.sys.Fs.exists(folder) ?? true)
+    }
 }

@@ -14,6 +14,14 @@ Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwor
 
 **Passwords.** They are kept only in the app's memory, until it closes. The user can choose to keep one in the system's keychain. They are never in our files, arguments, variables, logs or errors.
 
+**Who can get a password anyway.** A command that a model runs has the user's rights, so this matters. Asking at the app's socket isn't enough: the caller must know the secret of a login that is under way, and must have been started by that `ssh`. What remains:
+
+- **Programs in the user's SSH config.** `ssh` starts them itself: `ProxyCommand`, `LocalCommand` and `Match exec`. They have the secret and descend from that `ssh`, so one of them could ask for the kept password in its place, once for each login. Then `ssh` asks a second time, and the user sees that. A command that can change `~/.ssh/config` can put such a program there.
+- **Another `ssh` or server program.** Whoever can replace the programs that we start can read what goes through them.
+- **Our memory and the keyboard.** The system may let a program of the same user read them. That holds for every app that takes a password.
+
+Only a sandbox for commands would change that. Whoever wants none of it uses a key that is kept in hardware, or switches asking off.
+
 **Cost.**
 
 - The app handles passwords now, so a mistake of ours can leak one.

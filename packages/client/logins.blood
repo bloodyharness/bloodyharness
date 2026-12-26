@@ -5,8 +5,14 @@
 /// kept until the app ends, so that a lost connection comes back by itself. It is given once to each `ssh`: when that
 /// asks again, it was wrong.
 ///
-/// Whoever connects to the socket has to be started by an `ssh` of ours. Like for harnesses, that is a hurdle and
-/// not a boundary: see `tools/callers.blood`.
+/// Who gets an answer has to pass three checks, or its connection just ends:
+/// - It knows the secret of a login. Each `ssh` gets a new one, in its variables, and it dies with the login.
+/// - The system says that it was started by the `ssh` of that login. That one is a child of ours which we haven't
+///   waited for yet, so its number can't belong to another process: see [[Asker.stop]].
+/// - A password is given from memory once for each login, for the question with exactly the same words.
+///
+/// `ssh` also starts programs that the user's SSH config names, such as a `ProxyCommand`. They pass the first two, so
+/// they could ask for the password in its place, once. Decision 0012 says what that means.
 namespace client
 
 /// How often we look at those who ask, while there are any.
@@ -39,7 +45,11 @@ struct Logins {
 /// One `ssh`, with those that it starts for the machines in between, until it is through or ends.
 struct Login {
     number: u64
-    process: i32
+    secret: str
+    /// 0 until it runs.
+    process: i32 = 0
+    /// Nobody gets an answer for it any more.
+    over: bool = false
     server_id: str
     request: u64
     way: str
@@ -123,6 +133,7 @@ fn SshSettings.is_new_enough(s: SshSettings) -> bool needs { std.sys.Process } {
 
 // ------------------------------------------------------------- the logins
 
+/// Before its `ssh` starts, which has to be given the secret.
 fn Logins.begin(mut l: Logins, move login: Login) -> u64 {
     let number = l.next
     l.next += 1
@@ -132,6 +143,21 @@ fn Logins.begin(mut l: Logins, move login: Login) -> u64 {
 }
 
 priv fn Logins.at(l: Logins, number: u64) -> Option<u64> { l.running.find_index({ r => r.number == number }) }
+/// The same, while it may still get answers.
+priv fn Logins.live(l: Logins, number: u64) -> Option<u64> { l.running.find_index({ r => r.number == number && !r.over }) }
+/// The login with this secret, and its `ssh`.
+priv fn Logins.with_secret(l: Logins, secret: str) -> Option<(u64, i32)> {
+    let .Some(i) = l.running.find_index({ r => !r.over && !r.secret.is_empty() && r.secret == secret }) else { return .None }
+    .Some((l.running[i].number, l.running[i].process))
+}
+
+fn Logins.stop(mut l: Logins, number: u64) {
+    let .Some(i) = l.at(number) else { return }
+    l.running[i].over = true
+    l.close_questions({ o => o.login == number })
+    // Those who still wait see the connection end.
+    l.wake()
+}
 
 enum Going {
     Well,
@@ -150,15 +176,13 @@ fn Logins.look(mut l: Logins, number: u64, said: str) -> Going {
 /// Nothing more is asked for it. `worked` when the login did, so what was given is right. Answers the problem if
 /// the user took too long.
 fn Logins.end(mut l: Logins, number: u64, worked: bool, refused: bool) -> Option<protocol.Problem> {
+    l.stop(number)
     let .Some(i) = l.at(number) else { return .None }
     let .Some(login) = l.running.try_remove(i) else { return .None }
     for g in login.given {
         if worked || refused { l.forget(g.way, g.prompt) }
         if worked { l.kept.push(Kept { way: g.way.clone(), prompt: g.prompt.clone(), text: g.text.clone() }) }
     }
-    l.close_questions({ o => o.login == number })
-    // Those who still wait see the connection end.
-    l.wake()
     if worked { .None } else { login.late.clone() }
 }
 
@@ -182,10 +206,12 @@ fn Logins.answer(mut l: Logins, id: u64, answer: protocol.LoginAnswer) {
 
 /// Someone asks. Answers what to say when that is known already.
 fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protocol.LoginPrompt, now: u64) -> Option<str> {
-    let .Some(i) = l.at(number) else { return .None }
+    let .Some(i) = l.live(number) else { return .None }
     let (wants, from, text) = read_prompt(p.prompt, p.hint)
     let way = if wants is .Passphrase { .. } { "" } else { l.running[i].way.clone() }
-    let again = l.running[i].answered.any({ a => a.0 == parent && a.1 == p.prompt })
+    // Two of a chain may want the same key, but each password is asked for by one of them only.
+    let is_key = wants is .Passphrase { .. }
+    let again = l.running[i].answered.any({ a => (a.0 == parent || !is_key) && a.1 == p.prompt })
     if again {
         l.forget(way, p.prompt)
         l.running[i].given.retain({ g => !(g.way == way && g.prompt == p.prompt) })
@@ -227,7 +253,7 @@ fn Logins.take_answers(mut l: Logins, now: u64) -> Vec<(u64, str)> {
         if l.open[n].answer.is_none() { n += 1; continue }
         let .Some(o) = l.open.try_remove(n) else { break }
         l.news.push(.AskedEnough { question: o.id })
-        let .Some(i) = l.at(o.login) else { continue }
+        let .Some(i) = l.live(o.login) else { continue }
         let is_key = o.wants is .Passphrase { .. }
         let said: Option<str> = match o.answer ?? .Cancel {
             .Text { text } => if text.value.is_empty() || text.value.len() > protocol.MAX_LOGIN_ANSWER || text.value.contains("\n") || o.wants is .Trust | .Touch { .None } else { .Some(text.value.clone()) }
@@ -259,15 +285,35 @@ struct Asker {
 fn Asker.close(move a: Asker) { let Asker { logins, .. } = move a; release_logins(move logins) }
 fn release_logins(move logins: std.sync.Shared<std.sync.Mutex<Logins>>) { std.sync.Shared.release_mutex_with(move logins, { move l => l.close() }) }
 
-/// Notes an `ssh` that has just started. Its number is 0 for a program that isn't one.
-fn Asker.begin(a: Asker, w: Wire, target: Target, may_ask: bool) -> u64 {
-    let machines = target.machines()
-    if w.program.is_empty() || machines.is_empty() { return 0 }
-    let process = w.program[0].pid().to_i32()
-    std.sync.Shared.with_mutex(a.logins, { mut l =>
-        l.begin(Login { number: 0, process, server_id: a.server_id.clone(), request: a.request, way: target.way(), machine: machines[machines.len() - 1].clone(), may_ask })
+/// Starts the `ssh` of `target`, with a secret of its own if it may ask through us. Answers its login too, which is 0
+/// for a program that has none.
+fn Asker.start(a: Asker, target: Target, may_ask: bool) -> (Result<std.sys.IoChild, Ending>, u64) needs { std.sys.Process, std.sys.Random } {
+    let .Through { command, machines, .. } = target else { return (.Err(ending_with("Not a program", .Other)), 0) }
+    let env = command.env.clone() ?? []
+    let .Some(n) = env.find_index({ v => v.starts_with(LOGIN_START) }) else { return (start_program(command), 0) }
+    if machines.is_empty() { return (start_program(command), 0) }
+    let secret = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(16) catch { _ => return (.Err(ending_with("No random numbers for a login", .Other)), 0) } { secret.push_hex(b.to_u64(), 2, .Lower) }
+    let own = secret.to_str() ?? ""
+    env[n] = "$LOGIN_START$own ${env[n][LOGIN_START.len()..env[n].len()]}"
+    let login = std.sync.Shared.with_mutex(a.logins, { mut l =>
+        l.begin(Login { number: 0, secret: own.clone(), server_id: a.server_id.clone(), request: a.request, way: target.way(), machine: machines[machines.len() - 1].clone(), may_ask })
     })
+    let started = start_program(std.sys.Command { env: .Some(env), ..command.clone() })
+    match move started {
+        .Ok(child) => {
+            let process = child.pid().to_i32()
+            std.sync.Shared.with_mutex(a.logins, { mut l => if l.at(login) is .Some(i) { l.running[i].process = process } })
+            (.Ok(move child), login)
+        }
+        .Err(e) => { std.sync.Shared.with_mutex(a.logins, { mut l => let _ = l.end(login, false, false) }); (.Err(move e), 0) }
+    }
 }
+priv const LOGIN_START: str = "BLOODYHARNESS_LOGIN="
+
+/// Nobody gets an answer for it any more. Always before we wait for the `ssh` to end: until then the system keeps its
+/// number for it, and afterwards another process may get it.
+fn Asker.stop(a: Asker, number: u64) { std.sync.Shared.with_mutex(a.logins, { mut l => l.stop(number) }) }
 
 fn Asker.look(a: Asker, number: u64, w: Wire) -> Going {
     let said = plain(readable(w.errors.view_of()))
@@ -381,10 +427,11 @@ priv fn Visitor.turn(mut v: Visitor, logins: std.sync.Shared<std.sync.Mutex<Logi
     if v.gone { return }
     if v.is_asked {
         let login = v.login
-        if !std.sync.Shared.with_mutex(logins, { mut l => l.at(login).is_some() }) { v.gone = true }
+        if !std.sync.Shared.with_mutex(logins, { mut l => l.live(login).is_some() }) { v.gone = true }
         return
     }
     if v.prompt.is_some() && v.login == 0 { v.identify(logins) }
+    if v.gone { return }
     if v.login == 0 { if now > v.since + UNKNOWN_NS { v.gone = true }; return }
     if now < v.since + SETTLE_NS { return }
     v.is_asked = true
@@ -405,10 +452,15 @@ priv fn Visitor.receive(mut v: Visitor) needs { std.sys.Net } {
     match read { .Ok(p) => v.prompt = .Some(p.clone()), .Err(_) => v.gone = true }
 }
 
-/// Finds the `ssh` of ours that it belongs to. That may be noted only a moment later.
+/// Refuses whoever doesn't belong to a login that is under way. What it says only chooses the login. Whether it was
+/// started by that `ssh` is what the system says. If the login ends meanwhile, [[Logins.asked]] finds none.
 priv fn Visitor.identify(mut v: Visitor, logins: std.sync.Shared<std.sync.Mutex<Logins>>) needs { DeskNeeds } {
-    let .Some(id) = tools.peer_process(v.fd) else { return }
-    for (number, process) in std.sync.Shared.with_mutex(logins, { mut l => [(r.number, r.process) for r in l.running] }) {
-        if tools.is_below(id, process) { v.login = number; v.parent = tools.parent_of(id) ?? 0; return }
-    }
+    let secret = if v.prompt is .Some(p) { p.secret.clone() } else { "" }
+    let .Some((login, process)) = std.sync.Shared.with_mutex(logins, { mut l => l.with_secret(secret) }) else { v.gone = true; return }
+    // It has only just started, and its number is noted in a moment.
+    if process == 0 { return }
+    let .Some(id) = tools.peer_process(v.fd) else { v.gone = true; return }
+    if !tools.is_below(id, process) { v.gone = true; return }
+    v.login = login
+    v.parent = tools.parent_of(id) ?? 0
 }

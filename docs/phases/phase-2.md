@@ -192,7 +192,7 @@ Before it starts `ssh`, the app looks at the file's permissions and its first 4 
 ┌──────────────────────────────────────────────┐
 │ Password for me@build-box                    │
 │ [••••••••••••                              ] │
-│                       [Cancel]  [Continue]   │
+│ Show                  [Cancel]  [Continue]   │
 └──────────────────────────────────────────────┘
 ```
 
@@ -235,9 +235,10 @@ On a Mac, our builds aren't signed yet. So macOS will probably ask again after e
 **Safety**
 
 - The answer goes from the app through the socket to `ssh`, and nowhere else. The type that holds it can't be printed, so it can't get into a log or an error by accident. Only the path of the socket is in a variable.
-- There is one socket for as long as the app runs, in a folder in `/tmp` that only you can open. The app removes it when it closes, or at the next start if it was killed. It only answers programs that were started by our `ssh`, as with [the questions of harnesses](harnesses.md).
-- That is a hurdle and not a boundary. A program with your rights can also watch your keys or replace `ssh`.
-- We overwrite the password in memory where we can. Copies in the text field and in the system's own code may stay until the app closes.
+- There is one socket for as long as the app runs, in a folder in `/tmp` that only you can open. It answers only while a login is under way. Whoever asks must know the secret of that login, which is new for each `ssh` and ends with it. The system must also say that it was started by that same `ssh`. A program that only claims so is refused, also when a process number was used again.
+- A kept password is given once for each login, and only for a question with exactly the same words.
+- What this can't stop is in [decision 0012](../decisions/0012-system-ssh.md).
+- The password isn't overwritten in memory after use. Copies may stay there until the app closes.
 
 **What needs changes**
 
