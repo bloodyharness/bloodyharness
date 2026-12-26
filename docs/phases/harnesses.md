@@ -409,7 +409,6 @@ Not used yet, the most useful first:
 
 | What | Cost |
 |---|---|
-| Pictures in a message (`localImage`) | Small to medium: the file has to be on the server's machine for the turn |
 | Limits of the plan (`account/rateLimits/read`) | Small, but it needs a real login to try |
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
 | Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |

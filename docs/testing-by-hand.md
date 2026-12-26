@@ -383,6 +383,8 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
 - [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
+- [ ] In a thread of a harness, add a text file and a picture and ask about both. Codex, OpenCode and Claude Code should know what is in them. **Pictures with the real OpenCode and Claude Code were never tried**, so please look there first.
+- [ ] Choose a model of OpenCode that can't see, and add a picture. The message box says why it can't be sent.
 - [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## New: a panel over the whole window
