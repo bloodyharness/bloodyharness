@@ -34,7 +34,7 @@ Run other coding harnesses, such as Claude Code and OpenCode, through our server
 - **Test** shows each step: program found, version, answers, logged in, models.
 - **Two of one kind** can use different configuration folders, for example for work and private logins, where the harness allows that (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
 - **"Add a harness"** names each one that we know. Those that the server finds on its machine come first, and "ACP compatible" is last. Choosing one fills in its name and command, and says which login or plan it needs, and its vendor's rule where there is one.
-- **The server looks** in its `PATH`, and then in the folders that installers use, such as `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, Homebrew's and npm's. A server that an app or `ssh` started often has only the system's own folders. The harness gets the same `PATH`, unless the entry has one of its own.
+- **The server looks** in the [same folders for everything that it starts](../architecture/client-server.md#where-programs-are-looked-for), also in those that installers use. An entry's own `PATH` counts as it is.
 - **Not installed?** We show the vendor's own install command, to copy, and its page. We don't run it.
 - **Not logged in?** We show the command to run on that machine, by its name. When it is another machine than the one you sit at, it is the vendor's way without a browser, where there is one (`codex login --device-auth`, `grok login --device-auth`, `agy login --no-browser`). Codex can also give a link and a code to show in the app.
 - An ACP command runs on the server's machine with your rights. So it can come only from your own settings, never from a project, a model or another harness.
