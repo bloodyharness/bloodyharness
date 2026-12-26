@@ -8,7 +8,7 @@
 | [Small features](phases/small-features.md) | Finding, tidying, writing, notifications, export, a real macOS app | Mostly released. Writing features come next |
 | [Compacting](phases/compacting.md) | Long conversations go on by themselves when the model's limit is reached | Built, not tried with a real model |
 | [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Built, needs a real network, Linux and tests by hand |
-| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | ACP programs work, tried with a pretend harness and with the real OpenCode. Claude Code comes next |
+| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | ACP programs work, tried with a pretend harness and with the real OpenCode. Claude Code is built and tested with a pretend one, and waits for a review and a first real try |
 | [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Files being built. The terminal is built and needs tests by hand |
 | [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, MCP, browser, AWS | Notes |
 
