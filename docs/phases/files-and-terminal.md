@@ -220,8 +220,20 @@ Built on 2026-12-26 in `packages/app/terminals`.
 - **A shell that you leave**, with `exit` or Ctrl+D, takes its tab with it. So does one that ends without an error while you look at it. Every other end stays to be read, with the reason.
 - **Nothing that a server sends is carried out.** The app only draws. Text goes to the clipboard, and keys to the program, only after the user's own action. The app itself starts no program for this and opens no connection.
 - **The panel** never makes the message box disappear. Its height is remembered, and so is whether it is open. An app that starts shows what is there and opens nothing new.
+- **Expanded,** see below, the terminals have the whole height.
 - **What it costs.** The app grows from 8.20 to 9.79 MB. In five starts each on this Mac, the time to start and end stayed near a tenth of a second (108 ms before, 133 ms after, within the noise), and memory with the example data was 116 MB both times.
 - **Colours** are those of our two themes. Two greys of `ui.terminal` were too close to our backgrounds and are changed.
+
+### Expanding a panel
+
+Built on 2026-12-26 in `packages/app/dividers.blood`, for files and terminals. A button beside the one that hides the panel, ⌘⇧M (Ctrl+Shift+M on Linux), and ⌘K.
+
+- **The panel takes the conversation's place:** everything right of the thread list, and with the list hidden the whole window. The conversation is hidden, not closed: its message, its place and its reply stay. The same button, the key, Escape or the line at the panel's top bring it back, at the old width.
+- **Escape** first does what it does nearer: it empties the search, or goes to the program in a terminal.
+- **The line at the top** names the thread and says "Waits for your answer", "The reply is running", "The reply is finished" or "The reply failed". A reply that ends meanwhile counts as unread, also in the thread list, and is notified like one of another thread.
+- **What needs the conversation brings it back:** adding a file or lines to the message, a new thread, finding in the thread, choosing the model or permissions, a notification, and choosing the open thread in the list. Opening the other panel does too.
+- **Another thread** shows the same panel for its project. A thread without a project shows its conversation, and the panel is back in the next one that has a project. So it is remembered for the app, like the widths, also over a restart.
+- **Files** stand beside the folders as soon as there is 460 points of room, also before one is open. The edge between them can be dragged, here and in a wide panel, and a double click resets it.
 
 ### What isn't solved
 
