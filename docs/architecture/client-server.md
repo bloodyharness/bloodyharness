@@ -164,11 +164,13 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 
 ## Programs for other machines
 
-`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version, size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
+`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
 
 After adding a C function to a package of the server, run `scripts/build-servers.sh`. Checking types for Linux doesn't show that musl lacks a function: musl 1.2.5 has no `renameat2`, so `packages/tools/rename_linux.c` calls the kernel itself. To look without building: `nm build/linux-parts/x86_64/usr/lib/libc.a | grep -w NAME`.
 
 Handing the Linux programs to others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with the LLVM exception).
+
+`scripts/server-build.sh` makes that number. It must never get smaller. Whoever takes a package out of what counts, or rewrites the history, adds as much to `more` there.
 
 ## What a server can do
 

@@ -1,0 +1,197 @@
+/// Finding out what would update the program of a harness, and running that.
+///
+/// The command comes from where the program really lies, from our own table or from the user's entry. Never from the
+/// program, a project or the network.
+namespace harnesses
+
+priv const VERSION_NS: u64 = 10 * SECOND
+/// A slow line and a large program.
+priv const UPDATE_LIMITS: tools.CommandLimits = tools.CommandLimits { time_ns: 900 * SECOND, output: 262144, grace_ns: 2 * SECOND }
+/// What an app gets of the output.
+priv const SHOWN_OUTPUT: u64 = 16384
+
+/// The arguments with which a harness updates itself, by the ID in [[known_table]]. Only what its vendor writes in its
+/// documentation or source: see the table in `docs/phases/updates.md`.
+///
+/// Kimi Code would ask first, and without a terminal it only prints a command and says that all is well.
+priv fn vendors_update(known: str) -> Option<Vec<str>> {
+    match known {
+        "opencode" => .Some(["upgrade"])
+        "claude-code" | "codex" | "copilot" | "antigravity" | "goose" | "grok-build" | "droid" | "qwen-code" => .Some(["update"])
+        "kimi-code" => .Some(["upgrade", "--yes"])
+        _ => .None
+    }
+}
+
+/// The known harness that an entry starts, or empty. One can also start something else under its name, such as an
+/// adapter from before.
+priv fn known_program(entry: protocol.HarnessEntry, path: str) -> str {
+    let name = path[(path.rfind("/") ?? return "") + 1..path.len()].clone()
+    if known_table().any({ k => k.id == entry.known && k.program == name }) { return entry.known.clone() }
+    match entry.kind { .ClaudeCode if name == "claude" => "claude-code", .Codex if name == "codex" => "codex", _ => "" }
+}
+
+/// The programs of `starts`, each once. With `look`, those that we know are started to say their version.
+fn programs_to_update(variables: Vec<std.sys.EnvEntryBytes>, starts: Vec<protocol.HarnessStart>, look: bool, cancel: std.tasks.CancelToken) -> Vec<protocol.HarnessUpdate> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let all: Vec<protocol.HarnessUpdate> = []
+    let places: Vec<str> = []
+    for start in starts {
+        let environment = environment_for(variables, start)
+        let found = try find_program(usual_program(start.entry), environment)
+        let .Ok(path) = found else { continue }
+        // Two links to one program are one. A program that stands in for many, under their names, isn't.
+        let place = "${std.sys.Fs.resolve(path) ?? path.clone()}\n${path[path.rfind("/") ?? 0..path.len()]}"
+        if places.find_index({ p => p == place }) is .Some(i) {
+            all[i].names.push(start.entry.name.clone())
+            all[i].harness_ids.push(start.entry.id.clone())
+            // Any of them can have a command of its own.
+            if !start.entry.own_update().is_empty() && all[i].command != start.entry.own_update() { let (command, why_not) = command_to_update(start.entry, path, environment); all[i].command = command; all[i].why_not = why_not }
+            continue
+        }
+        let known = known_program(start.entry, path)
+        let (command, why_not) = command_to_update(start.entry, path, environment)
+        let version = if look && !cancel.is_cancelled() { version_of(known, path, environment) } else { "" }
+        places.push(place)
+        all.push(protocol.HarnessUpdate { id: path.clone(), names: [start.entry.name.clone()], harness_ids: [start.entry.id.clone()], known, version, command, why_not, came_with: came_with(path) })
+    }
+    all
+}
+
+/// What the program says about itself. Only one that we know is asked: another one could do anything with `--version`.
+priv fn version_of(known: str, path: str, environment: Vec<str>) -> str needs { std.sys.Process } {
+    if known.is_empty() { return "" }
+    let asked = try std.sys.Process.run_status(std.sys.Command { args: ["--version"], cwd: "/", env: .Some(environment.clone()), timeout_ns: VERSION_NS, stderr: .Null, ..std.sys.command(path) })
+    if asked is .Ok(out) { version_in(out.stdout) } else { "" }
+}
+
+/// The first word that looks like a version, as in `codex-cli 0.180.0` or `2.1.3 (Claude Code)`.
+fn version_in(printed: str) -> str {
+    for line in shortened(printed, 2000).lines() {
+        for part in line.split(" ") {
+            let word = if part.starts_with("v") { part[1..part.len()].clone() } else { part.clone() }
+            while word.ends_with(",") || word.ends_with(")") || word.ends_with(".") { word = word[0..word.len() - 1].clone() }
+            if word.is_empty() || word.len() > 40 || !word.contains(".") || !std.text.is_ascii_digit(word.byte(0)) { continue }
+            if std.bytes.of_str(word).all({ b => std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '+' }) { return word }
+        }
+    }
+    ""
+}
+
+/// The command for the program at `path`, or why there is none.
+priv fn command_to_update(entry: protocol.HarnessEntry, path: str, environment: Vec<str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let own = entry.own_update()
+    if !own.is_empty() { return (own, "") }
+    let real = std.sys.Fs.resolve(path) ?? return ("", "Its file can't be found")
+    let installer = installer_of(real)
+    // Its own command lets the package run its install script, knows its older names, and takes the npm it came with.
+    if known_program(entry, path) == "opencode" && (installer is .Npm { .. } || installer is .Bun { .. }) { installer = .Unknown }
+    let (command, folder) = match installer {
+        .Brew { prefix, name, is_cask } => {
+            let brew = "$prefix/bin/brew"
+            if !is_program(brew) { return ("", "It came with Homebrew, but there is no $brew") }
+            ("${quoted(brew)} upgrade ${if is_cask { "--cask" } else { "--formula" }} ${quoted(name)}", "$prefix/${if is_cask { "Caskroom" } else { "Cellar" }}")
+        }
+        .Npm { prefix, package } => {
+            // The one of the same Node. Another one would install into its own folder.
+            let beside = "$prefix/bin/npm"
+            let command = if is_program(beside) { "${quoted(beside)} install -g ${quoted("$package@latest")}" } else {
+                let npm = find_program("npm", environment) ?? return ("", "It came with npm, but npm can't be found")
+                "${quoted(npm)} install -g --prefix ${quoted(prefix)} ${quoted("$package@latest")}"
+            }
+            (command, "$prefix/lib/node_modules")
+        }
+        .Bun { folder, package } => {
+            let bun = "$folder/bin/bun"
+            if !is_program(bun) { return ("", "It came with Bun, but there is no $bun") }
+            ("${quoted(bun)} add -g ${quoted("$package@latest")}", folder)
+        }
+        .Other { name } => return ("", "It came with $name. Update it there, or write the command into its settings")
+        .Unknown => {
+            let known = known_program(entry, path)
+            let .Some(args) = vendors_update(known) else { return ("", "We don't know how it is updated. You can write the command into its settings") }
+            ("${quoted(path)} ${std.text.join(args, " ")}", std.path.parent(real) ?? "/")
+        }
+    }
+    if !may_write(folder) { return ("", "It lies where only an administrator can change it") }
+    (command, "")
+}
+
+/// For the user: a harness's own command may leave the work to that one.
+priv fn came_with(path: str) -> str needs { std.sys.Fs } {
+    match installer_of(std.sys.Fs.resolve(path) ?? return "") { .Brew { .. } => "Homebrew", .Npm { .. } => "npm", .Bun { .. } => "Bun", .Other { name } => name, .Unknown => "" }
+}
+
+/// What put a program where it lies.
+@derive(Eq, Show)
+priv enum Installer { Brew { prefix: str, name: str, is_cask: bool }, Npm { prefix: str, package: str }, Bun { folder: str, package: str }, Other { name: str }, Unknown }
+
+/// From the real path of the program alone.
+priv fn installer_of(real: str) -> Installer {
+    for (part, is_cask) in [("/Cellar/", false), ("/Caskroom/", true)] {
+        let at = real.find(part) ?? continue
+        let name = first_folder(real[at + part.len()..real.len()])
+        if is_package_name(name) { return .Brew { prefix: real[0..at].clone(), name, is_cask } }
+    }
+    if real.contains("/.volta/") || real.contains("/tools/image/packages/") { return .Other { name: "Volta" } }
+    // It notes the version itself, so a newer one that npm puts there would be lost again.
+    if real.contains("/installs/npm-") { return .Other { name: "mise" } }
+    if real.contains("/pnpm/") { return .Other { name: "pnpm" } }
+    for (part, is_bun) in [("/.bun/install/global/node_modules/", true), ("/lib/node_modules/", false)] {
+        let at = real.find(part) ?? continue
+        let package = package_in(real[at + part.len()..real.len()])
+        if package.is_empty() { continue }
+        return if is_bun { .Bun { folder: "${real[0..at]}/.bun", package } } else { .Npm { prefix: real[0..at].clone(), package } }
+    }
+    // One of a single project, which has its own version on purpose.
+    if real.contains("/node_modules/") { return .Other { name: "a project" } }
+    .Unknown
+}
+
+priv fn first_folder(path: str) -> str { path[0..path.find("/") ?? path.len()].clone() }
+
+/// `@scope/name` or `name`, or empty.
+priv fn package_in(path: str) -> str {
+    let first = first_folder(path)
+    if !first.starts_with("@") { return if is_package_name(first) { first } else { "" } }
+    if first.len() >= path.len() { return "" }
+    let second = first_folder(path[first.len() + 1..path.len()])
+    if is_package_name(first[1..first.len()]) && is_package_name(second) { "$first/$second" } else { "" }
+}
+
+/// Nothing that a shell or an installer could take for something else, such as an option.
+priv fn is_package_name(name: str) -> bool {
+    !name.is_empty() && name.len() <= 100 && std.text.is_ascii_alnum(name.byte(0)) && std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '@' })
+}
+
+/// Asked of the system, because rights are more than what the mode of a folder says. Changes nothing.
+priv fn may_write(folder: str) -> bool needs { std.sys.Process } {
+    let asked = try std.sys.Process.run_status(std.sys.Command { args: ["-c", "test -w \"$$1\"", "sh", folder.clone()], timeout_ns: VERSION_NS, ..std.sys.command("/bin/sh") })
+    asked is .Ok(out) && out.status is .Code { code: 0 }
+}
+
+/// Runs `command`, if it still is what updates the program of `start`.
+fn update_program(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, command: str, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.UpdateEnd needs { AgentNeeds } fails { protocol.Error } {
+    let environment = environment_for(variables, start)
+    let path = find_program(usual_program(start.entry), environment)?
+    let (now, _) = command_to_update(start.entry, path, environment)
+    if now.is_empty() || now != command { fail problem(.Invalid, "The command has changed. Look at it again") }
+    let known = known_program(start.entry, path)
+    let from = version_of(known, path, environment)
+    let home = value_in(environment, "HOME")
+    let record: Option<protocol.CommandRecord> = .None
+    let done = try { tools.run_command(command, if home.starts_with("/") { home } else { "/" }, environment, UPDATE_LIMITS, cancel, { r => record = .Some(r.clone()); note(.Runs { record: r.clone() }) })? } catch { e => { let _ = note(.Gone); fail problem(.Unreachable, "The command can't be started: ${e.kind.message()}") } }
+    let _ = note(if done.ended.left.is_empty() { protocol.HarnessProgram.Gone } else { program_after(record) })
+    if !done.recorded { fail problem(.Storage, "It didn't start, because the server couldn't note it") }
+    let to = if (try find_program(path, environment)) is .Ok(_) { version_of(known, path, environment) } else { "" }
+    let trouble: Option<str> = match done.outcome {
+        .Exited { code: 0 } => if (try find_program(path, environment)) is .Ok(_) { .None } else { .Some("Its program isn't there any more. Install it again") }
+        .Exited { code } => .Some("Its command ended with status $code")
+        .Killed { signal } => .Some("Its command was ended by signal $signal")
+        .TimedOut => .Some("It took longer than 15 minutes and was ended")
+        .Stopped => .Some("It was stopped. The program may be damaged, so test it")
+        .Unknown => .Some("Nobody can say how its command ended")
+    }
+    let output = done.output.text()
+    if output.len() > SHOWN_OUTPUT { let at = output.len() - SHOWN_OUTPUT; while !output.is_char_boundary(at) { at += 1 }; output = "…${output[at..output.len()]}" }
+    protocol.UpdateEnd { from, to, problem: trouble, output: tools.visible(output) }
+}
