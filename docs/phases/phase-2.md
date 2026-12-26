@@ -21,7 +21,7 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 
 - Any network port of our own.
 - Windows machines, 32-bit devices and starting at login.
-- Copying threads or keys between servers, and one list with the threads of all servers.
+- Copying threads or keys between servers, and one list with the threads of all servers. The list is planned in [one list for all machines](one-list.md), with keys after a clear yes.
 
 ## Done when
 
