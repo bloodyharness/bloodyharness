@@ -417,7 +417,7 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn a machine off. Its threads stay in the list, and one row says what is wrong. Nothing opens by itself.
 - [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
 - [ ] Filter, archive and ⌘K find threads of all machines.
-- [ ] **⌘K** with a word that only stands in a message on another machine: the match names the machine, and a click opens it there. Turn a machine off: "Not searched" names it.
+- [ ] **⌘K** with a word that only stands in a message on another machine: the match names the machine, and a click opens it there. Turn a machine off: "Not searched" names it. In the archive, each thread of another machine says which one it is on.
 - [ ] **Reports** adds up all machines. The filter and the table **Machine** tell them apart. **For: … ▾** chooses whose records are exported or deleted, and the question before deleting names the machine.
 - [ ] **Settings > For: … ▾** shows the same page of another machine. Closing Settings leads back.
 - [ ] Turn a machine off and restart the app. Its projects and threads are in the list at once, and nothing jumps when the others connect. A click on one of its threads says what is going on. Rename, pin and delete are grey.
