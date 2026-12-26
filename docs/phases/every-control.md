@@ -19,9 +19,9 @@ blood test packages/app --tag explore --release --show-output
 
 It also lists clicks after which nothing changed. That is right for some, such as a field that has the keyboard already, so the list is only for reading.
 
-It covers the conversation, a narrow window, a new thread, an open file, the terminals, both expanded, settings, reports, the archive, the searches, the first start and the servers.
+It covers the conversation, a narrow window, a new thread, an open file, the terminals, both expanded, settings, reports, the archive, the searches, the first start and the machines, with adding a project, the form and what ssh asks. The long walk also clicks with the right button in the window of one machine.
 
-It can't reach what isn't a click: the right button, dragging, scrolling, keys, and what the system itself shows. Those have tests of their own.
+It can't reach what isn't a click: dragging, scrolling, keys, and what the system itself shows. Those have tests of their own.
 
 ## Where the keyboard goes
 
@@ -33,5 +33,11 @@ One rule in `packages/app/keyboard.blood` counts for the whole window, in place 
 4. If the text is gone, it goes to the message box, the panel in its place, or a harmless button at the top of the page.
 
 It never goes to another button by itself, because Enter may still be held down.
+
+There is one exception. When the last terminal ends by itself, the keyboard stays nowhere until the user chooses a place. They may be typing a password, or a command that Enter would send to a model.
+
+When another machine is shown, what was known about the keyboard is forgotten, so it belongs to the screens that are shown.
+
+Whoever adds a menu or question adds a line for it to `State.layer()`, or to `State.layer_over()` in `packages/app/servers` if it belongs to all machines. Without it, the walk finds that the keyboard is lost.
 
 Only the platform knows where the keyboard is, so the window asks the rule after each turn.
