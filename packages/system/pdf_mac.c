@@ -34,6 +34,15 @@ static const char LOCK[] =
 
 // ---------------------------------------------------------------- drawing
 
+// How long to look at the sizes of pages. Finding each takes longer the further down it is.
+static const uint64_t LOOKING_MS = 2000;
+
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
 static CGPDFDocumentRef open_pdf(const uint8_t *data, size_t len, int32_t *why) {
     CGDataProviderRef from = CGDataProviderCreateWithData(NULL, data, len, NULL);
     CGPDFDocumentRef pdf = from ? CGPDFDocumentCreateWithProvider(from) : NULL;
@@ -65,11 +74,15 @@ int64_t bloodyharness_system_pdf_sizes(const uint8_t *data, size_t len, uint8_t 
     CGPDFDocumentRef pdf = open_pdf(data, len, &why);
     if (!pdf) return -why;
     size_t all = CGPDFDocumentGetNumberOfPages(pdf), used = 0;
+    uint64_t begun = now_ms();
+    double w = 612, h = 792;
     for (size_t i = 1; i <= all && used + 8 <= cap; i++) {
-        double w, h;
-        CGPDFPageRef page = CGPDFDocumentGetPage(pdf, i);
-        // One that is broken keeps its place, so that the others keep their numbers.
-        if (!page || !size_of(page, &w, &h)) { w = 612; h = 792; }
+        // After a while the others are taken to be like the last one. A page that isn't is fitted into that.
+        if (now_ms() - begun <= LOOKING_MS) {
+            CGPDFPageRef page = CGPDFDocumentGetPage(pdf, i);
+            // One that is broken keeps its place, so that the others keep their numbers.
+            if (!page || !size_of(page, &w, &h)) { w = 612; h = 792; }
+        }
         put(out + used, w);
         put(out + used + 4, h);
         used += 8;
@@ -93,7 +106,9 @@ int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t n
         if (on) {
             CGContextSetRGBFillColor(on, 1, 1, 1, 1);
             CGContextFillRect(on, CGRectMake(0, 0, w, h));
-            CGContextScaleCTM(on, w / pw, h / ph);
+            double by = fmin(w / pw, h / ph);
+            CGContextTranslateCTM(on, (w - pw * by) / 2, (h - ph * by) / 2);
+            CGContextScaleCTM(on, by, by);
             CGContextConcatCTM(on, CGPDFPageGetDrawingTransform(page, kCGPDFCropBox, CGRectMake(0, 0, pw, ph), 0, true));
             CGContextClipToRect(on, CGPDFPageGetBoxRect(page, kCGPDFCropBox));
             CGContextDrawPDFPage(on, page);
@@ -152,12 +167,6 @@ int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) {
 static _Atomic uint32_t cancelled;
 
 void bloodyharness_system_pdf_cancel(uint32_t job) { atomic_store(&cancelled, job); }
-
-static uint64_t now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
-}
 
 static bool is_too_large(pid_t id, uint32_t most_mb) {
     struct rusage_info_v2 used;
