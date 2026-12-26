@@ -2,7 +2,7 @@
 ///
 /// `git` is never started. A project can name programs that even `git status` runs, and for `filter` there is no
 /// way to turn that off. All this happens in a short-lived process of our own, because a repository can be large
-/// or damaged. It writes nothing.
+/// or damaged. It writes nothing but the text of an old file, into a file of ours.
 namespace changes
 
 /// The most files in a list.
@@ -58,6 +58,10 @@ pub enum Answer {
     One { change: protocol.ChangeText },
     /// That file hasn't changed, or Git ignores it.
     Same,
+    /// The text of the last commit is in the file that was asked for, unless `is_new`: then the commit has none.
+    Old { version: str, now: Option<str>, is_new: bool, runs: Option<bool> },
+    /// It can't be made as it was from here.
+    Kept { file: protocol.ChangedFile },
     Nothing { why: protocol.NoChanges },
 }
 
@@ -67,6 +71,8 @@ pub struct Request {
     pub project: Project
     /// `.None` for the list.
     pub path: Option<str> = .None
+    /// Where to put the text that the last commit has of `path`, instead of comparing. There must be nothing yet.
+    pub old_into: Option<str> = .None
 }
 
 struct Problem { why: protocol.NoChanges }
@@ -114,12 +120,12 @@ pub fn help() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
 /// What [[help]] says to `request`, a [[Request]] as JSON.
 pub fn answer_to(request: [u8], home: str, settings_home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(r) = try std.json.decode_bytes<Request>(request) else { return std.json.encode(Answer.Nothing { why: .Damaged }) }
-    std.json.encode(look(Project { home: home.clone(), settings_home: settings_home.clone(), ..r.project }, r.path))
+    std.json.encode(look(Project { home: home.clone(), settings_home: settings_home.clone(), ..r.project }, r.path, r.old_into))
 }
 
 /// For the list, or for the difference of the file `path`, which is from the project's folder.
-pub fn look(p: Project, path: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Clock } {
-    try { if path is .Some(one) { read_one(p, one)? } else { read_list(p)? } } catch {
+pub fn look(p: Project, path: Option<str>, old_into: Option<str> = .None) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    try { if path is .Some(one) { if old_into is .Some(into) { read_old(p, one, into)? } else { read_one(p, one)? } } else { read_list(p)? } } catch {
         Problem { why } => .Nothing { why }
         git.Error.NotARepo => .Nothing { why: .NoGit }
         git.Error.UnsupportedFormat => .Nothing { why: .Unknown }
@@ -175,9 +181,16 @@ fn read_list(p: Project) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { P
     .List { list, marks: [r.repo.index_path(), "${r.repo.git_dir}/HEAD", "${r.repo.git_dir}/logs/HEAD"] }
 }
 
+/// Nothing in Git's own folder, for one.
+fn is_plain_path(path: str) -> bool { !std.text.split(path, "/").any({ n => n.is_empty() || n == "." || n == ".." || std.text.lower(n) == ".git" }) }
+
+/// The version of the file on disk, if there is one.
+fn Reader.version_now(r: Reader, row: Row) -> Option<str> needs { std.sys.Fs } { if (try std.sys.Fs.lstat("${r.repo.root}/${row.path}")) is .Ok(st) { .Some(tools.version_of(st)) } else { .None } }
+/// Of the file and the commit together.
+fn version_words(now: Option<str>, row: Row) -> str { "${now ?? "gone"} ${if row.old is .Some(id) { id.to_hex() } else { "new" }}" }
+
 fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
-    let names = std.text.split(path, "/")
-    if names.any({ n => n.is_empty() || n == "." || n == ".." || std.text.lower(n) == ".git" }) { return .Same }
+    if !is_plain_path(path) { return .Same }
     let (r, index, staged, _) = open(p, path)?
     let rows: Map<str, Row> = Map.new()
     r.compare_tracked(p, index, staged, mut rows)?
@@ -186,9 +199,7 @@ fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock }
     if rows.is_empty() { r.find_new(p, index, mut rows, mut unused)? }
     let .Some(row) = rows.remove(r.only) else { return .Same }
     r.count(index, mut row)
-    let full = "${r.repo.root}/${row.path}"
-    let now = if (try std.sys.Fs.lstat(full)) is .Ok(st) { tools.version_of(st) } else { "gone" }
-    let change = protocol.ChangeText { file: row.file.clone(), version: "$now ${if row.old is .Some(id) { id.to_hex() } else { "new" }}" }
+    let change = protocol.ChangeText { file: row.file.clone(), version: version_words(r.version_now(row), row) }
     let has_text = row.file.note is .None || row.file.note == .Some(.LineEnds) || row.file.note == .Some(.RightToRun) || row.file.note == .Some(.Large)
     if has_text && (row.file.kind == .New || row.file.kind == .Changed || row.file.kind == .Deleted) {
         match r.texts(index, row, MAX_COMPARED_FILE) {
@@ -206,6 +217,48 @@ fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock }
     let parents = Parents {}
     if row.file.kind != .Deleted && !parents.are_real(r.repo.root, row.path) { return .Same }
     .One { change }
+}
+
+/// Writes what the last commit has of a file to `into`, as Git would put it on the disk.
+fn read_old(p: Project, path: str, into: str) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
+    if !is_plain_path(path) { return .Same }
+    let (r, index, staged, _) = open(p, path)?
+    let rows: Map<str, Row> = Map.new()
+    r.compare_tracked(p, index, staged, mut rows)?
+    r.compare_unstaged_gone(p, staged, mut rows)?
+    let unused: Vec<str> = []
+    if rows.is_empty() { r.find_new(p, index, mut rows, mut unused)? }
+    let .Some(row) = rows.remove(r.only) else { return .Same }
+    let file = row.file.clone()
+    let kept = Answer.Kept { file: file.clone() }
+    let is_plain = file.note is .None || file.note == .Some(.LineEnds) || file.note == .Some(.RightToRun)
+    if !is_plain || !(file.kind == .New || file.kind == .Changed || file.kind == .Deleted) { return kept }
+    let now = r.version_now(row)
+    let version = version_words(now, row)
+    // Only an ordinary file may go, and a file that is gone must be gone.
+    let full = "${r.repo.root}/${row.path}"
+    let there = try std.sys.Fs.lstat(full)
+    if there is .Ok(st) && !(st.kind is .File) { return kept }
+    if there.is_ok() == (file.kind == .Deleted) { return .Same }
+    if file.kind != .Deleted { let parents = Parents {}; if !parents.are_real(r.repo.root, row.path) { return .Same } }
+    if file.kind == .New { return .Old { version, now, is_new: true, runs: .None } }
+    let .Some(id) = row.old else { return kept }
+    let mode = if staged.lookup(row.path) is .Some(c) { c.old_mode } else if index.find(std.bytes.of_str(row.path)) is .Some(i) && index.entry(i) is .Some(e) { e.mode } else { 0 }
+    if mode != FILE_MODE && mode != RUN_MODE { return kept }
+    r.attributes.load_around(r.repo, index, mut r.store, row.path)
+    let how = r.attributes.treatment(row.path)
+    // Git would have a program make the file from what the commit has.
+    if how.special is .Some(note) { return .Kept { file: protocol.ChangedFile { note: .Some(note), ..file } } }
+    if r.store.read_header(id)?.size > MAX_FILE { return .Kept { file: protocol.ChangedFile { note: .Some(.Large), ..file } } }
+    let old = std.bytes.Bytes.new()
+    old.push_bytes(r.store.read_blob(id)?)
+    // A file with CR LF whose LF Git stores gets them again.
+    let is_turned = how.ends == .Turned || (how.ends == .TurnedInText && looks_like_text(old))
+    if is_turned && file.kind == .Changed && has_dos_ends(std.sys.Fs.read_regular_bounded_nofollow(full, MAX_FILE) ?? std.bytes.Bytes.new()) { old = dos_ends(old) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(into), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, old)?
+    .Old { version, now, is_new: false, runs: if r.attributes.settings.file_mode { .Some(mode == RUN_MODE) } else { .None } }
 }
 
 fn index_of(repo: git.Repo) -> git.index.Index needs { std.sys.Fs } fails { Problem } {

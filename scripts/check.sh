@@ -55,7 +55,8 @@ if ! cp -Rc .blood/store-main "$e2e_store" 2>/dev/null && ! cp -R --reflink=alwa
 fi
 
 # These don't affect each other. The end-to-end tests need the build.
-"$timed" tests blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore --slowest 30 --self-profile-trace build/tests.trace >"$work/tests.log" 2>&1 &
+# But they share this computer, so a test has more than the usual 30 s. Those that measure time run alone, below.
+"$timed" tests blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore --timeout 120 --slowest 30 --self-profile-trace build/tests.trace >"$work/tests.log" 2>&1 &
 tests=$!
 { scripts/build.sh && "$timed" mock-harness blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?

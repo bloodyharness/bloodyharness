@@ -281,6 +281,62 @@ priv fn three_until_killed(b: Bench, ids: Vec<str>, seed: u64, life: std.sync.Sh
     }
 }
 
+/// What came of writing to one file and undoing it at once.
+struct Written {
+    /// Lines that a reply wrote, as its result said.
+    lines: Vec<str> = []
+    /// The differences that somebody saw and then undid.
+    undone: Vec<str> = []
+    /// Undos that came too late.
+    late: u64 = 0
+    odd: Vec<str> = []
+}
+
+priv fn Written.are_enough(w: Written) -> bool { w.lines.len() > 20 && w.undone.len() > 5 }
+
+/// Replies that each put one line of their own in front of the last one.
+priv fn write_lines(b: Bench, client: u64, id: str, out: std.sync.Shared<std.sync.Mutex<Written>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    // How many get through depends on how busy this computer is, so it goes on until there were enough.
+    for n in 0..1000u64 {
+        if n >= 40 && out.with_mutex({ mut w => w.are_enough() }) { break }
+        let mine = "line-$client-$n."
+        let _ = t.say(b, id, "read {\"path\":\"a\"}\nedit {\"path\":\"a\",\"old\":\"end\",\"new\":\"$mine\\nend\"}")
+        let thread = t.wait_quiet(b, id)
+        let message = thread.messages[thread.messages.len() - 1]
+        let results = [outcome == .Done for p in message.parts if p.body is .ToolResult { outcome, .. }]
+        if results.len() == 2 && results[1] { out.with_mutex { mut w => w.lines.push(mine) } }
+    }
+}
+
+/// Looks at the difference and undoes what it showed, now and then after a moment.
+priv fn undo_lines(b: Bench, client: u64, project: str, out: std.sync.Shared<std.sync.Mutex<Written>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    for n in 0..5000u64 {
+        if n >= 100 && out.with_mutex({ mut w => w.are_enough() }) { break }
+        if t.ask(b, asking(project, .Change { path: "a", around: 1000 })) is .Reply { reply: .Files { answer: .Change { change: .Some(c) } }, .. } {
+            let (version, diff) = (c.version.clone(), c.diff.clone())
+            if n % 3 == 0 { std.tasks.sleep(std.time.millis((n % 7).to_i64())) catch { _ => () } }
+            // For good, because the user's own Trash is no place for tests.
+            match t.ask(b, asking(project, .PutBack { path: "a", version, for_good: true })) {
+                .Reply { reply: .Files { answer: .Done }, .. } => out.with_mutex { mut w => w.undone.push(diff) }
+                .Reply { reply: .Files { answer: .NotDone { why: .Changed } }, .. } => out.with_mutex { mut w => w.late += 1 }
+                other => out.with_mutex { mut w => w.odd.push("$other") }
+            }
+        }
+        std.tasks.sleep(std.time.millis(5)) catch { _ => () }
+    }
+}
+
+priv fn write_and_undo(b: Bench, ids: Vec<str>, project: str, out: std.sync.Shared<std.sync.Mutex<Written>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..ids.len() { tasks.push_linear(fork { write_lines(b, i + 10, ids[i], out) }) }
+        for c in 0..2u64 { tasks.push_linear(fork { undo_lines(b, c + 20, project, out) }) }
+        for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
 test "whenever a server is killed, each call runs at most once, only after a yes to its own question, and never after a no" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move log)
@@ -333,5 +389,31 @@ test "whenever a server is killed, each call runs at most once, only after a yes
                 if ended.len() == 1 && ended[0] == .Refused { assert said.contains(false) && !ran.contains(call) }
             }
         } }
+    }
+}
+
+test "an undo while replies write the same file takes away only what the user saw" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let out = std.sync.Shared.new_mutex<Written>(Written {})
+    defer std.sync.Shared.release_mutex(move out)
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, testkit.MemoryStore, testkit.NoHarnesses, testkit.ScriptedModels(scripts()), Obedient, tools.Live([]), ApartHere(log) } {
+        with_tools { b, mut t, account, project =>
+            let root = find_project(project)?.path
+            git_in(root, "git init -q; echo end > a; git add a; git commit -qm one")?
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { reply: .Project { .. }, .. }
+            let ids = [t.project_thread(b, account, project, "obey") for _ in 0..2]
+            write_and_undo(b, ids, project, out)
+            let w = out.with_mutex({ mut w => std.mem.replace(mut w, Written {}) })
+            let text = std.sys.Fs.read_text("$root/a")?
+            assert w.odd == []
+            // It is worth nothing if hardly anything happened.
+            assert w.are_enough()
+            // Each line is in the file still, or in one difference that was seen and undone.
+            let strange = [line.clone() for line in w.lines if w.undone.count({ d => d.contains(line) }) + (if text.contains(line) { 1 } else { 0 }) != 1]
+            assert strange == []
+            assert text.ends_with("end\n") && std.sys.Fs.list(b.core.folders.saving)?.is_empty()
+            std.sys.Stdio.eprintln("lines ${w.lines.len()}, undone ${w.undone.len()}, too late ${w.late}")
+        }?
     }
 }

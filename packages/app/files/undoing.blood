@@ -1,0 +1,132 @@
+/// "Undo this file": a file becomes what it is in the last commit. The user sees the difference first, then the
+/// question. What the file was goes into the Trash, and only without one a second question says that it is lost.
+namespace app
+
+/// What the question is about: the difference that the user saw.
+@derive(Eq, Show)
+pub struct Undoing {
+    pub file: protocol.ChangedFile
+    pub version: str
+    pub for_good: bool = false
+}
+
+/// How it goes on after the entry of the menu.
+@derive(Eq, Show)
+pub enum UndoStep {
+    Nothing,
+    /// The question waits for the difference of this file.
+    Looking { project_id: str, path: str },
+    /// The server does it.
+    Doing { what: Undoing },
+    /// The machine has no Trash for it, so there is another question.
+    NoTrash { project_id: str, what: Undoing },
+}
+
+/// Whether we could do it. What only Git or another program can make is left to them.
+fn can_be_undone(f: protocol.ChangedFile) -> bool {
+    let is_plain = match f.note { .None => true, .Some(n) => n == .LineEnds || n == .RightToRun || n == .Binary }
+    is_plain && (f.kind == .New || f.kind == .Changed || f.kind == .Deleted)
+}
+
+/// What we know of a file since the last commit, from the open difference or the list.
+fn State.known_change(s: State, path: str) -> Option<protocol.ChangedFile> {
+    let .Some(p) = s.files_place() else { return .None }
+    if p.file is .Some(f) && f.path == path && f.against is .Some(x) && x.known { return if x.change is .Some(c) { .Some(c.file.clone()) } else { .None } }
+    if p.since.list is .Some(l) && l.files.find({ f => f.path == path }) is .Some(f) { .Some(f.clone()) } else { .None }
+}
+
+/// Whether the menu offers it. For what the thread changed, the difference decides later.
+fn State.can_undo(s: State, path: str) -> bool {
+    if !s.can(protocol.CAN_PUT_BACK) || !s.has_commits() { return false }
+    if s.known_change(path) is .Some(f) { return can_be_undone(f) }
+    s.files_place() is .Some(p) && p.tab == .Changes && s.changes_shown() == .Thread && p.since.list.is_none() && !s.changes_of(path).is_empty()
+}
+
+/// There is no such file now, so most of its menu makes no sense.
+fn State.is_gone(s: State, path: str) -> bool { s.known_change(path) is .Some(f) && f.kind == .Deleted }
+
+/// The entry of the menu: shows the difference and asks once it is there.
+fn State.ask_to_undo(mut s: State, i: u64, path: str, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    s.menu = .None
+    if s.has_unsaved_within(i, path) { s.notice = .Some("This file has text that you haven't saved. Save it or throw it away first."); return }
+    if !(s.files.places[i].file is .Some(f) && f.path == path) { s.open_file(i, path, .None) }
+    s.update_view(i, .LastCommit { on: true }, mut cmds)
+    s.files.places[i].file_first = true
+    // What is there may be from a while ago.
+    s.files.places[i].against_is_old()
+    s.files.changed = true
+    s.files.undo = .Looking { project_id: s.files.places[i].project_id.clone(), path: path.clone() }
+}
+
+/// After everything that happens.
+fn State.go_on_undoing(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) {
+    if s.files.asking.is_some() { return }
+    let id = s.files.places[i].project_id.clone()
+    let next: Option<FileQuestion> = match s.files.undo {
+        .Looking { project_id, path } => {
+            // The user went on to something else meanwhile.
+            let .Some(f) = s.files.places[i].file else { s.files.undo = .Nothing; return }
+            let .Some(x) = f.against else { s.files.undo = .Nothing; return }
+            if project_id != id || f.path != path { s.files.undo = .Nothing; return }
+            if !x.failed.is_empty() { s.files.undo = .Nothing; return }
+            if x.stale || x.fetching.is_some() || !x.known { return }
+            if x.change is .Some(c) {
+                if can_be_undone(c.file) { .Some(.Undo { what: Undoing { file: c.file.clone(), version: c.version.clone() } }) } else { s.notice = .Some("Only Git can undo this file"); .None }
+            } else { .None }
+        }
+        .NoTrash { project_id, what } => if project_id == id { .Some(.Undo { what: Undoing { for_good: true, ..what.clone() } }) } else { .None }
+        _ => return
+    }
+    s.files.undo = .Nothing
+    if next.is_some() { s.files.asking = next; cmds.focus(file_answer_id("cancel")) }
+}
+
+/// The user agreed.
+fn State.undo_now(mut s: State, i: u64, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    let .Some(.Undo { what }) = std.mem.take(mut s.files.asking) else { return }
+    if s.has_unsaved_within(i, what.file.path) { s.notice = .Some("This file has text that you haven't saved. Save it or throw it away first."); return }
+    cmds.focus(if what.file.kind == .New { s.files.places[i].list_id() } else { change_lines_id() })
+    if s.files.job.is_none() { s.files.undo = .Doing { what: what.clone() } }
+    s.start_job(i, [protocol.FilesAsk.PutBack { path: what.file.path.clone(), version: what.version.clone(), for_good: what.for_good }], false)
+}
+
+/// What came of it. Answers with what the user has to know.
+fn State.undo_answered(mut s: State, i: u64, path: str, why: Option<protocol.NotDone>) -> Option<str> needs { protocol.Harness } {
+    let step = std.mem.replace(mut s.files.undo, .Nothing)
+    s.files.changed = true
+    s.files.places[i].since.stale = true
+    s.files.places[i].since.again = true
+    s.files.places[i].against_is_old()
+    if why is .Some(.Changed) { return .Some("${revealed(file_name(path))} is different by now, so nothing was undone. Look at it once more.") }
+    if why is .Some(.NoTrash) {
+        if step is .Doing { what } { s.files.undo = .NoTrash { project_id: s.files.places[i].project_id.clone(), what: what.clone() } }
+        return .None
+    }
+    if why.is_some() { return .Some("The server sent an unexpected answer") }
+    if step is .Doing { what } && what.file.kind == .New { s.follow_delete(i, path) }
+    else if std.mem.take(mut s.files.places[i].file) is .Some(f) { if f.path == path { f.stale = true; f.failed = "" }; s.files.places[i].file = .Some(move f) }
+    .None
+}
+
+priv fn count_lines(n: u64) -> str { if n == 1 { "1 line" } else { "$n lines" } }
+
+fn State.about_undoing(s: State, u: Undoing) -> Vec<str> {
+    let out: Vec<str> = []
+    let f = u.file
+    match f.kind {
+        .New => out.push("It isn't in the last commit, so the whole file goes.")
+        .Deleted => out.push("It comes back as it is in the last commit.")
+        _ => {
+            out.push(if f.added is .Some(a) && f.removed is .Some(r) && a + r > 0 {
+                let goes = "${count_lines(a)} that ${if a == 1 { "was" } else { "were" }} added ${if a == 1 { "goes" } else { "go" }}"
+                let comes = "$r that ${if r == 1 { "was" } else { "were" }} removed ${if r == 1 { "comes" } else { "come" }} back"
+                if r == 0 { "$goes." } else if a == 0 { "${count_lines(r)} that ${if r == 1 { "was" } else { "were" }} removed ${if r == 1 { "comes" } else { "come" }} back." } else { "$goes, and $comes." }
+            } else { "It becomes what it is in the last commit." })
+        }
+    }
+    if f.staged { out.push("What is staged stays staged.") }
+    if f.kind == .Deleted { return out }
+    if u.for_good { out.push("It couldn't be put into the Trash."); out.push("Nothing brings back what the file is now.") }
+    else { out.push(if s.is_far() { "What the file is now goes into the Trash of that machine." } else { "What the file is now goes into the Trash." }) }
+    out
+}

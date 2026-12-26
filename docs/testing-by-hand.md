@@ -232,10 +232,10 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
 - [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
-- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered.
+- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered. `agents` shows two subagents, and `colour` a form of an MCP server.
 - [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
 - [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
-- [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set.
+- [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set. `team` shows a subagent, `colour` a form of an MCP server and `web` a search.
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
@@ -284,6 +284,8 @@ You need a thread in a project with Git. On Linux the key is Ctrl+Shift+D.
 - [ ] **This thread** has only what this thread changed, and says how many commands ran. "Undo" there takes back a change of our own tools.
 - [ ] Click a file name in the line of a card that changed it. The change opens. A click beside the name still opens the card.
 - [ ] A picture, a deleted file and a file kept by Git LFS say what they are instead of showing lines.
+- [ ] Right-click a changed file, then "Undo this file…". The difference shows, and the question says what is lost. After "Undo", the file is as in the last commit, and what it was is in the Trash. Try a new file and a deleted one, too.
+- [ ] On a machine without a Trash, or in a project on a disk without one, a second question says that nothing brings it back.
 - [ ] A project without Git has only "This thread", and a line says why.
 - [ ] A project on another machine works the same once its server is updated.
 - [ ] Settings > General > On this computer > What has changed: try each.
