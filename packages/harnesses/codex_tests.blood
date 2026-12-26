@@ -1,0 +1,63 @@
+/// Reading what `codex app-server` sends. Whole conversations are tested in `packages/e2e/codex_tests.blood`.
+namespace harnesses
+
+priv fn heard_codex(text: str) -> CodexLine { read_codex(std.bytes.of_str(text), "/p") }
+priv fn told_codex(method: str, body: str) -> CodexNews { if heard_codex("{\"method\":\"$method\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",$body}}") is .News { thread: "t", news } { news.clone() } else { .Other } }
+priv fn asked_codex(method: str, body: str) -> Option<CodexAsked> { if heard_codex("{\"id\":7,\"method\":\"item/$method/requestApproval\",\"params\":{\"threadId\":\"t\",\"turnId\":\"u\",\"itemId\":\"i\",\"startedAtMs\":1$body}}") is .MayI { id: "7", thread: "t", asked } { .Some(asked.clone()) } else { .None } }
+
+test "lines of Codex are told apart, and nothing odd gets through" {
+    for text in ["", "hello", "42", "[]", "{}", "{\"id\":1}", "\u{0}"] { assert heard_codex(text) == .Nonsense }
+    for text in ["{\"method\":\"new/thing\"}", "{\"id\":\"mine\",\"result\":{}}", "{\"id\":{\"a\":1},\"method\":\"item/tool/call\",\"params\":{}}"] { assert heard_codex(text) == .Other }
+    assert heard_codex("{\"id\":3,\"result\":{\"a\":[1]}}") == .Answer { id: 3, result: "{\"a\":[1]}" }
+    assert heard_codex("{\"id\":3,\"error\":{\"code\":-32600,\"message\":\"no\"}}") == .Refusal { id: 3, message: "no" }
+    assert heard_codex("{\"id\":\"x\",\"method\":\"item/tool/requestUserInput\",\"params\":{}}") == .Unknown { id: "\"x\"", method: "item/tool/requestUserInput" }
+    for body in ["\"item\":7", "\"item\":{}", "\"item\":{\"type\":\"fileChange\"}", "\"item\":{\"id\":\"a\",\"type\":\"userMessage\"}"] { assert told_codex("item/started", body) == .Other }
+    assert told_codex("turn/completed", "\"turn\":{\"id\":\"u\",\"status\":\"failed\",\"error\":{\"message\":\"m\",\"codexErrorInfo\":{\"httpConnectionFailed\":{\"httpStatusCode\":500}}}}") == .Ends { turn: "u", status: "failed", message: "m", reason: "httpConnectionFailed" }
+}
+
+test "a change of files is shown with all that it does, or as cut" {
+    let .Call { call } = told_codex("item/started", r#""item":{"type":"fileChange","id":"i","status":"inProgress","changes":[{"path":"/p/a","kind":{"type":"add"},"diff":"one\n"},{"path":"/p/b","kind":{"type":"delete"},"diff":"two\n"},{"path":"/p/c","kind":{"type":"update","move_path":"/p/d"},"diff":"@@ -1 +1 @@\n-x\n+y"}]}"#) else { assert false; return }
+    assert call.title == .Some("Change 3 files") && call.paths == .Some(["/p/a", "/p/b", "/p/c", "/p/d"]) && call.state == .Some(.Open) && call.kind == .Some(.Edit)
+    assert call.diff is .Some((d, false)) && d.contains("+one") && d.contains("-two") && d.contains("--- /p/c\n+++ /p/d\n@@ -1 +1 @@\n-x\n+y\n")
+    let .Call { call: new } = told_codex("item/fileChange/patchUpdated", r#""itemId":"i","changes":[{"path":"/p/a","kind":{"type":"melt"},"diff":""}]"#) else { assert false; return }
+    assert new.diff is .Some((_, true)) && new.state.is_none()
+}
+
+test "questions of Codex say all that they carry, or can't be agreed to" {
+    let .Some(plain) = asked_codex("commandExecution", r#","command":"rm x","cwd":"/p","reason":"why","proposedExecpolicyAmendment":["rm"]"#) else { assert false; return }
+    assert plain.call.title == .Some("rm x") && plain.call.text == .Some("It says: why") && plain.call.more.is_empty() && !plain.call.partial && [c.id.clone() for c in plain.choices] == [ACCEPT, ACCEPT_SESSION, DECLINE]
+    let .Some(long) = asked_codex("commandExecution", r#","command":"one\ntwo","cwd":"/else","danger":"high""#) else { assert false; return }
+    assert long.call.text == .Some("one\ntwo") && long.call.more.contains("Folder: /else") && long.call.more.contains("danger: high") && !long.call.partial
+    let .Some(net) = asked_codex("commandExecution", r#","command":"curl x","networkApprovalContext":{"host":"a.com","protocol":"https"}"#) else { assert false; return }
+    assert net.call.title == .Some("Connect to a.com (https)") && (net.call.text ?? "").contains("curl x")
+    for body in ["", r#","command":"x","kind":"new""#, r#","networkApprovalContext":{"protocol":"https"}"#, ",\"command\":\"${std.text.repeat("x", 70000)}\""] { assert asked_codex("commandExecution", body) is .Some(a) && a.call.partial }
+    // What only a person at Codex may answer is never remembered.
+    assert asked_codex("commandExecution", r#","command":"x","kind":"humanCommand""#) is .Some(a) && a.choices.len() == 2
+    assert asked_codex("fileChange", r#","grantRoot":"/""#) is .Some(a) && a.is_change && a.call.more.contains("write everywhere below: /")
+    let .Some(rights) = asked_codex("permissions", r#","permissions":{"network":{"enabled":true}},"cwd":"/p""#) else { assert false; return }
+    assert rights.call.more.contains("\"enabled\":true") && asked_codex("permissions", "").is_none()
+    assert codex_answer("7", rights.answer, .Some(ACCEPT), false) == "{\"id\":7,\"result\":{\"permissions\":{\"network\":{\"enabled\":true}},\"scope\":\"turn\"}}\n"
+    assert codex_answer("7", rights.answer, .None, false) == "{\"id\":7,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}\n"
+    // An answer that isn't one of ours is a no.
+    for (choice, stops, decision) in [(Option.Some("accept"), false, "accept"), (.Some("acceptForSession"), false, "acceptForSession"), (.Some("yes"), false, "decline"), (.None, false, "decline"), (.None, true, "cancel")] {
+        assert codex_answer("7", .Decision, choice, stops) == "{\"id\":7,\"result\":{\"decision\":\"$decision\"}}\n"
+    }
+}
+
+test "Codex's login, version, models and tokens" {
+    assert read_codex_version("{\"userAgent\":\"bloodyharness/0.120.0-alpha.1 (Mac OS 26.5; arm64) x\"}") == "0.120.0-alpha.1"
+    for text in ["", "{}", "{\"userAgent\":\"codex\"}", "{\"userAgent\":\"codex/x y\"}"] { assert read_codex_version(text).is_empty() }
+    assert read_codex_login("{\"account\":{\"type\":\"chatgpt\",\"email\":\"a@b.c\",\"planType\":\"plus\"},\"requiresOpenaiAuth\":true}") == (.LoggedIn, "With a ChatGPT plan")
+    assert read_codex_login("{\"account\":null,\"requiresOpenaiAuth\":true}").0 == .LoggedOut && read_codex_login("{\"account\":null,\"requiresOpenaiAuth\":false}").0 == .Unknown
+    let (models, next) = read_codex_models("{\"data\":[{\"id\":\"x\",\"model\":\"m\",\"displayName\":\"M\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"}]},{\"model\":\"h\",\"hidden\":true},{}],\"nextCursor\":\"n\"}")
+    assert next == "n" && models.len() == 1 && models[0].info == protocol.ModelInfo { id: "m", name: "M", efforts: ["low"] }
+    let .Usage { last, context, .. } = told_codex("thread/tokenUsage/updated", r#""tokenUsage":{"last":{"inputTokens":10,"cachedInputTokens":40,"outputTokens":2,"reasoningOutputTokens":5,"totalTokens":300},"total":{"totalTokens":9},"modelContextWindow":200}"#) else { assert false; return }
+    assert last.input_tokens == 40 && last.output_tokens == 5 && context == .Some(protocol.ContextUse { used: 200, size: 200 })
+}
+
+test "Default gives back the rights that Codex had by itself" {
+    let own = CodexThread { id: "t", approval: "\"never\"", sandbox: "{\"type\":\"readOnly\"}" }
+    assert codex_rights("default", own) == .Some(",\"approvalPolicy\":\"never\",\"sandboxPolicy\":{\"type\":\"readOnly\"}")
+    assert codex_rights("default", CodexThread { id: "t" }).is_none()
+    assert codex_rights("wild", own).is_none() && codex_modes().all({ m => codex_rights(m.id, own).is_some() })
+}

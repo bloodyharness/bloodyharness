@@ -1,0 +1,498 @@
+/// The messages of `codex app-server`: JSON, one message on each line, like JSON-RPC but without its header. Only their
+/// form is here. What to do with them is in `codex_turn.blood`.
+///
+/// Made after `codex-rs/app-server-protocol/schema/json` of github.com/openai/codex and
+/// https://learn.chatgpt.com/docs/app-server, read on 26 December 2026. Nothing was tried with the real program.
+/// Everything read is data from outside, as in `acp.blood`.
+namespace harnesses
+
+/// One line from Codex.
+@derive(Eq, Show)
+enum CodexLine {
+    /// To our request `id`. `result` is JSON.
+    Answer { id: u64, result: str },
+    Refusal { id: u64, message: str },
+    /// `id` is JSON, and goes back as it came.
+    MayI { id: str, thread: str, asked: CodexAsked },
+    /// A request that we don't know, or can't read.
+    Unknown { id: str, method: str },
+    News { thread: str, news: CodexNews },
+    /// A notification that we don't know.
+    Other,
+    /// Not a message at all.
+    Nonsense,
+}
+
+@derive(Eq, Show)
+enum CodexNews {
+    Begins { turn: str },
+    Ends { turn: str, status: str, message: str, reason: str },
+    /// A piece of an item, by the item's ID.
+    Text { item: str, text: str },
+    Thinking { item: str, text: str },
+    Output { item: str, text: str },
+    /// All of it, when the item is complete.
+    WholeText { item: str, text: str },
+    WholeThinking { item: str, text: str },
+    Call { call: CallChange },
+    Plan { steps: Vec<protocol.PlanStep> },
+    /// `last` is that of one request to the model, and `total` counts all tokens of the conversation.
+    Usage { turn: str, last: protocol.Usage, total: u64, context: Option<protocol.ContextUse> },
+    /// Nobody waits for the answer to this request any more.
+    Settled { request: str },
+    Other,
+}
+
+/// What an answer has to look like.
+@derive(Eq, Show)
+enum CodexAnswer {
+    Decision,
+    /// The rights that it asks for, as JSON.
+    Rights { asked: str },
+}
+
+/// A question.
+@derive(Eq, Show)
+struct CodexAsked {
+    /// What it says about its call. For a change of files, that is only in the call.
+    call: CallChange
+    is_change: bool = false
+    answer: CodexAnswer = .Decision
+    choices: Vec<protocol.AnswerChoice>
+}
+
+@derive(Eq, Show)
+struct CodexModel { info: protocol.ModelInfo, is_default: bool = false, effort: str = "" }
+
+/// What it says about a conversation when it begins or goes on.
+@derive(Eq, Show)
+struct CodexThread {
+    id: str
+    model: str = ""
+    effort: str = ""
+    /// What it asks and may do by its own settings, as JSON. `sandbox` is a `SandboxPolicy`.
+    approval: str = ""
+    sandbox: str = ""
+}
+
+// ------------------------------------------------------------------ writing
+
+@derive(std.Json) priv struct CodexInput { r#type: str = "text", text: str }
+
+const ACCEPT: str = "accept"
+const ACCEPT_SESSION: str = "acceptForSession"
+const DECLINE: str = "decline"
+const CANCEL: str = "cancel"
+
+fn codex_request(id: u64, method: str, params: str) -> str { "{\"id\":$id,\"method\":\"$method\",\"params\":$params}\n" }
+
+/// Without the experimental parts, so that only what OpenAI calls stable is used.
+fn codex_greeting() -> str { "{\"clientInfo\":{\"name\":\"bloodyharness\",\"title\":\"BloodyHarness\",\"version\":${std.json.encode(protocol.RELEASE)}}}" }
+
+const CODEX_GREETED: str = "{\"method\":\"initialized\"}\n"
+
+/// For `thread/start`, and with a conversation's ID for `thread/resume`. We have our own copy of what was said.
+fn codex_thread_params(thread: str, folder: str, instructions: Option<str>) -> str {
+    let own = if thread.is_empty() { "" } else { "\"threadId\":${std.json.encode(thread)},\"excludeTurns\":true," }
+    // These are added to its own instructions. `baseInstructions` would take their place.
+    let system = if instructions is .Some(text) { ",\"developerInstructions\":${std.json.encode(text)}" } else { "" }
+    "{$own\"cwd\":${std.json.encode(folder)}$system}"
+}
+
+/// For a conversation that is never saved nor used, whose answer says what the user's own settings allow in a folder.
+fn codex_probe_params(folder: str) -> str { "{\"cwd\":${std.json.encode(folder)},\"ephemeral\":true}" }
+fn codex_leave_params(thread: str) -> str { "{\"threadId\":${std.json.encode(thread)}}" }
+
+/// `rights` are the fields that [[codex_rights]] or the conversation's own settings give, or nothing.
+fn codex_turn_params(thread: str, text: str, model: str, effort: str, rights: str) -> str {
+    let input: Vec<CodexInput> = [CodexInput { text: text.clone() }]
+    let more = ""
+    if !model.is_empty() { more.push(",\"model\":${std.json.encode(model)}") }
+    if !effort.is_empty() { more.push(",\"effort\":${std.json.encode(effort)}") }
+    more.push(rights)
+    "{\"threadId\":${std.json.encode(thread)},\"input\":${std.json.encode(input)}$more}"
+}
+
+fn codex_stop_params(thread: str, turn: str) -> str { "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)}}" }
+
+fn codex_modes() -> Vec<protocol.HarnessChoice> {
+    [
+        protocol.HarnessChoice { id: "default", name: "Default", description: "What your own Codex settings say" }
+        protocol.HarnessChoice { id: "read-only", name: "Read only", description: "Reads, and asks before anything else" }
+        protocol.HarnessChoice { id: "work", name: "Work in the project", description: "Changes files in the project, and asks before anything outside of it or on the network" }
+        protocol.HarnessChoice { id: "full", name: "Full access", description: "Does everything without asking, and without a sandbox" }
+    ]
+}
+
+/// The fields of `turn/start` for a mode. `.None` for one that we don't know, or can't give back. They count until another turn says
+/// something else, so "Default" has to give back what was there before.
+fn codex_rights(mode: str, own: CodexThread) -> Option<str> {
+    let (approval, sandbox) = match mode {
+        "default" => { if own.approval.is_empty() || own.sandbox.is_empty() { return .None }; (own.approval.clone(), own.sandbox.clone()) }
+        "read-only" => ("\"on-request\"", "{\"type\":\"readOnly\"}")
+        "work" => ("\"on-request\"", "{\"type\":\"workspaceWrite\"}")
+        "full" => ("\"never\"", "{\"type\":\"dangerFullAccess\"}")
+        _ => return .None
+    }
+    .Some(",\"approvalPolicy\":$approval,\"sandboxPolicy\":$sandbox")
+}
+
+/// `choice` is one of ours. `.None` refuses. With `stops`, it is told that the turn ends too.
+fn codex_answer(id: str, kind: CodexAnswer, choice: Option<str>, stops: bool) -> str {
+    let chosen = if choice is .Some(c) && (c == ACCEPT || c == ACCEPT_SESSION) { c.clone() } else { "" }
+    let result = match kind {
+        .Decision => "{\"decision\":\"${if !chosen.is_empty() { chosen } else if stops { CANCEL.clone() } else { DECLINE.clone() }}\"}"
+        // No rights are a no.
+        .Rights { asked } => if chosen.is_empty() { "{\"permissions\":{},\"scope\":\"turn\"}" } else { "{\"permissions\":$asked,\"scope\":\"${if chosen == ACCEPT_SESSION { "session" } else { "turn" }}\"}" }
+    }
+    "{\"id\":$id,\"result\":$result}\n"
+}
+
+fn codex_refusal(id: str) -> str { "{\"id\":$id,\"error\":{\"code\":$NO_SUCH_METHOD,\"message\":\"BloodyHarness can't do this\"}}\n" }
+
+// ------------------------------------------------------------------ reading
+
+fn read_codex(bytes: [u8], folder: str) -> CodexLine {
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch { _ => return .Nonsense }
+    let n = doc.root()
+    if !n.is_object() { return .Nonsense }
+    let method = text_at(n, "method", MAX_ID)
+    let id = n.get("id")
+    if method.is_empty() {
+        let .Some(node) = id else { return .Nonsense }
+        // All of ours are numbers.
+        let .Some(number) = node.as_u64() else { return .Other }
+        if n.get("error") is .Some(e) && !e.is_null() { return .Refusal { id: number, message: text_at(e, "message", 4000) } }
+        let .Some(result) = n.get("result") else { return .Nonsense }
+        return .Answer { id: number, result: std.text.from_utf8_lossy(result.raw_bytes()) }
+    }
+    if id is .Some(i) && !i.is_null() {
+        if !is_fit_id(i) { return .Other }
+        let raw = std.text.from_utf8_lossy(i.raw_bytes())
+        let .Some(params) = n.get("params") else { return .Unknown { id: raw, method } }
+        let .Some(asked) = read_codex_question(method, params, folder) else { return .Unknown { id: raw, method } }
+        return .MayI { id: raw, thread: text_at(params, "threadId", MAX_ID), asked }
+    }
+    let .Some(params) = n.get("params") else { return .Other }
+    .News { thread: text_at(params, "threadId", MAX_ID), news: read_codex_news(method, params) }
+}
+
+priv fn read_codex_news(method: str, p: std.json.DocNode) -> CodexNews {
+    match method {
+        "turn/started" => if p.get("turn") is .Some(t) { .Begins { turn: text_at(t, "id", MAX_ID) } } else { .Other }
+        "turn/completed" => if p.get("turn") is .Some(t) { read_codex_end(t) } else { .Other }
+        "item/agentMessage/delta" | "item/plan/delta" => .Text { item: text_at(p, "itemId", MAX_ID), text: whole_text(p, "delta") }
+        "item/reasoning/summaryTextDelta" => .Thinking { item: text_at(p, "itemId", MAX_ID), text: whole_text(p, "delta") }
+        // A new part of the same thoughts.
+        "item/reasoning/summaryPartAdded" => .Thinking { item: text_at(p, "itemId", MAX_ID), text: if count(p.get("summaryIndex")) > 0 { "\n\n" } else { "" } }
+        "item/commandExecution/outputDelta" => .Output { item: text_at(p, "itemId", MAX_ID), text: whole_text(p, "delta") }
+        "item/started" => if p.get("item") is .Some(i) { read_codex_item(i, false) } else { .Other }
+        "item/completed" => if p.get("item") is .Some(i) { read_codex_item(i, true) } else { .Other }
+        "item/fileChange/patchUpdated" => {
+            let call = CallChange { id: text_at(p, "itemId", MAX_ID) }
+            if call.id.is_empty() { return .Other }
+            read_codex_changes(p, mut call)
+            .Call { call }
+        }
+        "turn/plan/updated" => .Plan { steps: read_codex_plan(p) }
+        "thread/tokenUsage/updated" => if p.get("tokenUsage") is .Some(u) { read_codex_usage(u, text_at(p, "turnId", MAX_ID)) } else { .Other }
+        "serverRequest/resolved" => if p.get("requestId") is .Some(i) && is_fit_id(i) { .Settled { request: std.text.from_utf8_lossy(i.raw_bytes()) } } else { .Other }
+        _ => .Other
+    }
+}
+
+priv fn whole_text(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+priv fn read_codex_end(t: std.json.DocNode) -> CodexNews {
+    let message = ""
+    let reason = ""
+    if t.get("error") is .Some(e) && e.is_object() {
+        message = text_at(e, "message", 4000)
+        let more = line_at(e, "additionalDetails")
+        if !more.is_empty() { message = "$message $more" }
+        if e.get("codexErrorInfo") is .Some(i) {
+            // Either a word, or an object with one field that is named so.
+            if i.is_str() { reason = i.as_str() ?? "" } else { let all = i.fields(); if i.is_object() && all.next(i) is .Some(f) { reason = f.key_str() } }
+        }
+    }
+    .Ends { turn: text_at(t, "id", MAX_ID), status: text_at(t, "status", 100), message, reason: shortened(reason, 100) }
+}
+
+/// An item that began or is complete.
+priv fn read_codex_item(i: std.json.DocNode, is_done: bool) -> CodexNews {
+    let id = text_at(i, "id", MAX_ID)
+    if id.is_empty() { return .Other }
+    let call = CallChange { id: id.clone(), state: .Some(if !is_done { .Open } else if text_at(i, "status", 100) is "failed" | "declined" | "interrupted" { .Failed } else { .Done }) }
+    match text_at(i, "type", 100) {
+        "agentMessage" | "plan" => return if is_done { .WholeText { item: id, text: whole_text(i, "text") } } else { .Other }
+        "reasoning" => {
+            if !is_done { return .Other }
+            let parts: Vec<str> = []
+            if i.get("summary") is .Some(list) {
+                let all = list.elems()
+                while parts.len() < MAX_LIST && all.next(list) is .Some(x) { parts.push(x.as_str() ?? "") }
+            }
+            return .WholeThinking { item: id, text: std.text.join(parts, "\n\n") }
+        }
+        "commandExecution" => {
+            let command = whole_text(i, "command")
+            put_command(mut call, command)
+            call.kind = .Some(kind_of_command(i))
+            if i.get("aggregatedOutput") is .Some(o) && o.is_str() { call.output = .Some(start_and_end(o.as_str() ?? "", MAX_OUTPUT)) }
+            if is_done && i.get("exitCode") is .Some(c) && (c.as_i64() ?? 0) != 0 && call.output.is_none() { call.output = .Some("It ended with status ${c.as_i64() ?? 0}") }
+        }
+        "fileChange" => read_codex_changes(i, mut call)
+        "mcpToolCall" | "dynamicToolCall" => {
+            let tool = line_at(i, "tool")
+            let server = line_at(i, "server")
+            call.title = .Some(if server.is_empty() { tool.clone() } else { "$server: $tool" })
+            call.name = .Some(tool)
+            call.kind = .Some(.Other)
+            if i.get("arguments") is .Some(a) && !a.is_null() { call.input = .Some(tools.visible(raw_text(a, MAX_INPUT))) }
+            let said = ""
+            if i.get("error") is .Some(e) && e.is_object() { said = text_at(e, "message", 4000) }
+            else if i.get("result") is .Some(r) && r.get("content") is .Some(c) { said = read_mcp_content(c) }
+            else if i.get("contentItems") is .Some(c) { said = read_mcp_content(c) }
+            if !said.is_empty() { call.output = .Some(said) }
+        }
+        "webSearch" => {
+            let query = line_at(i, "query")
+            let page = if i.get("action") is .Some(a) { line_at(a, "url") } else { "" }
+            call.title = .Some(if !page.is_empty() { "Open $page" } else if query.is_empty() { "Search the web" } else { "Search the web for $query" })
+            call.kind = .Some(.Fetch)
+        }
+        "imageView" => { call.title = .Some("Look at a picture"); call.kind = .Some(.Read); call.paths = .Some([line_at(i, "path")]) }
+        "collabAgentToolCall" => {
+            call.title = .Some(match text_at(i, "tool", 100) { "spawnAgent" => "Start a subagent", "wait" => "Wait for subagents", "closeAgent" => "End a subagent", "interruptAgent" => "Stop a subagent", "listAgents" => "List its subagents", "resumeAgent" => "Go on with a subagent", _ => "Write to a subagent" })
+            call.kind = .Some(.Think)
+            if i.get("prompt") is .Some(p) && p.is_str() { call.input = .Some(tools.visible(raw_text(p, MAX_INPUT))) }
+        }
+        "contextCompaction" => { call.title = .Some("Shorten the conversation"); call.kind = .Some(.Think) }
+        // Such as our own message.
+        _ => return .Other
+    }
+    .Call { call }
+}
+
+/// The text of what an MCP server answered.
+priv fn read_mcp_content(c: std.json.DocNode) -> str {
+    let out = ""
+    let all = c.elems()
+    while out.len() < MAX_COMPARED && all.next(c) is .Some(x) {
+        if !out.is_empty() { out.push("\n") }
+        let text = whole_text(x, "text")
+        out.push(if text.is_empty() { "[${line_at(x, "type")} that can't be shown here]" } else { text })
+    }
+    start_and_end(out, MAX_OUTPUT)
+}
+
+/// A title has one line, and less room than a command.
+priv fn put_command(mut call: CallChange, command: str) {
+    call.title = .Some(one_line(command))
+    if command.contains("\n") || command.len() > 200 { call.input = .Some(tools.visible(start_and_end(command, MAX_INPUT))) }
+}
+
+/// What a command does, where Codex can tell all of it.
+priv fn kind_of_command(i: std.json.DocNode) -> protocol.HarnessToolKind {
+    let .Some(list) = i.get("commandActions") else { return .Run }
+    let (reads, searches, others) = (0u64, 0u64, 0u64)
+    let all = list.elems()
+    while all.next(list) is .Some(a) { match text_at(a, "type", 100) { "read" => reads += 1, "search" | "listFiles" => searches += 1, _ => others += 1 } }
+    if others > 0 || reads + searches == 0 { .Run } else if searches > 0 { .Search } else { .Read }
+}
+
+/// The files of a change, and how they change.
+priv fn read_codex_changes(n: std.json.DocNode, mut call: CallChange) {
+    call.kind = .Some(.Edit)
+    let .Some(list) = n.get("changes") else { return }
+    let paths: Vec<str> = []
+    let diff = ""
+    let cut = false
+    let title = ""
+    let number = 0u64
+    let all = list.elems()
+    while all.next(list) is .Some(c) {
+        number += 1
+        let path = shortened(text_at(c, "path", MAX_ID), MAX_LINE)
+        let text = whole_text(c, "diff")
+        let how = if c.get("kind") is .Some(k) { text_at(k, "type", 100) } else { "" }
+        let to = if c.get("kind") is .Some(k) { line_at(k, "move_path") } else { "" }
+        if path.is_empty() { cut = true }
+        let shown = tools.visible_name(path)
+        if number == 1 { title = match how { "add" => "Create $shown", "delete" => "Delete $shown", _ => if to.is_empty() { "Change $shown" } else { "Move $shown to $to" } } }
+        if paths.len() < MAX_LIST && !paths.contains(path) { paths.push(path.clone()) }
+        if !to.is_empty() && !paths.contains(to) { paths.push(to.clone()) }
+        if diff.len() >= MAX_DIFF { cut = true; continue }
+        if text.len() > MAX_COMPARED { cut = true; diff.push("[The change of $shown is too large to show]\n"); continue }
+        // For a new file and for one that goes, this is all that is in it. Otherwise it is a diff without a head.
+        let (one, one_cut) = match how {
+            "add" => tools.show_change(path, .None, text, MAX_DIFF)
+            "delete" => tools.show_change(path, .Some(text.clone()), "", MAX_DIFF)
+            "update" => ("--- $shown\n+++ ${if to.is_empty() { shown.clone() } else { to.clone() }}\n${tools.visible(shortened(text, MAX_DIFF))}${if text.ends_with("\n") { "" } else { "\n" }}", text.len() > MAX_DIFF)
+            // One that we don't know could do anything.
+            _ => ("[$shown changes in a way that can't be shown]\n", true)
+        }
+        diff.push(one)
+        cut = cut || one_cut
+    }
+    if number == 0 { return }
+    call.title = .Some(if number == 1 { title } else { "Change $number files" })
+    call.paths = .Some(paths)
+    call.diff = .Some((diff, cut))
+}
+
+priv fn read_codex_plan(p: std.json.DocNode) -> Vec<protocol.PlanStep> {
+    let steps: Vec<protocol.PlanStep> = []
+    let .Some(list) = p.get("plan") else { return steps }
+    let all = list.elems()
+    while steps.len() < MAX_LIST && all.next(list) is .Some(e) {
+        let text = line_at(e, "step")
+        if !text.is_empty() { steps.push(protocol.PlanStep { text, state: match text_at(e, "status", 100) { "completed" => .Done, "inProgress" => .Working, _ => .Pending } }) }
+    }
+    steps
+}
+
+/// What came from the cache, and the thinking, are counted inside of the others.
+priv fn read_codex_usage(u: std.json.DocNode, turn: str) -> CodexNews {
+    let .Some(l) = u.get("last") else { return .Other }
+    let last = protocol.Usage { input_tokens: count(l.get("inputTokens")), output_tokens: count(l.get("outputTokens")), cached_tokens: count(l.get("cachedInputTokens")), cache_write_tokens: count(l.get("cacheWriteInputTokens")), reasoning_tokens: count(l.get("reasoningOutputTokens")) }
+    // A part is never more than the whole.
+    last.input_tokens = std.num.max(last.input_tokens, last.cached_tokens + last.cache_write_tokens)
+    last.output_tokens = std.num.max(last.output_tokens, last.reasoning_tokens)
+    let size = count(u.get("modelContextWindow"))
+    let used = count(l.get("totalTokens"))
+    .Usage { turn: turn.clone(), last, total: if u.get("total") is .Some(t) { count(t.get("totalTokens")) } else { 0 }, context: if size > 0 { .Some(protocol.ContextUse { used: std.num.min(used, size), size }) } else { .None } }
+}
+
+// ---------------------------------------------------------------- questions
+
+priv fn allow(id: str, name: str, kind: protocol.ChoiceKind) -> protocol.AnswerChoice { protocol.AnswerChoice { id: id.clone(), name: name.clone(), kind } }
+
+priv fn codex_choices(can_remember: bool) -> Vec<protocol.AnswerChoice> {
+    let all: Vec<protocol.AnswerChoice> = [allow(ACCEPT, "Allow", .AllowOnce)]
+    if can_remember { all.push(allow(ACCEPT_SESSION, "Allow for this session", .AllowAlways)) }
+    all.push(allow(DECLINE, "Refuse", .RefuseOnce))
+    all
+}
+
+/// `.None` for one that we can't show. Whatever a question carries and we don't know is shown as it is, and what can't
+/// be shown whole can't be agreed to.
+priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Option<CodexAsked> {
+    let call = CallChange { id: text_at(p, "itemId", MAX_ID) }
+    let r = Rest {}
+    let reason = whole_text(p, "reason")
+    let text = if reason.trim().is_empty() { "" } else { "It says: $reason" }
+    let common: Vec<str> = ["threadId", "turnId", "itemId", "startedAtMs", "reason"]
+    let asked = CodexAsked { call: CallChange { id: "" }, choices: codex_choices(true) }
+    match method {
+        "item/commandExecution/requestApproval" => {
+            // How it could change its own rules is left out, because we never do that.
+            for k in ["command", "cwd", "commandActions", "approvalId", "kind", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"] { common.push(k.clone()) }
+            let command = whole_text(p, "command")
+            let kind = text_at(p, "kind", 100)
+            call.kind = .Some(.Run)
+            put_command(mut call, command)
+            // All of it, beside its title.
+            if call.input is .Some(_) || kind == "writeStdin" { text = if text.is_empty() { command.clone() } else { "$text\n\n$command" } }
+            if kind == "writeStdin" { call.title = .Some("Write to a program that runs") }
+            else if !(kind is "" | "command") { r.field("kind", p.get("kind") ?? p); if kind == "humanCommand" { asked.choices = codex_choices(false) } else { r.is_whole = false } }
+            if p.get("networkApprovalContext") is .Some(net) && !net.is_null() {
+                let host = line_at(net, "host")
+                call.kind = .Some(.Fetch)
+                call.title = .Some("Connect to $host (${line_at(net, "protocol")})")
+                if host.is_empty() || host.ends_with("…") { r.is_whole = false }
+                if !command.is_empty() { text = "${if text.is_empty() { "" } else { "$text\n\n" }}The command is: $command" }
+                r.fields(net, ["host", "protocol"])
+            } else if command.is_empty() { call.title = .Some("Run a command that it doesn't name"); r.is_whole = false }
+            let place = whole_text(p, "cwd")
+            if !place.is_empty() && place != folder { r.text = "${if r.text.is_empty() { "" } else { "${r.text}\n" }}Folder: ${tools.visible_name(place)}" }
+        }
+        "item/fileChange/requestApproval" => {
+            asked.is_change = true
+            // Not a change alone, but a right to write everywhere below this folder.
+            if p.get("grantRoot") is .Some(root) && !root.is_null() { r.field("Lets it write everywhere below", root) }
+            common.push("grantRoot")
+        }
+        "item/permissions/requestApproval" => {
+            let .Some(rights) = p.get("permissions") else { return .None }
+            if !rights.is_object() { return .None }
+            for k in ["permissions", "cwd"] { common.push(k.clone()) }
+            call.title = .Some("More rights")
+            call.kind = .Some(.Other)
+            r.field("Rights", rights)
+            let place = whole_text(p, "cwd")
+            if !place.is_empty() && place != folder { r.text.push("\nFolder: ${tools.visible_name(place)}") }
+            asked.answer = .Rights { asked: std.text.from_utf8_lossy(rights.raw_bytes()) }
+            asked.choices = [allow(ACCEPT, "Allow for this reply", .AllowOnce), allow(ACCEPT_SESSION, "Allow for this session", .AllowAlways), allow(DECLINE, "Refuse", .RefuseOnce)]
+        }
+        _ => return .None
+    }
+    r.fields(p, common)
+    if text.len() > MAX_ASKED || r.text.len() > MAX_INPUT { r.is_whole = false }
+    if !text.is_empty() || !asked.is_change { call.text = .Some(text) }
+    call.more = start_and_end(r.text, MAX_INPUT)
+    call.partial = !r.is_whole
+    asked.call = call
+    .Some(asked)
+}
+
+// ------------------------------------------------------ results of our requests
+
+/// The version out of "bloodyharness/0.120.0 (Mac OS 26.5; arm64) …".
+fn read_codex_version(result: str) -> str {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return "" }
+    let all = line_at(doc.root(), "userAgent")
+    let from = std.text.find(all, "/") ?? return ""
+    let rest = all[from + 1..all.len()].clone()
+    let version = rest[0..std.text.find(rest, " ") ?? rest.len()].clone()
+    if !version.is_empty() && std.text.is_ascii_digit(version.byte(0)) { version } else { "" }
+}
+
+fn read_codex_thread(result: str) -> Option<CodexThread> {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return .None }
+    let n = doc.root()
+    let .Some(t) = n.get("thread") else { return .None }
+    let id = text_at(t, "id", MAX_ID)
+    if id.is_empty() { return .None }
+    .Some(CodexThread { id, model: text_at(n, "model", MAX_ID), effort: text_at(n, "reasoningEffort", 100), approval: json_at(n, "approvalPolicy"), sandbox: json_at(n, "sandbox") })
+}
+
+/// What is there as JSON, to send it back as it is.
+priv fn json_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v) && !v.is_null() && v.raw_bytes().len() <= MAX_INPUT { std.text.from_utf8_lossy(v.raw_bytes()) } else { "" } }
+
+/// The ID of the turn that began.
+fn read_codex_turn(result: str) -> str {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return "" }
+    if doc.root().get("turn") is .Some(t) { text_at(t, "id", MAX_ID) } else { "" }
+}
+
+/// The login, and how it is logged in, for people. The rest of the answer is about the account, and none of our business.
+fn read_codex_login(result: str) -> (protocol.LoginState, str) {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return (.Unknown, "") }
+    let n = doc.root()
+    if n.get("account") is .Some(a) && a.is_object() {
+        return (.LoggedIn, match text_at(a, "type", 100) { "chatgpt" => "With a ChatGPT plan", "apiKey" => "With an API key, which is paid by use", "amazonBedrock" => "With Amazon Bedrock", _ => "With another provider" })
+    }
+    // Its settings name a provider that needs no login at OpenAI.
+    if n.get("requiresOpenaiAuth") is .Some(r) && r.as_bool() == .Some(false) { (.Unknown, "Its settings use a provider of your own") } else { (.LoggedOut, "") }
+}
+
+/// A page of models, and where the next one begins.
+fn read_codex_models(result: str) -> (Vec<CodexModel>, str) {
+    let found: Vec<CodexModel> = []
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return (found, "") }
+    let n = doc.root()
+    let .Some(list) = n.get("data") else { return (found, "") }
+    let all = list.elems()
+    while found.len() < MAX_LIST && all.next(list) is .Some(m) {
+        let id = text_at(m, "model", MAX_ID)
+        if id.is_empty() || is_true(m.get("hidden")) { continue }
+        let efforts: Vec<str> = []
+        if m.get("supportedReasoningEfforts") is .Some(e) {
+            let each = e.elems()
+            while efforts.len() < 20 && each.next(e) is .Some(x) { let name = text_at(x, "reasoningEffort", 100); if !name.is_empty() { efforts.push(name) } }
+        }
+        found.push(CodexModel { info: protocol.ModelInfo { id, name: line_at(m, "displayName"), efforts }, is_default: is_true(m.get("isDefault")), effort: text_at(m, "defaultReasoningEffort", 100) })
+    }
+    (found, text_at(n, "nextCursor", MAX_ID))
+}

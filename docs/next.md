@@ -6,7 +6,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 1. **[Compacting](phases/compacting.md)** is built. What is left: trying it with a real model and a real Ollama.
 2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, finding, drafts, export and the macOS app and your own instructions are released.
-3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now).
+3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now). [One list for all machines](phases/one-list.md) is built. Next is updating our own server there by itself.
 4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 5. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
 6. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF is next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
