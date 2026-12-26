@@ -161,6 +161,7 @@ The server is built for size (`--opt s`). On 2026-12-26, with the reading of cha
 | macOS, Apple Silicon | 8,954,788 | 7,830,208 | 7,080,592 |
 | macOS, Intel (`--lto full`) | 10,718,800 | 8,713,024 | 8,378,576 |
 | Linux, Intel | 10,435,272 | 8,846,152 | 8,610,824 |
+| Linux, ARM | 8,779,688 | 7,624,232 | not measured |
 
 On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` would save 0.3 to 0.5 MB more, but was 8 % slower there. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
 
