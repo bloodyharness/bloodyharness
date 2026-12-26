@@ -92,13 +92,13 @@ See [decision 0007](../decisions/0007-server-lifecycle.md).
 
 A program that runs in a terminal counts as work. A shell that only waits doesn't.
 
-**Stop server now** in Settings stops everything, saving partial replies. `Shutdown` can also wait: with `WhenQuiet` active replies finish first, and new ones are refused. The button is still to be built.
+**Stop server now** in Settings stops everything, saving partial replies. `Shutdown` can also wait: with `WhenQuiet` active replies finish first, and new ones are refused. With `replaced`, another version is about to take the server's place: the clients hear that and connect again by themselves. After any other stop that was asked for, a client only comes back when there is a command for the server.
 
 Also needed:
 
 - **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits with status 3 and both apps connect to the winner.
 - **Left-over socket file after a crash:** whoever holds the lock removes it.
-- **Version mismatch after an upgrade:** the server always answers the greeting with its own version, even to an app of another one. The app then says which one to update, and keeps trying. Until versions match, the server accepts only `Shutdown` and sends no events. To an app that greets it with its own version it also tells its status, and the app does that before it [updates a server on another machine](../phases/one-list.md#keeping-our-server-up-to-date) by itself. Still to be built: a button that stops the old server on this computer, so the new one can start.
+- **Version mismatch after an upgrade:** the server always answers the greeting with its own version, even to an app of another one. The app then says which one to update, and keeps trying. Until versions match, the server accepts only `Shutdown` and sends no events. To an app that greets it with its own version it also tells its status, and the app does that before it [updates a server on another machine](../phases/one-list.md#keeping-our-server-up-to-date), or the one on this computer, by itself.
 - **Server crash:** the app shows it, starts the server again and reloads. See [concurrency](concurrency.md).
 - **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit, within about 0.3 seconds even if a provider doesn't let go. Connection tests and model syncs are cancelled. If saving itself hangs, the server gives up after 5 seconds.
 
@@ -159,7 +159,7 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 1. The server creates all IDs.
 2. API keys go in but never come back out. Clients only learn whether a key is set.
 3. Any path in a command means a path on the server's machine.
-4. The protocol has a version. Within a version, only add commands, optional fields and kinds of events that older clients can do without: a client skips an event whose name it doesn't know. Everything else that the server sends raises the version, such as a new reply or a new value inside an event, because an older client can't read that message at all. `hello`, `server.status` and `server.shutdown` never change, so any two versions can talk about upgrading.
+4. The protocol has a version. Within a version, only add commands, optional fields and kinds of events that older clients can do without: a client skips an event whose name it doesn't know. Everything else that the server sends raises the version, such as a new reply or a new value inside an event, because an older client can't read that message at all. `hello`, `server.status` and `server.shutdown` never change except for optional fields, so any two versions can talk about upgrading.
 5. Clients must cope with slow, failed and dropped connections.
 
 ## Programs for other machines
