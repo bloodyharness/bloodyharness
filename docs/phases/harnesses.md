@@ -164,6 +164,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - A subagent with `isolation: worktree`, or a workflow, makes a worktree without that tool, so nothing asks. We don't know whether the settings there count for it.
 - A skill whose head has another `name` than its folder, and a command in a folder of `commands`, aren't found below the project. When the model uses one, it can only be refused. When you type one, nothing asks, but by the documentation it can't be called then.
 - We look up to the first folder with a `.git`, also if that is empty or broken. What Claude Code does there isn't documented.
+- With hooks turned off and an allowed project, one of Claude Code's own commands, such as `/context`, may end without a message of the model. Then the reply fails with the reason each time, and doesn't begin again without the project.
 - In a worktree of a bare repository that says so only in `config.worktree`, the project can only be refused.
 - What it leaves running with `&` is found by looking at the processes. An MCP server that ends slowly could be named too.
 
