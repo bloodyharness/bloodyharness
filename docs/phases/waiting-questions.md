@@ -50,6 +50,10 @@ A harness can also ask in the middle of a call, such as when a command that runs
 
 Before a yes goes to a harness, `waits` is removed too (rule 4). Other calls of the harness that were open say that they may have been done partly.
 
+## An older copy of a thread
+
+If a thread's file is damaged, its last good copy is used, and a backup that was put back can be older still. There a call can wait for an answer although it ran since. Its record knows better, so "nothing was done" is said only if the record still has `waits`, or comes from a version that had none. Otherwise it may have been done.
+
 ## What you see
 
 - **The thread list** shows such a thread of ours as "waiting for you" from the first moment, and one of a harness as failed.
