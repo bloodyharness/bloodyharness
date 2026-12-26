@@ -357,7 +357,9 @@ Steps 1, 2 and 4 are built, and step 3 without **Compare**.
 
 Pictures that a Markdown file points to aren't loaded: one from the web would tell its owner that you opened the file.
 
-### PDF: a proposal, not decided
+### PDF: the design
+
+Accepted on 2026-12-26, not built. macOS is measured first and built first, then Linux.
 
 A PDF is the most dangerous file that the panel would open. It holds fonts, pictures and compressed data in many formats, and their readers have had many security holes. So these are the rules:
 
@@ -382,9 +384,9 @@ A PDF is the most dangerous file that the panel would open. It holds fonts, pict
 - **PDFium or MuPDF in the app:** the same on both systems, but a large library to build, ship and update for every security hole. MuPDF's licence (AGPL) is a question of its own.
 - **`sips` or Quick Look on macOS:** no code, but only the first page.
 - **Drawing on the server:** a hostile file would then be read beside your keys and projects, and each machine would need the tools.
-- **Only "Open in another app":** no work and no risk for us. It is what happens wherever the preview can't.
+- **Only "Open in another app":** a preview in the app was asked for, so this is only the way out where the preview can't.
 
-**Still to measure before a decision:** time and memory for each page, and whether CoreGraphics works at all when it is locked in this tightly. If it doesn't, the proposal for macOS changes.
+**To measure before building:** whether CoreGraphics draws at all when it is locked in this tightly, time and memory for a first page, and what a broken, a huge and a password-protected file do. If it needs a looser lock, what has to be opened is decided first.
 
 ## Later
 
