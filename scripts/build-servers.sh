@@ -82,9 +82,9 @@ for system in $systems; do
     file=bloodyharness-server-$system
     echo "Building $file"
     case $system in
-        macos-arm64) blood build packages/server --release --opt s --target aarch64-apple-darwin -o "$out.new/$file" ;;
+        macos-arm64) "$root/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target aarch64-apple-darwin -o "$out.new/$file" ;;
         # In one piece: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
-        macos-x86_64) blood build packages/server --release --opt s --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
+        macos-x86_64) "$root/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
         linux-*)
             if [ "$system" = linux-arm64 ]; then
                 processor=aarch64
@@ -95,7 +95,7 @@ for system in $systems; do
             fi
             linker=$(find_linker)
             PATH="$linker:$PATH" BLOOD_MUSL_SYSROOT="$parts/$processor" \
-                blood build packages/server --release --opt s --target "$processor-unknown-linux-musl" -o "$out.new/$file"
+                "$root/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target "$processor-unknown-linux-musl" -o "$out.new/$file"
             file "$out.new/$file" | grep -q "statically linked\|static-pie linked" || give_up "$file isn't static"
             ;;
         *) give_up "there is no system called $system" ;;
