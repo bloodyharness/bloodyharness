@@ -272,6 +272,13 @@ Try this in a folder that you can lose.
 - [ ] Move something to the Trash. It is there in Finder, and **Put Back** may not be offered. If the file has unsaved text, it asks first. A setting under **On this computer** always asks.
 - [ ] On a server on another machine, deleting always asks, says how many files a folder has, and that nothing brings it back.
 
+## New: the preview of Markdown files
+
+- [ ] Open a `.md` file and click the eye above it, or press ⇧⌘V. It reads like a message of a model. The pencil, or the same keys, go back to the text at the same part.
+- [ ] Scroll with the wheel, the arrows, Page Down and the bar. Links and **Copy** at code work.
+- [ ] Type something, then look at the preview: it shows what isn't saved yet. ⌘S also saves from there.
+- [ ] **Settings > General > On this computer** can open Markdown files as a preview at once.
+
 ## New: terminals
 
 You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.
