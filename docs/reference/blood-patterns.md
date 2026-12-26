@@ -68,6 +68,8 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
 - **Up to 512 tests in a package make one test program. From the 513th on, each folder makes a program of its own,** also of at most 512. Each program of the app costs 14 to 25 s, even if nothing changed. So the app's tests lie in two folders only: `packages/app` and `packages/app/tests`. Put new ones there, not beside the code in a subfolder. `scripts/check.sh` says so if one is elsewhere.
 - To see where the time of a test run goes, add `--self-profile`. `emit` with `cohort:app (17 tests direct)` is one test program. `--self-profile-trace FILE` has all of them in order. `scripts/check.sh` keeps those of its last run in `build/tests.trace` and `build/e2e.trace`, and says how long each part took.
+- **Test runs in one store (`.blood/store-main`) wait for each other,** also when they test different packages. Runs with a store each (`--db FOLDER`) go side by side. On a Mac, `cp -Rc` makes a copy that takes no space. `scripts/check.sh` does that for the end-to-end tests. Builds don't wait.
+- A store grows by some hundred MB with each change of a large package, and nothing empties it. Delete `.blood/store-main` when nothing runs in that worktree. The next `blood check` then takes over two minutes once.
 - Tests of one program run at the same time, on all cores. A slow test with a loop over sizes or states is quicker as one test for each.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
 - Test a package by its path: `blood test packages/protocol`. `blood test protocol` ran for over four minutes without a result.

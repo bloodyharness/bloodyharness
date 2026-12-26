@@ -238,8 +238,11 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set.
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
-- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
+- [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
+- [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
+- [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
 
 ## New: the project's files
 

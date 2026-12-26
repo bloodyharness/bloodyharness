@@ -221,7 +221,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Parts 2 to 4 aren't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
+Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message (the first half of part 2) is built and tested in the same two ways. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -255,8 +255,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 - **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
 - **Stop** is `POST …/interrupt`. It is repeated until `/api/session/active` is empty twice, because the first one can come before the turn has begun. If that takes more than 5 seconds, the program is ended.
 - **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our protocol still needs a command for it. Our own queue stays, and OpenCode's isn't used.
-- **Editing and trying again** is `POST …/fork` with `before`, the ID of the message. The old session stays, so switching between versions means switching between sessions. For this we have to store which message of ours has which ID there, and which session belongs to which version.
-- **Undo** is `revert/stage` with `files: true` and then `revert/commit`. `DELETE …/revert` takes the first step back, so the user can see the files before deciding. It only works while nothing runs.
+- **Going back** is described [below](#going-back-in-opencode), with undo and sending during a turn.
 - **Modes** are OpenCode's agents that aren't hidden and not only subagents, such as `build` and `plan`. **Efforts** are the variants of a model. Our "Never asks" answers its questions with yes and changes no rule in OpenCode.
 - **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
 - **Test** asks `/api/info` (version), `/api/provider`, `/api/integration` (what is logged in), `/api/model` and `/api/agent`. None of them asks a model. A request for a login is never sent: that stays with `opencode auth login`.
@@ -301,7 +300,53 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 3. Sending during a turn, together with the same for Codex.
 4. Sharing one program, as a setting.
 
-**To be found out with the real program:** whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
+**To be found out with the real program:** how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
+
+### Going back in OpenCode
+
+**Editing, another reply, and a copy in a new thread.** Each version of a thread gets a conversation of its own in OpenCode, so that no version changes what another remembers. `POST …/fork` makes it, with `before`, the ID of one of the user's messages. The first conversation stays as it is.
+
+- **Each reply knows its place:** the conversation, and OpenCode's IDs of the first and the last message of the user that it answers (`Message.place`). It belongs to the reply and not to the message, because another reply to the same message is in another conversation. Clients don't get it.
+- **The copy is made with the next message,** not before. Until then the thread keeps what to copy (`ThreadHarness.from`). So a failed start can be tried again, and nothing needs OpenCode to run.
+- **Editing the message X** copies everything before X. **Another reply** does the same, and sends X once more. For the first message there is nothing to copy, and a new conversation begins.
+- **Choosing a version** goes on in the conversation of its last reply. If that one went on in another version, or belongs to another thread, it is copied up to there.
+- **A copy in a new thread** never writes to the conversations of the first one. It has to end with a reply.
+- **The program stays,** with what earlier replies left running. What it still works on in the old conversation is stopped.
+- **Files stay as they are,** as with our own models.
+
+What went through ACP has no place. So an earlier message of that time can't be edited, apart from the first one, and the app says why. The code is `packages/server/harness_versions.blood` and `OpenCode.branch`.
+
+Tried with OpenCode 2.6.3 and pretend models on 26 December 2026 (`packages/e2e/opencode_tests.blood`, tag `real`). A copy has new message IDs and keeps the instructions and the model. It can also be made while the first one works. For an unknown message it is refused with 404. Later, OpenCode adds a note for the model to a copy, that it is one.
+
+**Undo with the files,** not built. What the real one does:
+
+- It needs a git repository that is there when the program starts, and snapshots, which are on unless the user's settings say `"snapshots": false`. Without them it restores nothing, and doesn't say so: the list of files is empty.
+- `GET …/diff?from=&to=` lists the files with their changes, and changes nothing. `POST …/revert/stage` with `files: true` puts them back, also those that a command made. `DELETE …/revert` takes that back, and `revert/commit` makes it last.
+- **What the user changed since in one of these files is lost without a warning.** Files that only the user made stay.
+- A copy of the whole conversation knows the files' earlier states.
+- By its documentation, new files above 2 MiB, files that git ignores, and files outside the folder aren't kept, and it refuses while anything works. We didn't try these.
+
+The plan:
+
+1. "Go back to here, with the files" on one of the user's messages. The server asks for the list, and the app shows the files and says that later changes in them are lost. With an empty list there is nothing to agree to, and the app says why.
+2. After a yes, the whole conversation is copied, the files are put back in the copy, and that is made to last. The thread goes on as after editing, with the text of the message in the input.
+3. The version that is left behind stays whole. Choosing it doesn't bring its files back, and the app says so.
+
+**Sending during a reply,** not built. `POST …/prompt` with `delivery: "steer"` and `resume: false`. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply". Only for a harness that can `steer`.
+
+- OpenCode takes it into the running reply, also while a question is open, and it stands there as a message of the user. The app shows it at that place.
+- If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
+- Codex has the same with `turn/steer`, so the command in our protocol is for both.
+
+**One program for all threads,** not built. It will be a setting, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
+
+| Threads | One program for each | One program for all |
+|---|---|---|
+| 1 | 186 MB | 186 MB |
+| 3 | 180 + 185 + 183, about 547 MB | 192 to 206 MB |
+| 6 | Not measured | Not measured |
+
+So sharing saves about 340 MB with three threads. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
 
 ## Codex
 
