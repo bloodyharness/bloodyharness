@@ -180,8 +180,15 @@ The user allows the app to copy and update our own program without a question. S
 - **A development build has no number** and updates nothing by itself: one with changes that aren't committed.
 - **Only to a newer version, never back.** The program is checked before it replaces the old one, as [today](phase-2.md). If it fails, the old one stays, the list says why, and the app doesn't try again by itself with the same version.
 - **Only our own program in `~/.bloodyharness/bin`,** and only where the login works without asking. The first installation on a machine always asks. A server reached by a command of your own is never replaced.
-- **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**.
-- **If two computers use one machine,** the app on the other may be too old afterwards. It then says that the server is newer and that this app needs an update.
+- **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**. This computer has it too.
+- **If two computers use one machine,** the app on the other connects to the new server by itself: the old one says that it ends for another version, not for good. That app may be too old afterwards. It then says that the server is newer and that this app needs an update.
+
+**This computer's own server follows the same rules.** An app that was updated may find the older server still running, because threads and terminals outlive the app. Nothing has to be sent, so the app only asks it to end once nothing runs in it, and starts its own.
+
+- The number to compare with comes from the server program beside the app, which says it with `--version`. It isn't always the one in `programs.json`.
+- **While something runs,** an older server that works stays in use, and the list says nothing. **Machines** shows "Update now…".
+- **One of an older protocol** can't be used, so below the list it says "Updates after its work" and **What to do…**. The question whether to stop it only comes by itself if the update fails, or in a development build.
+- **Two apps on one computer:** the one with the newer server replaces it. The other waits three seconds before it would start its own, so the older one doesn't come back in between.
 
 Updating a harness is something else: it changes a program of the user's, so it needs their yes each time. That is a separate task.
 
