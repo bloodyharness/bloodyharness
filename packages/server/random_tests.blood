@@ -248,6 +248,39 @@ test "however questions are answered at once, each call runs at most once, and n
     }
 }
 
+/// Answers whatever asks in these threads, starts replies and stops them, until this server is killed. `yes` and `no` get the
+/// calls whose answer was sent, whether or not anyone heard it.
+priv fn answer_until_killed(b: Bench, client: u64, ids: Vec<str>, seed: u64, life: std.sync.Shared<std.sync.Mutex<Life>>, answers: std.sync.Shared<std.sync.Mutex<Answers>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    let r = seed.wrapping_mul(104729).wrapping_add(client)
+    for n in 0..60u64 {
+        if life.with_mutex({ mut l => l.dead }) { return }
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let id = ids[(r >> 40) % ids.len()].clone()
+        let what = (r >> 33) % 16
+        if what <= 2 { let _ = t.ask(b, .SendMessage { thread_id: id.clone(), text: "c$client-$n" }) }
+        else if what == 3 { let _ = t.ask(b, .StopReply { thread_id: id.clone() }) }
+        else if what == 4 {
+            // To a question of an earlier server.
+            let old = answers.with_mutex({ mut a => if a.given.is_empty() { Option.None } else { Option.Some(a.given[(r >> 20) % a.given.len()].clone()) } })
+            if old is .Some((of, call, _)) && open_question(b, of) != .Some(call.clone()) { let _ = t.reply_with(b, of, call, .Refuse { note: "" }) }
+        }
+        else if what <= 12 && open_question(b, id) is .Some(call) {
+            // Noted first: once it is sent, the call may run.
+            answers.with_mutex { mut a => a.given.push((id.clone(), call.clone(), what > 6)) }
+            let _ = t.reply_with(b, id, call, if what > 6 { .Allow } else { .Refuse { note: "no" } })
+        } else { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    }
+}
+
+priv fn three_until_killed(b: Bench, ids: Vec<str>, seed: u64, life: std.sync.Shared<std.sync.Mutex<Life>>, answers: std.sync.Shared<std.sync.Mutex<Answers>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for c in 0..3u64 { tasks.push_linear(fork { answer_until_killed(b, c + 10, ids, seed, life, answers) }) }
+        for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
 /// What came of writing to one file and undoing it at once.
 struct Written {
     /// Lines that a reply wrote, as its result said.
@@ -301,6 +334,61 @@ priv fn write_and_undo(b: Bench, ids: Vec<str>, project: str, out: std.sync.Shar
         for i in 0..ids.len() { tasks.push_linear(fork { write_lines(b, i + 10, ids[i], out) }) }
         for c in 0..2u64 { tasks.push_linear(fork { undo_lines(b, c + 20, project, out) }) }
         for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
+test "whenever a server is killed, each call runs at most once, only after a yes to its own question, and never after a no" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    let answers = std.sync.Shared.new_mutex<Answers>(Answers {})
+    defer std.sync.Shared.release_mutex(move answers)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        let ids: Vec<str> = []
+        one_server(d.path(), life) { b, mut t =>
+            let (account, project) = (t.account(b, "Work"), t.project(b, d.path()))
+            for name in ["ls", "run-twice", "edit", "twice"] { ids.push(t.project_thread(b, account, project, name)) }
+        }?
+        let taken_up = 0u64
+        for round in 0..60u64 {
+            taken_up += protocol.Store.waiting_calls()?.len()
+            life.with_mutex { mut l => l.left = (round * 7 + 3) % 41 }
+            one_server(d.path(), life) { b, mut t =>
+                three_until_killed(b, ids, round * 31 + 5, life, answers)
+                let _ = b.core.take(t.client)
+            }?
+        }
+        life.with_mutex { mut l => l.left = 1000000000 }
+        // What waits now is asked once more, by a server that lives.
+        one_server(d.path(), life) { b, mut t =>
+            for c in protocol.Store.waiting_calls()? { let _ = t.ask(b, .StopReply { thread_id: c.thread_id.clone() }) }
+            assert protocol.Store.waiting_calls()?.is_empty()
+        }?
+
+        let (given, ran) = (answers.with_mutex({ mut a => a.given.clone() }), life.with_mutex({ mut l => l.ran.clone() }))
+        // It is worth nothing if hardly anything happened.
+        assert taken_up > 20 && ran.len() > 20 && given.count({ g => !g.2 }) > 10
+        let places: Set<str> = Set.new()
+        for call in ran {
+            assert given.any({ g => g.1 == call && g.2 })
+            // The same call has another ID after each restart, but its place stays.
+            let place = life.with_mutex({ mut l => l.places.lookup(call) }) ?? ""
+            assert !place.is_empty() && places.insert(place)
+        }
+        for id in ids { for m in protocol.Store.thread(id)?.messages {
+            for p in m.parts {
+                let .ToolCall { id: call, .. } = p.body else { continue }
+                let ended = [outcome for x in m.parts if x.body is .ToolResult { id: of, outcome, .. } && of == call]
+                assert m.status == .Streaming || ended.len() == 1
+                // An answer was sent once to each question, unless two clients saw it at once.
+                let said = [g.2 for g in given if g.1 == call]
+                if ended.len() == 1 && ended[0] == .Done { assert said.contains(true) && ran.contains(call) }
+                if ended.len() == 1 && ended[0] == .Refused { assert said.contains(false) && !ran.contains(call) }
+            }
+        } }
     }
 }
 

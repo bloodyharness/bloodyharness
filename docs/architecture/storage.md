@@ -40,6 +40,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     projects/<id>.json   one per project: name, folder, permissions
     prompts/<id>.json    one per saved prompt
     calls/<thread>/<call>.json  what a tool call did: question, diff, full output, and the file before an edit
+    running/, waiting/   empty files that name the calls whose command runs, or that wait for your answer
     files/<thread>/<id>.txt  the files you put in messages
     files/new/           those that aren't in a message or a thread's draft yet
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
