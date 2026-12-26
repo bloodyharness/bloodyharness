@@ -44,6 +44,8 @@ enum Job {
     ReadThreads,
     /// See [[Core.keep_copies]].
     KeepCopies,
+    /// See [[Core.clean_files]].
+    CleanFiles,
     /// See [[Core.write_title]].
     WriteTitle { thread_id: str },
     /// End what a killed server left running.
@@ -226,6 +228,11 @@ struct State {
     drafts: Map<str, protocol.Draft> = Map.new()
     new_drafts: Vec<protocol.NewDraft> = []
     new_drafts_unsaved: bool = false
+    uploads: Vec<Upload> = []
+    /// Files that drafts have let go. See [[State.spare]].
+    spared: Vec<Spared> = []
+    /// When files that nothing names were last looked for.
+    cleaned_at: i64 = 0
     /// When both are due to be saved.
     drafts_at: Option<u64> = .None
     terminals: Vec<Terminal> = Vec.new_linear<Terminal>()
@@ -234,7 +241,7 @@ struct State {
     terminal_starts: u64 = 0
     /// The note of each harness program that runs, by its thread.
     programs: Map<str, str> = Map.new()
-    /// What runs for a model: commands by their call, and harness programs by their thread.
+    /// What runs for a model: commands by their call, and harness programs by their note.
     families: Map<str, protocol.CommandRecord> = Map.new()
     /// When to look again for harness programs that nobody uses, on the monotonic clock.
     close_at: Option<u64> = .None
@@ -257,8 +264,6 @@ struct State {
 
 pub struct Core {
     state: std.sync.Mutex<State>
-    /// From before threads had locks of their own. Taken before all others, by parts that still need to move.
-    editing: std.sync.Semaphore
     /// Held across file work by whatever changes accounts, their keys and models, or harness entries.
     accounts: std.sync.Semaphore
     /// Held across file work by whatever changes projects, settings, saved prompts or the drafts of new threads.
@@ -284,13 +289,17 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
     if !left_there.is_empty() { state.add_job(.EndLeftTerminals { left: left_there }) }
     // Listed before any client can start a command of its own. Usually there is nothing.
     let left = protocol.Store.running_calls() ?? []
-    if !left.is_empty() { state.add_job(.CleanUp { calls: left }) }
+    if !left.is_empty() { state.add_job(.CleanUp { calls: left.clone() }) }
     let programs = protocol.Store.harness_programs() ?? []
-    if !programs.is_empty() { state.add_job(.EndPrograms { programs }) }
+    if !programs.is_empty() { state.add_job(.EndPrograms { programs: programs.clone() }) }
+    // Whatever still runs of them mustn't get in before it is ended.
+    for c in left { state.families.insert(c.call_id.clone(), c.command.clone()) }
+    for (id, program) in programs { state.families.insert(id.clone(), program.clone()) }
+    state.cleaned_at = wall_ms()
+    if !(protocol.Store.old_attachments(state.cleaned_at - DAY_MS) ?? []).is_empty() { state.add_job(.CleanFiles) }
     Core {
         folders: folders.clone()
         state: std.sync.Mutex.new(move state)
-        editing: std.sync.Semaphore.new(1)
         accounts: std.sync.Semaphore.new(1)
         projects: std.sync.Semaphore.new(1)
         noting_terminals: std.sync.Semaphore.new(1)
@@ -449,6 +458,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
         .EndLeftTerminals { left } => core.end_left_terminals(left)
         .ReadThreads => core.read_threads()
         .KeepCopies => core.keep_copies()
+        .CleanFiles => core.clean_files()
         .WriteTitle { thread_id } => core.write_title(thread_id)
         .CleanUp { calls } => core.clean_up(calls)
         .LookAtFiles => core.look_at_files()
@@ -470,20 +480,20 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .RenameThread { thread_id, title } => core.rename_thread(work, thread_id, title)?
             .DeleteThread { thread_id } => core.delete_thread(work, thread_id)?
             .SetThreadModel { thread_id, account_id, model } => core.set_thread_model(work, thread_id, account_id, model)?
-            .SendMessage { thread_id, text } => core.reply_to(work, thread_id, .Send { text: text.clone() })?
+            .SendMessage { thread_id, text, attachments } => core.reply_to(work, thread_id, .Send { text: text.clone(), attachments: attachments.clone() })?
             .RetryReply { thread_id } => core.reply_to(work, thread_id, .Retry)?
-            .EditMessage { thread_id, message_id, text } => core.reply_to(work, thread_id, .Edit { message_id: message_id.clone(), text: text.clone() })?
+            .EditMessage { thread_id, message_id, text, attachments } => core.reply_to(work, thread_id, .Edit { message_id: message_id.clone(), text: text.clone(), attachments: attachments.clone() })?
             .Regenerate { thread_id, message_id } => core.reply_to(work, thread_id, .Again { message_id: message_id.clone() })?
             .SelectBranch { thread_id, branch_id } => core.select_branch(work, thread_id, branch_id)?
             .ForkThread { thread_id, message_id } => core.fork_thread(work, thread_id, message_id)?
             .RateMessage { thread_id, message_id, rating } => core.rate_message(work, thread_id, message_id, rating)?
             .SetThreadView { thread_id, view } => core.set_thread_view(work, thread_id, view)?
-            .QueueMessage { thread_id, text } => core.queue_message(work, thread_id, text)?
+            .QueueMessage { thread_id, text, attachments } => core.queue_message(work, thread_id, text, attachments)?
             .EditQueued { thread_id, queued_id, text } => core.edit_queued(work, thread_id, queued_id, text)?
             .RemoveQueued { thread_id, queued_id } => core.remove_queued(work, thread_id, queued_id)?
             .MoveQueued { thread_id, queued_id, to } => core.move_queued(work, thread_id, queued_id, to)?
             .SendQueued { thread_id, queued_id } => core.send_now(work, thread_id, .Queued { queued_id: queued_id.clone() })?
-            .SendNow { thread_id, text } => core.send_now(work, thread_id, .Send { text: text.clone() })?
+            .SendNow { thread_id, text, attachments } => core.send_now(work, thread_id, .Send { text: text.clone(), attachments: attachments.clone() })?
             .StopReply { thread_id } => core.stop_reply(work, thread_id)
             .ContinueReply { thread_id } => core.reply_to(work, thread_id, .Continue)?
             .SetThreadPermissions { thread_id, permissions } => core.set_thread_permissions(work, thread_id, permissions)?
@@ -503,8 +513,13 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .PinThread { thread_id, pinned } => core.pin_thread(work, thread_id, pinned)?
             .ArchiveThread { thread_id, archived } => core.archive_thread(work, thread_id, archived)?
             .ExportThread { thread_id, format, from } => core.export_thread(work, thread_id, format, from)?
-            .SetDraft { thread_id, text, writer, places } => core.set_draft(work, thread_id, protocol.Draft { text: text.clone(), places: places.clone() }, writer)?
-            .SetNewDraft { project_id, text, writer, places } => core.set_new_draft(work, project_id, protocol.Draft { text: text.clone(), places: places.clone() }, writer)?
+            .SetDraft { thread_id, text, writer, places, attachments } => core.set_draft(work, thread_id, protocol.Draft { text: text.clone(), places: places.clone() }, attachments, writer)?
+            .SetNewDraft { project_id, text, writer, places, attachments } => core.set_new_draft(work, project_id, protocol.Draft { text: text.clone(), places: places.clone() }, attachments, writer)?
+            .StartAttachment { path, bytes, hash, writer } => core.start_attachment(work, path, bytes, hash, writer)?
+            .AttachmentPiece { attachment_id, at, data } => core.attachment_piece(work, attachment_id, at, data)?
+            .EndAttachment { attachment_id } => core.end_attachment(work, attachment_id)?
+            .GetAttachment { thread_id, attachment_id, from } => core.get_attachment(work, thread_id, attachment_id, from)?
+            .DropAttachment { attachment_id } => core.drop_attachment(work, attachment_id)?
             .ListNewDrafts => core.answer(work, .NewDrafts { drafts: core.state.with({ mut s => s.new_drafts.clone() }) })
             .Search { text, project_id, archived, from } => core.search(work, text, project_id, archived, from)?
             .SetThreadInstructions { thread_id, instructions } => core.set_thread_instructions(work, thread_id, instructions)?
@@ -577,6 +592,7 @@ priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) 
     if new.compact.is_none() { new.compact = core.settings().compact }
     if new.terminal.is_none() { new.terminal = core.settings().terminal }
     if new.titles.is_none() { new.titles = core.settings().titles }
+    if new.attachments.is_none() { new.attachments = core.settings().attachments }
     protocol.Store.save_settings(new)?
     core.state.with({ mut s => s.settings = new.clone(); s.tell_terminals() })
     core.answer_and_emit(work, .Done, .SettingsChanged)
@@ -625,7 +641,7 @@ priv fn Core.stop_when_quiet(core: Core, work: Work) {
 /// A reply that waits for the user doesn't hold it up, because that could take forever.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL, protocol.CAN_ATTACHMENTS] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
