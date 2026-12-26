@@ -12,7 +12,7 @@ As of 2026-12-26, in the evening. Released today: one list for all machines, Cod
 4. **Files by name in a message:** typing `@` offers the project's files, for our own models and for harnesses, on every machine.
 5. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
 6. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
-7. **[Containers as machines](phases/containers.md):** the design is agreed. Being built.
+7. **[Containers as machines](phases/containers.md):** one can be found, installed into and worked in, tested with a pretend `docker` only. Left: a container that was made anew, and "Start…". Whether it is ready depends on [three trials with a real one](testing-by-hand.md#new-containers).
 8. **To be tried with the real thing:** [a question that waits across a restart](phases/waiting-questions.md) in each harness, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
