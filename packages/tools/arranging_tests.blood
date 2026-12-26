@@ -68,8 +68,8 @@ test "folders go and are copied with everything in them, and links stay links" {
                 std.sys.Fs.make_dir_all("$base/p/lib/empty")?
                 assert std.sys.Process.run_status(std.sys.Command { args: ["750", "$base/p/lib/run.sh"], ..std.sys.command("/bin/chmod") })?.status is .Code { code: 0 }
                 std.sys.Fs.symlink("../../private", "$base/p/lib/away")?
-                assert arrange(base, .Count { path: "lib" })? == .Counted { files: 3, folders: 4, bytes: 14 + 13 }
-                assert arrange(base, .Count { path: "a.txt" })? == .Counted { files: 1, folders: 0, bytes: 14 }
+                assert arrange(base, .Count { path: "lib" })? is .Counted { files: 3, folders: 4, bytes, partial: false, .. } && bytes == 14 + 13
+                assert arrange(base, .Count { path: "a.txt" })? is .Counted { files: 1, folders: 0, bytes: 14, partial: false, .. }
                 assert copies(base, "lib", "src/lib two")? is .Done
                 for folder in ["lib", "src/lib two"] {
                     assert text_at(base, "$folder/deep/er/x.txt") == "deep" && std.sys.Fs.read_link("$base/p/$folder/away")? == "../../private"
@@ -155,4 +155,74 @@ test "the Trash of Linux gets a note with each file, and never replaces one" {
             assert std.sys.Fs.list("$trash/info")?.len() == 2 && linux_trash("$base/p/src", variables) && std.sys.Fs.read_text("$trash/files/src/main.c")?.starts_with("int")
         }?
     }
+}
+
+priv fn mark_at(base: str, path: str) -> str needs { Renames, Trash, std.sys.Fs } fails { protocol.Error } { if arrange(base, .Count { path: path.clone() })? is .Counted { seen, .. } { seen.clone() } else { "" } }
+
+test "what is deleted for good is what was counted, or nothing goes" {
+    provide { Real } { with_project { base =>
+        let changed: protocol.FilesAnswer = .NotDone { why: .Changed }
+        provide { SystemRenames, TestTrash("") } {
+            // A file with another text, or another file with the same one.
+            put("$base/p/f", "one")?
+            let seen = mark_at(base, "f")?
+            put("$base/p/f", "newer")?
+            assert !seen.is_empty() && arrange(base, .Delete { path: "f", for_good: true, seen })? == changed && text_at(base, "f") == "newer"
+            seen = mark_at(base, "f")?
+            assert arrange(base, .Delete { path: "f", for_good: true, seen })? is .Done && text_at(base, "f") == "(none)"
+            // Something new in a folder, however deep. A log that grows is no reason.
+            std.sys.Fs.make_dir_all("$base/p/d/in/deep")?
+            put("$base/p/d/log", "1")?
+            put("$base/p/d/in/a", "a")?
+            std.sys.Fs.symlink("nowhere", "$base/p/d/in/link")?
+            seen = mark_at(base, "d")?
+            put("$base/p/d/in/deep/new", "new")?
+            assert arrange(base, .Delete { path: "d", for_good: true, seen })? == changed && text_at(base, "d/in/deep/new") == "new" && text_at(base, "d/log") == "1"
+            seen = mark_at(base, "d")?
+            put("$base/p/d/log", "1 2")?
+            assert arrange(base, .Delete { path: "d", for_good: true, seen })? is .Done && !std.sys.Fs.exists("$base/p/d")?
+            // A name with no room for more.
+            let long = "\u{e9}".repeat(127)
+            put("$base/p/$long", "x")?
+            assert arrange(base, .Delete { path: long.clone(), for_good: true })? is .Done && text_at(base, long) == "(none)"
+            // What can't go stays under its own name.
+            put("$base/p/d/shut/a", "a")?
+            put("$base/p/d/b", "b")?
+            assert std.sys.Process.run_status(std.sys.Command { args: ["555", "$base/p/d/shut"], ..std.sys.command("/bin/chmod") })?.status is .Code { code: 0 }
+            let why = refuses(base, .Delete { path: "d", for_good: true })
+            let _ = std.sys.Process.run_status(std.sys.Command { args: ["755", "$base/p/d/shut"], ..std.sys.command("/bin/chmod") })?
+            assert why.starts_with("Can't delete all of d") && text_at(base, "d/shut/a") == "a" && !why.contains("being-deleted-")
+        }
+        assert !std.sys.Fs.list("$base/p")?.any({ e => e.name.contains(".being-deleted-") })
+    }? }
+}
+
+/// Deletes `f` or the folder `d` for good, while another program writes to `at` before step `when`.
+priv fn delete_step(base: str, path: str, to: str, when: u64, mut lost: Vec<str>) -> bool needs { std.sys.Fs, SystemCalls } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree("$base/p")?
+    put("$base/p/f", "mine")?
+    put("$base/p/d/in/a", "mine")?
+    let seen = provide { SystemRenames, TestTrash("") } { mark_at(base, path) ?? "" }
+    let m = std.sync.Shared.new_mutex(Meddler { when })
+    defer std.sync.Shared.release_mutex(move m)
+    let r = provide { Meddling("$base/p/$to", .Replace, false, m) } { provide { SystemRenames, TestTrash("") } { try arrange(base, .Delete { path: path.clone(), for_good: true, seen }) } }
+    let (done, wrote) = std.sync.Shared.with_mutex(m, { mut x => (x.done, x.wrote) })
+    if !done { return false }
+    let is_told = r is .Err(e) && e.message.contains("being-deleted-")
+    if wrote && !texts_in("$base/p").contains(THEIRS) { lost.push("$to $when: $r") }
+    if !is_told && std.sys.Fs.list("$base/p")?.any({ e => e.name.contains(".being-deleted-") && e.name != to }) { lost.push("$to $when isn't told: $r") }
+    true
+}
+
+test "another program that writes before any step of deleting for good never loses what it wrote" {
+    provide { Real } { with_project { base =>
+        let lost: Vec<str> = []
+        // The last one still has the folder open, and so finds it under our name.
+        for (path, to) in [("f", "f"), ("d", "d/new"), ("d", "d/in/new"), ("d", "d.being-deleted-1/new"), ("d", "d.being-deleted-1/in/new")] {
+            let n: u64 = 0
+            while delete_step(base, path, to, n, mut lost)? { n += 1 }
+            assert n > 5
+        }
+        assert lost == Vec.new<str>()
+    }? }
 }
