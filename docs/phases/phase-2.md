@@ -44,7 +44,7 @@ pub enum Reach {
     Here,
     /// `host` and each jump are what you would type after `ssh`: a name from your SSH config, or `user@host`.
     Ssh { host: str, jumps: Vec<str> },
-    /// Any program whose input and output lead to a server, such as a container tool.
+    /// Any program whose input and output lead to a server, such as a cloud tool. For containers, see containers.md.
     Command { program: str, args: Vec<str> },
 }
 ```
