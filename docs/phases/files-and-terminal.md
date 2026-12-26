@@ -353,13 +353,13 @@ Steps 1, 2 and 4 are built, and step 3 without **Compare**.
 
 ## Preview
 
-**Markdown** is laid out and drawn by the same code as a reply. A button above the file and ⇧⌘V switch between the text and the preview, and both stay at the same part of the file. It shows unsaved text too. Typing does nothing in it. Find goes back to the text. A setting opens Markdown files as a preview; it is off. Files over 1 MB have no preview, because all of it is laid out at once.
+**Markdown** is laid out and drawn by the same code as a reply. A button above the file and ⇧⌘V switch between the text and the preview, and both stay at the same part of the file. It shows unsaved text too. Typing does nothing in it. Find goes back to the text. A setting opens Markdown files as a preview; it is off. Files over 1 MB have no preview, because all of it is laid out at once. In a release build, 0.85 MB open in 62 ms and scroll by a page in about 3 ms. Once in 200 pages it took 173 ms, probably because everything is laid out again when new characters get their real width.
 
 Pictures that a Markdown file points to aren't loaded: one from the web would tell its owner that you opened the file.
 
 ### PDF: the design
 
-Accepted on 2026-12-26, not built. macOS is measured first and built first, then Linux.
+Accepted on 2026-12-26. Built for macOS. Linux comes next, and until then it says there that PDFs can't be shown.
 
 A PDF is the most dangerous file that the panel would open. It holds fonts, pictures and compressed data in many formats, and their readers have had many security holes. So these are the rules:
 
@@ -377,7 +377,7 @@ A PDF is the most dangerous file that the panel would open. It holds fonts, pict
 
 **In the panel:** one page after the other, scrolled like a text, with "Page 3 of 12". Only the pages in sight and the next one are drawn, one at a time, and a few are kept. The size follows the panel's width. A PDF with a password, a damaged one, one over 32 MB (the limit for pictures) and a page that takes over 10 seconds say so and offer to open the file outside. Selecting and searching its text come later, if at all.
 
-**Remote servers:** the bytes come to the app in pieces, as for pictures, and are drawn on this computer. The server needs nothing new.
+**Remote servers:** the bytes come to the app in pieces, as for pictures, and are drawn on this computer. The server only has to send a PDF's bytes, which it did for pictures alone. An older app still says that the file isn't text.
 
 **Other ways that were looked at:**
 
@@ -386,7 +386,21 @@ A PDF is the most dangerous file that the panel would open. It holds fonts, pict
 - **Drawing on the server:** a hostile file would then be read beside your keys and projects, and each machine would need the tools.
 - **Only "Open in another app":** a preview in the app was asked for, so this is only the way out where the preview can't.
 
-**To measure before building:** whether CoreGraphics draws at all when it is locked in this tightly, time and memory for a first page, and what a broken, a huge and a password-protected file do. If it needs a looser lock, what has to be opened is decided first.
+**Measured on macOS, 2026-12-26:** CoreGraphics draws in this lock, and every sample gave exactly the same points as without it, also with fonts that aren't in the PDF. From inside, these were refused: files in the home folder, writing, the network, starting a program and a signal to the app. Fonts that a user installed only for themselves are replaced by similar ones.
+
+| First page, 1600 points high | Drawing | Peak memory |
+|---|---|---|
+| A manual of 65 pages, 0.6 MB | 6 to 45 ms | 13 MB |
+| 18 pages in Thai, 0.5 MB | 14 ms | 15 MB |
+| 100,000 empty pages, 9.9 MB | 19 ms | 28 MB |
+| Hostile: a picture of 400 million points in 0.4 MB | 554 ms | 1,614 MB |
+| Hostile: forms in each other, a billion squares | ended after 10 s | |
+
+The built app as the helper takes 30 to 130 ms for a page from start to end, and 13 to 34 MB.
+
+So besides the 10 seconds there is a limit of **500 MB**. The app watches both from outside and ends the process, so they don't depend on it. Only one page is drawn at a time in a window, and a page that was scrolled away is given up. At most 10,000 pages are shown. Finding their sizes ends after 2 seconds, since it took 15 seconds in a file with 100,000 pages in one list. The other pages are then taken to be like the last one, and a page of another shape is fitted into that.
+
+What can't be shown has **Show in Finder**, not "Open": the app never opens a project's file by its kind, because that could start something.
 
 ## Later
 

@@ -288,6 +288,14 @@ Try this in a folder that you can lose.
 - [ ] Type something, then look at the preview: it shows what isn't saved yet. ⌘S also saves from there.
 - [ ] **Settings > General > On this computer** can open Markdown files as a preview at once.
 
+## New: PDFs in the files panel (macOS)
+
+- [ ] Open a PDF of the project. Its pages are below each other, as wide as the panel, and sharp. The line at the bottom says which page you are at.
+- [ ] Scroll with wheel, arrows, Page Down, Home and End. Left and right go from page to page. The bar on the right moves fast through a long one.
+- [ ] Make the panel wider, or expand it: you stay at the same place, and the pages are sharp again after a moment.
+- [ ] A PDF with a password, and a file that only has the name of one, say why they can't be shown. **Show in Finder** leads to the file, from where another app can open it.
+- [ ] A PDF of a project on another machine looks the same.
+
 ## New: terminals
 
 You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.
