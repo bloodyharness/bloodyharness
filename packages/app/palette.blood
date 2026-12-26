@@ -34,6 +34,46 @@ pub struct Palette {
     /// There is more, but we stopped asking.
     pub stopped: bool = false
     pub problem: str = ""
+    /// The same search on the other servers. [[app.servers]] keeps it current, and `seek_signs` changes with it.
+    pub seeks: Vec<Seek> = []
+    seek_signs: Vec<str> = []
+    /// Some other server can search its messages, even if this one can't now.
+    seeks_elsewhere: bool = false
+    /// Which of them can't be searched, in words.
+    unsought: str = ""
+}
+
+/// Messages can be searched, here or elsewhere.
+fn State.searches(s: State, p: Palette) -> bool { s.can(protocol.CAN_SEARCH) || p.seeks_elsewhere }
+
+/// What a search found on another server.
+pub struct Seek {
+    pub server_id: str
+    pub home: str
+    pub found: Vec<protocol.FoundThread> = []
+    searching: bool = false
+    left: u64 = 0
+    unread: u64 = 0
+    stopped: bool = false
+    problem: str = ""
+}
+
+/// Searches here for the palette of another server, once for each text.
+fn State.hunt_for(mut s: State, text: str) needs { protocol.Harness } {
+    if s.hunt is .Some(h) && h.looking == text { return }
+    let h = Palette { looking: text.clone() }
+    s.search_on(mut h, "")
+    s.hunt = .Some(move h)
+}
+
+/// Changes with what [[State.hunt_result]] gives.
+fn State.hunt_sign(s: State) -> str {
+    if s.hunt is .Some(h) { "${s.own_id()} ${h.count} ${h.found.len()} ${h.left} ${h.unread} ${h.asked.is_some()} ${h.stopped} ${h.problem}" } else { "" }
+}
+
+fn State.hunt_result(s: State) -> Option<Seek> {
+    let .Some(h) = s.hunt else { return .None }
+    .Some(Seek { server_id: s.own_id(), home: s.server_name(), found: h.found.clone(), searching: h.asked.is_some(), left: h.left, unread: h.unread, stopped: h.stopped, problem: h.problem.clone() })
 }
 
 /// Something on another server that can be chosen. `low` is its name in small letters.
@@ -102,8 +142,8 @@ pub enum PaletteRow {
     Note { text: str }
     /// `detail` stands behind the label, and `keys` at the end.
     Choice { key: str, label: str, detail: str = "", keys: str = "", msg: Msg }
-    /// By place in [[Palette.found]] and its matches.
-    Match { thread: u64, index: u64 }
+    /// By place in [[Palette.found]] and its matches, or in those of one of [[Palette.seeks]].
+    Match { thread: u64, index: u64, seek: Option<u64> = .None }
 }
 
 pub fn PaletteRow.is_stop(r: PaletteRow) -> bool { r is .Choice { .. } | .Match { .. } }
@@ -127,13 +167,14 @@ pub fn State.update_palette(mut s: State, move msg: PaletteMsg, mut cmds: ui.Cmd
             if now != p.looking {
                 // The answer to an older search is for nobody.
                 p.looking = ""; p.asked = .None; p.found.clear(); p.count = 0; p.left = 0; p.unread = 0; p.stopped = false; p.problem = ""
-                if s.can(protocol.CAN_SEARCH) && now.len() >= LEAST_BYTES { cmds.after(std.time.millis(PAUSE_MS), .Palette { msg: .Search { text: now.clone() } }) }
+                p.seeks.clear(); p.seek_signs.clear(); p.unsought = ""
+                if s.searches(p) && now.len() >= LEAST_BYTES { cmds.after(std.time.millis(PAUSE_MS), .Palette { msg: .Search { text: now.clone() } }) }
             }
         }
         .Search { text } => {
             if text == p.field.value.trim() && text != p.looking {
                 p.looking = text.clone()
-                s.search_on(mut p, "")
+                if s.can(protocol.CAN_SEARCH) { s.search_on(mut p, "") }
             }
         }
         .Mark { at, scroll } => { p.at = at; p.scroll = scroll }
@@ -146,7 +187,11 @@ pub fn State.update_palette(mut s: State, move msg: PaletteMsg, mut cmds: ui.Cmd
             if s.page == Page.Chat { cmds.focus(s.resting_id()) }
             match rows[at] {
                 .Choice { msg: chosen, .. } => cmds.send(chosen.clone())
-                .Match { thread, index } => { s.show_conversation(); s.go_to_match(q.found[thread].thread, q.found[thread].matches[index], q.looking); cmds.focus(composer_id()) }
+                .Match { thread, index, seek: .Some(n) } => {
+                    let x = q.seeks[n]
+                    cmds.send(own_by(x.server_id, .OpenMatch { thread: x.found[thread].thread.clone(), found: x.found[thread].matches[index].clone(), text: q.looking.clone() }))
+                }
+                .Match { thread, index, .. } => { s.show_conversation(); s.go_to_match(q.found[thread].thread, q.found[thread].matches[index], q.looking); cmds.focus(composer_id()) }
                 _ => ()
             }
             return
@@ -161,8 +206,17 @@ priv fn State.search_on(mut s: State, mut p: Palette, from: str) needs { protoco
 
 /// A piece of the result. Asks for the next one, unless nobody waits for it any more.
 pub fn State.search_answered(mut s: State, id: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    if s.hunt is .Some(h) && h.asked == Option.Some(id) {
+        if std.mem.take(mut s.hunt) is .Some(h) { s.take_found(mut h, move reply); s.hunt = .Some(move h) }
+        return
+    }
     let Option.Some(p) = std.mem.take(mut s.palette) else { return }
-    if p.asked == Option.Some(id) && move reply is .Found { threads, next, left, unread } {
+    if p.asked == Option.Some(id) { s.take_found(mut p, move reply) }
+    s.palette = .Some(move p)
+}
+
+priv fn State.take_found(mut s: State, mut p: Palette, move reply: protocol.Reply) needs { protocol.Harness } {
+    if move reply is .Found { threads, next, left, unread } {
         p.asked = .None
         for t in threads { p.count += t.matches.len() }
         p.found.append_move(move threads)
@@ -170,10 +224,13 @@ pub fn State.search_answered(mut s: State, id: u64, move reply: protocol.Reply) 
         p.unread += unread
         if next is .Some(from) { if p.count < MAX_MATCHES { s.search_on(mut p, from) } else { p.stopped = true } }
     }
-    s.palette = .Some(move p)
 }
 
 pub fn State.search_refused(mut s: State, id: u64, why: str) {
+    if s.hunt is .Some(h) && h.asked == Option.Some(id) {
+        if std.mem.take(mut s.hunt) is .Some(h) { h.asked = .None; h.problem = why.clone(); s.hunt = .Some(move h) }
+        return
+    }
     let Option.Some(p) = std.mem.take(mut s.palette) else { return }
     if p.asked == Option.Some(id) { p.asked = .None; p.problem = why.clone() }
     s.palette = .Some(move p)
@@ -294,17 +351,31 @@ priv fn State.used_last(s: State, p: Palette, move own: Vec<PaletteRow>) -> Vec<
 }
 
 priv fn State.add_matches(s: State, p: Palette, mut rows: Vec<PaletteRow>) {
-    if !s.can(protocol.CAN_SEARCH) || p.field.value.trim().len() < LEAST_BYTES { return }
+    if !s.searches(p) || p.field.value.trim().len() < LEAST_BYTES { return }
     rows.push(.Heading { text: "In messages" })
-    for i in 0..p.found.len() {
-        let t = p.found[i]
-        // Titles are above already, and archived threads aren't.
-        for k in 0..t.matches.len() { if !t.matches[k].message_id.is_empty() || t.thread.archived { rows.push(.Match { thread: i, index: k }) } }
+    add_found(p.found, .None, mut rows)
+    for n in 0..p.seeks.len() { add_found(p.seeks[n].found, .Some(n), mut rows) }
+    if !p.problem.is_empty() { rows.push(.Note { text: "The search failed: ${printable(p.problem)}" }) }
+    for x in p.seeks { if !x.problem.is_empty() { rows.push(.Note { text: "The search on ${x.home} failed: ${printable(x.problem)}" }) } }
+    if !p.unsought.is_empty() { rows.push(.Note { text: p.unsought.clone() }) }
+    if p.asked.is_some() || p.looking != p.field.value.trim() || p.seeks.any({ x => x.searching }) {
+        let left = p.left
+        for x in p.seeks { left += x.left }
+        rows.push(.Note { text: if left > 0 { "Searching… $left threads to go" } else { "Searching…" } })
+        return
+    }
+    let unread = p.unread
+    for x in p.seeks { unread += x.unread }
+    if p.stopped || p.seeks.any({ x => x.stopped }) { rows.push(.Note { text: "These are the first ones. Type more to find others." }) }
+    else if p.problem.is_empty() && !rows.any({ r => r is .Match { .. } }) { rows.push(.Note { text: "No message has this text" }) }
+    if unread > 0 { rows.push(.Note { text: if unread == 1 { "1 thread couldn't be read" } else { "$unread threads couldn't be read" } }) }
+}
+
+/// Titles are above already, and archived threads aren't.
+priv fn add_found(found: Vec<protocol.FoundThread>, seek: Option<u64>, mut rows: Vec<PaletteRow>) {
+    for i in 0..found.len() {
+        let t = found[i]
+        for k in 0..t.matches.len() { if !t.matches[k].message_id.is_empty() || t.thread.archived { rows.push(.Match { thread: i, index: k, seek }) } }
         if t.more > 0 { rows.push(.Note { text: "${t.more} more in “${printable(thread_title(t.thread))}”" }) }
     }
-    if !p.problem.is_empty() { rows.push(.Note { text: "The search failed: ${printable(p.problem)}" }); return }
-    if p.asked.is_some() || p.looking != p.field.value.trim() { rows.push(.Note { text: if p.left > 0 { "Searching… ${p.left} threads to go" } else { "Searching…" } }); return }
-    if p.stopped { rows.push(.Note { text: "These are the first ones. Type more to find others." }) }
-    else if rows[rows.len() - 1] is .Heading { .. } { rows.push(.Note { text: "No message has this text" }) }
-    if p.unread > 0 { rows.push(.Note { text: if p.unread == 1 { "1 thread couldn't be read" } else { "${p.unread} threads couldn't be read" } }) }
 }
