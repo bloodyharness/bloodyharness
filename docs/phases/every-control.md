@@ -10,6 +10,9 @@ control once, by the shortest way there. On every screen it checks:
 
 - **Nothing is covered.** Each control in front of the last menu or question gets the click at its middle. Controls that only show under the pointer count too. A few things may lie over others: the search bar, "Jump to latest", and the panels in a window that is too narrow for them.
 - **The keyboard is somewhere.** After each click some control has it.
+- **No two things share a name.** `ui` takes one for the other. On the page About, a heading and the row of buttons below it were both called `data`, so "Show in Finder" did nothing once the pointer was on it.
+
+`Win.click` in the tests moves the pointer onto the button first, as a mouse does, and then checks the names too. Before that, tests clicked those buttons without noticing anything.
 
 A short walk is part of `scripts/check.sh`. The long one is for changes to many screens:
 
@@ -19,7 +22,7 @@ blood test packages/app --tag explore --release --show-output
 
 It also lists clicks after which nothing changed. That is right for some, such as a field that has the keyboard already, so the list is only for reading.
 
-It covers the conversation, a narrow window, a new thread, an open file, the terminals, both expanded, settings, reports, the archive, the searches, the first start and the machines, with adding a project, the form and what ssh asks. The long walk also clicks with the right button in the window of one machine.
+It covers the conversation, a narrow window, a new thread, an open file, the terminals, both expanded, settings, reports, the archive, the searches, pictures, a PDF, a comparison, the first start and the machines, with adding a project, the form, what ssh asks, updates, and a machine that is off or busy. The long walk also clicks with the right button in the window of one machine.
 
 It can't reach what isn't a click: dragging, scrolling, keys, and what the system itself shows. Those have tests of their own.
 
