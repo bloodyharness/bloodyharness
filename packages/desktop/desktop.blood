@@ -20,11 +20,13 @@ fn declare(d: app.servers.State, at: app.settings.WindowPlace, mut sh: ui.app.Sh
         theme: s.shown_theme()
     }
     sh.window_with(.Main, "bloodyharness", spec)
+    // Closing would lose text that isn't kept anywhere else, so that is asked first.
+    if d.rooms.any({ r => r.app.has_secrets_unsaved() }) { sh.on_close(.Files { msg: .AskQuit }) }
     sh.every("poll", std.time.millis(if d.is_typing_in_terminal() { TYPING_POLL_MS } else if d.is_active() { BUSY_POLL_MS } else { IDLE_POLL_MS }), .Tick)
 }
 
 /// Does what `app` asked of the platform, and tells the system where text is being typed.
-fn serve_window(mut d: app.servers.State, mut r: ui.app.Runner<Win, app.Msg>, tells: bool) needs { ui.WindowHost, ui.desktop.Host, system.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, protocol.Servers } {
+fn serve_window(mut d: app.servers.State, mut album: Album, pictures: Pictures, texts: Texts, mut r: ui.app.Runner<Win, app.Msg>, tells: bool) needs { ui.WindowHost, ui.desktop.Host, system.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, protocol.Servers } {
     let fonts: Option<Vec<app.settings.FontFamily>> = .None
     let pasted: Option<(str, str, Vec<str>)> = .None
     let chosen: Option<str> = .None
@@ -32,11 +34,11 @@ fn serve_window(mut d: app.servers.State, mut r: ui.app.Runner<Win, app.Msg>, te
     let pasted_into: Option<(str, str, str)> = .None
     let not_opened: Option<(str, str)> = .None
     let files: Vec<(str, str, str, app.FileOf)> = []
+    let throws = false
     let wants = d.take_wants()
     // Pretend data has no news for anyone.
     if !tells { wants.retain({ w => !(w.1 is .Alert { .. }) }) }
     let shown: Vec<(str, str, str, bool)> = []
-    let pictures: Vec<(str, app.FilesMsg)> = []
     let _ = r.with_window(.Main, |mut sh| {
         for (id, want) in wants {
             match want {
@@ -56,9 +58,11 @@ fn serve_window(mut d: app.servers.State, mut r: ui.app.Runner<Win, app.Msg>, te
                 .ShowFolder { path } => { if show_folder(path) is .Some(why) { d.rooms[d.at].app.notice = .Some(why.clone()) } }
                 .ShowFile { root, path, edit } => shown.push((id.clone(), root.clone(), path.clone(), edit))
                 .ShowImage { project_id, path, version, data } => {
-                    let p = upload_picture(mut sh, data)
-                    pictures.push((id.clone(), .ImageReady { project_id: project_id.clone(), path: path.clone(), version: version.clone(), image: p.id, w: p.w, h: p.h, problem: p.problem }))
+                    album.show(pictures, id, project_id, path, version, data)
                 }
+                .KeepText { what } => texts.keep(id, what)
+                .DropText { project_id, path } => texts.drop(id, project_id, path)
+                .DropAllTexts => throws = true
                 .DropImage { image } => sh.release_image(image)
                 .OpenLink { address } => { ui.desktop.open_url(address) catch { _ => { not_opened = .Some((id.clone(), address.clone())) } } }
             }
@@ -75,7 +79,8 @@ fn serve_window(mut d: app.servers.State, mut r: ui.app.Runner<Win, app.Msg>, te
         if id != protocol.HERE_ID { continue }
         if show_file(root, path, edit, d.rooms[d.at].app.settings.local.editor) is .Some(why) { d.rooms[d.at].app.notice = .Some(why.clone()) }
     }
-    for (id, msg) in move pictures { give(mut d, mut r, id, .Files { msg: move msg }) }
+    if throws { for r in mut d.rooms { r.app.discard_all() }; texts.drop_all() }
+    for (id, msg) in album.take(pictures, mut r) { give(mut d, mut r, id, .Files { msg: move msg }) }
     for (id, msg) in move news { give(mut d, mut r, id, .Attach { msg: move msg }) }
     // These questions take as long as the user does.
     if chosen is .Some(id) {
@@ -172,7 +177,21 @@ fn window_name() -> str needs { std.sys.Random, std.sys.Clock } {
 }
 
 /// Shows the window until it is closed. `quit_after` ends it early, for the smoke test.
-fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs { ui.WindowHost, ui.desktop.Host, system.Desktop, protocol.Servers, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs { ui.WindowHost, ui.desktop.Host, system.Desktop, protocol.Servers, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let pictures = Pictures.new()
+    defer pictures.close()
+    let texts = Texts.new(base)
+    defer texts.close()
+    scope {
+        let work = fork { pictures.run() }
+        defer { pictures.stop(); std.tasks.Task.join_ok(move work) }
+        let keeping = fork { texts.run() }
+        defer { texts.stop(); std.tasks.Task.join_ok(move keeping) }
+        run_with(pictures, texts, quit_after, base)
+    }
+}
+
+priv fn run_with(pictures: Pictures, texts: Texts, quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs { ui.WindowHost, ui.desktop.Host, system.Desktop, protocol.Servers, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let s = app.State.new(.Dark)
     s.settings.computer.dark = system.is_dark()
     // `ui.desktop` can't open links on Linux.
@@ -184,6 +203,8 @@ fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs {
     d.begin()
     let r = ui.app.Runner.open<Win, app.Msg>()
     let own = Own.open(base, mut d)
+    let album = Album {}
+    let found = texts.found()
     let cache = app.Cache.new()
     let fonts: Option<Fonts> = .None
     let shown = d.shown()
@@ -196,6 +217,7 @@ fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs {
         { mut d, move m, mut cmds => app.servers.update(mut d, move m, mut cmds) }
     ) {
         own.follow(mut d, mut r)
+        texts.follow(mut found, mut d)
         let wall = std.sys.Clock.wall().ns / 1000000
         for i in 0..d.rooms.len() {
             d.rooms[i].app.now_ms = (std.sys.Clock.now() / 1000000).to_i64()
@@ -212,7 +234,7 @@ fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs {
         let looks = d.rooms[d.at].app.appearance()
         let wanted = Fonts { font: looks.font.clone(), code_font: looks.code_font.clone() }
         if fonts != .Some(wanted.clone()) { load_fonts(mut d, mut r, wanted); cache = app.Cache.new(); fonts = .Some(move wanted) }
-        serve_window(mut d, mut r, base is .Some(_))
+        serve_window(mut d, mut album, pictures, texts, mut r, base is .Some(_))
         // What `ui` sets for its own fields and buttons stays, unless we want something else.
         if cache.pointer != pointer { pointer = cache.pointer; let _ = r.with_window(.Main, |mut sh| { let _ = sh.set_cursor(pointer) }) }
         for follows in move cache.take_msgs() { let _ = r.send(mut d, .Main, move follows, { mut d, move m, mut cmds => app.servers.update(mut d, move m, mut cmds) }) }
@@ -220,6 +242,7 @@ fn run(quit_after: Option<std.time.Duration>, base: Option<str>) -> bool needs {
     }
     // What was typed just now. The connection stays until that is through.
     d.save_drafts()
+    keep_last(mut d, texts)
     own.finish(mut d.rooms[d.at].app)
     let ok = !r.has_open_error(.Main)
     r.close()

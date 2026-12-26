@@ -1,0 +1,119 @@
+/// Keeps unsaved text of files on this computer, in a task of its own, so that typing never waits for the disk.
+namespace desktop
+
+/// The first line of a kept text.
+@derive(std.Json)
+priv struct TextHead { server_id: str, what: app.UnsavedText }
+
+/// `.None` in `text` removes it.
+priv struct TextJob { name: str, text: Option<store.KeptText> }
+
+priv struct TextWork {
+    waiting: Vec<TextJob> = []
+    /// Why the last one couldn't be written, once it is new.
+    news: Option<str> = .None
+    problem: str = ""
+    /// What is kept, and how many bytes.
+    sizes: Map<str, u64> = Map.new()
+    is_closed: bool = false
+}
+
+struct Texts { priv base: Option<str>, priv work: std.sync.Mutex<TextWork>, priv news: std.sync.Semaphore }
+
+/// `base` is `.None` with pretend data, which leaves no files.
+fn Texts.new(base: Option<str>) -> Texts { Texts { base: base.clone(), work: std.sync.Mutex.new(TextWork {}), news: std.sync.Semaphore.new(0) } }
+
+/// Two projects can have the same path, and so can two servers.
+priv fn text_name(server_id: str, project_id: str, path: str) -> str { app.hash_of_text("$server_id\n$project_id\n$path")[0..32].clone() }
+
+fn Texts.keep(t: Texts, server_id: str, what: app.UnsavedText) {
+    let name = text_name(server_id, what.project_id, what.path)
+    let head = std.json.encode(TextHead { server_id: server_id.clone(), what: app.UnsavedText { text: "", ..what.clone() } })
+    t.begin(TextJob { name: name.clone(), text: .Some(store.KeptText { name, head, text: what.text.clone() }) })
+}
+
+fn Texts.drop(t: Texts, server_id: str, project_id: str, path: str) { t.begin(TextJob { name: text_name(server_id, project_id, path), text: .None }) }
+
+/// Also those of servers and projects that are gone.
+fn Texts.drop_all(t: Texts) {
+    let names = t.work.with({ mut w => [k.clone() for k in w.sizes.keys()] })
+    for name in names { t.begin(TextJob { name: name.clone(), text: .None }) }
+}
+
+/// Only the newest text of a file counts.
+priv fn Texts.begin(t: Texts, move job: TextJob) {
+    if t.base.is_none() { return }
+    t.work.with({ mut w =>
+        if job.text is .Some(k) { w.sizes.insert(job.name.clone(), k.text.len()) } else { let _ = w.sizes.remove(job.name) }
+        w.waiting.retain({ x => x.name != job.name })
+        w.waiting.push(move job)
+    })
+    t.news.release(1)
+}
+
+/// How many there are, and their bytes.
+fn Texts.count(t: Texts) -> (u64, u64) { t.work.with({ mut w => let all = 0u64; for n in w.sizes.values() { all += n }; (w.sizes.len(), all) }) }
+
+/// Why writing fails, or empty once it works again. Only when that has changed.
+fn Texts.take_news(t: Texts) -> Option<str> { t.work.with({ mut w => std.mem.take(mut w.news) }) }
+
+/// What was kept the last time, with the server of each.
+fn Texts.found(t: Texts) -> Vec<(str, app.UnsavedText)> needs { std.sys.Fs } {
+    let out: Vec<(str, app.UnsavedText)> = []
+    let .Some(base) = t.base else { return out }
+    for k in store.kept_texts(base) {
+        t.work.with({ mut w => w.sizes.insert(k.name.clone(), k.text.len()) })
+        let head = std.json.decode<TextHead>(k.head) catch { _ => continue }
+        out.push((head.server_id.clone(), app.UnsavedText { text: k.text.clone(), ..head.what }))
+    }
+    out
+}
+
+/// Works until [[Texts.stop]], and then finishes what still waits. Runs in a task.
+fn Texts.run(t: Texts) needs { std.sys.Fs } {
+    let .Some(base) = t.base else { return }
+    loop {
+        t.news.acquire(1)
+        loop {
+            let next = t.work.with({ mut w => w.waiting.try_remove(0) })
+            let .Some(job) = move next else { break }
+            let why = ""
+            if job.text is .Some(k) { try { store.keep_text(base, k)? } catch { e => { why = e.message.clone() } } } else { store.drop_text(base, job.name) }
+            if job.text.is_some() { t.work.with({ mut w => if w.problem != why { w.problem = why.clone(); w.news = .Some(why) } }) }
+        }
+        if t.work.with({ mut w => w.is_closed && w.waiting.is_empty() }) { return }
+    }
+}
+
+fn Texts.stop(t: Texts) {
+    t.work.with({ mut w => w.is_closed = true })
+    t.news.release(1)
+}
+
+fn Texts.close(move t: Texts) {
+    let Texts { work, base: _, news: _ } = move t
+    let _ = std.sync.Mutex.into_inner(move work)
+}
+
+/// Before the window closes: what was typed just now.
+fn keep_last(mut d: app.servers.State, t: Texts) {
+    for (id, want) in d.take_wants() {
+        match want {
+            .KeepText { what } => t.keep(id, what)
+            .DropText { project_id, path } => t.drop(id, project_id, path)
+            _ => ()
+        }
+    }
+}
+
+/// Once per turn: gives texts from before to their servers, says how writing goes, and shows in Settings what is kept.
+fn Texts.follow(t: Texts, mut waiting: Vec<(str, app.UnsavedText)>, mut d: app.servers.State) {
+    let i: u64 = 0
+    while i < waiting.len() {
+        if d.rooms.find_index({ r => r.server_id == waiting[i].0 }) is .Some(k) { if waiting.try_remove(i) is .Some((_, x)) { d.rooms[k].app.found_texts([x]) } } else { i += 1 }
+    }
+    if t.take_news() is .Some(why) { for r in mut d.rooms { r.app.files.unsaved.problem = why.clone() } }
+    let (count, bytes) = t.count()
+    let shown = app.settings.KeptTexts { folder: if t.base is .Some(b) { store.texts_folder(b) } else { "" }, count, bytes }
+    for r in mut d.rooms { if r.app.settings.computer.texts != shown { r.app.settings.computer.texts = shown.clone() } }
+}
