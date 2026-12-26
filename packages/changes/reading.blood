@@ -19,6 +19,9 @@ priv const MAX_PACK_INDEXES: u64 = 134217728
 /// Larger files are only named, and more of a difference isn't shown.
 priv const MAX_COMPARED_FILE: u64 = 10485760
 priv const MAX_DIFF: u64 = 1048576
+priv const MAX_AROUND: u64 = 1000
+/// Bytes of all paths in a list.
+priv const MAX_PATHS: u64 = 1048576
 priv const MAX_REQUEST: u64 = 1048576
 priv const MAX_FOLDERS: u64 = 128
 /// All ends without an answer after this, and counting lines after its own time.
@@ -41,6 +44,8 @@ pub struct Project {
     pub new_files: bool = true
     /// Files whose size or time isn't the one that Git knows are read for this long at most.
     pub compare_ms: u64 = 4000
+    /// Unchanged lines around each change.
+    pub around: u64 = 3
     /// `HOME` and `XDG_CONFIG_HOME`, below which the user's own settings of Git are.
     pub home: str = ""
     pub settings_home: str = ""
@@ -48,7 +53,8 @@ pub struct Project {
 
 @derive(std.Json, Eq, Show)
 pub enum Answer {
-    List { list: protocol.ChangeList },
+    /// When one of the files in `marks` changes, so may the list. They are Git's own.
+    List { list: protocol.ChangeList, marks: Vec<str> = [] },
     One { change: protocol.ChangeText },
     /// That file hasn't changed, or Git ignores it.
     Same,
@@ -100,19 +106,20 @@ enum Now {
 }
 
 /// All that the other process does.
-pub fn help() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn help() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
     let asked = std.sys.Stdio.read_all_bytes(MAX_REQUEST) ?? std.bytes.Bytes.new()
-    std.sys.Stdio.write_out(std.bytes.of_str(answer_to(asked))) ?? ()
+    std.sys.Stdio.write_out(std.bytes.of_str(answer_to(asked, std.sys.Env.var("HOME") ?? "", std.sys.Env.var("XDG_CONFIG_HOME") ?? ""))) ?? ()
 }
 
-fn answer_to(request: [u8]) -> str needs { std.sys.Fs, std.sys.Clock } {
+/// What [[help]] says to `request`, a [[Request]] as JSON.
+pub fn answer_to(request: [u8], home: str, settings_home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let .Ok(r) = try std.json.decode_bytes<Request>(request) else { return std.json.encode(Answer.Nothing { why: .Damaged }) }
-    std.json.encode(look(r.project, r.path))
+    std.json.encode(look(Project { home: home.clone(), settings_home: settings_home.clone(), ..r.project }, r.path))
 }
 
 /// For the list, or for the difference of the file `path`, which is from the project's folder.
 pub fn look(p: Project, path: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Clock } {
-    try { if path is .Some(one) { read_one(p, one)? } else { .List { list: read_list(p)? } } } catch {
+    try { if path is .Some(one) { read_one(p, one)? } else { read_list(p)? } } catch {
         Problem { why } => .Nothing { why }
         git.Error.NotARepo => .Nothing { why: .NoGit }
         git.Error.UnsupportedFormat => .Nothing { why: .Unknown }
@@ -143,7 +150,7 @@ fn open(p: Project, only: str) -> (Reader, git.index.Index, Map<str, git.diff.Fi
     (move r, move index, move staged, head.is_some())
 }
 
-fn read_list(p: Project) -> protocol.ChangeList needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
+fn read_list(p: Project) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
     let (r, index, staged, has_commit) = open(p, "")?
     let rows: Map<str, Row> = Map.new()
     r.compare_tracked(p, index, staged, mut rows)?
@@ -152,16 +159,20 @@ fn read_list(p: Project) -> protocol.ChangeList needs { std.sys.Fs, std.sys.Cloc
     if p.new_files { r.find_new(p, index, mut rows, mut unused)? }
     let paths = rows.keys()
     paths.sort()
-    let list = protocol.ChangeList { branch: (git.refs.head_branch(r.repo) ?? Option<str>.None) ?? "", has_commit, unchecked: r.unchecked, more: paths.len() - std.num.min(paths.len(), MAX_FILES) }
+    let list = protocol.ChangeList { branch: (git.refs.head_branch(r.repo) ?? Option<str>.None) ?? "", has_commit, unchecked: r.unchecked }
     let count_until = std.sys.Clock.now() + COUNT_NS
+    let size = 0u64
     for i in 0..std.num.min(paths.len(), MAX_FILES) {
         let .Some(row) = rows.remove(paths[i]) else { continue }
+        size += paths[i].len()
+        if size > MAX_PATHS { break }
         if std.sys.Clock.now() < count_until { r.count(index, mut row) }
         list.files.push(row.file.clone())
     }
+    list.more = paths.len() - list.files.len()
     for u in r.attributes.unused { unused.push(u.clone()) }
     for u in unused { if list.unused.len() < 20 { list.unused.push(u.clone()) } }
-    list
+    .List { list, marks: [r.repo.index_path(), "${r.repo.git_dir}/HEAD", "${r.repo.git_dir}/logs/HEAD"] }
 }
 
 fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
@@ -183,7 +194,7 @@ fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock }
         match r.texts(index, row, MAX_COMPARED_FILE) {
             .Err(note) => { change.file.note = .Some(note) }
             .Ok(both) => {
-                let (text, cut) = tools.diff_texts(std.text.from_utf8_lossy(both.0), std.text.from_utf8_lossy(both.1), row.file.kind == .New, tools.visible_name(row.file.path), MAX_DIFF)
+                let (text, cut) = tools.diff_texts(std.text.from_utf8_lossy(both.0), std.text.from_utf8_lossy(both.1), row.file.kind == .New, tools.visible_name(row.file.path), std.num.min(p.around, MAX_AROUND), MAX_DIFF)
                 // It was too large to count in the list only.
                 if change.file.note == .Some(.Large) { change.file.note = .None }
                 change.diff = text

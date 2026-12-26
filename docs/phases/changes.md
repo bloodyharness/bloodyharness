@@ -1,6 +1,6 @@
 # Changes
 
-Status: being built, 2026-12-26. Reading a repository (step 1) works and has its tests, but nothing uses it yet.
+Status: steps 1 to 4 are built, 2026-12-26. "Undo this file" (step 5) isn't.
 
 ## Goal
 
@@ -8,11 +8,13 @@ A tab beside Files and Terminal that shows everything that has changed in the pr
 
 ## What you see
 
-**Changes** is a second tab at the top of the files panel, and has its own key (⇧⌘D) and entry in ⌘K. So it has the same place, size and "expand" as the files. The tab says how many files have changed.
+**Changes** is a second tab at the top of the files panel, and has its own key (⇧⌘D) and entry in ⌘K. So it has the same place, size and "expand" as the files. Two buttons in it choose the list, each with its number of files, and ↻ looks again:
 
-- **All changes** (with Git): one row for each file with its name, folder, what happened to it and its lines, such as `parser.c  src  Changed  +12 −3`. A click opens the difference below or beside the list, drawn as in the cards. "Open the file" leads to the file itself.
-- **In this thread:** only what this thread's calls have changed, from what the cards already know. Each file lists its changes one by one, with ↑ and ↓ as today.
+- **All** (with Git): one row for each file with its name, folder, what happened to it and its lines, such as `parser.c  src  ● +12 −3`. The dot means that some of it is staged. A click opens the difference beside the list or in its place. "Show the file" leads to the file itself, which isn't read before.
+- **This thread:** only what this thread's calls have changed, from what the cards already know. Each file lists its changes one by one, with ↑ and ↓.
 - Without Git there is only the second list, and one line says why.
+
+The name of a file on a card opens what that call changed. "Open" in the open card still opens the file.
 
 **What we can't know is said.** Under "In this thread" stands, if it is so: "3 commands ran. What they changed isn't listed here." With Git, a button leads to all changes. A change is never credited to a command by guessing.
 
@@ -63,17 +65,17 @@ The server grew by 0.46 MB on an Apple Silicon Mac.
 
 ## Staying up to date
 
-Nothing is looked at while the tab is hidden. While it shows, the server looks again
+Nothing is looked at while the tab is hidden. While it shows, the server sees each second whether it is time to look again:
 
-- when a call ends in this project, in any thread, or a file is saved or arranged in the app: at most once in 2 seconds;
-- when Git's own files change (`index`, `HEAD`): these two are looked at once a second, as open files already are;
-- otherwise every 10 seconds, for changes by other programs, and more rarely in a large project: the breaks are at least 50 times as long as the look took.
+- after a call, a reply, an undo, a save or anything else that is done to files in the app, in any thread of the project: at most once in 2 seconds, and the break is at least 5 times as long as the last look took;
+- after a change of Git's own files (`index`, `HEAD` and the log of `HEAD`), whose times are read each second: with the same breaks;
+- otherwise every 10 seconds, for changes by other programs, and with breaks of at least 50 times the last look.
 
-One look runs at a time on a server. It tells the app only if something is different.
+One look runs at a time on a server, in a second process that ends after at most 10 seconds. An answer that is less than 2 seconds old serves other windows, too. The app is told only if something is different. The open difference also follows its own file, which is watched like any open file.
 
 ## Limits
 
-- 2,000 files in the list, then "and 1,234 more".
+- 2,000 files in the list, or fewer with very long paths, and a line below says how many more there are.
 - Lines are counted for files up to 1 MB, and for at most 2 seconds in all. Other files have no numbers.
 - A difference shows its first 1 MB. Files over 10 MB and files that aren't text only say so.
 
@@ -102,20 +104,20 @@ Under General, "On this computer":
 
 | Setting | Default |
 |---|---|
-| Start with | All changes. Or: In this thread |
-| A file name on a card that changed it opens | Its changes. Or: The file |
-| New files | Shown |
-| Lines around a change | 3 |
-| Look again by itself | Yes. Or: Only after a step of the agent, or Only when I press ↻ |
+| The list starts with | All changes. Or: This thread |
+| A file name on a card that changed it opens | The change. Or: The file |
+| List new files that Git doesn't know yet | Yes |
+| Unchanged lines around a change | 3. Or: 1, 10, 25 |
+| Look for changes again | By itself. Or: After an agent's step, or When I click ↻ |
 
 ## Protocol
 
 A server with this names the feature `changes`. An app that doesn't find it hides "All changes" and keeps the thread's list, which needs no server.
 
-- `Changes { skip }` answers with the list, page by page, or with why there is none.
-- `Change { path }` answers with one difference and the version it is of.
-- `PutBack { path, version }` is the undo.
+- `Changes { new_files, again }` answers with the list or with why there is none. `again` asks for a new look.
+- `Change { path, around }` answers with one difference and the version it is of.
 - `Watch` can also name the changes. `FilesChanged` then says that they are different.
+- `PutBack { path, version }` will be the undo.
 
 ## Steps
 
