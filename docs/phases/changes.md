@@ -1,6 +1,6 @@
 # Changes
 
-Status: designed, 2026-12-26. Nothing is built yet.
+Status: being built, 2026-12-26. Reading a repository (step 1) works and has its tests, but nothing uses it yet.
 
 ## Goal
 
@@ -8,7 +8,7 @@ A tab beside Files and Terminal that shows everything that has changed in the pr
 
 ## What you see
 
-**Changes** is a second tab at the top of the files panel, and has its own button and key. So it has the same place, size and "expand" as the files. The tab says how many files have changed.
+**Changes** is a second tab at the top of the files panel, and has its own key (⇧⌘D) and entry in ⌘K. So it has the same place, size and "expand" as the files. The tab says how many files have changed.
 
 - **All changes** (with Git): one row for each file with its name, folder, what happened to it and its lines, such as `parser.c  src  Changed  +12 −3`. A click opens the difference below or beside the list, drawn as in the cards. "Open the file" leads to the file itself.
 - **In this thread:** only what this thread's calls have changed, from what the cards already know. Each file lists its changes one by one, with ↑ and ↓ as today.
@@ -47,7 +47,32 @@ Blood's `git` package (read in version 0.0.22) reads the index, commits and file
 | Differs only in line ends, and the settings can't be read whole, for example because they include another file | "Can't be compared" |
 | Only the right to be run differs, and `core.fileMode` is off | Unchanged |
 
-The tests compare our list with real `git status --porcelain` on repositories that they make, and once by hand on a copy of this project.
+The tests compare our list with real `git status --porcelain` on repositories that they make. On a copy of this project with six changed files it was the same, too. One difference is on purpose: `git status` lists a file whose size has changed even if only line ends differ that Git converts. `git diff` shows nothing for it, and we don't list it.
+
+Measured on an Apple Silicon Mac under a load of about 15, from the start of the process to its end:
+
+| | 10,000 files | 100,000 files |
+|---|---|---|
+| Nothing or 20 files changed | 0.06 to 0.08 s, 6 MB | 1.2 to 1.8 s, up to 27 MB |
+| One difference | 0.01 s | 0.02 to 0.03 s |
+| `git status`, to compare | 0.055 s | 0.5 s |
+
+When every file has a new time, as after copying a folder, all have to be read: about 1 s for 10,000 files. After 4 seconds the list shows what is known by then and says how many files weren't compared. `git status` in a terminal notes the new times, and then the list is fast again.
+
+The server grew by 0.46 MB on an Apple Silicon Mac.
+
+**A file is never called changed only because we don't run Git's filters.** Git turns some files into something else before it stores them. A file whose size and times are still those in the index is unchanged, and nothing else is asked. For the others, `.gitattributes` and Git's settings decide:
+
+| The file | What we do |
+|---|---|
+| Kept by Git LFS | The commit has only a pointer, with the SHA-256 and size of the real file. We compare those, so the answer is exact. If it has changed, it is listed as "Kept by Git LFS", without a difference |
+| Another `filter`, `ident` or `working-tree-encoding` | Listed apart as "Can't be compared", not as changed |
+| Differs only in line ends, and `text`, `eol` or `core.autocrlf` says that Git converts them | Unchanged |
+| Differs only in line ends, and nothing converts them | Changed, "only line ends" |
+| Differs only in line ends, and the settings can't be read whole, for example because they include another file | "Can't be compared" |
+| Only the right to be run differs, and `core.fileMode` is off | Unchanged |
+
+The tests compare our list with real `git status --porcelain` on repositories that they make. On a copy of this project with six changed files it was the same, too. One difference is on purpose: `git status` lists a file whose size has changed even if only line ends differ that Git converts. `git diff` shows nothing for it, and we don't list it.
 
 Not known yet: how fast the package is and what it adds to the server's size. Step 1 measures both before anything is built on it.
 
