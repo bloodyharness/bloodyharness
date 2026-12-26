@@ -213,12 +213,79 @@ One short conversation on your own plan, with a cheap model such as `haiku`, in 
 
 Version 2.6.3 is installed. [Repository](https://github.com/anomalyco/opencode), MIT.
 
-- We start our own `opencode serve` on `127.0.0.1` with our own port and password, and leave your shared OpenCode server alone. One is enough for all folders and sessions.
-- Requests are described by [OpenAPI](https://opencode.ai/openapi.json). Live events come from `/api/event`. **They aren't repeated after a lost connection**, so we read the messages and open questions again.
-- It can steer or queue a message, stop, fork, undo, show changes, answer permission questions with once, always or no, list models with their efforts, and say what is logged in.
+Today it is used through `opencode acp`. Its own server can do more: send something into a running turn, go on from any earlier message, undo with the files, and make up for a lost connection.
+
 - It supports ChatGPT, Copilot and other plans, and Claude plans by running the installed Claude Code. Then Claude Code's rules apply too.
-- Its description calls this interface experimental, while its guide calls version 2 released. So we test against recorded messages, and fall back to `opencode acp`.
+- Its description calls this interface experimental, while its guide calls version 2 released. So we test against recorded messages, and `opencode acp` stays as the other way.
 - We found no sign that conversations are uploaded for sharing, but no page promises it.
+
+### How we will connect to OpenCode
+
+Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), not tried.
+
+**Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
+
+- It listens on `127.0.0.1` and a free port, and prints one line, `{"url":"http://127.0.0.1:…"}`.
+- It ends when its input closes, so also when our server is killed.
+- We make a password of 32 random bytes for each start and give it as `OPENCODE_PASSWORD`. Each request carries it as Basic login with the name `opencode`. OpenCode takes it out of the environment before it runs any tool. It is never stored or logged. Other programs of the same user could still read it from the process, as they could read everything else of that user.
+- The user's own OpenCode server is left alone. The conversations are in the same store as today, so the user's own OpenCode lists them too.
+- `--stdio` isn't in the documentation, only in the source. The documented `opencode serve` takes the same password and prints `server listening on http://…`, but doesn't end with its input. Then only our own ending of processes would stop it, as for the other harnesses. If no address comes within the time for a start, Test says so and names ACP as the other way.
+
+**One program for each thread, at first.** Today OpenCode needs two for each, of which this saves the first (83 to 145 MB). Everything that holds now stays true: a crash ends one thread, and what a thread left running can be ended. Sharing one program among the threads of an entry and project comes later, as a setting. See [the proposal](#proposal-one-program-for-several-threads).
+
+**A turn:**
+
+1. Open `GET /api/event` and wait for `server.connected`, so that nothing is missed.
+2. `POST /api/session` with the folder, or take up the stored one. Set the agent and the model if they changed.
+3. `POST /api/session/{id}/prompt` with a message ID of ours. The same ID sent twice counts once, so after an error we can safely send it again.
+4. Read events until `session.execution.succeeded`, `failed` or `interrupted`.
+
+| OpenCode says | We show |
+|---|---|
+| `session.text.delta`, `session.reasoning.delta`, and their `ended` with the whole text | Text and thinking. The whole text corrects what was missed |
+| `session.tool.input.started`, `called`, `progress`, `success`, `failed` | Cards, with the output, and the diff from `metadata.files` |
+| `session.created` with a `parentID` | A subagent. Its events and questions belong to the thread too, or a question of it would wait forever |
+| `session.step.ended`, `session.usage.updated` | Tokens, the cost as OpenCode counts it, and the context with the model's limit |
+| `session.retry.scheduled` | "Tries again at 14:05", with the reason |
+| `session.compaction.started`, `ended` | The mark for a shortened conversation |
+| `permission.asked` | A question: "Allow once", "Always allow" (only if OpenCode says what it would save), "Refuse" |
+| `form.created` | Its fields as a question. Kinds that we can't show are cancelled, and the card says so |
+| Anything else | Nothing |
+
+- **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
+- **Stop** is `POST …/interrupt`. If the end doesn't come within 5 seconds, the program is ended.
+- **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our protocol still needs a command for it. Our own queue stays, and OpenCode's isn't used.
+- **Editing and trying again** is `POST …/fork` with `before`, the ID of the message. The old session stays, so switching between versions means switching between sessions. For this we have to store which message of ours has which ID there, and which session belongs to which version.
+- **Undo** is `revert/stage` with `files: true` and then `revert/commit`. `DELETE …/revert` takes the first step back, so the user can see the files before deciding. It only works while nothing runs.
+- **Modes** are OpenCode's agents that aren't hidden and not only subagents, such as `build` and `plan`. **Efforts** are the variants of a model. Our "Never asks" answers its questions with yes and changes no rule in OpenCode.
+- **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
+- **Test** asks `/api/info` (version), `/api/provider`, `/api/integration` (what is logged in), `/api/model` and `/api/agent`. None of them asks a model. A request for a login is never sent: that stays with `opencode auth login`.
+- **What we never call:** saved permissions, integrations' keys, configuration, `shell`, terminals, and moving a session.
+- **Work in the background** can wake the session after its turn. That is treated as with the others: the thread shows as working, and what is said then isn't shown.
+
+**Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works.
+
+**Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
+
+- The table above, with recorded messages, and with events that are unknown, damaged, cut in the middle, endless, or of another session.
+- The connection lost before, in and after a turn, with and without an open question, and an answer that got lost.
+- A question of a subagent, two at once, and one that OpenCode takes back itself.
+- A server that prints no line, a wrong one, or an address that isn't `127.0.0.1`. That one is refused.
+- The password is in no log, error or file, and another password is refused.
+- `kill -9` of our server leaves nothing behind.
+- The same entry through ACP and back, in one conversation.
+- Then the real OpenCode with pretend models, as for ACP.
+
+**Order,** each part usable by itself:
+
+1. Start, Test, a turn, questions, Stop, a lost connection, and the choice for existing entries.
+2. Editing, trying again and forking, then undo.
+3. Sending during a turn, together with the same for Codex.
+4. Sharing one program, as a setting.
+
+**To be decided:** whether existing entries stay with ACP until the user changes it (proposed), or change by themselves with the update.
+
+**To be found out with the real program:** whether `serve --stdio` behaves as its source says, whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
 
 ## Codex
 
@@ -301,7 +368,7 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 - [x] **0. Shared parts.** The service, a thread's harness, what a harness can do, and the records for reports. The pretend harness.
 - [x] **1. ACP compatible,** with Settings, Test, and live threads. Proved with the pretend harness, and with the real OpenCode 2.6.3 and pretend models.
 - [ ] **2. Claude Code.** Built, with our server program as its permission hook, and tested with a pretend one. Missing: an independent review, and [the first real try](#the-first-real-try).
-- [ ] **3. OpenCode** through its own server, with steering, undo and versions.
+- [ ] **3. OpenCode** through its own server, with steering, undo and versions. [Proposed](#how-we-will-connect-to-opencode).
 - [ ] **4. Codex.** Built, and tested with a pretend one. Missing: a first real try, which needs its installation and the user's login.
 - [x] **The others by name,** through ACP, in "Add a harness".
 - [ ] **5. The others,** tested with the real programs, one after the other, as far as the user has them.

@@ -43,7 +43,7 @@ Decided by where the program really lies, after following its links. The server 
 | A folder of Homebrew (`Cellar`, `Caskroom`) | `brew upgrade` with the name from that path |
 | `node_modules/<package>` | `npm install -g <package>@latest`, with the `npm` beside that folder, so that it isn't another Node's |
 | Bun's global folder | `bun add -g <package>@latest`, with the `bun` there |
-| Volta, pnpm, or a project's own `node_modules` | None. We say what it came with |
+| Volta, mise, pnpm, or a project's own `node_modules` | None. We say what it came with |
 | Anywhere else | The vendor's own update command, with the full path: `/Users/me/.local/bin/claude update` |
 | A folder that we may not write to, such as one of `apt` | None. We say that only an administrator can change it |
 
@@ -54,10 +54,28 @@ Decided by where the program really lies, after following its links. The server 
 | Claude Code | `claude update` | [Its documentation](https://code.claude.com/docs/en/setup#update-manually). It follows the user's own release channel. With Homebrew it changes nothing, so the table above is needed |
 | Codex | `codex update` | [Its source](https://github.com/openai/codex/blob/main/codex-rs/cli/src/main.rs). It fails when it can't tell how it was installed. It may restart Codex's own background server |
 | GitHub Copilot | `copilot update` | [Its documentation](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference) |
-| OpenCode | `opencode upgrade` | Only pages of others, about version 1. To be read in the source of version 2 |
-| The others | Not read yet | Without one, there is a link to the vendor's page and no button |
+| OpenCode | `opencode upgrade` | [Its source](https://github.com/anomalyco/opencode/blob/v2.6.3/packages/cli/src/services/updater.ts), version 2.6.3. See below |
+| Antigravity | `agy update` | [Its documentation](https://antigravity.google/docs/cli/reference). It also updates itself while it is used |
+| Goose | `goose update` | [Its documentation](https://github.com/block/goose/blob/main/documentation/docs/guides/updating-goose.md) and source. It checks where the download comes from before it replaces itself |
+| Grok Build | `grok update` | [Its documentation](https://docs.grok.com/build/cli/reference) |
+| Droid | `droid update` | [Its documentation](https://docs.factory.com/reference/cli-reference). Refuses when it came with npm, where the table above is used |
+| Qwen Code | `qwen update` | [Its source](https://github.com/QwenLM/qwen-code/blob/main/packages/cli/src/commands/update.ts). Works for its own installer. Otherwise it only prints what to do |
+| Kimi Code | `kimi upgrade --yes` | [Its source](https://github.com/MoonshotAI/kimi-code/blob/main/apps/kimi-code/src/cli/sub/upgrade.ts). Without `--yes` and a terminal it only prints a command, and still ends as if all were well |
+| Gemini CLI, Cline, Crush | None | They come with npm or Homebrew, so the table above is enough. Cline's own command does the same |
+| Mistral Vibe | None | It offers updates in its own window. We found no command |
+| Cursor | None | Only seen in search results (`agent update`), because its pages now lead to Grok Build |
 
-- **Your own command:** each entry gets an optional field "Update command", for a company's own source or a harness that we don't know. It is shown and asked for like the others.
+None of these was ever run by us. Without a command, there is a link to the vendor's page and no button.
+
+**OpenCode,** which lies in `~/.opencode/bin` on this Mac:
+
+- It finds out by itself how it was installed. In that folder it downloads the vendor's installer and runs it with `--no-modify-path`, so no shell file changes. It needs `bash` and `curl`, asks nothing, and ends with a status other than 0 when it fails.
+- **From npm or Bun, its own command is used too, and not `npm install`.** Its command allows the package to run its own install script, which npm may otherwise block, and handles that its name has changed before. It takes the npm of the same folder, and checks afterwards that this very copy changed. From Homebrew it stays `brew upgrade`, which its own command would run as well.
+- With Volta or mise it refuses, because those note the version themselves. We say so without a command.
+- It tells its vendor the installed version when it asks for the newest one. That is OpenCode's own request, and only after the click.
+- An OpenCode background server that the user started keeps the old version until OpenCode is started again.
+
+- **Your own command:** each entry gets an optional field "Update command", for a company's own source or a harness that we don't know. It is shown and asked for like the others. An older app that saves the entry leaves the field out, and then the server keeps it.
 
 ## How it runs
 
