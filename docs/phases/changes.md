@@ -61,7 +61,7 @@ Measured on an Apple Silicon Mac under a load of about 15, from the start of the
 
 When every file has a new time, as after copying a folder, all have to be read: about 1 s for 10,000 files. After 4 seconds the list shows what is known by then and says how many files weren't compared. `git status` in a terminal notes the new times, and then the list is fast again.
 
-The server grew by 0.46 MB on an Apple Silicon Mac.
+The server grew by 0.46 MB on an Apple Silicon Mac, and by another 0.05 MB for the undo. With a repository of 10,000 files it takes 6.6 MB of memory while the list shows, and 6.9 MB after an undo.
 
 ## Staying up to date
 
