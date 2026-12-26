@@ -266,6 +266,15 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Settings > General > Files in messages has the two limits.
 - [ ] **With a real model:** ask about something that is only in the file.
 
+## New: a panel over the whole window
+
+- [ ] Open the files and click the button beside ✕, or press ⌘⇧M. They fill everything right of the thread list. Hide the list with ⌘B: they fill the window, and the window's own buttons stay free.
+- [ ] Open a file: it stands beside the folders. Drag the edge between them.
+- [ ] Go back with the line at the top, the button, ⌘⇧M and Escape. The width is the old one, and so is what you had typed.
+- [ ] Send a message that needs a permission, and expand at once. The line at the top says that it waits. Answer it, expand again, and wait for the end.
+- [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
+- [ ] Right-click a file and add its name to the message. The conversation is back.
+
 ## Not in this version
 
 Terminals can't search what was printed, open links, or put text into a message by themselves yet.
