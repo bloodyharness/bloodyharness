@@ -443,6 +443,12 @@ You need another machine. Tests can't log in with a real password.
 - [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
 - [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
 
+## New: icons on Linux
+
+- [ ] Every sign is there: the arrows of the menus in the header, ⋯ and + in the thread list, the crosses that close something, the arrows of folders, the ticks in Settings and the stars of models. No empty boxes.
+- [ ] Shortcuts are words, such as Ctrl+Enter.
+- [ ] A reply with `→ ✓ ★ 漢字`: which of them show? `fc-list | grep -c DejaVuSans.ttf` says whether the font is there that helps out. `sudo apt install fonts-dejavu-core` adds it.
+
 ## Not in this version
 
 A terminal doesn't open links that a program hides behind other words.
