@@ -440,6 +440,19 @@ Forms of OpenCode and of MCP servers (Codex, Claude Code) can ask for a text, a 
 
 In the protocol, `AnswerChoice.typed` says what a choice takes, and `Answer.Typed` carries the text.
 
+### Its own compaction
+
+**Compact now** in a thread of Codex sends `thread/compact/start`. Codex writes a summary with its model, which uses the plan, and goes on with that. We never see the summary, so the line "Compacted, 52K to 9K tokens" can't be opened, and there is no field for what matters.
+
+Tried with 0.180.0 and the pretend model:
+
+- The answer is empty. Then comes a turn like any other, with an item `contextCompaction` and no message.
+- What is left in the conversation comes last, in `thread/tokenUsage/updated`, with the same `total` as before. The same happens when Codex shortens a conversation by itself, so the context beside the message box is right then too.
+- While a turn runs, it would interrupt that turn. So our server refuses it, as it does for its own.
+- Going back to a message before it works, with all that was said until there.
+
+It counts as work on the thread: **Stop** ends it, a message waits, and its use is in the reports. A thread offers it from the first reply on that it got with this version of the app. In the protocol, `HarnessCan.compact` says who can be asked, and `HarnessTurn.compacts` asks.
+
 ### What else Codex offers
 
 Not used yet, the most useful first:
@@ -447,7 +460,6 @@ Not used yet, the most useful first:
 | What | Cost |
 |---|---|
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
-| Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
 | Login with a link and a code | Medium, and it needs a real login to try |
 | Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
 | State and login of MCP servers | Medium: a page in Settings |

@@ -8,7 +8,8 @@ Usage: mock-harness codex [--start HOW] app-server
 It speaks as `codex app-server` does. HOW is `logged-out`, `api-key`, `old` (it lists no models), `restless` (it
 works on after its reply), `keeps` (the last turn of an old conversation had full access, and so it goes on), `mute` (the
 same, and it doesn't say what the settings allow), `profile` (the settings have a permission profile), `lame` (an MCP
-server doesn't start), `early` (it can't list turns) or `greedy` (it copies whole conversations only). The first word of a message says what the reply is:
+server doesn't start), `early` (it can't list turns), `greedy` (it copies whole conversations only),
+`crammed` (it can't shorten a conversation) or `slow` (it shortens one until it is stopped). The first word of a message says what the reply is:
 
   whole        Only the whole text at the end, no pieces
   think        Thinks first
@@ -79,6 +80,8 @@ struct CodexState {
     answers: Vec<(u64, str)> = []
     /// The message to answer, as JSON.
     waiting: str = ""
+    /// It is to shorten the conversation.
+    compacts: bool = false
     /// The conversations that it knows, with the ID and the text of each turn, the oldest first.
     known: Vec<CodexLog> = []
     stopped: bool = false
@@ -172,6 +175,7 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
             if p.get("approvalsReviewer") is .Some(_) { s.reviewer = json_at(p, "approvalsReviewer") }
             s.waiting = line.clone()
         }
+        "thread/compact/start" => if s.io.how == "old" { no_to(id, "Invalid request: unknown variant `thread/compact/start`")? } else { answer_to(id, "{}")?; s.compacts = true }
         "turn/interrupt" => { answer_to(id, "{}")?; if text_at(p, "turnId") == s.turn { s.stopped = true } else { s.stopped_turns.push(text_at(p, "turnId")) } }
         "thread/read" => answer_to(id, "{\"thread\":{\"id\":${json_at(p, "threadId")},\"agentNickname\":${if text_at(p, "threadId") == "thr-one" { "\"Kepler\"" } else { "null" }},\"turns\":[]}}")?
         _ => if !id.is_empty() { no_to(id, "unknown method")? }
@@ -186,6 +190,27 @@ priv fn codex_model(id: str, name: str, hidden: bool, first: bool, efforts: Vec<
 priv fn CodexState.use_tokens(s: CodexState) needs { Needs } fails { std.sys.IoError } {
     let one = "{\"inputTokens\":100,\"cachedInputTokens\":40,\"outputTokens\":20,\"reasoningOutputTokens\":5,\"totalTokens\":120}"
     s.tell("thread/tokenUsage/updated", "\"tokenUsage\":{\"last\":$one,\"total\":{\"inputTokens\":0,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0,\"totalTokens\":${s.total}},\"modelContextWindow\":200000}")?
+}
+
+/// A turn without a message, as the real one has it.
+priv fn CodexState.compact(mut s: CodexState) needs { Needs } fails { std.sys.IoError } {
+    s.stopped = false
+    s.turns += 1
+    s.items = 0
+    s.turn = "turn-${s.turns}"
+    for l in mut s.known { if l.thread == s.thread { l.turns.push((s.turn.clone(), "")) } }
+    s.tell("turn/started", "\"turn\":{\"id\":\"${s.turn}\",\"status\":\"inProgress\",\"items\":[]}")?
+    let id = s.item()
+    s.tell("item/started", "\"item\":{\"type\":\"contextCompaction\",\"id\":\"$id\"}")?
+    while s.io.how == "slow" && !s.stopped && !s.io.ended { s.pause(20)? }
+    if s.stopped { s.end_turn("interrupted", "null")?; return }
+    if s.io.how == "crammed" { s.end_turn("failed", "{\"message\":\"It is too full\",\"codexErrorInfo\":null}")?; return }
+    s.total += 120
+    s.use_tokens()?
+    // What is left now comes with the same total.
+    s.tell("thread/tokenUsage/updated", "\"tokenUsage\":{\"last\":{\"inputTokens\":0,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0,\"totalTokens\":30},\"total\":{\"inputTokens\":0,\"cachedInputTokens\":0,\"outputTokens\":0,\"reasoningOutputTokens\":0,\"totalTokens\":${s.total}},\"modelContextWindow\":200000}")?
+    s.tell("item/completed", "\"item\":{\"type\":\"contextCompaction\",\"id\":\"$id\"}")?
+    s.end_turn("completed", "null")?
 }
 
 priv fn CodexState.item(mut s: CodexState) -> str { s.items += 1; "item-${s.turns}-${s.items}" }
@@ -395,7 +420,7 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
             std.sys.Stdio.eprintln("answered: ${s.answer(request)? ?? return .None}")
         }
         "env" => s.text("$rest=${std.sys.Env.var(rest) ?? "nothing"}")?
-        "recall" => { let said: Vec<str> = if s.known.find({ l => l.thread == s.thread }) is .Some(l) { [t.1.clone() for t in l.turns] } else { [] }; s.text("You said ${std.text.join(said, "|")}")? }
+        "recall" => { let said: Vec<str> = if s.known.find({ l => l.thread == s.thread }) is .Some(l) { [t.1.clone() for t in l.turns if !t.1.is_empty()] } else { [] }; s.text("You said ${std.text.join(said, "|")}")? }
         "plan-used" => { say("{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":${s.limits(std.num.parse_u64(rest) ?? 85, true)}}}")?; s.text("Used")? }
         "about" => s.text("session ${s.thread}, process ${std.sys.Process.pid()}, message ${s.turns}, ${if s.is_resumed { "resumed" } else { "new" }}, model ${s.model}, effort ${s.effort}, approval ${s.approval}, reviewer ${s.reviewer}, sandbox ${s.sandbox}, instructions: ${s.instructions}")?
         _ => s.text("You said: $text")?
@@ -406,6 +431,7 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
 fn CodexState.run(mut s: CodexState) needs { Needs } fails { std.sys.IoError } {
     while !s.io.ended {
         s.pause(20)?
+        if std.mem.replace(mut s.compacts, false) { s.compact()?; continue }
         if s.waiting.is_empty() { if s.io.how == "restless" && s.turns > 0 && !s.io.ended { s.tell("item/agentMessage/delta", "\"itemId\":\"more\",\"delta\":\"Still at work.\"")? }; continue }
         let doc = try { std.json.Doc.parse(std.mem.replace(mut s.waiting, ""))? } catch { _ => continue }
         let n = doc.root()
