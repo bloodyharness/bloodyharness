@@ -30,6 +30,8 @@ Because it needs only a byte stream, the same protocol works everywhere:
 
 A **Unix socket** is a file that two programs on the same machine use to talk, like a private phone line. It opens no network port. Only your user can use it (`0600`).
 
+**Options.** Both programs know `--version` and `--help`. A word that they don't know ends them with a message and status 2, before a window, a folder or a server exists. `packages/desktop/options.blood` and `refusal` in `packages/server/server.blood` decide that.
+
 **`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
 
 Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user. The server refuses programs that a model runs, see [the hurdle](../phases/harnesses.md#the-server).
