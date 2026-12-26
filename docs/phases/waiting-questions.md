@@ -27,7 +27,7 @@ A reply asks whether a command may run, and the server restarts before you answe
 4. **It runs without a yes only if you have allowed it since.** The record keeps the rules that asked, and what you had set for the thread, the project and everywhere. Those old settings go through today's rules too. If they would allow it now, then an update of ours has changed what they mean, and that is no yes: you are asked all the same. A rule that refuses it by now refuses it.
 5. If you had answered yes and the server died before it began, you are asked once more.
 
-**No loop.** If a question is what brings the server down, it mustn't do so forever. Each start that takes a question up counts in its record, before anything else. A server that is still there after a minute, or that ends normally, sets the count back to 0. After three that weren't, the reply ends as stopped and says so.
+**No loop.** If a question is what brings the server down, it mustn't do so forever. Each start that takes a question up counts in its record, before anything else. A server that is still there after a minute, or that ends normally, also while it takes the question up, sets the count back to 0. After three that weren't, the reply ends as stopped and says so.
 
 **A normal end of the server** no longer ends such a reply. It saves the thread as it is and leaves the record. That also holds for a server that ends because nobody uses it.
 
@@ -46,7 +46,17 @@ So the reply ends as failed, with "The server was restarted before you answered,
 | Codex | the same thread | it asks again |
 | Others through ACP | loading the session, if they can | otherwise Continue says that the conversation is lost, as today |
 
+A harness can also ask in the middle of a call, such as when a command that runs wants to connect somewhere. So we never say that such a call did nothing, only that what it asked for wasn't done.
+
 Before a yes goes to a harness, `waits` is removed too (rule 4). Other calls of the harness that were open say that they may have been done partly.
+
+## An older copy of a thread
+
+If a thread's file is damaged, its last good copy is used, and a backup that was put back can be older still. There a call can wait for an answer although it ran since. Its record knows better, so "nothing was done" is said only if the record still has `waits`, or comes from a version that had none. Otherwise it may have been done.
+
+## Settings that change while a question is open
+
+A yes is for the question that was shown, so what runs is that very plan, also if a rule has become stricter since. But files and variables that you have made secret in the meantime are kept back from it.
 
 ## What you see
 
