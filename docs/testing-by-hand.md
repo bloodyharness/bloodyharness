@@ -314,6 +314,14 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
 - [ ] Right-click a file and add its name to the message. The conversation is back.
 
+## New: a tidy thread list
+
+- [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
+- [ ] Point at the actions at the bottom, and open Reports and Settings. They look like the rows of the threads.
+- [ ] Drag the right edge of the list. Long titles show more. Double-click the edge: it has its usual width again. The width stays after a restart.
+- [ ] Do it once with the files open, once with them expanded, and in a narrow window.
+- [ ] **Settings > Appearance**: make the text of the thread list large and small. The icons follow.
+
 ## Not in this version
 
 Terminals can't search what was printed, open links, or put text into a message by themselves yet.
