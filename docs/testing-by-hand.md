@@ -397,7 +397,7 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn a machine off and restart the app. Its projects and threads are in the list at once, and nothing jumps when the others connect. A click on one of its threads says what is going on. Rename, pin and delete are grey.
 - [ ] Turn it on again. A click on one of its threads connects it, and the thread opens.
 - [ ] Settings, **On this computer**: switch off "Remember the lists of other machines". The folder `app/known` in `~/.bloodyharness` is empty then.
-- [ ] After a release that changes the server: a machine with the older one is updated without a question, and a line says so. **Machines** shows both numbers before and the new one after. A release that only changes the app updates no machine. While a reply or a program in a terminal runs there, the list says "Updates when its work is done".
+- [ ] After a release that changes the server: a machine with the older one is updated without a question, and a line says so. **Machines** shows both numbers before and the new one after. A release that only changes the app updates no machine. While a reply or a program in a terminal runs there, the list says "Updates after its work".
 
 ## New: updates
 
