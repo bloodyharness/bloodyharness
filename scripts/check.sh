@@ -58,7 +58,7 @@ if [ $built -eq 0 ]; then
     report alone $?
     # Programs of others, such as OpenCode, if they are installed. They need much of the computer to start, so they
     # have it to themselves.
-    BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
         "$timed" real blood test --tag real --show-output --timeout 300 --slowest 30 >"$work/real.log" 2>&1
     report real $?
     if left=$(pgrep -fl "$work/"); then
