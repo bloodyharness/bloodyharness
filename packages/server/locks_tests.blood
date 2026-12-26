@@ -4,7 +4,7 @@ namespace server
 /// A store whose steps can be held up by name. `shut` holds the names that wait, and `came` who has come that far:
 /// `start` is the save of a thread whose reply begins, `end` any other save of a thread, `record` that of a tool
 /// call, `load` is after a thread was read, `projects` before they are, `project` is the save of one, and
-/// `forget` is before one is deleted. With a name in `first`, only whoever comes next waits, before `NAME first`.
+/// `forget` is before one is deleted, `drafts` is the save of those for new threads. With a name in `first`, only whoever comes next waits, before `NAME first`.
 struct Gates { shut: Vec<str> = [], came: Vec<str> = [], first: Vec<str> = [] }
 
 layer Gated(gates: std.sync.Shared<std.sync.Mutex<Gates>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
@@ -17,6 +17,7 @@ layer Gated(gates: std.sync.Shared<std.sync.Mutex<Gates>>): protocol.Store needs
         pass(gates, "record")
         protocol.Store.save_tool_record(thread_id, call_id, record)?
     }
+    fn save_new_drafts(drafts: Vec<protocol.NewDraft>) fails { protocol.Error } { pass(gates, "drafts"); protocol.Store.save_new_drafts(drafts)? }
     fn delete_project(id: str) fails { protocol.Error } { pass(gates, "forget"); protocol.Store.delete_project(id)? }
     fn projects() -> Vec<protocol.Project> fails { protocol.Error } { pass(gates, "projects"); protocol.Store.projects()? }
     fn save_project(project: protocol.Project) fails { protocol.Error } { pass(gates, "project"); protocol.Store.save_project(project)? }
@@ -452,6 +453,87 @@ test "the files of a draft stay until its message is sent, also those of a new t
                 // The next time, what is left of it goes.
                 b.core.clean_files()
                 assert t.content(b, id, one.id) == "first" && t.content(b, "", one.id) == "No such file"
+            }
+        }?
+    }
+}
+
+/// Waits until every reply has ended, and then for long enough that whatever isn't held up is over as well.
+priv fn all_over(core: Core) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while !core.has_ended() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    std.tasks.sleep(std.time.millis(50)) catch { _ => () }
+    core.has_ended()
+}
+
+test "a server that stops waits until the last drafts are saved" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_client { b, mut t, _account =>
+            assert is_done(t.ask(b, .SetNewDraft { project_id: .None, text: "not sent", writer: "w" }))
+            shut(gates, "drafts")
+            b.core.stop(.Signal)
+            assert has_come(gates, "drafts") && all_over(b.core)
+            assert b.core.is_saving_drafts() && protocol.Store.new_drafts()?.is_empty()
+            open_gate(gates, "drafts")
+            let until = std.sys.Clock.now() + PATIENCE
+            while b.core.is_saving_drafts() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert !b.core.is_saving_drafts() && protocol.Store.new_drafts()?[0].text == "not sent"
+        }?
+    }
+}
+
+/// Stops while a draft is being saved, and says whether that still counts once everything else is over.
+priv fn stops_while_saving(core: Core, gates: std.sync.Shared<std.sync.Mutex<Gates>>) -> bool needs { std.tasks.Tasks, protocol.Store, std.sys.Clock } {
+    let waits = false
+    scope {
+        let save = fork { core.save_drafts(true) }
+        let came = has_come(gates, "end")
+        core.stop(.Signal)
+        waits = came && all_over(core) && core.is_saving_drafts()
+        open_gate(gates, "end")
+        std.tasks.Task.join_ok(move save)
+    }
+    waits
+}
+
+test "a server that stops also waits for drafts that were being saved before" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "quick")
+            assert is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "not sent", writer: "w" }))
+            shut(gates, "end")
+            let waits = stops_while_saving(b.core, gates)
+            assert waits && protocol.Store.thread(id)?.draft == "not sent"
+        }?
+    }
+}
+
+test "a draft that comes after the last save is refused, also when it was on its way" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        let d = std.r#test.TempDir.with_prefix("draft")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, account =>
+            let project = t.project(b, d.path())
+            let id = t.thread(b, account, "quick")
+            shut(gates, "load")
+            shut(gates, "projects")
+            let old = t.send(b, .SetDraft { thread_id: id.clone(), text: "lost", writer: "w" })
+            assert has_come(gates, "load")
+            let new = t.send(b, .SetNewDraft { project_id: .Some(project), text: "lost", writer: "w" })
+            assert has_come(gates, "projects")
+            b.core.stop(.Signal)
+            assert all_over(b.core)
+            open_gate(gates, "load")
+            open_gate(gates, "projects")
+            for asked in [old, new] {
+                assert t.wait(b, { o => (o is .Failed { id: .Some(n), .. } && n == asked) || (o is .Reply { id: n, .. } && n == asked) })
+                assert t.log.any({ o => o is .Failed { id: .Some(n), error } && n == asked && error.kind == .Busy })
             }
         }?
     }

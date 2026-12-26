@@ -89,6 +89,8 @@ Until December 2026 one lock, `editing`, covered all of this. It is gone, and th
 
 **A place for a reply.** Between the check and the moment a reply is active lies a save. So the check notes the thread in `State.starting`, in one step with the check. It counts as active for the limits, for a quiet stop and for the end of the server, until the reply is active or couldn't start.
 
+**The end of the server.** It may exit once every reply is saved, although some tasks still wait for a provider. A task whose last save matters has to be counted in `state` before that save, in the same step that says that its work is over, and until after it: `tools_at_work`, and `draft_saves` for drafts. The loop looks at these counts before it exits. Only a disk that doesn't answer within `STOP_NS` still loses something.
+
 **For whoever merges a branch from before this** (such as `wave12/claude-code`), where `core.editing` no longer compiles:
 
 1. About one thread: `core.hold(id)` and `defer core.let_go(id)`. Under it, read with `core.held_thread(id)`, never `current_thread`, which would wait for itself.
