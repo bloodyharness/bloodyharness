@@ -65,7 +65,7 @@ Until December 2026 one lock, `editing`, covered all of this. It is gone, and th
 | `test_account`, `sync_models`, `update_prices`, `store_harness`, `check_harness` | the result still fits the entry | accounts |
 | `delete_harness` | no reply goes on with a harness that is gone | accounts for the entry. Then the lock of each thread that has or is about to have a reply in `state`, one after another |
 | programs of harnesses: `note_program`, `look_after_programs`, `close_program` | they never took `editing` | none. `state` says which note belongs to which thread, and each note is one file. What a program says after its thread was deleted finds no reply and no file, and a list entry comes only from what the store knows at that moment |
-| `open_project`, `edit_project`, `forget_project`, `save_prompt`, `delete_prompt`, `save_settings` | unique names; reading, changing and saving belong together | projects |
+| `open_project`, `edit_project`, `keep_project_files` (what the user let a harness load), `forget_project`, `save_prompt`, `delete_prompt`, `save_settings` | unique names; reading, changing and saving belong together | projects |
 | `open_terminal` | its project isn't removed between the look at it and the terminal's place on the list | projects. So removing a project finds the terminal and refuses, or the terminal finds no project |
 | closing the terminals of a project that is removed | that none is left in a project that is gone | projects, and one step in `state` that refuses if a program runs, and otherwise closes them all |
 | `end_left_terminals`, a job at the start | it waits for programs that a killed server left, so it holds nothing while it does | none. Each terminal's note changes in one step in `state`, and `noting_terminals` keeps the saves in order |
@@ -79,6 +79,7 @@ Until December 2026 one lock, `editing`, covered all of this. It is gone, and th
 | a file that a draft has just let go | the message with it may still be on its way | none: `State.spared` keeps it for one clean-up, and its thread goes on knowing it |
 | sending the pieces of a file | nobody else knows its ID | none |
 | `take_text`: saving what the user wrote into a file | each text in pieces has one owner; nobody changes the file between comparing and replacing | `state`, in one step each, for the pieces under way. Then the file tools' own lock of that file, which the model's tools take too. None of the others is held meanwhile |
+| `arrange`: new files, names, places, copies and deleting | nobody changes the file while it moves; nothing is ever replaced | the file tools' own lock of the old path, which the model's tools take too. The new name needs none: the system refuses a name that is taken, in one step |
 | `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
 | `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
 | `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together. Terminals are told to end in the step that sets `stopping`, and each does so in its own task, so they need about 1 s side by side with the saves |

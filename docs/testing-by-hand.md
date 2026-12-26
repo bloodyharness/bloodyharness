@@ -229,6 +229,11 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
+- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered.
+- [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
+- [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
+- [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
@@ -260,6 +265,17 @@ Try this in a folder that you can lose.
 - [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
 - [ ] Lines that you didn't touch stay as they were. `git diff` shows only what you typed.
+
+## New: managing files
+
+Try this in a folder that you can lose.
+
+- [ ] **+** above the files makes a new file or folder: in the chosen folder, or beside the chosen file. A name that is taken says so and replaces nothing.
+- [ ] Right-click a file or folder: **Rename…** (F2), **Duplicate** (⌘D), **Cut**, **Copy** and **Paste** (⌘X, ⌘C, ⌘V), **Move to Trash** (⌘⌫). The keys work on the row that has the keyboard.
+- [ ] Rename a file that is open and has unsaved text. The text goes along, and ⌘S saves it under the new name.
+- [ ] ⌘click and ⇧click choose several, as do Space and ⇧↑ ⇧↓. Drag them into a folder: it is highlighted, and the list scrolls near its ends. Escape chooses none.
+- [ ] Move something to the Trash. It is there in Finder, and **Put Back** may not be offered. If the file has unsaved text, it asks first. A setting under **On this computer** always asks.
+- [ ] On a server on another machine, deleting always asks, says how many files a folder has, and that nothing brings it back.
 
 ## New: terminals
 
@@ -308,6 +324,14 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 
 - [ ] With a server on another computer, turn off the network, send a message at once, and turn it on again after a minute. The message is there once, or back in the message box, never both.
 - [ ] Do the same with a message for the queue, and with one that you changed.
+
+## New: a tidy thread list
+
+- [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
+- [ ] Point at the actions at the bottom, and open Reports and Settings. They look like the rows of the threads.
+- [ ] Drag the right edge of the list. Long titles show more. Double-click the edge: it has its usual width again. The width stays after a restart.
+- [ ] Do it once with the files open, once with them expanded, and in a narrow window.
+- [ ] **Settings > Appearance**: make the text of the thread list large and small. The icons follow.
 
 ## Not in this version
 

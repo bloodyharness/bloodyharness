@@ -32,7 +32,7 @@ A **Unix socket** is a file that two programs on the same machine use to talk, l
 
 **`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
 
-Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user.
+Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user. The server refuses programs that a model runs, see [the hurdle](../phases/harnesses.md#the-server).
 
 The exact messages are in `packages/protocol`.
 
@@ -153,6 +153,8 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 ## Programs for other machines
 
 `scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version, size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
+
+After adding a C function to a package of the server, run `scripts/build-servers.sh`. Checking types for Linux doesn't show that musl lacks a function: musl 1.2.5 has no `renameat2`, so `packages/tools/rename_linux.c` calls the kernel itself. To look without building: `nm build/linux-parts/x86_64/usr/lib/libc.a | grep -w NAME`.
 
 Handing the Linux programs to others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with the LLVM exception).
 
