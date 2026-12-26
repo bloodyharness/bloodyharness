@@ -98,7 +98,7 @@ Also needed:
 
 - **Two apps starting at once:** the lock on the data folder lets only one server win. The other exits with status 3 and both apps connect to the winner.
 - **Left-over socket file after a crash:** whoever holds the lock removes it.
-- **Version mismatch after an upgrade:** the server always answers the greeting with its own version, even to an app of another one. The app then says which one to update, and keeps trying. Until versions match, the server accepts only `Shutdown` and sends no events. Still to be built: a button that stops the old server, so the new one can start.
+- **Version mismatch after an upgrade:** the server always answers the greeting with its own version, even to an app of another one. The app then says which one to update, and keeps trying. Until versions match, the server accepts only `Shutdown` and sends no events. To an app that greets it with its own version it also tells its status, and the app does that before it [updates a server on another machine](../phases/one-list.md#keeping-our-server-up-to-date) by itself. Still to be built: a button that stops the old server on this computer, so the new one can start.
 - **Server crash:** the app shows it, starts the server again and reloads. See [concurrency](concurrency.md).
 - **Clean shutdown** on Ctrl-C or a system stop: save partial replies, then exit, within about 0.3 seconds even if a provider doesn't let go. Connection tests and model syncs are cancelled. If saving itself hangs, the server gives up after 5 seconds.
 
@@ -268,4 +268,4 @@ An SDK bundles or finds the server program, starts it with its own data folder, 
 
 ## Settings of one computer
 
-`app/computer.json` belongs to the app, not to a server: the notification switches, the open thread and whether it opens again, the window's size and place, and the editor. The place counts from the lower left and is kept only on a Mac.
+`app/computer.json` belongs to the app, not to a server: the notification switches, the open thread and whether it opens again, the window's size and place, the editor, and for other machines which ones aren't connected at the start, aren't updated without a question, or couldn't be. `app/known/` has [what other machines had in their lists](../phases/one-list.md#machines-that-arent-there). The place counts from the lower left and is kept only on a Mac.

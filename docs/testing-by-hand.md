@@ -386,6 +386,10 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn a machine off. Its threads stay in the list, and one row says what is wrong. Nothing opens by itself.
 - [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
 - [ ] Filter, archive and ⌘K find threads of all machines.
+- [ ] Turn a machine off and restart the app. Its projects and threads are in the list at once, and nothing jumps when the others connect. A click on one of its threads says what is going on. Rename, pin and delete are grey.
+- [ ] Turn it on again. A click on one of its threads connects it, and the thread opens.
+- [ ] Settings, **On this computer**: switch off "Remember the lists of other machines". The folder `app/known` in `~/.bloodyharness` is empty then.
+- [ ] After a release with a new version of the protocol: a machine with the old server is updated without a question, and a line says so. While a reply or a program in a terminal runs there, the list says "Updates when its work is done".
 
 ## Not in this version
 

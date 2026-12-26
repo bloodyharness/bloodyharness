@@ -121,7 +121,7 @@ The Linux programs are static, so they don't depend on the system's libraries.
 | Versions | What the app does |
 |---|---|
 | Same protocol version | Connects. Offering a newer build quietly is [left out for now](#left-out-for-now) |
-| Server is older | "Update build-box?" Installs, sends `Shutdown { when: WhenQuiet }`, waits, reconnects. **Update now** stops replies, keeping their text |
+| Server is older | Updated [by itself](one-list.md#keeping-our-server-up-to-date) once nothing runs there. With "Ask first", or after a failure: "Update build-box?" Installs, sends `Shutdown { when: WhenQuiet }`, waits, reconnects. **Update now** stops replies, keeping their text |
 | Server is newer | "Update this app." Never installs an older server, or two computers would keep replacing each other's |
 | Installed through `Command` | Shows the versions. You update it yourself |
 
