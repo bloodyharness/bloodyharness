@@ -261,6 +261,17 @@ Try this in a folder that you can lose.
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
 - [ ] Lines that you didn't touch stay as they were. `git diff` shows only what you typed.
 
+## New: managing files
+
+Try this in a folder that you can lose.
+
+- [ ] **+** above the files makes a new file or folder: in the chosen folder, or beside the chosen file. A name that is taken says so and replaces nothing.
+- [ ] Right-click a file or folder: **Rename…** (F2), **Duplicate** (⌘D), **Cut**, **Copy** and **Paste** (⌘X, ⌘C, ⌘V), **Move to Trash** (⌘⌫). The keys work on the row that has the keyboard.
+- [ ] Rename a file that is open and has unsaved text. The text goes along, and ⌘S saves it under the new name.
+- [ ] ⌘click and ⇧click choose several, as do Space and ⇧↑ ⇧↓. Drag them into a folder: it is highlighted, and the list scrolls near its ends. Escape chooses none.
+- [ ] Move something to the Trash. It is there in Finder, and **Put Back** may not be offered. If the file has unsaved text, it asks first. A setting under **On this computer** always asks.
+- [ ] On a server on another machine, deleting always asks, says how many files a folder has, and that nothing brings it back.
+
 ## New: terminals
 
 You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.
