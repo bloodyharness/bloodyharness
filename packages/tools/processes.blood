@@ -26,6 +26,10 @@ pub shareable extern service SystemCalls {
     fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [i32], @ptr mut bytes: [u32]) -> i32 = "getsockopt";
     @target(os = "macos")
     fn proc_pidinfo(id: i32, kind: i32, argument: u64, @ptr mut into: [i32], bytes: i32) -> i32 = "proc_pidinfo";
+    /// Writes what the `parts` numbers in `name` ask about into `into`, and its length into `size`, which first says how
+    /// much fits. Nothing is changed while the last two are 0.
+    @target(os = "macos")
+    fn sysctl(@ptr name: [i32], parts: u32, @ptr mut into: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctl";
     fn fchown(file: i32, owner: u32, group: u32) -> i32 = "fchown";
     /// Copies what `what` names from one open file to another. `state` is null.
     @target(os = "macos")
@@ -71,6 +75,11 @@ priv const PROC_PIDUNIQIDENTIFIERINFO: i32 = 17
 priv const UNIQUE_SIZE: u64 = 14
 priv const UNIQUE_OWN: u64 = 8
 priv const UNIQUE_MAKER: u64 = 9
+/// From macOS's `sys/sysctl.h`: the arguments and the environment of a process.
+priv const CTL_KERN: i32 = 1
+priv const KERN_PROCARGS2: i32 = 49
+/// Most have less, and none has more than the second.
+priv const ROOM_FOR_ARGUMENTS: [u64; 2] = [65536, 1048576]
 /// How many looks have to find nobody new before we signal those that are held still.
 priv const CALM_LOOKS: u64 = 3
 priv const SIGTERM: i32 = 15
@@ -90,6 +99,9 @@ priv service Processes {
     fn about(id: i32) -> Option<About>
     /// What it is called, for people. Often shortened, and a program can choose it. Empty when nobody knows.
     fn name_of(id: i32) -> str
+    /// Whether the program in it was started with this variable, given as `NAME=value`. `.None` when the system doesn't
+    /// say. On macOS those of Apple's own programs are hidden.
+    fn has_variable(id: i32, variable: str) -> Option<bool>
     /// Signals process `id`, or with `-id` the group that it leads.
     fn signal(id: i32, number: i32)
 }
@@ -175,7 +187,55 @@ priv layer System: Processes needs { SystemCalls, std.sys.Fs } {
         let text = std.text.from_utf8_lossy(bytes.view_of())
         text[0..std.text.find(text, "\0") ?? text.len()].trim().clone()
     }
+    fn has_variable(id: i32, variable: str) -> Option<bool> {
+        if std.os.target() is .MacOs {
+            for room in ROOM_FOR_ARGUMENTS {
+                let bytes = Vec.filled<u8>(room, 0)
+                let size: Vec<u64> = [room]
+                if SystemCalls.sysctl([CTL_KERN, KERN_PROCARGS2, id], 3, mut bytes.items.slice_mut(0, room), mut size.items.slice_mut(0, 1), 0, 0) != 0 { return .None }
+                // If there is more, this is only the end of it.
+                if size[0] + 16 >= room { continue }
+                bytes.truncate(size[0])
+                let from = after_arguments(bytes)
+                return if from >= bytes.len() { .None } else { .Some(has_entry(bytes, from, variable)) }
+            }
+            return .None
+        }
+        let bytes = std.bytes.Bytes.new()
+        let _ = try std.sys.Fs.read_into("/proc/$id/environ", mut bytes)
+        if bytes.is_empty() { .None } else { .Some(has_entry(bytes.view_of(), 0, variable)) }
+    }
     fn signal(id: i32, number: i32) { let _ = SystemCalls.kill(id, number) }
+}
+
+/// Where the environment begins in what macOS says about a process: how many arguments there are, the path of the
+/// program with some zeros after it, and the arguments, each with a zero after it. The end if there is none.
+priv fn after_arguments(bytes: [u8]) -> u64 {
+    if bytes.len() < 4 { return bytes.len() }
+    let count = bytes[0].to_u64() + bytes[1].to_u64() * 256 + bytes[2].to_u64() * 65536 + bytes[3].to_u64() * 16777216
+    let at = 4u64
+    while at < bytes.len() && bytes[at] != 0 { at += 1 }
+    while at < bytes.len() && bytes[at] == 0 { at += 1 }
+    let left = count
+    while left > 0 && at < bytes.len() {
+        while at < bytes.len() && bytes[at] != 0 { at += 1 }
+        at += 1
+        left -= 1
+    }
+    std.num.min(at, bytes.len())
+}
+
+/// Whether one of the texts from `from` on, each with a zero after it, is exactly `wanted`.
+priv fn has_entry(bytes: [u8], from: u64, wanted: str) -> bool {
+    let want = std.bytes.of_str(wanted)
+    let at = from
+    while at < bytes.len() {
+        let end = at
+        while end < bytes.len() && bytes[end] != 0 { end += 1 }
+        if std.bytes.eq(bytes[at..end], want) { return true }
+        at = end + 1
+    }
+    false
 }
 
 /// Linux's `/proc/<id>/stat`, or nothing.
@@ -447,15 +507,48 @@ struct Family {
     known: Map<i32, str>
     /// The numbers that macOS gave them, also to those that ended. See [[About]].
     makers: Set<i32> = Set.new()
+    /// The variable that its program was started with, and that what it starts inherits, see [[mark_of]]. Or empty.
+    mark: str = ""
+    /// Those that were looked at and don't have it, so that each is read once.
+    unmarked: Set<str> = Set.new()
+}
+
+/// How a program that we start is marked, as `NAME=value`. It can be worked out from its record, says nothing that
+/// the system doesn't tell everyone, and no other program ever has the same. Empty if the record can't tell its
+/// program from another one.
+priv fn mark_of(record: protocol.CommandRecord) -> str { if record.started.is_empty() { "" } else { "$MARK_NAME=${mark_value(record)}" } }
+priv fn mark_value(record: protocol.CommandRecord) -> str { if record.started.is_empty() { "none" } else { "${record.session}-${record.started}" } }
+priv const MARK_NAME: str = "BLOODYHARNESS_RUN"
+
+/// Those of `others` that have the mark. Only this knows one again whose parent ended before anyone saw it, and
+/// that is in a session where nobody else is.
+priv fn Family.marked(mut f: Family, others: Vec<(i32, About)>) -> Set<i32> needs { Processes } {
+    let found: Set<i32> = Set.new()
+    if f.mark.is_empty() { return found }
+    let without: Set<str> = Set.new()
+    for (id, a) in others {
+        // `own` changes when another program runs in it, which may not be hidden.
+        let key = "$id ${a.started} ${a.own}"
+        if f.unmarked.contains(key) { let _ = without.insert(key); continue }
+        match Processes.has_variable(id, f.mark) {
+            // Asked again after that, because the number could have been given away in between.
+            .Some(true) => { if Processes.about(id) is .Some(b) && b.started == a.started { let _ = found.insert(id) } }
+            .Some(false) => { let _ = without.insert(key) }
+            .None => ()
+        }
+    }
+    f.unmarked = move without
+    found
 }
 
 /// So many numbers are remembered at most. Those of running ones are always there.
 priv const MOST_MAKERS: u64 = 100000
 
 /// Looks for new members, and answers those that run, with their sessions. Someone belongs to it who was known
-/// before, is in the session of `leader` if that is surely ours, was started by one who belongs to it, or is in the
-/// session of one. Those began in it, because nobody can join a session. On Linux nobody can say who started one
-/// whose parent has ended, so one that then left for a session of its own is found only if we saw it before that.
+/// before, is in the session of `leader` if that is surely ours, was started by one who belongs to it, has its mark, or
+/// is in the session of one. Those began in it, because nobody can join a session. One whose parent ended unseen, in
+/// a session of its own, is found only by its mark. That is missing if someone cleaned its environment, and macOS
+/// doesn't show that of Apple's own programs.
 fn Family.gather(mut f: Family, leader: Option<i32>) -> Vec<(i32, i32)> needs { Processes } fails { std.sys.IoError } {
     let others: Vec<(i32, About)> = []
     for id in Processes.all()? { if id > 1 && Processes.about(id) is .Some(a) { others.push((id, a)) } }
@@ -464,11 +557,12 @@ fn Family.gather(mut f: Family, leader: Option<i32>) -> Vec<(i32, i32)> needs { 
     let mine = Processes.session_of(0, 0 - 1) ?? 0
     if f.makers.len() > MOST_MAKERS { f.makers = Set.new() }
     let more = true
+    let marked: Set<i32> = Set.new()
     while more {
         more = false
         let rest: Vec<(i32, About)> = []
         for (id, a) in others {
-            let is_ours = f.known.get_cloned(id) == .Some(a.started.clone()) || known.contains(a.parent) || (a.maker != 0 && f.makers.contains(a.maker)) || (leader is .Some(l) && Processes.session_of(id, l) == .Some(l)) || (!sessions.is_empty() && sessions.contains(Processes.session_of(id, 0) ?? 0))
+            let is_ours = f.known.get_cloned(id) == .Some(a.started.clone()) || known.contains(a.parent) || (a.maker != 0 && f.makers.contains(a.maker)) || marked.contains(id) || (leader is .Some(l) && Processes.session_of(id, l) == .Some(l)) || (!sessions.is_empty() && sessions.contains(Processes.session_of(id, 0) ?? 0))
             if !is_ours { rest.push((id, a.clone())); continue }
             let _ = known.insert(id, a.started.clone())
             if a.own != 0 { let _ = f.makers.insert(a.own) }
@@ -477,6 +571,8 @@ fn Family.gather(mut f: Family, leader: Option<i32>) -> Vec<(i32, i32)> needs { 
             more = true
         }
         others = rest
+        // Last, because it costs the most.
+        if !more { marked = f.marked(others); more = !marked.is_empty() }
     }
     f.known = known.clone()
     let found: Vec<(i32, i32)> = []
@@ -510,7 +606,7 @@ priv fn end_family(mut f: Family, leader: i32, grace_ns: u64, limit_ns: u64, wai
 /// `record.whole`, also what left its session.
 priv fn end_leftover(record: protocol.CommandRecord, grace_ns: u64) -> protocol.Leftover needs { Processes, std.sys.Clock } {
     if !record.whole || record.session <= 1 || record.session.to_u64() > std.sys.PID_MAX { return end_its_session(record, grace_ns) }
-    let family = Family { known: known_from(record) }
+    let family = Family { known: known_from(record), mark: mark_of(record) }
     // While those are there that started the others.
     let there = try family.gather(.None)
     let of_session = end_its_session(record, grace_ns)
