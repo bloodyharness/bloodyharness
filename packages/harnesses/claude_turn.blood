@@ -21,7 +21,8 @@ priv const MAX_PROMPT: u64 = 10000000
 /// How long to look at what it leaves running, so that what is just ending isn't named.
 priv const SETTLING_NS: u64 = 300 * MS
 /// How long after its first message the hook at the start may still come.
-priv const PROOF_NS: u64 = 3 * SECOND
+/// Long, because a busy computer is slow, and the model's first sign is looked at anyway.
+priv const PROOF_NS: u64 = 20 * SECOND
 /// Its own commands that work without a terminal. A project too large to look through needs no question for them.
 priv const OWN_COMMANDS: Vec<str> = ["compact", "context", "usage", "cost"]
 /// How long `--version` and the like may take.
@@ -64,8 +65,8 @@ linear struct Claude {
 
 /// Why a run can't go on with the project.
 enum Unfit {
-    /// Hooks are turned off, so it couldn't ask before it uses something new.
-    NoHooks,
+    /// No hook has run, so it couldn't ask before it uses something new. `is_late` when only the time is over.
+    NoHooks { is_late: bool },
     /// It went back into a worktree, which brings something that nobody has allowed.
     Elsewhere { path: str, brought: Bringing },
 }
@@ -488,7 +489,7 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
 /// How to begin again after a run that couldn't go on. `.None` when the turn was stopped.
 priv fn without_project(turn: protocol.HarnessTurn, why: Unfit, before: Loading, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Loading> needs { ClaudeNeeds, std.tasks.Tasks } {
     match why {
-        .NoHooks => tell_left_out("Hooks are turned off, in the project's settings or in your own (disableAllHooks). Without them, Claude Code can't ask you before it uses something new of this project, so it works without the project.", on_event)
+        .NoHooks { is_late } => tell_left_out("${if is_late { "Claude Code's hooks didn't report in time." } else { "Claude Code's hooks didn't run. Probably they are turned off, in the project's settings or in your own (disableAllHooks)." }} Without them, it can't ask you before it uses something new of this project, so it works without the project.", on_event)
         .Elsewhere { path, brought } => {
             let (text, is_whole) = worktree_question(.Some(path.clone()), brought)
             let answer = ask_user(answers, "worktree", "Go on in the worktree ${shortened(tools.visible_name(path), 200)}", text, is_whole, "Allow", "Refuse", cancel, on_event)
@@ -553,6 +554,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     let quiet_since = noted_at
     // The last time that a question was open. One can also close without an answer.
     let asked_at = 0u64
+    // The model or a tool has done something. From then on the message is never sent again.
+    let has_worked = false
     let has_ended = false
     loop {
         let now = std.sys.Clock.now()
@@ -595,8 +598,9 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
                 quiet_since = now
                 let had_agent = c.has_agent
                 c.note_background(said)
+                if is_work(said) && !(said is .Message { .. }) { has_worked = true }
                 // Its hook comes before the first message, and we have looked for it since.
-                if stopping.is_none() && !c.is_proven { c.take_questions(mut g, false, on_event)?; if !c.is_proven && is_work(said) && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks) } }
+                if stopping.is_none() && !c.is_proven { c.take_questions(mut g, false, on_event)?; if !c.is_proven && is_work(said) && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks { is_late: false }, has_worked)? } }
                 if had_agent && !c.has_agent { g.over_at = now + FOLLOW_NS; if g.done_at.is_some() { g.done_at = .Some(now + FOLLOW_NS) } }
                 c.take(mut g, said, now, on_event)?
                 if stopping.is_none() { c.take_questions(mut g, false, on_event)? }
@@ -604,8 +608,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             .Quiet => if stopping.is_none() { c.take_questions(mut g, true, on_event)? } else { c.desk.refuse_all("The user stopped this.", true) }
             .End => { has_ended = true; break }
         }
-        if stopping.is_none() && c.unfit is .Some(why) { return unfit_turn(why) }
-        if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks) }
+        if stopping.is_none() && c.unfit is .Some(why) { return unfit_turn(why, has_worked)? }
+        if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && c.agreed.is_some() { return unfit_turn(.NoHooks { is_late: true }, has_worked)? }
         if !g.t.questions.is_empty() { asked_at = now }
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
         if is_too_silent(turn.start.entry, std.num.max(quiet_since, std.num.max(asked_at, c.spoke_at)), now) { fail .Broken { message: too_silent(turn.start.entry) } }
@@ -633,7 +637,10 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     Turned { ending, stays: !has_ended }
 }
 
-priv fn unfit_turn(why: Unfit) -> Turned { Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(why.clone()) } }
+priv fn unfit_turn(why: Unfit, has_worked: bool) -> Turned fails { Trouble } {
+    if has_worked { fail .Broken { message: "It couldn't ask you before it uses something of the project, because its hooks didn't run. It had begun to work, so your message isn't sent again. In the project's permissions you can have it work without the project's files" } }
+    Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(why.clone()) }
+}
 
 /// Whether the model works, or the turn is over. A failure before that has nothing to do with hooks.
 priv fn is_work(said: Said) -> bool {
@@ -789,6 +796,9 @@ priv fn Claude.take_questions(mut c: Claude, mut g: Going, quiet: bool, on_event
         let caller = "$number"
         if g.t.questions.any({ q => q.request == caller }) { continue }
         if read_start(text) is .Some(place) {
+            // It also comes after a long conversation was shortened, in the middle of a run (`hooks`, "SessionStart").
+            // By then Claude may work in another folder, or in a worktree that was allowed since.
+            if c.is_proven { c.desk.answer(number, NO_OPINION); continue }
             c.is_proven = true
             c.unfit = c.elsewhere(place)
             // Until then it does nothing.
