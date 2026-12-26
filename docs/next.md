@@ -9,11 +9,10 @@ As of 2026-12-26, in the evening. Released today: one list for all machines, Cod
 1. **The app on Linux:** "Open folder", "keyring", and text that isn't cut off when it is large. Being tested.
 2. **[Other coding harnesses](phases/harnesses.md):** MCP tools, subagents and web search of Codex and Claude Code are being tested. Then undo with files for OpenCode, and "Add to this reply" for a message in the queue.
 3. **[Undo this file](phases/changes.md#undo-this-file)** in the Changes tab. Being built.
-4. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
-5. **Files by name in a message:** typing `@` offers the project's files, for our own models and for harnesses, on every machine.
-6. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
-7. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
-8. **To be tried with the real thing:** [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+4. **Files by name in a message:** typing `@` offers the project's files, for our own models and for harnesses, on every machine.
+5. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
+6. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
+7. **To be tried with the real thing:** [a question that waits across a restart](phases/waiting-questions.md) in each harness, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
 
