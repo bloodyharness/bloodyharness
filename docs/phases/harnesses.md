@@ -221,7 +221,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), mostly not tried.
+Status: part 1 of the order below is written, 26 December 2026, and not yet compiled or tested. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -253,7 +253,7 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 | Anything else | Nothing |
 
 - **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
-- **Stop** is `POST …/interrupt`. If the end doesn't come within 5 seconds, the program is ended.
+- **Stop** is `POST …/interrupt`. It is repeated until `/api/session/active` is empty twice, because the first one can come before the turn has begun. If that takes more than 5 seconds, the program is ended.
 - **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our protocol still needs a command for it. Our own queue stays, and OpenCode's isn't used.
 - **Editing and trying again** is `POST …/fork` with `before`, the ID of the message. The old session stays, so switching between versions means switching between sessions. For this we have to store which message of ours has which ID there, and which session belongs to which version.
 - **Undo** is `revert/stage` with `files: true` and then `revert/commit`. `DELETE …/revert` takes the first step back, so the user can see the files before deciding. It only works while nothing runs.
@@ -266,6 +266,19 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 **Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works. Agreed by the coordinator, 26 December 2026.
 
 **Shown** on 26 December 2026 with the real OpenCode and pretend models (`packages/e2e/opencode_tests.blood`, tag `real`): two messages through ACP, one through the server, one through ACP again, in one session, and the model got all earlier messages each time. So existing threads can change too. A session that the server began goes on through ACP as well, with its messages and its model.
+
+**What the recording of 2.6.3 showed:**
+
+1. **The lists of agents, models and commands are empty at first.** They fill about 1.5 seconds after a folder is first used. So we ask for the agents until there are any.
+2. **`/api/event` sends a sign of life every 15 seconds.** Nothing is repeated after a lost connection. We count it as lost after 45 seconds without a byte, and try for 30 seconds to get it back.
+3. **The list of messages gets an `idle` with the outcome after every turn.** An `idle` after our own message means that the turn is over. That is how we make up for what was missed.
+4. **The same message ID sent again** isn't answered again, but a short turn without content comes.
+5. **`/model` and `/agent` take any name,** and only the turn fails then. So we check the names first.
+6. **A no ends the turn,** and so does taking back a form. A form that nobody can answer therefore stops the reply. In the mode that never asks, OpenCode gets the text "Nobody answers questions now. Decide by yourself." where a field takes text.
+7. **A subagent can go on after its call.** What came of it arrives as another message, which is answered again. We wait for that, so it belongs to the same reply.
+8. **The question tool asks twice:** first whether it may ask, then its question.
+9. **A write says what it changes only in its question.** Without one, the card has the new text as its input.
+10. **A conversation belongs to its folder.** If the project was moved, a thread from before is refused with the reason. Through ACP it goes on.
 
 **Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
 

@@ -1,0 +1,76 @@
+/// The connection to one `opencode serve`: short requests, and the stream of its events. Both stay on this computer.
+namespace harnesses
+
+priv const OC_SHORT: http.ClientTimeout = http.ClientTimeout { connect_ms: 5000, headers_ms: 30000, total_ms: 60000, idle_ms: 30000 }
+/// It gives a sign of life every 15 seconds, so one that says nothing for longer is lost.
+priv const OC_FOLLOW: http.ClientTimeout = http.ClientTimeout { connect_ms: 5000, headers_ms: 10000, total_ms: 0, idle_ms: 45000 }
+/// How long to wait before the next try after a lost connection.
+priv const OC_AGAIN_MS: u64 = 200
+/// The most that waits to be shown. Then we stop reading, OpenCode drops us, and we ask for what we missed.
+priv const OC_WAITING: u64 = 33554432
+
+/// Where it listens, and what lets us in.
+struct OcDoor { address: str, login: str }
+
+priv fn oc_request(d: OcDoor, method: http.Method, path: str, timeout: http.ClientTimeout) -> Option<http.ClientRequest> {
+    let r = http.ClientRequest.new(method, "${d.address}$path").with_timeout(timeout)
+    r.with_header("Authorization", d.login)
+}
+
+/// The status and the text of its answer. `.None` when there was none, or when `cancel` came first. An empty `body`
+/// sends none.
+fn OcDoor.ask(d: OcDoor, method: http.Method, path: str, body: str, cancel: std.tasks.CancelToken) -> Option<(u64, str)> needs { Request } {
+    let request = oc_request(d, method, path, OC_SHORT) ?? return .None
+    if !body.is_empty() { request = request.with_json_body(body) }
+    let reply = try { http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MAX_MESSAGE) }, cancel)? } catch { _ => return .None }
+    defer http.HttpStream.close(move reply)
+    let status = reply.status().to_u64()
+    let text = try { reply.read_all_text_with_cancel(cancel)? } catch { _ => return .None }
+    .Some((status, text))
+}
+
+/// What came since it was last asked.
+enum OcHeard {
+    /// The connection stands. Whatever was said before it is missing.
+    Connected,
+    Said { said: OcSaid },
+}
+
+struct OcFeed {
+    heard: Vec<OcHeard> = []
+    /// About how much memory that takes.
+    size: u64 = 0
+    /// Since when there is no connection.
+    lost: Option<u64>
+}
+
+/// Keeps a connection to its events until `cancel`, and puts all of them into `feed`.
+fn follow_oc(d: OcDoor, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken) needs { Request } {
+    while !is_stopped(cancel) {
+        follow_oc_once(d, feed, cancel)
+        let now = std.sys.Clock.now()
+        feed.with({ mut f => if f.lost.is_none() { f.lost = .Some(now) } })
+        if cancel.wait_timeout(OC_AGAIN_MS * MS) { return }
+    }
+}
+
+priv fn follow_oc_once(d: OcDoor, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken) needs { Request } {
+    let request = oc_request(d, .Get, "/api/event", OC_FOLLOW) ?? return
+    let stream = try { http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)? } catch { _ => return }
+    defer http.HttpStream.close(move stream)
+    if stream.status().to_u64() != 200 { return }
+    let parser = http.SseParser.new()
+    loop {
+        let next = try { stream.next_sse_with_cancel(mut parser, cancel)? } catch { _ => return }
+        let .Some(event) = next else { return }
+        let size = event.data.len()
+        let said = read_opencode(event.data)
+        let is_first = size < 1000 && event.data.contains("\"server.connected\"")
+        while feed.with({ mut f => f.size > OC_WAITING }) { if cancel.wait_timeout(20 * MS) { return } }
+        feed.with({ mut f =>
+            if is_first { f.lost = .None; f.heard.push(.Connected) } else if !(said.news is .Other) { f.heard.push(.Said { said: said.clone() }); f.size += size + 100 }
+        })
+    }
+}
+
+fn take_heard(feed: std.sync.Mutex<OcFeed>) -> Vec<OcHeard> { feed.with({ mut f => f.size = 0; std.mem.take(mut f.heard) }) }

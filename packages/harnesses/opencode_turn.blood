@@ -1,0 +1,664 @@
+/// OpenCode through its own server: one `opencode serve` for each thread, which stays between its turns like one of
+/// `agent.blood`.
+///
+/// See `docs/phases/harnesses.md`. The messages are in `opencode.blood`, the connection in `opencode_link.blood`.
+namespace harnesses
+
+/// How long it may take to say where it listens, and to read what the folder has.
+priv const OC_START_NS: u64 = 60 * SECOND
+priv const OC_READY_NS: u64 = 15 * SECOND
+/// How long it may take to stop a turn.
+priv const OC_STOP_NS: u64 = 5 * SECOND
+/// How long to try to get a lost connection back.
+priv const OC_LOST_NS: u64 = 30 * SECOND
+/// After so long without a word we ask whether it still works, because the word may have been lost.
+priv const OC_QUIET_NS: u64 = 5 * SECOND
+/// How often to ask an idle one whether it works.
+priv const OC_TEND_NS: u64 = 3 * SECOND
+/// How many of the newest messages to read after a lost connection.
+priv const OC_MISSED: u64 = 200
+
+bundle OcNeeds = { AgentNeeds, Request, std.sys.Random }
+
+linear struct OpenCode {
+    start: protocol.HarnessStart
+    program: tools.Program
+    printed: Lines = Lines {}
+    /// Its address is empty before it has said it.
+    door: OcDoor
+    version: str = ""
+    /// Empty before there is one.
+    session: str = ""
+    models: Vec<OcModel> = []
+    modes: Vec<protocol.HarnessChoice> = []
+    commands: Vec<protocol.HarnessCommand> = []
+    /// What the conversation uses now. Empty when we don't know.
+    model: str = ""
+    effort: str = ""
+    mode: str = ""
+    context: Option<protocol.ContextUse> = .None
+    secrets: Vec<str> = []
+    tended_at: u64 = 0
+    /// What it answered when it was last asked whether it works.
+    worked: bool = false
+}
+
+/// What we know of a question beside its card. A form asks one field after the other, and is answered at the end.
+priv struct OcOpen {
+    id: str
+    session: str
+    request: str
+    form: Option<OcForm> = .None
+    at: u64 = 0
+    answers: Vec<(str, str)> = []
+}
+
+/// How much of a text was shown, and in which connection we heard of it. After a lost one, pieces are missing, so the
+/// next ones wait for the whole text.
+@derive(Copy)
+priv struct OcItem { shown: u64, round: u64 }
+
+/// What is known of a turn.
+priv struct OcTurn {
+    t: Turning = Turning {}
+    /// The ID of the user's message there. Empty while a command has none yet.
+    ours: str = ""
+    /// The model has it, so what is said now belongs to it.
+    is_ours: bool = false
+    open: Vec<OcOpen> = []
+    /// Questions that are over.
+    settled: Set<str> = Set.new()
+    items: Map<str, OcItem> = Map.new()
+    round: u64 = 0
+    /// The steps that were counted.
+    steps: Set<str> = Set.new()
+    usage: Option<protocol.Usage> = .None
+    cost: f64 = 0.0
+    finish: str = ""
+    /// Subagents that go on after their call. What came of one arrives as another message, for which it answers again.
+    children: Set<str> = Set.new()
+    came_back: Set<str> = Set.new()
+    /// Such messages that the model doesn't have yet.
+    notices: Set<str> = Set.new()
+    names: Map<str, str> = Map.new()
+    shortened: u64 = 0
+}
+
+// ---------------------------------------------------------------- starting
+
+/// How the user logs in, in a terminal.
+fn opencode_login(entry: protocol.HarnessEntry) -> str { "${if entry.program.is_empty() { "opencode" } else { quoted(entry.program) }} auth login" }
+
+fn start_opencode(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, note: |protocol.HarnessProgram| -> bool) -> OpenCode needs { AgentNeeds, std.sys.Random } fails { protocol.Error } {
+    let environment = environment_for(variables, start)
+    // It lets in whoever knows it, so there is no way without one.
+    let password = random_hex(32)
+    if password.is_empty() { fail problem(.Internal, "The server's machine gave no random numbers") }
+    environment.retain({ e => !e.starts_with("OPENCODE_PASSWORD=") })
+    environment.push("OPENCODE_PASSWORD=$password")
+    let login = std.enc.base64_str(std.bytes.of_str("opencode:$password"), .Standard)
+    let secrets: Vec<str> = [password, login.clone()]
+    for s in secrets_of(start.entry, environment) { secrets.push(s.clone()) }
+    let args = start.entry.args.clone()
+    for a in ["serve", "--stdio", "--port", "0"] { args.push(a.clone()) }
+    let program = start_named(usual_program(start.entry), args, start, environment, note)?
+    OpenCode { start: start.clone(), program: move program, door: OcDoor { address: "", login: "Basic $login" }, secrets }
+}
+
+/// Empty when there are none.
+priv fn random_hex(count: u64) -> str needs { std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(count) ?? [] { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Answers what is left of it, if the system didn't let us end all.
+fn OpenCode.end(move c: OpenCode, grace_ns: u64) -> Option<protocol.CommandRecord> needs { AgentNeeds } {
+    let OpenCode { program, .. } = move c
+    program.end(grace_ns)
+}
+
+fn OpenCode.note_others(mut c: OpenCode, note: |protocol.HarnessProgram| -> bool) needs { AgentNeeds } { if c.program.changed_record() is .Some(record) { let _ = note(.Runs { record }) } }
+
+// ----------------------------------------------------------------- talking
+
+/// Waits, and notices when it ends. What it prints after its first line says nothing.
+priv fn OpenCode.wait(mut c: OpenCode, wait_ns: u64) needs { AgentNeeds } fails { Trouble } {
+    if c.program.read(mut c.printed.bytes, wait_ns) is .End { fail .Broken { message: last_words(mut c.program, c.secrets) } }
+    if !c.door.address.is_empty() { c.printed.bytes.clear() }
+}
+
+/// Sends a request, up to `tries` times when no answer comes. Only what counts once may be sent again.
+priv fn OpenCode.ask(mut c: OpenCode, method: http.Method, path: str, body: str, tries: u64, cancel: std.tasks.CancelToken) -> (u64, str) needs { OcNeeds } fails { Trouble } {
+    for i in 0..tries {
+        if is_stopped(cancel) { fail .Stopped }
+        if i > 0 { c.wait(200 * MS)? }
+        if c.door.ask(method, path, body, cancel) is .Some(answer) { return answer }
+    }
+    if is_stopped(cancel) { fail .Stopped }
+    c.wait(0)?
+    fail .Broken { message: "It doesn't answer" }
+}
+
+/// The text of a good answer.
+priv fn OpenCode.get(mut c: OpenCode, path: str, cancel: std.tasks.CancelToken) -> str needs { OcNeeds } fails { Trouble } {
+    let (status, text) = c.ask(.Get, path, "", 3, cancel)?
+    if status == 401 { fail .Broken { message: "It doesn't take the password that it was started with" } }
+    if status >= 300 { fail .Refused { code: if read_oc_fault(text) == "SessionNotFoundError" { NOT_FOUND } else { 0 }, message: read_oc_error(text, "It answered with status $status") } }
+    text
+}
+
+/// Has it change something. `.None` when it did, or what it says.
+priv fn OpenCode.put(mut c: OpenCode, method: http.Method, path: str, body: str, tries: u64, cancel: std.tasks.CancelToken) -> Option<str> needs { OcNeeds } fails { Trouble } {
+    let (status, text) = c.ask(method, path, body, tries, cancel)?
+    if status < 300 { .None } else { .Some(read_oc_error(text, "It answered with status $status")) }
+}
+
+priv fn OpenCode.at(c: OpenCode, rest: str) -> str { "/api/session/${c.session}$rest" }
+
+/// Whether anything works there.
+priv fn OpenCode.active(mut c: OpenCode, cancel: std.tasks.CancelToken) -> Vec<str> needs { OcNeeds } fails { Trouble } { read_oc_active(c.get("/api/session/active", cancel)?) }
+
+priv fn OpenCode.questions(mut c: OpenCode, cancel: std.tasks.CancelToken) -> Vec<OcSaid> needs { OcNeeds } fails { Trouble } {
+    let place = oc_place(c.start.folder)
+    read_oc_open(c.get("/api/permission/request$place", cancel)?, c.get("/api/form$place", cancel)?)
+}
+
+/// Refuses what nobody can answer.
+priv fn OpenCode.refuse(mut c: OpenCode, said: OcSaid, cancel: std.tasks.CancelToken) needs { OcNeeds } fails { Trouble } {
+    if !is_oc_id(said.session) { return }
+    match said.news {
+        .Asks { asked } => { let _ = c.put(.Post, "/api/session/${said.session}/permission/${asked.id}/reply", oc_decision(.None), 2, cancel)? }
+        .Form { form } => { let _ = c.put(.Delete, "/api/session/${said.session}/form/${form.id}", "", 2, cancel)? }
+        _ => ()
+    }
+}
+
+/// Asks whether it works without a turn, now and then. Nobody can answer its questions then.
+fn OpenCode.tend(mut c: OpenCode) -> bool needs { OcNeeds, Wire } fails { Trouble } {
+    c.wait(0)?
+    let now = std.sys.Clock.now()
+    if c.session.is_empty() || now < c.tended_at + OC_TEND_NS { return c.worked }
+    c.tended_at = now
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    provide { http.tls.Live, http.DnsLookup } {
+        c.worked = !c.active(never.token())?.is_empty()
+        if c.worked { for q in c.questions(never.token())? { c.refuse(q, never.token())? } }
+    }
+    c.worked
+}
+
+// ---------------------------------------------------------------- beginning
+
+/// Waits until it says where it listens, and asks for its version.
+priv fn OpenCode.greet(mut c: OpenCode, cancel: std.tasks.CancelToken) needs { OcNeeds } fails { Trouble } {
+    let until = std.sys.Clock.now() + OC_START_NS
+    while c.door.address.is_empty() {
+        if is_stopped(cancel) { fail .Stopped }
+        if std.sys.Clock.now() > until || c.printed.bytes.len() > MAX_LINE * 100 { fail .Broken { message: "It didn't say where it listens. $OC_OTHER_WAY" } }
+        let said = try c.wait(LOOK_NS)
+        if said is .Err(.Broken { message }) { fail .Broken { message: "$message. $OC_OTHER_WAY" } }
+        while c.printed.next() is .Some((from, end)) {
+            match read_oc_ready(std.text.from_utf8_lossy(c.printed.bytes.view_range(from, end))) {
+                .At { address } => { c.door.address = address.clone(); break }
+                .Elsewhere => fail .Broken { message: "It doesn't listen at 127.0.0.1, so it wasn't connected to" }
+                .No => ()
+            }
+        }
+    }
+    c.version = read_oc_version(c.get("/api/info", cancel)?)
+}
+
+priv const OC_OTHER_WAY: str = "An older OpenCode works with \"Connect through: ACP\", in Settings under Harnesses"
+
+/// It reads what a folder has only when it is first used, and its lists are empty until then.
+priv fn OpenCode.read_lists(mut c: OpenCode, cancel: std.tasks.CancelToken) needs { OcNeeds } fails { Trouble } {
+    let place = oc_place(c.start.folder)
+    let until = std.sys.Clock.now() + OC_READY_NS
+    loop {
+        c.modes = read_oc_modes(c.get("/api/agent$place", cancel)?)
+        if !c.modes.is_empty() { c.models = read_oc_models(c.get("/api/model$place", cancel)?) }
+        if !c.models.is_empty() || std.sys.Clock.now() > until { break }
+        c.wait(100 * MS)?
+    }
+    // Not all versions may have them, and nothing depends on it.
+    let commands = try c.get("/api/command$place", cancel)
+    match commands { .Ok(text) => c.commands = read_oc_commands(text), .Err(.Refused { .. }) => (), .Err(t) => fail t.clone() }
+}
+
+/// Begins a new conversation, or goes on with `session`.
+priv fn OpenCode.open(mut c: OpenCode, session: str, instructions: Option<str>, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    c.read_lists(cancel)?
+    let text = if session.is_empty() {
+        let (status, text) = c.ask(.Post, "/api/session", oc_new_session(c.start.folder), 1, cancel)?
+        if status >= 300 { fail .Refused { code: 0, message: read_oc_error(text, "It began no conversation, and answered with status $status") } }
+        text
+    } else {
+        if !is_oc_id(session) { fail .Refused { code: NOT_FOUND, message: "" } }
+        c.get("/api/session/$session", cancel)?
+    }
+    let .Some(found) = read_oc_session(text) else { fail .Broken { message: "It began a conversation without an ID" } }
+    // Two threads of ours would write to one conversation.
+    if !session.is_empty() && found.id != session { fail .Broken { message: "It went on with another conversation than the one it was asked for" } }
+    // It would work in that folder.
+    if !session.is_empty() && !found.folder.is_empty() && !is_same_folder(found.folder, c.start.folder) { fail .Refused { code: 0, message: "This conversation belongs to the folder ${tools.visible_name(found.folder)}. Start a new thread" } }
+    let path = "/api/experimental/session/${found.id}/instructions/entries/$OC_OURS"
+    // Those of an earlier turn stay in the conversation otherwise.
+    let kept = if instructions is .Some(words) && !words.trim().is_empty() { c.put(.Put, path, "{\"value\":${std.json.encode(words)}}", 3, cancel)? } else {
+        if !session.is_empty() { let _ = c.put(.Delete, path, "", 3, cancel)? }
+        .None
+    }
+    c.model = found.model.clone()
+    c.effort = found.effort.clone()
+    c.mode = found.mode.clone()
+    c.session = found.id.clone()
+    if session.is_empty() { on_event(.Session { id: found.id.clone() }) }
+    if kept is .Some(why) { fail .Refused { code: 0, message: "It didn't take your instructions. Remove them, or use \"Connect through: ACP\". It said: $why" } }
+}
+
+priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } { a == b || (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone()) }
+
+priv fn OpenCode.can(c: OpenCode) -> protocol.HarnessCan { protocol.HarnessCan { models: true, efforts: true, modes: true, commands: !c.commands.is_empty(), resume: true, instructions: true } }
+
+priv fn OpenCode.efforts(c: OpenCode) -> Vec<str> { if c.models.find({ m => m.info.id == c.model }) is .Some(m) { m.info.efforts.clone() } else { [] } }
+
+priv fn OpenCode.offers(c: OpenCode) -> protocol.HarnessEvent {
+    let efforts = c.efforts()
+    let effort: Option<str> = if efforts.is_empty() { .None } else { .Some(if c.effort.is_empty() { OC_EFFORT.clone() } else { c.effort.clone() }) }
+    .Offers { can: c.can(), efforts, modes: c.modes.clone(), commands: c.commands.clone(), effort, mode: if c.mode.is_empty() { .None } else { .Some(c.mode.clone()) } }
+}
+
+/// Sets what the turn asks for, as far as it differs. It takes any name, and only the turn would fail, so they are
+/// checked here.
+priv fn OpenCode.set_up(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken) needs { OcNeeds } fails { Trouble } {
+    let model = if turn.model.is_empty() { c.model.clone() } else { turn.model.clone() }
+    let known = c.models.find({ m => m.info.id == model })
+    if !turn.model.is_empty() && known.is_none() && !c.models.is_empty() { fail .Refused { code: 0, message: "It has no model \"${one_line(model)}\". Choose another one" } }
+    let efforts = if known is .Some(m) { m.info.efforts.clone() } else { [] }
+    let effort = if turn.effort is .Some(e) { if e == OC_EFFORT { "" } else { e.clone() } } else { c.effort.clone() }
+    // Another model may have other efforts, and then its own is the best guess.
+    if !efforts.contains(effort) { effort = "" }
+    if !model.is_empty() && (model != c.model || effort != c.effort) {
+        let .Some(chosen) = oc_model(model, effort) else { fail .Refused { code: 0, message: "It has no model \"${one_line(model)}\". Choose another one" } }
+        if c.put(.Post, c.at("/model"), "{\"model\":$chosen}", 3, cancel)? is .Some(why) { fail .Refused { code: 0, message: why } }
+        c.model = model
+        c.effort = effort
+    }
+    if turn.mode is .Some(m) && m != c.mode {
+        // Going on in another one could do things that the user didn't want.
+        if !c.modes.any({ x => x.id == m }) { fail .Refused { code: 0, message: "It has no mode \"${one_line(m)}\" any more. Choose another one" } }
+        if c.put(.Post, c.at("/agent"), "{\"agent\":${std.json.encode(m)}}", 3, cancel)? is .Some(why) { fail .Refused { code: 0, message: why } }
+        c.mode = m.clone()
+    }
+}
+
+// -------------------------------------------------------------------- a turn
+
+/// Whether this program has the conversation of `turn`, or none yet.
+fn OpenCode.is_fit_for(c: OpenCode, turn: protocol.HarnessTurn) -> bool { c.session.is_empty() || c.session == turn.session_id }
+
+/// Makes it ready, if it isn't, and has it answer.
+fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds, Wire } fails { Trouble } {
+    provide { http.tls.Live, http.DnsLookup } {
+        if c.door.address.is_empty() { c.greet(cancel)? }
+        let door = c.door.clone()
+        let feed: std.sync.Mutex<OcFeed> = std.sync.Mutex.new(OcFeed { lost: .Some(std.sys.Clock.now()) })
+        let done = std.tasks.CancelSource.new()
+        let result = scope {
+            let reader = fork { follow_oc(door, feed, done.token()) }
+            let ending = try c.run(turn, feed, cancel, answers, note, on_event)
+            done.cancel()
+            std.tasks.Task.join_ok(move reader)
+            ending
+        }
+        std.tasks.CancelSource.close(move done)
+        let _ = std.sync.Mutex.into_inner(move feed)
+        result?
+    }
+}
+
+priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
+    // Otherwise we would miss how it begins.
+    while feed.with({ mut f => f.lost.is_some() }) {
+        if is_stopped(cancel) { fail .Stopped }
+        if has_been_lost(feed) { fail .Broken { message: "It gives no news" } }
+        c.wait(LOOK_NS)?
+    }
+    if c.session.is_empty() { c.open(turn.session_id, turn.instructions, cancel, on_event)? }
+    c.set_up(turn, cancel)?
+    // What was said until now belongs to no turn of ours.
+    let _ = take_heard(feed)
+    on_event(c.offers())
+    if c.context is .Some(context) { on_event(.Context { context }) }
+    let g = OcTurn {}
+    c.send_text(mut g, turn.text, cancel)?
+    let sent_at = std.sys.Clock.now()
+    let quiet_since = sent_at
+    let noted_at = sent_at
+    let asked_at = sent_at
+    let end: OcEnd = loop {
+        if is_stopped(cancel) {
+            c.stop()?
+            for h in take_heard(feed) { if h is .Said { said } && said.news is .Step { .. } { c.count_step(mut g, said) } }
+            break OcEnd { how: "interrupted" }
+        }
+        let now = std.sys.Clock.now()
+        for (question, choice) in answers(0) {
+            let .Some(i) = g.t.questions.find_index({ q => q.id == question }) else { continue }
+            let .Some(q) = g.t.questions.try_remove(i) else { continue }
+            c.answer(mut g, q, choice, now, cancel, on_event)?
+            quiet_since = now
+        }
+        if g.t.due is .Some(at) && now >= at { c.tell(mut g, on_event) }
+        if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
+        let heard = take_heard(feed)
+        if heard.is_empty() {
+            c.wait(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
+            if has_been_lost(feed) { fail .Broken { message: "The connection to it broke" } }
+            if !g.t.questions.is_empty() { quiet_since = now; continue }
+            if is_too_silent(turn.start.entry, quiet_since, now) { fail .Broken { message: too_silent(turn.start.entry) } }
+            if now > std.num.max(quiet_since, asked_at) + OC_QUIET_NS {
+                asked_at = now
+                if c.look_whether_over(mut g, now, cancel, on_event)? is .Some(over) { break over }
+            }
+            continue
+        }
+        quiet_since = now
+        let over: Option<OcEnd> = .None
+        for h in heard {
+            over = match h { .Connected => c.catch_up(mut g, now, turn.never_asks, cancel, on_event)?, .Said { said } => c.hear(mut g, said, now, turn.never_asks, cancel, on_event)? }
+            if over.is_some() { break }
+        }
+        if move over is .Some(o) { break o }
+    }
+    c.tell(mut g, on_event)
+    c.note_others(note)
+    c.tended_at = 0
+    c.worked = false
+    if end.how == "failed" && end.kind != "aborted" && !is_stopped(cancel) { fail oc_trouble(end) }
+    let finish: protocol.Finish = if end.how != "succeeded" { .Cancelled } else { match g.finish { "length" => .MaxTokens, "content-filter" => .Refused, _ => .Complete } }
+    // Without any word about the cost, zero says nothing.
+    protocol.HarnessEnding { finish, usage: g.usage, estimate: if g.cost > 0.0 { .Some(g.cost) } else { .None } }
+}
+
+priv fn has_been_lost(feed: std.sync.Mutex<OcFeed>) -> bool needs { std.sys.Clock } { let since = feed.with({ mut f => f.lost }); since is .Some(at) && std.sys.Clock.now() > at + OC_LOST_NS }
+
+/// Sends the user's text. Its own commands have to go another way, where a message has no ID of ours.
+priv fn OpenCode.send_text(mut c: OpenCode, mut g: OcTurn, text: str, cancel: std.tasks.CancelToken) needs { OcNeeds } fails { Trouble } {
+    if text.starts_with("/") {
+        let end = std.text.find(text, " ") ?? text.len()
+        let name = text[1..end].clone()
+        if c.commands.any({ x => x.name == name }) {
+            let (status, said) = c.ask(.Post, c.at("/command"), oc_command(name, text[end..text.len()].trim()), 1, cancel)?
+            if status >= 300 { fail .Refused { code: 0, message: read_oc_error(said, "It answered with status $status") } }
+            return
+        }
+    }
+    // Like its own: the time first, then what makes it the only one.
+    let ms = (std.sys.Clock.wall().ns / 1000000).to_u64() * 4096 + 1
+    let id = std.bytes.Bytes.new()
+    id.push_hex(ms & 0xffffffffffff, 12, .Lower)
+    g.ours = "msg_${std.text.from_utf8_lossy(id.view_of())}${random_hex(7)}"
+    // With the same ID it counts once, so it can be sent again when an answer got lost.
+    let (status, said) = c.ask(.Post, c.at("/prompt"), oc_prompt(g.ours, text), 3, cancel)?
+    if status >= 300 { fail .Refused { code: 0, message: read_oc_error(said, "It answered with status $status") } }
+}
+
+/// Ends all that works there. Fails when something goes on, so that the program is ended.
+priv fn OpenCode.stop(mut c: OpenCode) needs { OcNeeds } fails { Trouble } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let until = std.sys.Clock.now() + OC_STOP_NS
+    // It may be about to begin with our message, so once isn't enough.
+    let still = 0
+    while still < 2 {
+        if std.sys.Clock.now() > until { fail .Broken { message: "It went on after it was stopped" } }
+        let all = c.active(never.token())?
+        still = if all.is_empty() { still + 1 } else { 0 }
+        if !all.contains(c.session) { all.push(c.session.clone()) }
+        for s in all { if is_oc_id(s) { let _ = c.ask(.Post, "/api/session/$s/interrupt", "", 2, never.token())? } }
+        c.wait(50 * MS)?
+    }
+}
+
+/// Nothing was said for a while. If it doesn't work any more, we missed how the turn ended.
+priv fn OpenCode.look_whether_over(mut c: OpenCode, mut g: OcTurn, now: u64, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) -> Option<OcEnd> needs { OcNeeds } fails { Trouble } {
+    if !c.active(cancel)?.is_empty() { return .None }
+    if c.catch_up(mut g, now, false, cancel, on_event)? is .Some(end) { return .Some(end) }
+    if !c.active(cancel)?.is_empty() || !g.t.questions.is_empty() { return .None }
+    if !g.is_ours && !g.ours.is_empty() { fail .Broken { message: "It took the message, but didn't begin to answer" } }
+    .Some(OcEnd { how: "succeeded" })
+}
+
+/// The connection stands again. Reads what was said meanwhile, and which questions are open.
+priv fn OpenCode.catch_up(mut c: OpenCode, mut g: OcTurn, now: u64, never_asks: bool, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) -> Option<OcEnd> needs { OcNeeds } fails { Trouble } {
+    g.round += 1
+    if !g.ours.is_empty() {
+        let text = c.get(c.at("/message?limit=$OC_MISSED&order=desc"), cancel)?
+        // In a long turn, our own message isn't among the newest any more.
+        let missed = read_oc_missed(text, g.ours) ?? if g.is_ours { read_oc_missed(text, "") ?? [] } else { [] }
+        for news in missed { if c.hear(mut g, OcSaid { session: c.session.clone(), news: news.clone() }, now, never_asks, cancel, on_event)? is .Some(end) { return .Some(end) } }
+    }
+    let open = c.questions(cancel)?
+    let gone = [o.request.clone() for o in g.open if !open.any({ s => match s.news { .Asks { asked } => asked.id == o.request, .Form { form } => form.id == o.request, _ => false } })]
+    for id in gone { g.settle(id, on_event) }
+    for said in open { let _ = c.hear(mut g, said, now, never_asks, cancel, on_event)? }
+    .None
+}
+
+/// A call of ours keeps its ID. One of a subagent, which has a conversation of its own, gets that in front.
+priv fn OpenCode.key_of(c: OpenCode, session: str, call: str) -> str { if session == c.session { call.clone() } else { "$session/$call" } }
+
+/// Takes in one piece of news. Answers how the turn ended, if it did.
+priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, never_asks: bool, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) -> Option<OcEnd> needs { OcNeeds } fails { Trouble } {
+    // The program works for this thread alone, so any other conversation is one of a subagent.
+    let ours = said.session == c.session
+    match said.news {
+        .Asks { asked } => { c.show_question(mut g, said.session, asked, now, cancel, on_event)?; return .None }
+        .Form { form } => { c.show_form(mut g, said.session, form, now, never_asks, cancel, on_event)?; return .None }
+        .Settled { id } => { g.settle(id, on_event); return .None }
+        .Step { .. } => { c.count_step(mut g, said); return .None }
+        .Created { title, .. } => { if g.names.len() < MAX_CALLS { g.names.insert(said.session.clone(), title.clone()) }; return .None }
+        .Notice { message, child } => { if ours { let _ = g.children.remove(child); let _ = g.came_back.insert(child.clone()); let _ = g.notices.insert(message.clone()) }; return .None }
+        .Delivered { message } => {
+            if ours && !g.notices.remove(message) && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true }
+            return .None
+        }
+        .Call { call, .. } => if !ours { c.show_call(mut g, said.session, call, now, on_event)?; return .None }
+        _ => if !ours { return .None }
+    }
+    // It may still be at something from before our message.
+    if !g.is_ours { return .None }
+    match said.news {
+        .Ends { how } => if how.how != "succeeded" || (g.children.is_empty() && g.notices.is_empty()) { return .Some(how.clone()) }
+        .Mode { id } => if !id.is_empty() && id != c.mode { c.mode = id.clone(); g.t.offers = true; g.t.wait_until(now) }
+        .Starts { item } => if g.items.lookup(item).is_none() { g.items.insert(item.clone(), OcItem { shown: 0, round: g.round }) }
+        .Text { item, text } => g.say(item, text, false, false, on_event)
+        .WholeText { item, text } => g.say(item, text, true, false, on_event)
+        .Thinking { item, text } => g.say(item, text, false, true, on_event)
+        .WholeThinking { item, text } => g.say(item, text, true, true, on_event)
+        .Call { call, child } => {
+            if !child.is_empty() && !g.came_back.contains(child) { let _ = g.children.insert(child.clone()) }
+            g.t.message = .None
+            c.show_call(mut g, said.session, call, now, on_event)?
+        }
+        .Retry { message, number, why } => g.t.change(CallChange { id: "retry:$message:$number", title: .Some("Try again (${number})"), kind: .Some(.Other), state: .Some(.Done), text: .Some(why.clone()) }, on_event)?
+        .Shortens { state, cost, why } => {
+            if state == .Open { g.shortened += 1 }
+            g.cost += cost
+            g.t.message = .None
+            g.t.change(CallChange { id: "shorten:${g.shortened}", title: .Some("Shorten the conversation"), kind: .Some(.Think), state: .Some(state), text: .Some(why.clone()) }, on_event)?
+        }
+        _ => ()
+    }
+    .None
+}
+
+/// Tells all that was gathered.
+priv fn OpenCode.tell(c: OpenCode, mut g: OcTurn, on_event: |protocol.HarnessEvent| -> ()) {
+    g.t.tell_changes(on_event)
+    if std.mem.replace(mut g.t.offers, false) { on_event(c.offers()) }
+}
+
+priv fn OpenCode.show_call(mut c: OpenCode, mut g: OcTurn, session: str, call: CallChange, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let change = CallChange { id: c.key_of(session, call.id), ..call.clone() }
+    if session != c.session && call.title is .Some(title) { change.title = .Some("${g.name_of(session)}: $title") }
+    g.t.change(change, on_event)?
+    if !g.t.changed.is_empty() { g.t.wait_until(now) }
+}
+
+priv fn OcTurn.name_of(g: OcTurn, session: str) -> str { let name = g.names.lookup(session) ?? ""; if name.is_empty() { "Subagent" } else { "Subagent \"$name\"" } }
+
+priv fn OpenCode.count_step(mut c: OpenCode, mut g: OcTurn, said: OcSaid) {
+    let .Step { message, usage, used, cost, finish } = said.news else { return }
+    // After a lost connection it comes again.
+    if !g.steps.insert("${said.session}:$message") { return }
+    let ours = said.session == c.session
+    // What it did before our message was counted then, or belongs to nothing.
+    if ours && !g.is_ours { return }
+    g.usage = .Some(add_usage(g.usage ?? protocol.Usage {}, usage))
+    g.cost += cost
+    if !ours { return }
+    g.finish = finish.clone()
+    if used > 0 && c.models.find({ m => m.info.id == c.model }) is .Some(m) && m.context > 0 { c.context = .Some(protocol.ContextUse { used, size: m.context }); g.t.context = c.context; if g.t.due.is_none() { g.t.due = .Some(0) } }
+}
+
+/// Shows a piece of a text, or what is missing of the whole.
+priv fn OcTurn.say(mut g: OcTurn, item: str, text: str, is_whole: bool, thinks: bool, on_event: |protocol.HarnessEvent| -> ()) {
+    let known = g.items.lookup(item)
+    let from = if is_whole && known is .Some(i) { i.shown } else { 0 }
+    if !is_whole {
+        let .Some(i) = known else { return }
+        // Pieces before it are missing. The whole text comes later.
+        if i.round != g.round { return }
+        g.items.insert(item.clone(), OcItem { shown: i.shown + text.len(), round: g.round })
+    } else { g.items.insert(item.clone(), OcItem { shown: std.num.max(from, text.len()), round: g.round }) }
+    if from >= text.len() || !text.is_char_boundary(from) { return }
+    let piece = text[from..text.len()].clone()
+    if thinks { g.t.message = .None; on_event(.Thinking { text: piece }); return }
+    let starts = g.t.message != .Some(item.clone())
+    g.t.message = .Some(item.clone())
+    on_event(.Text { text: piece, starts })
+}
+
+/// What a failed turn means.
+priv fn oc_trouble(e: OcEnd) -> Trouble {
+    let said = if e.message.trim().is_empty() { "It failed without saying why" } else { e.message.clone() }
+    match e.kind {
+        "provider.auth" => .Refused { code: NOT_LOGGED_IN, message: said }
+        "provider.context-overflow" => .Refused { code: 0, message: "The conversation is too long for this model. Start a new thread, or choose another model. $said" }
+        _ => .Refused { code: 0, message: said }
+    }
+}
+
+// ---------------------------------------------------------------- questions
+
+/// Somebody else answered it, or nobody waits for it any more.
+priv fn OcTurn.settle(mut g: OcTurn, request: str, on_event: |protocol.HarnessEvent| -> ()) {
+    let _ = g.settled.insert(request.clone())
+    let .Some(i) = g.open.find_index({ o => o.request == request }) else { return }
+    let .Some(o) = g.open.try_remove(i) else { return }
+    if g.t.questions.find_index({ q => q.id == o.id }) is .Some(at) && g.t.questions.try_remove(at) is .Some(q) { g.t.close_question(q, .None, on_event) }
+}
+
+/// It is open already, or was, or can't be answered.
+priv fn OcTurn.is_known(g: OcTurn, session: str, request: str) -> bool { !is_oc_id(session) || g.settled.contains(request) || g.open.any({ o => o.request == request }) }
+
+priv fn OpenCode.show_question(mut c: OpenCode, mut g: OcTurn, session: str, asked: OcAsked, now: u64, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    if g.is_known(session, asked.id) { return }
+    if g.t.questions.len() >= MAX_QUESTIONS { c.refuse(OcSaid { session: session.clone(), news: .Asks { asked: asked.clone() } }, cancel)?; return }
+    let change = asked.call.clone()
+    let is_whole = !change.partial
+    change.partial = false
+    if !change.id.is_empty() { change.id = c.key_of(session, change.id) }
+    let has_card = g.t.places.lookup(change.id) is .Some(i) && !g.t.calls[i].asked
+    if !has_card { change.title = .Some("${if session == c.session { "" } else { "${g.name_of(session)}: " }}${if asked.action.is_empty() { "A right" } else { one_line(asked.action) }}"); change.kind = .Some(oc_kind(asked.action)) }
+    let id = g.t.question_id(now)
+    let place = if change.id.is_empty() { g.t.own_card(change, id, on_event)? } else { g.t.card_for(change, id, on_event)? }
+    c.tell(mut g, on_event)
+    g.open.push(OcOpen { id: id.clone(), session: session.clone(), request: asked.id.clone() })
+    g.t.put_question(place, id, asked.id, asked.choices, change.more, is_whole, on_event)
+}
+
+priv fn OpenCode.show_form(mut c: OpenCode, mut g: OcTurn, session: str, form: OcForm, now: u64, never_asks: bool, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    if g.is_known(session, form.id) { return }
+    // Any choice of its own would be a decision that nobody made.
+    if never_asks && form.unanswered() is .Some(answer) {
+        let _ = g.settled.insert(form.id.clone())
+        let _ = c.put(.Post, "/api/session/$session/form/${form.id}/reply", answer, 3, cancel)?
+        return
+    }
+    if never_asks || !form.is_fit || g.t.questions.len() >= MAX_QUESTIONS {
+        let _ = g.settled.insert(form.id.clone())
+        if !never_asks { let _ = g.t.own_card(CallChange { id: "", title: .Some("Ask you in a way that BloodyHarness can't show yet"), kind: .Some(.Think), state: .Some(.Failed), text: .Some("It was told that you don't answer.") }, "form-${g.t.question_id(now)}", on_event)? }
+        c.refuse(OcSaid { session: session.clone(), news: .Form { form: form.clone() } }, cancel)?
+        return
+    }
+    c.ask_field(mut g, OcOpen { id: "", session: session.clone(), request: form.id.clone(), form: .Some(form.clone()) }, now, on_event)?
+}
+
+/// Shows the field of a form whose turn it is.
+priv fn OpenCode.ask_field(mut c: OpenCode, mut g: OcTurn, open: OcOpen, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let .Some(form) = open.form else { return }
+    let field = form.fields[open.at]
+    let (title, more) = field.words()
+    let id = g.t.question_id(now)
+    let place = g.t.own_card(CallChange { id: "", title: .Some(if open.session == c.session { title } else { "${g.name_of(open.session)}: $title" }), kind: .Some(.Think), text: .Some(more) }, id, on_event)?
+    c.tell(mut g, on_event)
+    g.open.push(OcOpen { id: id.clone(), ..open.clone() })
+    g.t.put_question(place, id, open.request, field.choices(), "", true, on_event)
+}
+
+/// Passes on what the user answered. A question that is gone meanwhile counts as refused.
+priv fn OpenCode.answer(mut c: OpenCode, mut g: OcTurn, q: OpenQuestion, choice: Option<str>, now: u64, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    let .Some(i) = g.open.find_index({ o => o.id == q.id }) else { return }
+    let .Some(o) = g.open.try_remove(i) else { return }
+    let base = "/api/session/${o.session}"
+    let .Some(form) = o.form else {
+        let _ = g.settled.insert(o.request.clone())
+        let refused = c.put(.Post, "$base/permission/${o.request}/reply", oc_decision(choice), 3, cancel)?
+        g.t.close_question(q, if refused.is_none() { choice.clone() } else { .None }, on_event)
+        return
+    }
+    let field = form.fields[o.at]
+    let .Some(value) = field.answer(choice) else {
+        let _ = g.settled.insert(o.request.clone())
+        let _ = c.put(.Delete, "$base/form/${o.request}", "", 3, cancel)?
+        g.t.close_question(q, .None, on_event)
+        return
+    }
+    g.t.close_question(q, choice, on_event)
+    let next = OcOpen { at: o.at + 1, ..o.clone() }
+    next.answers.push((field.key.clone(), value))
+    if next.at < form.fields.len() { c.ask_field(mut g, next, now, on_event)?; return }
+    let _ = g.settled.insert(o.request.clone())
+    let _ = c.put(.Post, "$base/form/${o.request}/reply", oc_answers(next.answers), 3, cancel)?
+}
+
+// ---------------------------------------------------------------- checking
+
+/// Tests one that has just been started. It asks no model, so it costs nothing.
+fn OpenCode.check(mut c: OpenCode, cancel: std.tasks.CancelToken, mut found: protocol.HarnessFound) needs { OcNeeds, Wire } {
+    let name = c.start.entry.name.clone()
+    provide { http.tls.Live, http.DnsLookup } {
+        if (try c.greet(cancel)) is .Err(t) { add_failed(mut found, .Answers, told(name, c.secrets, t, "").message, ""); return }
+        found.about.name = "OpenCode"
+        found.about.program_version = c.version.clone()
+        found.checks.push(protocol.HarnessCheck { step: .Version, state: if c.version.is_empty() { .Unknown } else { .Passed }, text: c.version.clone() })
+        found.checks.push(protocol.HarnessCheck { step: .Answers, state: .Passed, text: "OpenCode" })
+        if (try c.read_lists(cancel)) is .Err(t) { add_failed(mut found, .Models, told(name, c.secrets, t, "").message, ""); return }
+        // Some models need no login, so without one it isn't logged out as long as there are any.
+        let said = try c.get("/api/integration${oc_place(c.start.folder)}", cancel)
+        let logins = if said is .Ok(text) { read_oc_logins(text) } else { [] }
+        if logins.is_empty() && c.models.is_empty() { found.about.login = .LoggedOut; add_failed(mut found, .LoggedIn, "It has no models. Log in to a provider first", opencode_login(c.start.entry)); return }
+        if !logins.is_empty() { found.about.login = .LoggedIn }
+        found.checks.push(protocol.HarnessCheck { step: .LoggedIn, state: if logins.is_empty() { .Unknown } else { .Passed }, text: std.text.join(logins, ", ") })
+        found.about.can = c.can()
+        found.about.modes = c.modes.clone()
+        found.about.commands = c.commands.clone()
+        if c.models.is_empty() { found.checks.push(protocol.HarnessCheck { step: .Models, state: .Unknown, text: "It doesn't list any, and uses its own" }); return }
+        found.models = .Some([m.info.clone() for m in c.models])
+        found.checks.push(protocol.HarnessCheck { step: .Models, state: .Passed, text: if c.models.len() == 1 { "1 model" } else { "${c.models.len()} models" } })
+    }
+}

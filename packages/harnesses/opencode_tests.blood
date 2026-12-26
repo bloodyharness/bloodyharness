@@ -1,0 +1,75 @@
+/// Reading what `opencode serve` sends, as recorded of version 2.6.3. Whole conversations are tested in
+/// `packages/e2e/opencode_server_tests.blood`.
+namespace harnesses
+
+priv fn heard_oc(kind: str, body: str) -> OcNews {
+    let said = read_opencode("{\"id\":\"evt_1\",\"type\":\"$kind\",\"data\":{\"sessionID\":\"ses_1\",$body}}")
+    assert said.session == "ses_1"
+    said.news.clone()
+}
+
+test "events of OpenCode are told apart, and nothing odd gets through" {
+    for text in ["", "hello", "42", "[]", "{}", "{\"type\":\"session.text.delta\"}", "{\"type\":\"form.created\",\"data\":{}}", "{\"type\":\"session.text.delta\",\"data\":7}", "\u{0}"] { assert read_opencode(text) == OcSaid { session: "", news: .Other } }
+    for (kind, body) in [("later.kind", "\"a\":1"), ("session.tool.called", "\"id\":\"\",\"input\":{}"), ("session.tool.success", "\"content\":[]"), ("permission.asked", "\"id\":\"../x\",\"action\":\"edit\""), ("session.created", "\"title\":\"mine\""), ("session.inbox.enqueued", "\"inboxID\":\"msg_1\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":\"Hi\"}}")] { assert heard_oc(kind, body) == .Other }
+    assert heard_oc("session.text.delta", r#""assistantMessageID":"m","ordinal":2,"delta":"a\nb""#) == .Text { item: "m:text:2", text: "a\nb" }
+    assert heard_oc("session.reasoning.ended", r#""assistantMessageID":"m","ordinal":0,"text":"x","native":{}"#) == .WholeThinking { item: "m:thought:0", text: "x" }
+    assert heard_oc("session.execution.failed", r#""error":{"type":"provider.no-route","message":"Variant unavailable"}"#) == .Ends { how: OcEnd { how: "failed", kind: "provider.no-route", message: "Variant unavailable" } }
+    assert heard_oc("session.inbox.enqueued", r#""inboxID":"msg_2","item":{"type":"synthetic","payload":{"metadata":{"source":"subagent","childID":"ses_2","state":"completed"}}}"#) == .Notice { message: "msg_2", child: "ses_2" }
+    let .Step { usage, used, cost, .. } = heard_oc("session.step.ended", r#""assistantMessageID":"m","finish":"stop","tokens":{"input":60,"output":15,"reasoning":5,"cache":{"read":30,"write":10}},"cost":0.25"#) else { assert false; return }
+    assert usage == protocol.Usage { input_tokens: 100, output_tokens: 20, cached_tokens: 30, cache_write_tokens: 10, reasoning_tokens: 5 } && used == 120 && cost == 0.25
+}
+
+test "a change is shown as a diff, and a question with all that it carries" {
+    let .Asks { asked } = heard_oc("permission.asked", r#""id":"per_1","action":"edit","resources":["new.txt"],"save":["*"],"metadata":{"files":[{"file":"new.txt","patch":"Index: new.txt\n=====\n--- new.txt\n+++ new.txt\n@@ -0,0 +1,2 @@\n+one\n+two\n","status":"added"}]},"source":{"type":"tool","messageID":"m","id":"call_1"}"#) else { assert false; return }
+    assert asked.id == "per_1" && asked.call.id == "call_1" && asked.call.paths == .Some(["new.txt"]) && asked.call.more.contains("It asks for: edit (new.txt)") && asked.call.more.contains("also covers: *") && !asked.call.partial
+    assert asked.call.diff is .Some((d, false)) && d.starts_with("--- new.txt") && d.ends_with("+two\n")
+    assert [c.id.clone() for c in asked.choices] == [OC_ONCE, OC_ALWAYS, OC_REJECT]
+    // Without anything to keep, there is no "always".
+    let .Asks { asked: plain } = heard_oc("permission.asked", r#""id":"per_2","action":"shell","resources":["ls"],"danger":"high""#) else { assert false; return }
+    assert plain.choices.len() == 2 && plain.call.more.contains("danger: high") && plain.call.id.is_empty()
+    // What can't be shown can't be agreed to.
+    for body in [r#""resources":["x"]"#, r#""action":"edit","resources":[7]"#, "\"action\":\"edit\",\"message\":\"${std.text.repeat("x", 100000)}\""] {
+        assert heard_oc("permission.asked", "\"id\":\"per_3\",$body") is .Asks { asked: a } && a.call.partial
+    }
+    assert heard_oc("session.tool.success", r#""id":"c","content":[],"metadata":{"files":[{"file":"a","patch":"Binary"}]}"#) is .Call { call, .. } && call.diff is .Some((_, true))
+    for (choice, word) in [(Option<str>.Some("once"), "once"), (.Some("always"), "always"), (.Some("reject"), "reject"), (.Some("other"), "reject"), (.None, "reject")] { assert oc_decision(choice) == "{\"decision\":\"$word\"}" }
+}
+
+test "questions to the user are shown if all of them can be, and are answered together" {
+    let said = read_opencode(r#"{"type":"form.created","data":{"form":{"id":"frm_1","sessionID":"ses_1","title":"Questions","fields":[{"key":"q0","title":"H","description":"Which?","type":"string","options":[{"value":"A","label":"First","description":"a"},{"value":"B","label":"Second"}],"custom":true},{"key":"q1","type":"boolean","title":"Sure?"}]}}}"#)
+    let .Form { form } = said.news else { assert false; return }
+    assert said.session == "ses_1" && form.is_fit && form.fields.len() == 2 && form.fields[0].words() == ("Which?", "H\nFirst: a")
+    assert form.fields[0].answer(.Some("1")) == .Some("\"B\"") && form.fields[1].answer(.Some("1")) == .Some("false")
+    for wrong in [Option<str>.None, .Some("2"), .Some("reject"), .Some("-1")] { assert form.fields[0].answer(wrong).is_none() }
+    assert oc_answers([("q0", "\"B\""), ("q1", "true")]) == "{\"answer\":{\"q0\":\"B\",\"q1\":true}}"
+    // One that takes no text can't be told that nobody is there.
+    assert form.unanswered().is_none()
+    for field in [r#"{"key":"n","type":"number"}"#, r#"{"key":"t","type":"string"}"#, r#"{"key":"s","type":"string","options":[{"value":"a","label":"a"}],"when":[{"key":"n"}]}"#, r#"{"type":"boolean"}"#, r#"{"key":"h","type":"boolean","hidden":true}"#] {
+        let odd = read_opencode("{\"type\":\"form.created\",\"data\":{\"form\":{\"id\":\"frm_1\",\"sessionID\":\"s\",\"fields\":[$field]}}}")
+        assert odd.news is .Form { form: f } && !f.is_fit
+    }
+}
+
+test "only an address of this computer is connected to" {
+    assert read_oc_ready("{\"url\":\"http://127.0.0.1:4096\"}") == .At { address: "http://127.0.0.1:4096" }
+    for address in ["http://127.0.0.1:4096/x", "http://127.0.0.1:0", "http://127.0.0.1:70000", "http://127.0.0.1:1@evil.com", "https://127.0.0.1:1", "http://192.0.2.1:1", "http://localhost:1"] { assert read_oc_ready("{\"url\":\"$address\"}") == .Elsewhere }
+    for line in ["", "Ready", "{}", "{\"url\":7}"] { assert read_oc_ready(line) == .No }
+    assert oc_place("/a b/ü&c") == "?location%5Bdirectory%5D=/a%20b/%c3%bc%26c"
+    assert !is_oc_id("") && !is_oc_id("ses_/../x") && !is_oc_id("a?b") && is_oc_id("ses_d4e5F")
+}
+
+test "models have the provider in their name where it is needed" {
+    let models = read_oc_models(r#"{"data":[{"id":"small","providerID":"a","name":"Small","enabled":true,"variants":[],"limit":{"context":1000}},{"id":"small","providerID":"b","name":"Small","enabled":true,"variants":[{"id":"low"},{"id":"low"}]},{"id":"off","providerID":"a","enabled":false},{"id":"x"},7]}"#)
+    assert [m.info.id.clone() for m in models] == ["a/small", "b/small"] && models[0].info.name == "Small (a)" && models[0].context == 1000 && models[0].info.efforts.is_empty() && models[1].info.efforts == ["default", "low"]
+    assert oc_model("a/b/c", "low") == .Some("{\"providerID\":\"a\",\"id\":\"b/c\",\"variant\":\"low\"}") && oc_model("a/b", "default") == .Some("{\"providerID\":\"a\",\"id\":\"b\"}")
+    for wrong in ["", "a", "/a", "a/"] { assert oc_model(wrong, "").is_none() }
+    for text in ["", "7", "{}", "{\"data\":7}"] { assert read_oc_models(text).is_empty() && read_oc_modes(text).is_empty() && read_oc_active(text).is_empty() && read_oc_missed(text, "").is_none() }
+}
+
+test "what was missed is read from the messages, the oldest first" {
+    let text = r#"{"data":[{"id":"msg_4","type":"idle","outcome":"succeeded"},{"id":"msg_3","type":"assistant","time":{"streamed":2},"content":[{"type":"reasoning","text":"Hm"},{"type":"text","text":"Yes"},{"type":"tool","id":"c","name":"shell","state":{"status":"completed","input":{"command":"ls"},"content":[{"type":"text","text":"a"}]}}],"tokens":{"input":1,"output":1}},{"id":"msg_2","type":"user","text":"Hi"},{"id":"msg_1","type":"idle","outcome":"failed"}]}"#
+    let .Some(all) = read_oc_missed(text, "msg_2") else { assert false; return }
+    assert all[0] == .Delivered { message: "msg_2" } && all[2] == .WholeThinking { item: "msg_3:thought:0", text: "Hm" } && all[3] == .WholeText { item: "msg_3:text:0", text: "Yes" }
+    assert all[4] is .Call { call, .. } && call.title == .Some("ls") && all[5] is .Call { call, .. } && call.state == .Some(.Done) && all[6] is .Step { .. } && all[7] == .Ends { how: OcEnd { how: "succeeded" } } && all.len() == 8
+    assert read_oc_missed(text, "msg_9").is_none()
+}
