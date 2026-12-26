@@ -264,7 +264,7 @@ Try this in a folder that you can lose.
 - [ ] Moving with the arrows, ⌥ and ⌘, selecting with ⇧, Tab and Enter feel like in your editor.
 - [ ] Accents and Nepali input work, and the input popup is at the caret.
 - [ ] Type something, don't save, and quit after two seconds. Start again: the text is there, still unsaved, and the panel lists it under **Unsaved**.
-- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back.
+- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back. **Compare** shows what differs, red for the one on disk and green for yours. Escape or **Back to text** goes back, with your text as it was.
 - [ ] Type something into a file such as `.env` and close the window without saving. It asks first.
 - [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
@@ -287,6 +287,33 @@ Try this in a folder that you can lose.
 - [ ] Scroll with the wheel, the arrows, Page Down and the bar. Links and **Copy** at code work.
 - [ ] Type something, then look at the preview: it shows what isn't saved yet. ⌘S also saves from there.
 - [ ] **Settings > General > On this computer** can open Markdown files as a preview at once.
+
+## New: PDFs in the files panel (macOS)
+
+- [ ] Open a PDF of the project. Its pages are below each other, as wide as the panel, and sharp. The line at the bottom says which page you are at.
+- [ ] Scroll with wheel, arrows, Page Down, Home and End. Left and right go from page to page. The bar on the right moves fast through a long one.
+- [ ] Make the panel wider, or expand it: you stay at the same place, and the pages are sharp again after a moment.
+- [ ] A PDF with a password, and a file that only has the name of one, say why they can't be shown. **Show in Finder** leads to the file, from where another app can open it.
+- [ ] A PDF of a project on another machine looks the same.
+
+## New: PDFs in the files panel (Linux)
+
+Not tried on Linux yet: the parts were only tested with programs that stand in for the real ones.
+
+**Without the packages**
+
+- [ ] `which bwrap pdftoppm pdfinfo` says which are there. While `bwrap` or `pdftoppm` is missing, open a PDF: the panel says which package to install, and **Show its folder** opens the file manager. No page is drawn.
+- [ ] Install them, then open the PDF again. The app needs no restart.
+    - Debian, Ubuntu: `sudo apt install poppler-utils bubblewrap`
+    - Fedora: `sudo dnf install poppler-utils bubblewrap`
+    - Arch: `sudo pacman -S poppler bubblewrap`
+
+**With them**
+
+- [ ] The five steps for macOS above, with **Show its folder** in place of Show in Finder.
+- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer, and leave the system's settings as they are.
+- [ ] While you scroll through a long PDF, `ps -ef | grep pdftoppm` shows now and then one that was started by `bwrap`. After closing the file there is none.
+- [ ] From the source: `blood test packages/system --tag real` draws a page with the real programs.
 
 ## New: terminals
 
@@ -390,6 +417,22 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn a machine off. Its threads stay in the list, and one row says what is wrong. Nothing opens by itself.
 - [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
 - [ ] Filter, archive and ⌘K find threads of all machines.
+- [ ] Turn a machine off and restart the app. Its projects and threads are in the list at once, and nothing jumps when the others connect. A click on one of its threads says what is going on. Rename, pin and delete are grey.
+- [ ] Turn it on again. A click on one of its threads connects it, and the thread opens.
+- [ ] Settings, **On this computer**: switch off "Remember the lists of other machines". The folder `app/known` in `~/.bloodyharness` is empty then.
+- [ ] After a release that changes the server: a machine with the older one is updated without a question, and a line says so. **Machines** shows both numbers before and the new one after. A release that only changes the app updates no machine. While a reply or a program in a terminal runs there, the list says "Updates after its work".
+
+## New: updates
+
+`build/latest/bloodyharness --demo` shows all of it with pretend harnesses. In the real app, **Update** really runs the command that it shows.
+
+- [ ] **Settings > Updates** lists every machine with our server and the program of each harness, with the installed and the newest version.
+- [ ] **Update…** shows the exact command first. **Cancel** and Escape change nothing.
+- [ ] After an update, the row says from which version to which, and **Show its output** what the command printed. A thread of that harness goes on.
+- [ ] While a harness writes a reply, it can't be updated.
+- [ ] **Update all…** asks once for all machines, and says what it leaves out and why.
+- [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
+- [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
 
 ## Not in this version
 

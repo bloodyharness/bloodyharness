@@ -121,7 +121,7 @@ The Linux programs are static, so they don't depend on the system's libraries.
 | Versions | What the app does |
 |---|---|
 | Same protocol version | Connects. Offering a newer build quietly is [left out for now](#left-out-for-now) |
-| Server is older | "Update build-box?" Installs, sends `Shutdown { when: WhenQuiet }`, waits, reconnects. **Update now** stops replies, keeping their text |
+| Server is older | Updated [by itself](one-list.md#keeping-our-server-up-to-date) once nothing runs there. With "Ask first", or after a failure: "Update build-box?" Installs, sends `Shutdown { when: WhenQuiet }`, waits, reconnects. **Update now** stops replies, keeping their text |
 | Server is newer | "Update this app." Never installs an older server, or two computers would keep replacing each other's |
 | Installed through `Command` | Shows the versions. You update it yourself |
 
@@ -339,7 +339,7 @@ The menu for switching servers is gone since there is [one list for all machines
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
 | The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
-| Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. A quiet connection wakes every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
+| Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. macOS reports what is written into such a pipe, but not that its last writer has closed it. So after something has arrived, the client looks again after 20 ms, and then ever less often, up to every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
 

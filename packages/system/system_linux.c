@@ -256,6 +256,24 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
     return len;
 }
 
+// Only a system's own folders, so that nobody can put another program in the way.
+static const char TOOL_FOLDERS[] = "/usr/bin:/bin:/usr/local/bin:/run/current-system/sw/bin";
+
+int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
+                                     uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap) {
+    (void)program;
+    (void)program_len;
+    return bloodyharness_system_pdf_tools((const uint8_t *)TOOL_FOLDERS, sizeof TOOL_FOLDERS - 1, data, len, number, w, h, most_ms, most_mb, job, out, cap);
+}
+
+// Nothing here reads a PDF in our own process or with our own code.
+int64_t bloodyharness_system_pdf_sizes(const uint8_t *data, size_t len, uint8_t *out, size_t cap) { (void)data; (void)len; (void)out; (void)cap; return -PDF_NOBODY; }
+int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h, uint8_t *out, size_t cap) {
+    (void)data; (void)len; (void)number; (void)w; (void)h; (void)out; (void)cap;
+    return -PDF_NOBODY;
+}
+int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) { (void)number; (void)w; (void)h; return PDF_NOBODY; }
+
 // ------------------------------------------------------------------ the keychain
 
 // `client` asks the program `secret-tool` instead.
