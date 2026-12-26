@@ -184,6 +184,8 @@ Rules that follow from the traps:
 
 ### The first real try
 
+On 2026-12-26 the user ran it with the real Claude Code 2.1.358 on their own plan and said that it works. Which of the rows below they tried isn't noted, so each stays open until it is.
+
 One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about twenty messages, and settles every guess but those about later versions. The first row matters most, and can be sent once Claude Code is added.
 
 | Do | Expected | Settles |
