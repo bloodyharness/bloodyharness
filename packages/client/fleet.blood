@@ -156,7 +156,7 @@ priv fn FleetState.take(mut s: FleetState, id: str) -> Vec<protocol.Incoming> {
 
 // ------------------------------------------------------------------ the task
 
-priv bundle Machine = { tools.SystemCalls, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random }
+priv bundle Machine = { Keychain, tools.SystemCalls, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random }
 
 priv struct Running { id: str, target: Target, task: std.tasks.Task<(), std.tasks.NoError> }
 
@@ -166,9 +166,13 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
     scope {
         // The task that passes on what `ssh` asks, once something may.
         let answering = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let is_prepared = false
+        // At once if the keychain has something, so that the user can take it out without connecting first.
+        let is_prepared = !store.load_logins(fleet.base).is_empty()
+        if is_prepared && fleet.prepare_logins() { answering.push_linear(fork { fleet.answer_logins() }) }
         let links = Vec.new_linear<Running>()
         let others = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        // Starting a program can take a while the first time, and the list doesn't wait for that.
+        others.push_linear(fork { fleet.tell_own() })
         loop {
             let ask = fleet.asks.recv() catch { _ => break }
             let number = ask.number
@@ -216,6 +220,10 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
                 .Remove { server_id } => fleet.remove(number, server_id, mut links)
                 .Use { server_id } => fleet.use(number, server_id)
                 .AnswerLogin { question, answer } => { std.sync.Shared.with_mutex(fleet.logins, { mut l => l.answer(question, answer) }); fleet.tell(.Done { request: number }) }
+                .ForgetLogins { server_id } => match fleet.server(server_id) {
+                    .Ok(server) => { let way = way_to(fleet.ssh.home, server.reach); std.sync.Shared.with_mutex(fleet.logins, { mut l => l.forget_everywhere(way) }); fleet.tell(.Done { request: number }) }
+                    .Err(message) => fleet.refuse(number, message)
+                }
                 .SetAsking { on } => fleet.set_asking(number, on)
                 .Remember { server, list } => fleet.remember(number, server, list)
                 .SetRemembering { on } => fleet.set_remembering(number, on)
@@ -239,13 +247,16 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
 fn Fleet.prepare_logins(fleet: Fleet) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
     if !fleet.ssh.is_new_enough() { return false }
     let folder = try { make_login_folder()? } catch { _ => return false }
+    // Here, because a login may ask before the keychain has been looked at. If there is none, asking it says so.
+    let remembered = store.load_logins(fleet.base)
+    std.sync.Shared.with_mutex(fleet.logins, { mut l => l.has_chain = !remembered.is_empty(); l.remembered = remembered.clone() })
     std.sync.Shared.with_mutex(fleet.state, { mut s => s.login_folder = folder.clone() })
     true
 }
 
 fn Fleet.answer_logins(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
     let folder = std.sync.Shared.with_mutex(fleet.state, { mut s => s.login_folder.clone() })
-    answer_ssh(fleet.logins, folder)
+    answer_ssh(fleet.logins, folder, fleet.base, fleet.ssh.home)
 }
 
 /// How to start `ssh` now.
@@ -317,6 +328,22 @@ priv fn Fleet.tell_first(fleet: Fleet) needs { std.sys.Fs } {
     std.sync.Shared.with_mutex(fleet.state, { mut s => for n in std.mem.take(mut news) { s.tell(n.clone()) } })
 }
 
+/// What the server says that this app starts on this computer. It is asked itself, because nothing else here knows
+/// which one it is.
+fn Fleet.own_version(fleet: Fleet) -> Option<Version> needs { std.sys.Process } {
+    let .Local { server, .. } = fleet.here else { return .None }
+    let said = try { std.sys.Process.run_status(std.sys.Command { args: ["--version"], timeout_ns: OWN_VERSION_NS, ..std.sys.command(server.program) })? } catch { _ => return .None }
+    if said.status is .Code { code: 0 } { Version.parse(said.stdout.trim()) } else { .None }
+}
+priv const OWN_VERSION_NS: u64 = 20000000000u64
+
+fn Fleet.tell_own(fleet: Fleet) needs { std.sys.Process } { if fleet.own_version() is .Some(v) && v.build > 0 { fleet.tell(.Starts { build: v.build }) } }
+
+/// The number of the server that belongs at `target`, or 0.
+fn Fleet.build_for(fleet: Fleet, target: Target) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if target is .Local { .. } { if fleet.own_version() is .Some(v) { v.build } else { 0 } } else { carried_build(fleet.programs) }
+}
+
 fn Fleet.remember(fleet: Fleet, number: u64, server: protocol.SavedServer, list: protocol.KnownList) needs { std.sys.Fs } {
     let forgets = std.sync.Shared.with_mutex(fleet.state, { mut s => s.forgets_lists })
     // It is only a copy that is made again, so nobody has to know when it can't be written.
@@ -383,6 +410,7 @@ fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, mut links
     if moved { store.drop_known(fleet.base, wanted.id) }
     // A connection to the place it had before is of no use. The app connects again.
     if links.find_index({ l => l.id == wanted.id }) is .Some(i) && fleet.reach(wanted) is .Ok(t) && !t.is_same(links[i].target) { fleet.disconnect(wanted.id, mut links) }
+    std.sync.Shared.with_mutex(fleet.logins, { mut l => l.settle() })
     fleet.tell(.Saved { request: number, server_id: wanted.id.clone() })
 }
 
@@ -398,6 +426,7 @@ fn Fleet.remove(fleet: Fleet, number: u64, id: str, mut links: Vec<Running>) nee
     store.drop_known(fleet.base, id)
     fleet.disconnect(id, mut links)
     if before is .Ok(t) { std.sync.Shared.with_mutex(fleet.logins, { mut l => l.forget_way(t.way()) }) }
+    std.sync.Shared.with_mutex(fleet.logins, { mut l => l.settle() })
     fleet.tell(.Done { request: number })
 }
 
@@ -587,6 +616,7 @@ fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_r
 }
 
 fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
+    if server.reach is .Here { return fleet.put_here(number, server, stop_replies, unasked) }
     let .Some(way) = way_of(server.reach) else { return .Err(not_installed(only_ssh(server))) }
     let settings = fleet.settings()
     let asker = fleet.asker("", number, unasked)
@@ -614,6 +644,23 @@ fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_repli
     let target: Target = match fleet.reach(server) { .Ok(t) => t, .Err(why) => return .Err(not_installed(why)) }
     let (_, hurry) = fleet.wishes(number)
     if fleet.replace_running(number, target, stop_replies || hurry, unasked) is .Some(t) { .Err(t) } else { .Ok(version) }
+}
+
+/// The new program is on this computer already, so only the old server has to end. One that isn't older stays,
+/// also when the user asked.
+fn Fleet.put_here(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
+    let ours = fleet.own_version()
+    // Nobody can tell whether a development build is newer than what runs.
+    if unasked && !(ours is .Some(v) && v.build > 0) { return .Err(not_installed("The server of this app has no number, so nothing is updated by itself.")) }
+    fleet.tell(.Installing { request: number, state: .Looking })
+    let looked: Result<bool, protocol.Trouble> = if unasked { fleet.wait_for_rest(number, server) } else {
+        match fleet.look_at_work(number, fleet.here) { .Ok(doing) => .Ok(doing is .IsOurs), .Err(t) => .Err(t) }
+    }
+    match looked { .Ok(is_ours) => { if is_ours { return .Ok("") } }, .Err(t) => return .Err(t) }
+    fleet.tell(.Installing { request: number, state: .WaitingForReplies })
+    let (_, hurry) = fleet.wishes(number)
+    if fleet.replace_running(number, fleet.here, stop_replies || hurry, unasked) is .Some(t) { return .Err(t) }
+    .Ok(if ours is .Some(v) { v.text() } else { "" })
 }
 
 /// Waits until nothing runs there, or the user doesn't want to wait. True if ours or a newer one answers there by now,
@@ -651,8 +698,8 @@ fn Fleet.look_at_work(fleet: Fleet, number: u64, target: Target) -> Result<Doing
     result
 }
 
-fn Fleet.wait_for_status(fleet: Fleet, number: u64, link: Link) -> Result<Doing, protocol.Trouble> needs { std.sys.Fs, std.tasks.Tasks } {
-    let ours = carried_build(fleet.programs)
+fn Fleet.wait_for_status(fleet: Fleet, number: u64, link: Link) -> Result<Doing, protocol.Trouble> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let ours = fleet.build_for(link.target)
     // The app can use an older build of the same protocol, so a shell that waits may be in use, too.
     let is_usable = false
     provide { Connected(link) } {
@@ -676,7 +723,7 @@ fn Fleet.wait_for_status(fleet: Fleet, number: u64, link: Link) -> Result<Doing,
 
 /// Asks the server that runs there to end, and waits until it has. The next connection starts the new one.
 fn Fleet.replace_running(fleet: Fleet, number: u64, target: Target, stop_replies: bool, unasked: bool) -> Option<protocol.Trouble> needs { Machine, std.tasks.Tasks } {
-    let link = Link { target: target.to_copy(), inbox: std.sync.Shared.new_mutex(Inbox { awaits_update: true, spares_from: carried_build(fleet.programs), asks: !unasked }), asker: .Some(fleet.asker("", number, unasked)) }
+    let link = Link { target: target.to_copy(), inbox: std.sync.Shared.new_mutex(Inbox { awaits_update: true, spares_from: fleet.build_for(target), asks: !unasked }), asker: .Some(fleet.asker("", number, unasked)) }
     defer link.close()
     let result: Option<protocol.Trouble> = .None
     scope {
@@ -687,16 +734,16 @@ fn Fleet.replace_running(fleet: Fleet, number: u64, target: Target, stop_replies
     result
 }
 
-fn Fleet.wait_for_new(fleet: Fleet, number: u64, link: Link, stop_replies: bool) -> Option<protocol.Trouble> needs { std.sys.Fs, std.tasks.Tasks } {
-    let ours = carried_build(fleet.programs)
+fn Fleet.wait_for_new(fleet: Fleet, number: u64, link: Link, stop_replies: bool) -> Option<protocol.Trouble> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let ours = fleet.build_for(link.target)
     provide { Connected(link) } {
         let hurried = stop_replies
-        let asked = protocol.Harness.send(.Shutdown { when: if stop_replies { .Now } else { .WhenQuiet } })
+        let asked = protocol.Harness.send(.Shutdown { when: if stop_replies { .Now } else { .WhenQuiet }, replaced: true })
         let was_told = false
         // Turns to wait before asking again, so that a broken network isn't tried without a pause.
         let pause: Option<u64> = .None
         loop {
-            if pause is .Some(n) { pause = if n > 0 { .Some(n - 1) } else { asked = protocol.Harness.send(.Shutdown { when: .WhenQuiet }); .None } }
+            if pause is .Some(n) { pause = if n > 0 { .Some(n - 1) } else { asked = protocol.Harness.send(.Shutdown { when: .WhenQuiet, replaced: true }); .None } }
             let (stopped, hurry) = fleet.wishes(number)
             if stopped { return .Some(not_installed("The new server is in place, but the old one still runs until its replies are done. You stopped waiting for it.")) }
             for item in protocol.Harness.poll() {
@@ -721,7 +768,7 @@ fn Fleet.wait_for_new(fleet: Fleet, number: u64, link: Link, stop_replies: bool)
                     _ => ()
                 }
             }
-            if hurry && !hurried { hurried = true; asked = protocol.Harness.send(.Shutdown { when: .Now }); was_told = false }
+            if hurry && !hurried { hurried = true; asked = protocol.Harness.send(.Shutdown { when: .Now, replaced: true }); was_told = false }
             std.tasks.sleep(std.time.nanos(WATCH_NS)) catch { _ => return .Some(not_installed("The app was closed.")) }
         }
     }

@@ -1,6 +1,6 @@
 # 0012: Reach other machines only with the system's SSH
 
-Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwords, and a server can have a key file. That is written, but not tested yet, and the keychain is missing.
+Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwords, and a server can have a key file. A password can also stay in the keychain, which has only been tried with pretend ones.
 
 **Proposal.** Run the installed `ssh` program with the user's own config. When `ssh` needs an answer, such as a password, a passphrase or a code, the app shows its question and passes the answer on. Never turn off the check of host keys.
 
@@ -12,7 +12,7 @@ Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwor
 
 **New machines.** The app shows the fingerprint from `ssh` and asks, with "no" as the default. Otherwise a first connection would still need a terminal.
 
-**Passwords.** They are kept only in the app's memory, until it closes. The user can choose to keep one in the system's keychain. They are never in our files, arguments, variables, logs or errors.
+**Passwords.** They are kept only in the app's memory, until it closes. The user can choose to keep one in the system's keychain: each time anew, and only after it worked. We note for which machines, so that removing a server removes it there too. They are never in our files, arguments, variables, logs or errors.
 
 **Who can get a password anyway.** A command that a model runs has the user's rights, so this matters. Asking at the app's socket isn't enough: the caller must know the secret of a login that is under way, and must have been started by that `ssh`. What remains:
 

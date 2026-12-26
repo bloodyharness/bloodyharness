@@ -1,11 +1,14 @@
 # One list for all machines
 
-Status: agreed, 2026-12-26. Steps 1 to 4 are built. The rest of the table (step 5) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. All five steps are built. It changes how [remote servers](phase-2.md) look, not how they are reached.
 
 ## What became different while building
 
-- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K and the first line of Settings lead there too.
-- **Settings and Reports** are those of the shown machine. "Another machine…" in Settings and the buttons in **Machines** lead to the others. Closing them leads back.
+- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K leads there too.
+- **Settings** are those of one machine, and "For: … ▾" at the top names it. Another choice shows the same page of that machine. Closing Settings leads back to where you were. Notifications, updates and the look of the app are the same for all, so "For" isn't there.
+- **Reports** has one "For: … ▾" for both Export and Delete, not a name on each. Choosing one machine in the filter chooses it there too. The Reports button in **Machines** opens the page with that filter set.
+- **Adding up** happens in the app: each server counts its own records, and none learns of the others. What was read before a connection was lost still counts.
+- **A search in messages** runs on each machine by itself, at most a few hundred matches from each. Matches of other machines stand below those of the shown one, with the machine's name.
 - **A machine's name** in the list stands where + and ⋯ appear when you point at a project, so nothing moves.
 - **The archive** of all machines is one list already in step 1.
 - **The first connection** is not one dialog with three steps. The questions that already existed come in turn, with "Connecting to…" between them.
@@ -78,13 +81,13 @@ The server menu, its shortcut and "Add a server…" go. The line about the conne
 |---|---|---|
 | Filter, "Next thread" | All | |
 | ⌘K: threads and projects | All | The machine's name behind each remote one |
-| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected" |
+| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected". A machine whose server is too old has a line of its own: "lab, which has an older server. Update it in Machines" |
 | ⌘K: actions and models | The machine of the open thread | |
 | Selecting several threads | All. Each machine gets its part | A failure names the machine |
-| Archived threads | All, grouped by time | Names those that aren't connected |
+| Archived threads | All, grouped by time | Names those that aren't connected or are too old, unless they were read before. Each row says its machine, until the pointer brings ⋯ |
 | Unread marks | All, at the thread | |
 | Notifications, number on the icon | All, as today | With "Show titles and text" on, the machine's name stands in the title |
-| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected". Accounts of two machines are never one line, even with the same name |
+| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected", or "which has an older server", as for the search. Accounts of two machines are never one line, even with the same name |
 | Files and terminals | The machine of the open thread | |
 | Export and delete in Reports | One machine, chosen first | The button names it |
 
@@ -181,8 +184,15 @@ The user allows the app to copy and update our own program without a question. S
 - **A development build has no number** and updates nothing by itself: one with changes that aren't committed.
 - **Only to a newer version, never back.** The program is checked before it replaces the old one, as [today](phase-2.md). If it fails, the old one stays, the list says why, and the app doesn't try again by itself with the same version.
 - **Only our own program in `~/.bloodyharness/bin`,** and only where the login works without asking. The first installation on a machine always asks. A server reached by a command of your own is never replaced.
-- **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**.
-- **If two computers use one machine,** the app on the other may be too old afterwards. It then says that the server is newer and that this app needs an update.
+- **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**. This computer has it too.
+- **If two computers use one machine,** the app on the other connects to the new server by itself: the old one says that it ends for another version, not for good. Servers up to build 339 don't say that yet, so when one of those is replaced, the other app stays disconnected until someone uses that machine in it. That app may be too old afterwards. It then says that the server is newer and that this app needs an update.
+
+**This computer's own server follows the same rules.** An app that was updated may find the older server still running, because threads and terminals outlive the app. Nothing has to be sent, so the app only asks it to end once nothing runs in it, and starts its own.
+
+- The number to compare with comes from the server program beside the app, which says it with `--version`. It isn't always the one in `programs.json`.
+- **While something runs,** an older server that works stays in use, and the list says nothing. **Machines** shows "Update now…".
+- **One of an older protocol** can't be used, so below the list it says "Updates after its work" and **What to do…**. The question whether to stop it only comes by itself if the update fails, or in a development build.
+- **Two apps on one computer:** the one with the newer server replaces it. The other waits three seconds before it would start its own, so the older one doesn't come back in between.
 
 Updating a harness is something else: it changes a program of the user's, so it needs their yes each time. That is a separate task.
 

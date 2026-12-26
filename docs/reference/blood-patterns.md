@@ -66,6 +66,9 @@ for t in move tasks { std.tasks.Task.join_ok(move t) }
 - A program started with `env: .None` inherits the test's environment. Replace it, or the test may use the real `~/.bloodyharness`.
 - Run `blood lint` on tests too: an unused variable there can mean the test checks nothing.
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` really runs every test again.
+- **Up to 512 tests in a package make one test program. From the 513th on, each folder makes a program of its own,** also of at most 512. Each program of the app costs 14 to 25 s, even if nothing changed. So the app's tests lie in two folders only: `packages/app` and `packages/app/tests`. Put new ones there, not beside the code in a subfolder. `scripts/check.sh` says so if one is elsewhere.
+- To see where the time of a test run goes, add `--self-profile`. `emit` with `cohort:app (17 tests direct)` is one test program. `--self-profile-trace FILE` has all of them in order. `scripts/check.sh` keeps those of its last run in `build/tests.trace` and `build/e2e.trace`, and says how long each part took.
+- Tests of one program run at the same time, on all cores. A slow test with a loop over sizes or states is quicker as one test for each.
 - A helper that takes a closure and needs `Tasks` counts as parallel, so its closure can't use `assert` or `http.Tls` unless the helper is `@inline`.
 - Test a package by its path: `blood test packages/protocol`. `blood test protocol` ran for over four minutes without a result.
 - Close a temp folder with `defer std.r#test.TempDir.close(move d)?` straight after creating it.

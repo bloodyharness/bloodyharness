@@ -38,3 +38,12 @@ What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. 
 ## Look things up
 
 `blood guide list` shows all topics. `blood guide packages` lists the packages, and `blood guide ui` covers the UI.
+
+## Wishes for Blood
+
+What only a change in Blood itself can solve. Seen with Blood 0.0.22.
+
+- **Fonts on Linux (`ui`):** a character that the chosen font lacks is looked up in one other font only: DejaVu Sans if it is installed, otherwise Noto Sans. What that one lacks is an empty box, and coloured emoji aren't drawn. Read in `text_linux.c`, not tried. Wished: ask Fontconfig for a font that has the character, for drawing and for measuring. Until then our own signs are icons and never characters, and `fonts-dejavu-core` helps with the signs in replies and terminals.
+- **The cache:** Blood empties its cache at about 10 GB and takes fetched packages with it, so a build can fail with "cannot read safe package tree". `blood pkg fetch` brings them back. Wished: leave packages that a lock file names.
+- **Named pipes on macOS (`std.sys.Poll`):** the end of a named pipe wakes nobody. We look again soon after something has arrived, and then less and less often.
+- **Waiting for a program and for something else at once:** std can't do it with an `IoChild`, so `packages/client` lets `ssh` write into a named pipe.
