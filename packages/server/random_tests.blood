@@ -1,18 +1,42 @@
 /// Several clients do everything at once to the same few threads, over a slow disk.
 namespace server
 
-/// Every step on a thread's file takes a moment, never the same one.
-layer Uneven(turn: std.sync.Shared<std.sync.Atomic<u64>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+/// Every step on a thread's file takes a moment, never the same one. Files in messages are always old enough to be
+/// cleaned up. `lost` gets those that are gone although their thread names them.
+layer Uneven(turn: std.sync.Shared<std.sync.Atomic<u64>>, lost: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
     fn thread(id: str) -> protocol.Thread fails { protocol.Error } { rest(turn); let t = protocol.Store.thread(id)?; rest(turn); t }
-    fn save_thread(thread: protocol.Thread) fails { protocol.Error } { rest(turn); protocol.Store.save_thread(thread)?; rest(turn) }
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        rest(turn)
+        note_lost(thread, "before it was saved", lost)
+        protocol.Store.save_thread(thread)?
+        rest(turn)
+    }
+    fn keep_attachment(thread_id: str, from: Option<str>, attachment: protocol.Attachment) fails { protocol.Error } { protocol.Store.keep_attachment(thread_id, from, attachment)?; rest(turn) }
+    fn old_attachments(_before: i64) -> Vec<str> fails { protocol.Error } { let all = protocol.Store.old_attachments(testkit.LATER)?; rest(turn); all }
+    fn clean_attachments(thread_id: str, in_use: Vec<str>, _before: i64) fails { protocol.Error } {
+        rest(turn)
+        protocol.Store.clean_attachments(thread_id, in_use, testkit.LATER)?
+        if (try protocol.Store.thread(thread_id)) is .Ok(t) { note_lost(t, "after cleaning up", lost) }
+    }
     fn delete_thread(id: str) fails { protocol.Error } { rest(turn); protocol.Store.delete_thread(id)?; rest(turn) }
     fn save_project(project: protocol.Project) fails { protocol.Error } { rest(turn); protocol.Store.save_project(project)?; rest(turn) }
     ..
 }
 
+/// The files that a thread names and doesn't have.
+priv fn note_lost(t: protocol.Thread, when: str, lost: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { protocol.Store } {
+    for a in protocol.attachments_of(t) { if (try protocol.Store.attachment_bytes(t.id, a, 0, 1)) is .Err(_) { lost.with_mutex { mut l => l.push("${a.name} of ${t.id} $when") } } }
+}
+
 priv fn rest(turn: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.tasks.Tasks } {
     let n = turn.with({ t => t.fetch_add(1, .AcqRel) })
     std.tasks.sleep(std.time.millis(((n.wrapping_mul(2654435761) >> 7) % 4).to_i64())) catch { _ => () }
+}
+
+/// The ID of any version of a thread, and that of one of the messages that it shows. Empty ones if there are none.
+priv fn some_message(t: protocol.Thread, r: u64, role: protocol.Role) -> (str, str) {
+    let all = [m.id.clone() for m in t.messages if m.role == role]
+    (if t.branches.is_empty() { "" } else { t.branches[(r >> 20) % t.branches.len()].id.clone() }, if all.is_empty() { "" } else { all[(r >> 20) % all.len()].clone() })
 }
 
 /// What a client was promised about the messages that it queued or sent.
@@ -26,7 +50,9 @@ priv fn play(b: Bench, client: u64, ids: Vec<str>, count: u64, promises: std.syn
         r = (r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
         let id = ids[(r >> 40) % ids.len()].clone()
         let text = "c$client-$n"
-        let what = (r >> 33) % 16
+        let what = (r >> 33) % 26
+        // Of a message, a version of it or a draft.
+        let files: Vec<str> = if what >= 16 && what <= 20 { [t.attach(b, "$text.txt", text).id] } else { [] }
         let command: protocol.Command = match what {
             0 | 1 | 2 => .QueueMessage { thread_id: id.clone(), text: text.clone() }
             3 => .SendNow { thread_id: id.clone(), text: text.clone() }
@@ -38,11 +64,19 @@ priv fn play(b: Bench, client: u64, ids: Vec<str>, count: u64, promises: std.syn
             12 => .CompactNow { thread_id: id.clone(), hint: "" }
             13 => .SetDraft { thread_id: id.clone(), text: text.clone(), writer: "w$client" }
             14 => .OpenThread { thread_id: id.clone() }
+            16 | 17 => .QueueMessage { thread_id: id.clone(), text: text.clone(), attachments: files.clone() }
+            18 => .SetDraft { thread_id: id.clone(), text: text.clone(), writer: "w$client", attachments: .Some(files.clone()) }
+            19 => .SetNewDraft { project_id: .None, text: "", writer: "w$client", attachments: .Some(files.clone()) }
+            20 | 21 => { let (_, message_id) = some_message(t.open(b, id).0, r, .User); .EditMessage { thread_id: id.clone(), message_id, text: text.clone(), attachments: files.clone() } }
+            22 => { let (_, message_id) = some_message(t.open(b, id).0, r, .Assistant); .Regenerate { thread_id: id.clone(), message_id } }
+            23 => { let (branch_id, _) = some_message(t.open(b, id).0, r, .User); .SelectBranch { thread_id: id.clone(), branch_id } }
+            24 => { let (_, message_id) = some_message(t.open(b, id).0, r, .Assistant); .ForkThread { thread_id: id.clone(), message_id } }
+            25 => { b.core.clean_files(); .Status }
             _ => if n > count / 2 && id == ids[0] { .DeleteThread { thread_id: id.clone() } } else { .ListThreads }
         }
         let o = t.ask(b, command)
         if refused_with(o) == .Some(.TimedOut) { promises.with_mutex { mut p => p.broken.push("no answer to $command") }; return }
-        if what <= 4 && (is_done(o) || is_started(o)) {
+        if (what <= 4 || what == 16 || what == 17 || what == 20 || what == 21) && (is_done(o) || is_started(o)) {
             // Its thread may be gone by now.
             let file = try protocol.Store.thread(id)
             if file is .Ok(f) && all_written(f).count({ w => w == text }) != 1 { promises.with_mutex { mut p => p.broken.push("$text was answered, but isn't in the file once") } }
@@ -68,7 +102,9 @@ test "whatever clients do at once to the same threads, files agree with what the
     defer std.sync.Shared.release_atomic(move turn)
     let promises = std.sync.Shared.new_mutex<Promises>(Promises {})
     defer std.sync.Shared.release_mutex(move promises)
-    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Uneven(turn) } {
+    let lost = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lost)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Uneven(turn, lost) } {
         with_client { b, mut t, account =>
             let ids = [t.thread(b, account, if i % 2 == 0 { "ok" } else { "quick" }) for i in 0..3]
             everyone(b, mut t, ids, promises)
@@ -78,6 +114,12 @@ test "whatever clients do at once to the same threads, files agree with what the
             b.core.save_drafts(false)
             let _ = t.ask(b, .Status)
             assert promises.with_mutex({ mut p => p.broken.clone() }) == []
+            // A last time, with all that anything names.
+            b.core.clean_files()
+            for d in b.core.state.with({ mut s => s.new_drafts.clone() }) { for a in d.attachments { if (try protocol.Store.attachment_bytes("", a, 0, 1)) is .Err(_) { lost.with_mutex { mut l => l.push("${a.name} of a new draft") } } } }
+            // Copies too, of which nobody here has the IDs.
+            for x in protocol.Store.thread_summaries() { if (try protocol.Store.thread(x.id)) is .Ok(f) { note_lost(f, "in the end", lost) } }
+            assert lost.with_mutex({ mut l => l.clone() }) == []
             assert !t.log.any({ o => o is .Event { notice } && notice.event is .Reload })
             for id in ids {
                 let told = believed(t.log, id)
@@ -122,4 +164,81 @@ priv fn believed(log: Vec<Outgoing>, id: str) -> Believed {
         }
     }
     b
+}
+
+/// What a client was told about its answers: the thread, the call, and whether it said yes.
+struct Answers { given: Vec<(str, str, bool)> = [], done: u64 = 0 }
+
+/// Asks, answers and stops at random, in threads whose tools ask.
+priv fn ask_and_answer(b: Bench, client: u64, ids: Vec<str>, project: str, count: u64, answers: std.sync.Shared<std.sync.Mutex<Answers>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    let r = client * 104729 + 7
+    for n in 0..count {
+        r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        let id = ids[(r >> 40) % ids.len()].clone()
+        let what = (r >> 33) % 16
+        if what <= 3 { let _ = t.ask(b, .SendMessage { thread_id: id.clone(), text: "c$client-$n" }) }
+        else if what == 4 { let _ = t.ask(b, .StopReply { thread_id: id.clone() }) }
+        // Ask again from here on.
+        else if what == 5 { let _ = t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.Ask) } }) }
+        else if what == 6 { let _ = t.ask(b, .SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions {} }) }
+        else if open_question(b, id) is .Some(call) {
+            let answer: protocol.Answer = match what { 7 | 8 => .Refuse { note: "no" }, 9 => .AllowInThread, 10 => .AllowInProject, _ => .Allow }
+            let says_yes = !(answer is .Refuse { .. })
+            if is_done(t.ask(b, .AnswerTool { thread_id: id.clone(), call_id: call.clone(), answer })) { answers.with_mutex { mut a => a.given.push((id.clone(), call.clone(), says_yes)) } }
+        } else { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    }
+    answers.with_mutex { mut a => a.done += 1 }
+}
+
+priv fn four_at_once(b: Bench, ids: Vec<str>, project: str, answers: std.sync.Shared<std.sync.Mutex<Answers>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for c in 0..4u64 { tasks.push_linear(fork { ask_and_answer(b, c + 10, ids, project, 150, answers) }) }
+        for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
+test "however questions are answered at once, each call runs at most once, and never after a no" {
+    let turn = std.sync.Shared.new_atomic<u64>(1)
+    defer std.sync.Shared.release_atomic(move turn)
+    let lost = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lost)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let answers = std.sync.Shared.new_mutex<Answers>(Answers {})
+    defer std.sync.Shared.release_mutex(move answers)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Uneven(turn, lost) } {
+        with_tools { b, mut t, account, project =>
+            let ids = [t.project_thread(b, account, project, name) for name in ["ls", "run-twice", "edit", "twice"]]
+            four_at_once(b, ids, project, answers)
+            for id in ids { let _ = t.ask(b, .StopReply { thread_id: id.clone() }) }
+            assert b.is_free()
+            let given = answers.with_mutex({ mut a => a.given.clone() })
+            // It is worth nothing if hardly anything happened.
+            assert given.count({ g => g.2 }) > 20 && given.count({ g => !g.2 }) > 5
+            let (may_have_run, done) = (0u64, 0u64)
+            for id in ids {
+                let thread = protocol.Store.thread(id)?
+                for m in thread.messages {
+                    assert m.status != .Streaming
+                    for p in m.parts {
+                        let .ToolCall { id: call, .. } = p.body else { continue }
+                        let results = [x.clone() for x in m.parts if x.body is .ToolResult { id: of, .. } && of == call]
+                        assert results.len() == 1
+                        let .ToolResult { outcome, .. } = results[0].body else { continue }
+                        if outcome == .Done { done += 1 }
+                        if outcome == .Done || outcome == .Stopped { may_have_run += 1 }
+                        // One answer counted, and it was followed, unless a Stop came first.
+                        let said = [g.2 for g in given if g.0 == id && g.1 == call]
+                        assert said.len() <= 1
+                        if said.len() == 1 && !said[0] { assert outcome == .Refused || outcome == .Stopped }
+                        if said.len() == 1 && said[0] { assert outcome != .Refused }
+                    }
+                }
+            }
+            let ran = log.with_mutex({ mut l => l.count({ x => x.starts_with("run ") }) })
+            assert ran >= done && ran <= may_have_run
+        }?
+    }
 }

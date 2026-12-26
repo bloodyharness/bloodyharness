@@ -1,6 +1,6 @@
 # Images and files in messages
 
-Status: designed, 2026-12-26, not built. The [questions](#questions-for-you) and [what Blood can't do](#what-blood-can-and-cant-do) come before building.
+Status: designed 2026-12-26. Step 1, text files, is built, and [this is how](#text-files-as-built). The rest is a plan. For the [questions](#questions) we go by defaults until you answer.
 
 ## What it does
 
@@ -12,7 +12,7 @@ For a file of the project, naming it with `@` will be better: the model reads it
 
 `data/files/<thread>/<id>.<ending>`, beside the thread and never inside it. The thread only has an entry in `Message.attachments`:
 
-`Attachment { id, name, kind, media_type, bytes, width, height, pages }`
+`Attachment { id, name, media_type, bytes, tokens }`. Pictures and PDFs will add their size and pages.
 
 - **A new field of the message, not a new kind of part.** An app or server from before can't read an unknown kind of part and would lose the thread. It skips an unknown field.
 - **A file never changes once it is sent.** What was sent stays as it was ([0011](../decisions/0011-history-only-grows.md)), so each picture is made ready once, before it is first sent, and that version is the one kept.
@@ -79,21 +79,21 @@ The price list alone can't say no. It has this for all 10,839 of its models, but
 
 ## Protocol
 
-Announced as `files`. The app shows nothing of this without it.
+Announced as `attachments`, since `files` is the panel with the project's files. The app shows nothing of this without it.
 
 A message is at most 16 MB of JSON, so files travel in pieces of **1 MB**, as base64. Small pieces also let the events of a running reply through in between.
 
 | Command | Answer |
 |---|---|
-| `StartFile { name, media_type, bytes, hash }` | `File { id, have }`. `have` says from where to go on |
-| `FilePiece { id, at, data }` | `Done`, once it is on the disk |
-| `EndFile { id }` | `FileReady { attachment }` after checking size, hash and content, or why not |
-| `GetFile { thread_id, file_id, at }` | `FileData { data, at, bytes }`, one piece |
-| `DropFile { id }` | `Done`. Only for one that wasn't sent |
+| `StartAttachment { path, bytes, hash, writer }` | `AttachmentStarted { attachment_id, have, is_secret }`. `have` says from where to go on |
+| `AttachmentPiece { attachment_id, at, data }` | `Done`, once it is on the disk |
+| `EndAttachment { attachment_id }` | `AttachmentReady { attachment }` after checking size, hash and content, or why not |
+| `GetAttachment { thread_id, attachment_id, from }` | `AttachmentData { data, next }`, one piece |
+| `DropAttachment { attachment_id }` | `Done`. Only for one that wasn't sent |
 
-`SendMessage`, `EditMessage` and `Queue…` get `files: [id]`, and so does a draft.
+`SendMessage`, `EditMessage`, `QueueMessage`, `SendNow` and drafts get `attachments`, a list of IDs.
 
-- **One piece is on its way at a time** for each file. After a lost connection the app asks with the same hash and goes on at `have`. Nothing is sent twice.
+- **One piece is on its way at a time** for each file. After a lost connection the app asks with the same hash and goes on at `have`. Nothing is sent twice. Only an unfinished file of the same window is found by its hash, so nobody can find out which files a server has.
 - **Remote servers** need nothing more: it is the same connection. The tile shows how far it is, and Send waits for it.
 - **The app keeps small pictures** in memory, up to 64 MB, and fetches others when they come into view. It never gets a path on the server.
 
@@ -159,7 +159,7 @@ Read in version 0.0.22. Only reading and writing pictures was tried, on macOS:
 
 Each can be released by itself.
 
-1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export.
+1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export. **Built.**
 2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary.
 3. **PDF.**
 4. **Harnesses**, once the first real one runs.
@@ -167,8 +167,25 @@ Each can be released by itself.
 
 Before 2, someone with keys should send one small picture to each provider that you use.
 
-## Questions for you
+## Text files as built
 
-1. **Is it fine to start without dropping?** Paste, a button and a typed path work on macOS now.
-2. **Always make pictures smaller, to 2,000 points?** It is cheaper and works everywhere. Very fine print in a large screenshot can get lost. The setting allows more.
-3. **Should pictures go to the model that writes summaries?** They cost again there, but otherwise it can't know what was in them.
+- **What the model gets:** `[The user attached the file "notes.txt". Its content follows.]`, the text and `[End of the file "notes.txt"]`, before the words of the message. These words must never change, because threads that have them are sent again ([0011](../decisions/0011-history-only-grows.md)). They are put in just before a request, so the thread's file stays small.
+- **`media_type` is text, not a list of kinds,** so that an app from before can read a thread with a kind it doesn't know.
+- **`tokens`** is an estimate the server makes once, for compacting.
+- **A new file** is in `data/files/new/` until a message, the queue or a draft of a thread names it. Then the thread gets its own, as a hard link or else a copy. So each thread can be deleted alone.
+- **Cleaning up** happens after a new file, at most once a day, and only takes what is older than a day and named by nothing. Drafts count, however old they are, and so does what only the server's memory has yet. A file that a draft has just let go stays for one more round, because the message that takes it may still be on its way. **A thread or a list of drafts that can't be read counts as naming everything**, and so does one of which only a copy is left. Nothing of it is deleted.
+- **Secrets:** for a file whose name usually means keys, the tile asks before anything of it is sent. Not with "Never asks". The list is the one for tools.
+- **The user's computer:** choosing, pasting and a written path mean files of the computer with the app. With a server on another machine, an offered path says "On this computer".
+- **Send waits** for files that are on their way, and says what stands in its way.
+- **A message can have only files.** Its title then comes from their names.
+- **Harnesses** refuse files until step 4, and the app shows no way to add them there.
+- **A queued message** keeps its files. Its text can be changed, its files can't.
+- **An export** names files. One with the files in a folder isn't built.
+
+## Questions
+
+Until you answer, these count:
+
+1. **Start without dropping.** Paste, a button and a written path work. No own code against macOS: we ask Blood for the event.
+2. **Pictures are made smaller, to 2,000 points,** with "Keep the original size" as a choice, within the provider's limits. The tile says when one was made smaller.
+3. **Pictures go to the model that writes summaries only if it can see them and a setting says so.** The setting is off at first, because it costs. Without it, the summary has their names and what was said about them.

@@ -25,7 +25,7 @@ In the app, the thread list shows which threads are working, finished but unread
 
 Taken in this order, and never the other way round:
 
-1. **A thread's own lock** (`Core.hold`). Nobody ever holds two.
+1. **A thread's own lock** (`Core.hold`). Nobody holds two, except `save_copy` in a fork: it also takes that of the new thread. Only the clean-up of files can want that one too, and it holds no other, so nobody can wait in a circle.
 2. **`accounts`**: accounts with their keys and model lists, and harness entries with what they say about themselves.
 3. **`projects`**: projects, settings, saved prompts and the drafts of threads that don't exist yet.
 4. **`Active.saving`**: one save of a reply at a time. **`noting_terminals`**: the same for the list of terminals. Nobody holds both.
@@ -36,7 +36,7 @@ Nobody waits for a provider, a tool, a harness or the user while holding 1 to 5.
 
 ### What each part needs
 
-Before, one lock, `editing`, covered all of this. It stays only for parts that haven't moved yet, and is taken before all others. These were its users:
+Until December 2026 one lock, `editing`, covered all of this. It is gone, and these were its users:
 
 | Where | What it protects | Lock now |
 |---|---|---|
@@ -49,7 +49,8 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 | `change_thread`: rename, model, pin, archive, permissions, instructions, rating, view, title | the same | thread |
 | `edit_queued`, `remove_queued`, `move_queued` | the same, and each message in one place | thread |
 | `select_branch`, `delete_thread` | the same. Deleting a thread that works stops it first, like Stop | thread |
-| `fork_thread` | the first thread and its files stay until they are copied | the first thread's. The new one needs none, because nobody knows its ID yet |
+| `fork_thread` | the first thread and its files stay until they are copied | the first thread's |
+| `save_copy` in it | the files of the copy are there before the copy is, and mustn't look like those of a thread that is gone | also the new thread's, until it is saved |
 | `export_thread`, `get_tool_detail`, `write_title` | one state of the thread. The export has a hash, so pieces of two states never mix | as `current_thread` |
 | `open_thread`, `current_thread` | an answer holds every event up to its number | thread, and none while a reply is active: then all is in `state` |
 | `begin_idle`, the end of `compact_idle` | no reply starts while a thread is compacted | thread |
@@ -71,6 +72,12 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 | `families`: what runs for a model, whose programs may not use the server | a new connection sees the whole list or none of it | `state`, in one step each |
 | the terminals themselves | what they show and who looks at them | none of these: only a terminal's own task touches it |
 | what the user sees of files (`show_files`, `find_names`, watching) | nothing: it is only read | none |
+| `launch`, `push_queued`: files of a message | a file is the thread's own before anything that names it is saved | thread |
+| `set_draft` with other files than before | the same, until the draft in memory names them. With the same files, or none, everything happens in one step in `state` | thread |
+| `set_new_draft` with files | what it names is still among the new files | projects |
+| `clean_files` | nothing goes that a thread names, or is about to name | each thread's, one after another. A thread that is gone is looked at again while holding it. For new files projects, as for the drafts that name them. The disk is searched before, without a lock |
+| a file that a draft has just let go | the message with it may still be on its way | none: `State.spared` keeps it for one clean-up, and its thread goes on knowing it |
+| sending the pieces of a file | nobody else knows its ID | none |
 | `take_text`: saving what the user wrote into a file | each text in pieces has one owner; nobody changes the file between comparing and replacing | `state`, in one step each, for the pieces under way. Then the file tools' own lock of that file, which the model's tools take too. None of the others is held meanwhile |
 | `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
 | `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
@@ -81,6 +88,14 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 **The life of a thread's lock.** It is made in `state` when the first task asks for it, and counts who holds it or waits for it. The last one to let go removes it, also in `state`. It doesn't depend on whether the thread exists. So two tasks never hold different locks for one thread, also not when a late command follows its deletion.
 
 **A place for a reply.** Between the check and the moment a reply is active lies a save. So the check notes the thread in `State.starting`, in one step with the check. It counts as active for the limits, for a quiet stop and for the end of the server, until the reply is active or couldn't start.
+
+**For whoever merges a branch from before this** (such as `wave12/claude-code`), where `core.editing` no longer compiles:
+
+1. About one thread: `core.hold(id)` and `defer core.let_go(id)`. Under it, read with `core.held_thread(id)`, never `current_thread`, which would wait for itself.
+2. About accounts, keys, models or harness entries: `core.accounts`. About projects, settings, prompts or new drafts: `core.projects`, or `core.with_projects`. Take them in the order above.
+3. Before a reply starts: `core.take_place(id)`, only then read the entry, and `core.give_place_back(id)` if it fails.
+4. To stop something: `core.halt(id)` first, then hold the thread, then `core.stop_held(id)`.
+5. Never call a provider, a harness or a tool, or wait for the user, while holding any of them. Add a line to the table.
 
 ## Use `fork`, not `par_map`
 
