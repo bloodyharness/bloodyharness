@@ -166,7 +166,7 @@ Nobody has compared these with the real service. Don't rely on them in code.
 ## What is missing
 
 - **Refused with a clear message:** `background`, `conversation`, `prompt`, structured output, more than one choice, audio, streaming a stored response, the old `functions`, and forms of `tool_choice` other than `none`, `auto`, `required` and one named function.
-- **Accepted but ignored:** tools that OpenAI runs itself, such as web search, `stop`, `seed`, log probabilities, sounds and files.
+- **Accepted but ignored:** `client_metadata`, which Codex sends and the specification leaves out, tools that OpenAI runs itself, such as web search, `stop`, `seed`, log probabilities, sounds and files.
 - **Simplified:** strict mode is checked only at the top level of a schema, a token is roughly a word, rate limit counts never change, and prompt caching doesn't exist.
 - **HTTP:** version 1.1 only, no TLS, and no request bodies in chunks. Requests may be up to 64 MiB. OpenAI takes 512 MB.
 

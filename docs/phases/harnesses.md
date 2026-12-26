@@ -289,7 +289,7 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 
 ## Codex
 
-Not installed here. Version 0.180.0, Apache 2.0. [Documentation](https://learn.chatgpt.com/docs/app-server).
+Version 0.180.0, Apache 2.0. [Documentation](https://learn.chatgpt.com/docs/app-server).
 
 **May we?** OpenAI says: "App-server authentication has never been permitted for commercial or hosted services." Local and open-source apps that exist already may go on, and it recommends moving to "Sign in with ChatGPT". For your own use on your own machines we see no problem. Before giving the app to others, ask OpenAI. An API key works in any case.
 
@@ -301,12 +301,21 @@ Not installed here. Version 0.180.0, Apache 2.0. [Documentation](https://learn.c
 
 ### How we will connect
 
-Built on 26 December 2026 from the [documentation](https://learn.chatgpt.com/docs/app-server) and the [schema](https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/json) that Codex generates from its own code, and tested with a pretend one (`mock-harness codex`). **The real program was never started.** What to look at first with it:
+Built on 26 December 2026 from the [documentation](https://learn.chatgpt.com/docs/app-server) and the [schema](https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/json). On the same day it was compared with the schema that version 0.180.0 writes by itself (`codex app-server generate-json-schema`), and tried with that program, without a login: `packages/e2e/codex_real_tests.blood`, tag `real`. It runs there in a box, with settings of its own and `mock-openai` as its provider. The user's `~/.codex` stays closed, except for the folder of the program, which lies in it.
 
-1. Whether `thread/resume` takes the user's sandbox and approval settings again, or keeps those of the last turn. Nobody says. So after each resume we ask for a new conversation that is never saved (`ephemeral`), read what the user's own settings allow, and send exactly that if the old conversation has other rights. If Codex doesn't say it, "Default" is refused in that conversation. Within a running program, a mode counts "for this turn and subsequent turns", as the schema says, and "Default" sends the first rights back, with every message from then on, because Codex can refuse a message and then nothing of it counts.
-2. The words of the error for a conversation that is gone. We look for "no rollout" and "not found".
-3. Whether `item/started` always comes before the question about a change of files. Without it, the change can only be refused.
-4. What a new file's `diff` holds. We take it for the whole text of the file.
+What the real one showed:
+
+1. **An old conversation goes on with the rights of its last turn,** "Full access" too. So after each `thread/resume` we ask for a new conversation that is never saved (`ephemeral`), read what the user's own settings allow, and send exactly that if the old one has other rights. Within a running program, a mode counts "for this turn and subsequent turns", and "Default" sends the first rights back, with every message from then on, because Codex can refuse a message and then nothing of it counts.
+2. **A permission profile of the user's own can't be given back.** `sandbox` leaves out what only a profile can say, such as a folder in the project that is locked, and Codex then really forgets that rule. So once such a conversation had another mode, "Default" is refused there, and a new thread is needed. The modes "Read only" and "Work in the project" don't have the rules of a profile either.
+3. **A conversation that is gone** is "no rollout found for thread id …".
+4. **`item/started` came before the question** in every change that was tried. Without it, the change can only be refused.
+5. **`diff` of a new file is its whole text.** For a changed one it is a diff without a head.
+6. **`turn/interrupt` leaves a running command alone.** So if a call is still open when Codex says that the turn has ended, we end the program with everything that it started, and the next message starts it again. That includes what earlier replies left running.
+7. Commands come as `/bin/zsh -lc '…'`. We show what is inside, if it is exactly that.
+8. It lists `availableDecisions` for a question, without "for this session", but takes that answer, and then doesn't ask again about the same command.
+9. In its settings, `approvals_reviewer` can have a model answer its questions. "Default" leaves that as it is, and the other modes ask the user.
+
+Not tried, as the box doesn't let Codex's own sandbox begin: a command that succeeds inside of it. Nor a real login, a plan and its limits, subagents, MCP servers, web search, questions about the network and for more rights. Not shown yet: pictures that it makes, and its reviews.
 
 - **One `codex app-server` for each thread,** as with ACP, with JSON lines over its input and output. We say `initialize` as `bloodyharness`, without the experimental parts, so that only what OpenAI calls stable is used.
 - **A conversation** begins with `thread/start` and goes on with `thread/resume` and `excludeTurns`, because we have our own copy. A message is `turn/start` with its text, model and effort. The user's instructions go into `developerInstructions`, which adds to Codex's own instead of replacing them. It takes the place of a `developer_instructions` in the user's Codex settings, so it is only sent when there are any here.
