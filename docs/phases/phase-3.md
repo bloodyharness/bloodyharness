@@ -162,7 +162,7 @@ Also configurable: the list of secret file patterns, exact commands that are alw
 
 - When asked, you can allow once, for the thread, or for the project. A question about edits shows the diff, and one about a command shows all of it.
 - An answer belongs to one call, whose arguments can't change while it waits. With several windows open, the first answer counts.
-- Waiting for an answer doesn't count as work, so an idle server can still exit. The call then ends as `Stopped`.
+- Waiting for an answer doesn't count as work, so an idle server can still exit. The next one [asks again](waiting-questions.md).
 - A thread that never asks says so all the time, next to the model name. Turning the mode on explains once what it means. Stop always works.
 - Changing the mode applies from the next tool call.
 

@@ -69,6 +69,8 @@ Linux can be a real computer, a cloud machine or a virtual machine on the Mac. T
 
 The lead doesn't wait for the end of a wave with step 4. The user wants a new version as soon as a feature is ready in both the server and the app, if no version is running. If one is, the new version waits until it is closed.
 
+**A Mac that sleeps breaks a check.** `scripts/check.sh` ends with the tests that failed and with when the Mac slept meanwhile (`scripts/slept.sh`). A failure stays one. In the seconds between two sleeps there is often no network, so also tests that ran then can fail. `caffeinate -s` only works on mains power: without it, a Mac with an open lid sleeps a second after its cable is out. `caffeinate -is` also counts on battery, but nothing keeps a closed one awake.
+
 Real API keys are used only by the lead, and only in the last wave. Builders use recorded streams.
 
 ## Starting programs on macOS
