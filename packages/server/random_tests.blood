@@ -1,0 +1,125 @@
+/// Several clients do everything at once to the same few threads, over a slow disk.
+namespace server
+
+/// Every step on a thread's file takes a moment, never the same one.
+layer Uneven(turn: std.sync.Shared<std.sync.Atomic<u64>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn thread(id: str) -> protocol.Thread fails { protocol.Error } { rest(turn); let t = protocol.Store.thread(id)?; rest(turn); t }
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } { rest(turn); protocol.Store.save_thread(thread)?; rest(turn) }
+    fn delete_thread(id: str) fails { protocol.Error } { rest(turn); protocol.Store.delete_thread(id)?; rest(turn) }
+    fn save_project(project: protocol.Project) fails { protocol.Error } { rest(turn); protocol.Store.save_project(project)?; rest(turn) }
+    ..
+}
+
+priv fn rest(turn: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.tasks.Tasks } {
+    let n = turn.with({ t => t.fetch_add(1, .AcqRel) })
+    std.tasks.sleep(std.time.millis(((n.wrapping_mul(2654435761) >> 7) % 4).to_i64())) catch { _ => () }
+}
+
+/// What a client was promised about the messages that it queued or sent.
+struct Promises { kept: Vec<(str, str)> = [], broken: Vec<str> = [], done: u64 = 0 }
+
+/// `count` random commands of one client. After each answer, the file must already say what was answered.
+priv fn play(b: Bench, client: u64, ids: Vec<str>, count: u64, promises: std.sync.Shared<std.sync.Mutex<Promises>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    let r = client * 7919 + 13
+    for n in 0..count {
+        r = (r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407))
+        let id = ids[(r >> 40) % ids.len()].clone()
+        let text = "c$client-$n"
+        let what = (r >> 33) % 16
+        let command: protocol.Command = match what {
+            0 | 1 | 2 => .QueueMessage { thread_id: id.clone(), text: text.clone() }
+            3 => .SendNow { thread_id: id.clone(), text: text.clone() }
+            4 => .SendMessage { thread_id: id.clone(), text: text.clone() }
+            5 | 6 | 7 => .StopReply { thread_id: id.clone() }
+            8 | 9 => .RenameThread { thread_id: id.clone(), title: text.clone() }
+            10 => .PinThread { thread_id: id.clone(), pinned: n % 2 == 0 }
+            11 => .ArchiveThread { thread_id: id.clone(), archived: n % 2 == 0 }
+            12 => .CompactNow { thread_id: id.clone(), hint: "" }
+            13 => .SetDraft { thread_id: id.clone(), text: text.clone(), writer: "w$client" }
+            14 => .OpenThread { thread_id: id.clone() }
+            _ => if n > count / 2 && id == ids[0] { .DeleteThread { thread_id: id.clone() } } else { .ListThreads }
+        }
+        let o = t.ask(b, command)
+        if refused_with(o) == .Some(.TimedOut) { promises.with_mutex { mut p => p.broken.push("no answer to $command") }; return }
+        if what <= 4 && (is_done(o) || is_started(o)) {
+            // Its thread may be gone by now.
+            let file = try protocol.Store.thread(id)
+            if file is .Ok(f) && all_written(f).count({ w => w == text }) != 1 { promises.with_mutex { mut p => p.broken.push("$text was answered, but isn't in the file once") } }
+            promises.with_mutex { mut p => p.kept.push((id.clone(), text.clone())) }
+        }
+    }
+}
+
+priv fn play_to_end(b: Bench, client: u64, ids: Vec<str>, promises: std.sync.Shared<std.sync.Mutex<Promises>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    play(b, client, ids, 120, promises)
+    promises.with_mutex { mut p => p.done += 1 }
+}
+
+/// With the messages of other versions.
+priv fn all_written(t: protocol.Thread) -> Vec<str> {
+    let all = written(t)
+    for x in t.branches { for m in x.messages { if m.role == .User { all.push(said(m)) } } }
+    all
+}
+
+test "whatever clients do at once to the same threads, files agree with what they were told" {
+    let turn = std.sync.Shared.new_atomic<u64>(1)
+    defer std.sync.Shared.release_atomic(move turn)
+    let promises = std.sync.Shared.new_mutex<Promises>(Promises {})
+    defer std.sync.Shared.release_mutex(move promises)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Uneven(turn) } {
+        with_client { b, mut t, account =>
+            let ids = [t.thread(b, account, if i % 2 == 0 { "ok" } else { "quick" }) for i in 0..3]
+            everyone(b, mut t, ids, promises)
+            for id in ids { let _ = t.ask(b, .StopReply { thread_id: id.clone() }) }
+            assert b.is_free() && b.core.state.with({ mut s => s.active.len() + s.idle.len() }) == 0
+            // The drafts are written a little later.
+            b.core.save_drafts(false)
+            let _ = t.ask(b, .Status)
+            assert promises.with_mutex({ mut p => p.broken.clone() }) == []
+            assert !t.log.any({ o => o is .Event { notice } && notice.event is .Reload })
+            for id in ids {
+                let told = believed(t.log, id)
+                let file = try protocol.Store.thread(id)
+                if file is .Err(_) { assert told.gone && !told.back; continue }
+                let .Ok(f) = file else { continue }
+                assert !told.gone
+                assert f.title == told.last.title && f.pinned == told.last.pinned && f.archived == told.last.archived
+                assert [q.text.clone() for q in f.queue.messages] == told.queue
+                if told.draft is .Some(d) { assert f.draft == d }
+                assert !f.messages.any({ m => m.status == .Streaming })
+                let all = all_written(f)
+                for (at, text) in promises.with_mutex({ mut p => p.kept.clone() }) { if at == id { assert all.count({ w => w == text }) == 1 } }
+            }
+        }?
+    }
+}
+
+/// Four clients at once, while `t` only listens.
+priv fn everyone(b: Bench, mut t: Tester, ids: Vec<str>, promises: std.sync.Shared<std.sync.Mutex<Promises>>) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for c in 0..4u64 { tasks.push_linear(fork { play_to_end(b, c + 10, ids, promises) }) }
+        while promises.with_mutex({ mut p => p.done }) < 4 { t.log.append_move(b.core.take(t.client)); std.tasks.sleep(std.time.millis(2)) catch { _ => () } }
+        for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
+/// What a client knows of a thread from the events alone.
+struct Believed { last: protocol.ThreadSummary = protocol.ThreadSummary { id: "" }, queue: Vec<str> = [], draft: Option<str> = .None, gone: bool = false, back: bool = false }
+
+priv fn believed(log: Vec<Outgoing>, id: str) -> Believed {
+    let b = Believed {}
+    for o in log {
+        let .Event { notice } = o else { continue }
+        match notice.event {
+            .ThreadChanged { thread } => if thread.id == id { b.last = thread.clone(); if b.gone { b.back = true } }
+            .ThreadDeleted { thread_id } => if thread_id == id { b.gone = true }
+            .QueueChanged { thread_id, queue } => if thread_id == id { b.queue = [q.text.clone() for q in queue.messages] }
+            .DraftChanged { thread_id, text, .. } => if thread_id == id { b.draft = .Some(text.clone()) }
+            _ => ()
+        }
+    }
+    b
+}

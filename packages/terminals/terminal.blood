@@ -1,0 +1,538 @@
+/// One terminal. A task of its own has the program and the screen. Everyone else puts what they want into its
+/// [[Inbox]] and never waits for it.
+namespace terminals
+
+/// Not more than 60 screens a second.
+priv const PACE_NS: u64 = 16000000
+/// How much a program may print that nobody has seen before it waits, while an app looks. Without one, how much it
+/// may print in each [[PACE_NS]].
+priv const BUDGET: u64 = 1048576
+/// An app that hasn't looked again for this long has put the terminal aside, and holds nothing up.
+priv const AWAY_NS: u64 = 2000000000
+/// How long a program may ask to hold back the picture while it draws.
+priv const HOLD_NS: u64 = 1000000000
+/// When to look what runs, after something happened, and while something does.
+priv const LOOK_NS: u64 = 300000000
+priv const LOOK_AGAIN_NS: u64 = 2000000000
+/// How long nothing may have been typed or printed before a shell counts as waiting. It may still have to read what
+/// was typed.
+priv const QUIET_NS: u64 = 2000000000
+/// How long nothing may be printed before the past is packed.
+priv const PACK_NS: u64 = 1000000000
+/// How often others hear of a new title.
+priv const TELL_NS: u64 = 1000000000
+/// How often to look whether the note about what runs still finds it.
+priv const NOTE_NS: u64 = 10000000000
+/// How long a shell gets to say goodbye, and then all that is left.
+priv const GOODBYE_NS: u64 = 500000000
+priv const GRACE_NS: u64 = 200000000
+/// How much typed text waits for a program that doesn't take it.
+priv const MAX_TYPED: u64 = 4194304
+
+priv const WAKE: std.sys.Token = std.sys.Token { raw: 0 }
+priv const PROGRAM: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// What to run.
+pub struct Start {
+    pub folder: str
+    /// Empty for the user's own.
+    pub shell: str = ""
+    pub lines: u64 = 5000
+    pub rows: u64
+    pub cols: u64
+    pub rules: Rules = Rules {}
+}
+
+/// When a shell that waits at its prompt is ended.
+@derive(Copy, Eq)
+pub struct Rules {
+    /// An app is connected, and so nothing is ever ended.
+    pub is_used: bool = true
+    /// `.None` is never.
+    pub idle_ns: Option<u64> = .None
+}
+
+pub enum Ask {
+    /// See [[protocol.Command]]'s `LookAtTerminal`. `id` is what the answer carries.
+    Look { client: u64, id: u64, after: Option<u64>, rows: u64, cols: u64, past: u64 },
+    Type { client: u64, bytes: Vec<u8> },
+    /// The app is gone. What it still waits for is answered with nothing.
+    Left { client: u64 },
+    Follow { rules: Rules },
+    End { why: protocol.TerminalEnd },
+    /// After this the task ends too.
+    Close,
+}
+
+/// What others may know of a terminal, and what they want of it.
+pub linear struct Inbox {
+    priv asks: Vec<Ask> = []
+    /// Bytes that were typed and that the program hasn't taken.
+    priv typed: u64 = 0
+    /// Wakes the task, while it runs.
+    priv waker: Vec<std.sys.Waker> = Vec.new_linear<std.sys.Waker>()
+    pub title: str = ""
+    pub busy: bool = false
+    /// What runs in front, if it is busy.
+    pub program: str = ""
+    pub ended: Option<protocol.TerminalEnd> = .None
+    /// Finds what runs, if this server can't end it any more. `.None` once nothing does.
+    pub running: Option<protocol.CommandRecord> = .None
+    /// It is sure that only a shell waits at its prompt, and that nothing was typed since.
+    pub is_resting: bool = false
+}
+
+pub fn new_inbox() -> std.sync.Shared<std.sync.Mutex<Inbox>> { std.sync.Shared.new_mutex(Inbox {}) }
+
+pub fn release_inbox(move box: std.sync.Shared<std.sync.Mutex<Inbox>>) {
+    std.sync.Shared.release_mutex_with(move box) { move b => let Inbox { waker, .. } = move b; for w in move waker { w.release() } }
+}
+
+pub fn Inbox.post(mut b: Inbox, move ask: Ask) {
+    b.asks.push(move ask)
+    for w in b.waker { w.wake() }
+}
+
+/// False when the program doesn't take what was typed before.
+pub fn Inbox.type_in(mut b: Inbox, client: u64, move bytes: Vec<u8>) -> bool {
+    if b.typed + bytes.len() > MAX_TYPED { return false }
+    b.typed += bytes.len()
+    b.is_resting = false
+    b.post(.Type { client, bytes: move bytes })
+    true
+}
+
+/// Runs programs in terminals.
+pub shareable service Programs {
+    /// Runs one until `Close`, also after its program has ended. `answer` gets a client, the ID of its question,
+    /// and the screen, or `.None` when there won't be one. `tell` is called when what is in the inbox has changed.
+    fn run(start: Start, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ())
+}
+
+/// For tests without any.
+pub layer NoPrograms: Programs {
+    fn run(_start: Start, _box: std.sync.Shared<std.sync.Mutex<Inbox>>, _answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), _tell: || -> ()) {}
+}
+
+/// What a terminal needs from the system.
+pub bundle Machine = { tools.SystemCalls, tools.Watching, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// `variables` are those of the server.
+pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): Programs needs { Machine } {
+    fn run(start: Start, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ()) {
+        run_terminal(start, variables, box, answer, tell)
+    }
+}
+
+/// An app that looks at the terminal.
+struct Viewer {
+    client: u64
+    seen: Seen = Seen {}
+    /// Of the last answer.
+    number: u64 = 0
+    rows: u64
+    cols: u64
+    past: u64
+    /// The question that waits for something new.
+    waits: Option<u64> = .None
+    /// Something may have changed since `rest` was made.
+    is_due: bool = true
+    /// The next answer begins anew.
+    fresh: bool = true
+    /// What didn't fit into it.
+    rest: str = ""
+    answered_at: u64 = 0
+    secret: bool = false
+    knows_end: bool = false
+    lacks_past: bool = false
+    /// The size of the terminal when `rest` was made.
+    size: vt.GridSize = vt.GridSize { rows: 0, cols: 0 }
+}
+
+priv fn Viewer.is_ready(v: Viewer) -> bool { v.is_due || !v.rest.is_empty() }
+
+/// Everything about one terminal that only its task uses.
+struct Desk {
+    kept: Kept
+    viewers: Vec<Viewer> = []
+    /// Who typed last, and so has the say about the size.
+    typist: Option<u64> = .None
+    rows: u64
+    cols: u64
+    /// Typed, but not yet taken.
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    rules: Rules
+    end: Option<protocol.TerminalEnd> = .None
+    /// Why it is being ended by us.
+    ending: Option<protocol.TerminalEnd> = .None
+    closing: bool = false
+    secret: bool = false
+    busy: bool = true
+    program: str = ""
+    /// Printed since the last answer.
+    unseen: u64 = 0
+    round_at: u64 = 0
+    /// Since when the program holds back the picture.
+    held_since: Option<u64> = .None
+    /// When to look what runs, and when to pack the past.
+    look_at: Option<u64> = .Some(0)
+    pack_at: Option<u64> = .None
+    /// When something was last typed or printed.
+    active_at: u64 = 0
+    /// Only a shell waits, and nothing happened since that was seen.
+    rests: bool = false
+    /// Since when that is so and no app is there.
+    idle_since: Option<u64> = .None
+    told: Told = Told {}
+    told_at: u64 = 0
+    running: Option<protocol.CommandRecord> = .None
+    noted_at: u64 = 0
+}
+
+@derive(Eq)
+struct Told { title: str = "", busy: bool = false, program: str = "", rests: bool = false, has_ended: bool = false, running: Option<protocol.CommandRecord> = .None }
+
+fn run_terminal(start: Start, variables: Vec<std.sys.EnvEntryBytes>, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ()) needs { Machine } {
+    let (rows, cols) = fitting(start.rows, start.cols)
+    let d = Desk { kept: Kept.new(rows, cols, start.lines), rows, cols, rules: start.rules }
+    let problem = try d.stay(start, variables, box, answer, tell)
+    if problem is .Err(_) {
+        // The system has no room for anything that waits, so this looks now and then.
+        d.end = .Some(.NotStarted { message: "The system has no more room for a terminal" })
+        for v in mut d.viewers { v.is_due = true }
+        d.report(box, std.sys.Clock.now(), tell)
+        while !d.closing { d.take(box, std.sys.Clock.now(), answer); d.answer_all(std.sys.Clock.now(), answer); std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    for v in d.viewers { if v.waits is .Some(id) { answer(v.client, id, .None) } }
+}
+
+/// Runs the program, and then keeps its screen until someone closes it.
+priv fn Desk.stay(mut d: Desk, start: Start, variables: Vec<std.sys.EnvEntryBytes>, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ()) needs { Machine } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    let waker = poller.waker(WAKE)?
+    box.with_mutex({ mut b => b.waker.push_linear(waker.share()) })
+    waker.release()
+    defer { box.with_mutex({ mut b => for w in move std.mem.replace(mut b.waker, Vec.new_linear<std.sys.Waker>()) { w.release() } }) }
+    try { d.run_program(start, variables, box, mut poller, answer, tell)? } catch { e => if d.end.is_none() || d.ending.is_none() { d.end = .Some(.NotStarted { message: "Can't start ${shell_of(start.shell, variables)} in ${start.folder}: ${e.kind.message()}" }) } }
+    d.busy = false
+    d.program = ""
+    d.rests = false
+    d.secret = false
+    d.unseen = 0
+    for v in mut d.viewers { v.is_due = true }
+    d.pack()
+    d.report(box, std.sys.Clock.now(), tell)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        d.take(box, std.sys.Clock.now(), answer)
+        d.answer_all(std.sys.Clock.now(), answer)
+        if d.closing { return }
+        let _ = std.sys.Poll.wait(mut poller, mut events, d.wait_ns(std.sys.Clock.now()))?
+    }
+}
+
+priv fn fitting(rows: u64, cols: u64) -> (u64, u64) { (std.num.clamp(rows, 2, protocol.MOST_TERMINAL_ROWS), std.num.clamp(cols, 2, protocol.MOST_TERMINAL_COLS)) }
+
+/// Runs the program until it has ended, with everything that it started.
+priv fn Desk.run_program(mut d: Desk, start: Start, variables: Vec<std.sys.EnvEntryBytes>, box: std.sync.Shared<std.sync.Mutex<Inbox>>, mut poller: std.sys.Poller, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ())
+    needs { Machine } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(start.folder)? { fail std.sys.io(.NotFound, start.folder) }
+    // A login shell, because the server often got only a few variables itself.
+    let options = pty.SpawnOptions { cwd: start.folder.clone(), env: .Clear(environment(variables)), size: pty.WinSize.new(d.rows.to_u16(), d.cols.to_u16()) }
+    let p = pty.Pty.spawn(shell_of(start.shell, variables), ["-l"], options)?
+    let id = p.process_id().raw().to_i32()
+    // If there is no watcher, it doesn't run either: a crash would leave it behind.
+    let problem: Option<std.sys.IoError> = try { tools.Watching.watch(id)?; d.serve(mut p, id, box, mut poller, answer, tell)?; .None } catch { e => .Some(e) }
+    let is_gone = d.finish(mut p, id)
+    if is_gone { d.running = .None }
+    tools.Watching.forget(id)
+    let status = p.kill_and_close()
+    if problem is .Some(e) { fail e }
+    d.end = if d.ending is .Some(why) { .Some(why.clone()) } else {
+        match status { .Exited(code) => .Some(.Exited { code: code.to_u64() }), .Signaled(signal) => .Some(.Killed { signal: signal.to_u64() }), .Unknown => .Some(.Exited { code: 0 }) }
+    }
+}
+
+priv fn Desk.serve(mut d: Desk, mut p: pty.Pty, id: i32, box: std.sync.Shared<std.sync.Mutex<Inbox>>, mut poller: std.sys.Poller, answer: |u64, u64, Option<protocol.TerminalScreen>| -> (), tell: || -> ())
+    needs { Machine } fails { std.sys.IoError } {
+    let fd = p.wait_handle().as_raw_fd() ?? fail std.sys.io(.Denied, "terminal")
+    std.os.fcntl_nonblocking(fd, true) catch { std.os.Errno { code } => fail std.sys.io_of(code, "terminal") }
+    let events: Vec<std.sys.PollEvent> = []
+    let got = std.bytes.Bytes.new()
+    let watched: Option<std.sys.Interest> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        d.take(box, now, answer)
+        if d.closing || d.ending.is_some() { return }
+        d.fit(p)
+        d.write(mut p, box)
+        if d.reads(now) && d.read(mut p, mut got, now) { return }
+        // On Linux its terminal stays open while something that it started runs.
+        if !(std.os.target() is .MacOs) && tools.has_child_ended(id) { return }
+        if d.look_at is .Some(at) && now >= at { d.look(p, id, now) }
+        if d.pack_at is .Some(at) && now >= at { d.pack_at = .None; d.pack() }
+        if d.is_over(now) {
+            // Something may have begun without a sign of it.
+            d.look(p, id, now)
+            if d.is_over(now) { d.ending = .Some(.Idle); return }
+        }
+        d.answer_all(now, answer)
+        d.report(box, now, tell)
+        let want = std.sys.Interest.empty()
+        if d.reads(std.sys.Clock.now()) { want = want.with(.Readable) }
+        if !d.input.is_empty() { want = want.with(.Writable) }
+        let wanted: Option<std.sys.Interest> = if want.is_empty() { .None } else { .Some(want) }
+        if wanted != watched {
+            if watched.is_some() { std.sys.Poll.deregister(mut poller, fd)? }
+            if wanted.is_some() { std.sys.Poll.register(mut poller, fd, PROGRAM, want)? }
+            watched = wanted
+        }
+        let _ = std.sys.Poll.wait(mut poller, mut events, d.wait_ns(std.sys.Clock.now()))?
+    }
+}
+
+/// Does what was asked since the last time.
+priv fn Desk.take(mut d: Desk, box: std.sync.Shared<std.sync.Mutex<Inbox>>, now: u64, answer: |u64, u64, Option<protocol.TerminalScreen>| -> ()) {
+    for ask in box.with_mutex({ mut b => std.mem.take(mut b.asks) }) {
+        match ask {
+            .Look { client, id, after, rows, cols, past } => d.look_from(client, id, after, rows, cols, past, answer)
+            .Type { client, bytes } => {
+                d.input.push_bytes(bytes)
+                d.typist = .Some(client)
+                if d.viewers.find({ v => v.client == client }) is .Some(v) { d.rows = v.rows; d.cols = v.cols }
+                d.is_active(now)
+            }
+            .Left { client } => {
+                for v in d.viewers { if v.client == client && v.waits is .Some(id) { answer(client, id, .None) } }
+                d.viewers.retain({ v => v.client != client })
+                if d.typist == .Some(client) { d.typist = .None }
+            }
+            .Follow { rules } => { d.rules = rules; d.idle_since = .None; if d.rests && !d.rules.is_used { d.idle_since = .Some(now) } }
+            .End { why } => if d.end.is_none() { d.ending = .Some(why.clone()) }
+            .Close => { d.closing = true; if d.ending.is_none() { d.ending = .Some(.ServerStopped) } }
+        }
+    }
+}
+
+priv fn Desk.look_from(mut d: Desk, client: u64, id: u64, after: Option<u64>, rows: u64, cols: u64, past: u64, answer: |u64, u64, Option<protocol.TerminalScreen>| -> ()) {
+    let (rows, cols) = fitting(rows, cols)
+    if d.viewers.find_index({ v => v.client == client }).is_none() { d.viewers.push(Viewer { client, rows, cols, past: 0 }) }
+    let i = d.viewers.find_index({ v => v.client == client }) ?? return
+    // Only one can wait.
+    if d.viewers[i].waits is .Some(old) { answer(client, old, .Some(d.screen(i, ""))) }
+    let number = d.viewers[i].number
+    if number == 0 || after != .Some(number) { d.viewers[i] = Viewer { client, rows, cols, past: std.num.min(past, protocol.MOST_TERMINAL_LINES), number } }
+    d.viewers[i].rows = rows
+    d.viewers[i].cols = cols
+    d.viewers[i].waits = .Some(id)
+    if d.typist == .Some(client) || (d.typist.is_none() && i == 0) { d.rows = rows; d.cols = cols }
+}
+
+/// Something was typed or printed. Until we have looked again, that counts as work, so that nobody ends it.
+priv fn Desk.is_active(mut d: Desk, now: u64) {
+    d.active_at = now
+    d.rests = false
+    d.idle_since = .None
+    if !(d.look_at is .Some(at) && at <= now + LOOK_NS) { d.look_at = .Some(now + LOOK_NS) }
+}
+
+/// Gives the program the size that was asked for.
+priv fn Desk.fit(mut d: Desk, p: pty.Pty) needs { pty.PtySys } {
+    let size = d.kept.term.size()
+    if size.rows == d.rows && size.cols == d.cols { return }
+    d.kept.term.resize(d.rows, d.cols)
+    p.resize(pty.WinSize.new(d.rows.to_u16(), d.cols.to_u16())) ?? ()
+    for v in mut d.viewers { v.is_due = true }
+}
+
+priv fn Desk.write(mut d: Desk, mut p: pty.Pty, box: std.sync.Shared<std.sync.Mutex<Inbox>>) needs { pty.PtySys, std.os.Libc } {
+    if d.input.is_empty() { return }
+    let n = p.write_some(d.input.view_of()) catch { _ => 0 }
+    d.input.consume(n)
+    let left = d.input.len()
+    box.with_mutex({ mut b =>
+        let coming = 0u64
+        for a in b.asks { if a is .Type { bytes, .. } { coming += bytes.len() } }
+        b.typed = left + coming
+    })
+}
+
+/// Whether to go on reading. If an app looks and hasn't seen what came before, the program waits.
+priv fn Desk.reads(mut d: Desk, now: u64) -> bool {
+    if d.unseen < BUDGET { return true }
+    if d.viewers.any({ v => v.waits.is_some() || now < v.answered_at + AWAY_NS }) { return false }
+    if now < d.round_at + PACE_NS { return false }
+    d.round_at = now
+    d.unseen = 0
+    true
+}
+
+/// True when the program has closed its terminal.
+priv fn Desk.read(mut d: Desk, mut p: pty.Pty, mut got: std.bytes.Bytes, now: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    got.clear()
+    let over = false
+    for _ in 0..64u64 {
+        let n = p.read_some(mut got) catch { std.sys.IoError { kind, .. } => { if kind != .WouldBlock { over = true }; 0 } }
+        if p.is_eof() { over = true }
+        if n == 0 || got.len() >= BUDGET / 4 { break }
+    }
+    if got.is_empty() { return over }
+    d.unseen += got.len()
+    d.kept.term.feed(got.view_of())
+    let happened: Vec<vt.Event> = []
+    d.kept.term.drain_events(mut happened)
+    for e in happened { if e is .Reply(b) && is_safe_answer(b.view_of()) && d.input.len() < MAX_TYPED { d.input.push_bytes(b.view_of()) } }
+    for v in mut d.viewers { v.is_due = true }
+    d.held_since = if !d.kept.term.modes().sync_output { .None } else if d.held_since.is_some() { d.held_since } else { .Some(now) }
+    d.is_active(now)
+    d.pack_at = .Some(now + PACK_NS)
+    over
+}
+
+/// Finds out what runs, and whether it waits for something secret.
+priv fn Desk.look(mut d: Desk, p: pty.Pty, id: i32, now: u64) needs { pty.PtySys, tools.SystemCalls, std.sys.Fs } {
+    let mode = p.line_mode()
+    let secret = mode.is_password_prompt()
+    if secret != d.secret { d.secret = secret; for v in mut d.viewers { v.is_due = true } }
+    // A shell that waits for a command edits the line itself, with every key. One that works on something of its
+    // own, such as a loop, has put the terminal back to normal.
+    d.busy = !(mode is .RawNoEcho) || tools.others_in_session(id) != .Some(0)
+    d.program = if d.busy { tools.program_in_front(id) } else { "" }
+    if d.running.is_none() || (d.busy && now >= d.noted_at + NOTE_NS) { d.running = .Some(tools.note_session(id, d.running)); d.noted_at = if d.busy { now } else { 0 } }
+    d.rests = !d.busy && now >= d.active_at + QUIET_NS
+    d.look_at = if d.busy { .Some(now + LOOK_AGAIN_NS) } else if d.rests { .None } else { .Some(d.active_at + QUIET_NS) }
+    if !d.rests || d.rules.is_used { d.idle_since = .None } else if d.idle_since.is_none() { d.idle_since = .Some(now) }
+}
+
+priv fn Desk.is_over(d: Desk, now: u64) -> bool { d.idle_since is .Some(from) && d.rules.idle_ns is .Some(ns) && now >= from.saturating_add(ns) }
+
+/// Packs the lines that aren't on the screen, which takes them down to about a third.
+priv fn Desk.pack(mut d: Desk) {
+    while d.kept.term.compress_cold_scrollback(64).pages_compressed > 0 {}
+    let _ = std.mem.trim_heap()
+}
+
+/// How long there is nothing to do, if nobody asks and the program prints nothing.
+priv fn Desk.wait_ns(d: Desk, now: u64) -> Option<u64> {
+    let next: Option<u64> = .None
+    if d.end.is_none() {
+        if !(std.os.target() is .MacOs) { next = .Some(now + 1000000000) }
+        next = sooner(sooner(next, d.look_at), d.pack_at)
+        if d.unseen >= BUDGET {
+            if d.viewers.is_empty() { next = sooner(next, .Some(d.round_at + PACE_NS)) }
+            for v in d.viewers { if v.waits.is_none() { next = sooner(next, .Some(std.num.max(v.answered_at + AWAY_NS, d.round_at + PACE_NS))) } }
+        }
+        if d.idle_since is .Some(from) && d.rules.idle_ns is .Some(ns) { next = sooner(next, .Some(from.saturating_add(ns))) }
+        if d.is_news() { next = sooner(next, .Some(d.told_at + TELL_NS)) }
+    }
+    for v in d.viewers { if v.waits.is_some() && v.is_ready() { next = sooner(next, .Some(d.due_at(v))) } }
+    if next is .Some(at) { .Some(at.saturating_sub(now)) } else { .None }
+}
+
+priv fn sooner(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(x) && b is .Some(y) { .Some(std.num.min(x, y)) } else if a.is_some() { a } else { b } }
+
+priv fn Desk.due_at(d: Desk, v: Viewer) -> u64 {
+    if !v.rest.is_empty() || v.fresh { return 0 }
+    let at = v.answered_at + PACE_NS
+    if d.held_since is .Some(from) && d.end.is_none() { std.num.max(at, from + HOLD_NS) } else { at }
+}
+
+/// Answers those who wait, if there is something new and it is time.
+priv fn Desk.answer_all(mut d: Desk, now: u64, answer: |u64, u64, Option<protocol.TerminalScreen>| -> ()) {
+    for i in 0..d.viewers.len() {
+        let .Some(id) = d.viewers[i].waits else { continue }
+        if !d.viewers[i].is_ready() || now < d.due_at(d.viewers[i]) { continue }
+        if d.viewers[i].rest.is_empty() {
+            d.viewers[i].is_due = false
+            let text = d.kept.changes(mut d.viewers[i].seen, d.viewers[i].past)
+            // In parts, it must not be drawn half.
+            if text.len() > protocol.MAX_SCREEN_TEXT { text = "\x1b[?2026h$text\x1b[?2026l" }
+            d.viewers[i].rest = move text
+            d.viewers[i].size = d.kept.term.size()
+            d.viewers[i].lacks_past = d.viewers[i].seen.lacks
+        }
+        let has_ended = d.end.is_some()
+        let v = d.viewers[i]
+        if v.rest.is_empty() && !v.fresh && v.secret == d.secret && v.knows_end == has_ended { d.unseen = 0; continue }
+        let end = v.rest.floor_char_boundary(std.num.min(v.rest.len(), protocol.MAX_SCREEN_TEXT))
+        let part = v.rest[0..end].clone()
+        let rest = v.rest[end..v.rest.len()].clone()
+        // The end comes with the last part.
+        d.viewers[i].knows_end = has_ended && rest.is_empty()
+        d.viewers[i].rest = move rest
+        d.viewers[i].number += 1
+        d.viewers[i].waits = .None
+        d.viewers[i].answered_at = now
+        d.viewers[i].secret = d.secret
+        let screen = d.screen(i, part)
+        d.viewers[i].fresh = false
+        d.unseen = 0
+        if d.held_since.is_some() { d.held_since = .Some(now) }
+        answer(d.viewers[i].client, id, .Some(screen))
+    }
+}
+
+priv fn Desk.screen(d: Desk, i: u64, text: str) -> protocol.TerminalScreen {
+    let v = d.viewers[i]
+    protocol.TerminalScreen {
+        number: v.number, fresh: v.fresh, text: text.clone(), rows: std.num.max(v.size.rows, 1), cols: std.num.max(v.size.cols, 1), more: !v.rest.is_empty()
+        lacks_past: v.lacks_past, secret: v.secret, ended: if v.knows_end { d.end.clone() } else { .None }
+    }
+}
+
+priv fn Desk.news(d: Desk) -> Told { Told { title: clean_title(d.kept.term.title()), busy: d.busy, program: d.program.clone(), rests: d.rests, has_ended: d.end.is_some(), running: d.running.clone() } }
+priv fn Desk.is_news(d: Desk) -> bool { d.told != d.news() }
+
+/// Puts into the inbox what others may know.
+priv fn Desk.report(mut d: Desk, box: std.sync.Shared<std.sync.Mutex<Inbox>>, now: u64, tell: || -> ()) {
+    box.with_mutex({ mut b => b.is_resting = d.rests && b.typed == 0 && b.asks.is_empty() })
+    if !d.is_news() || (d.end.is_none() && now < d.told_at + TELL_NS) { return }
+    d.told = d.news()
+    d.told_at = now
+    box.with_mutex({ mut b => b.title = d.told.title.clone(); b.busy = d.busy; b.program = d.program.clone(); b.ended = d.end.clone(); b.running = d.running.clone() })
+    tell()
+}
+
+/// Ends the program with everything that it started. It can still print, and we go on reading, or it would wait.
+priv fn Desk.finish(mut d: Desk, mut p: pty.Pty, id: i32) -> bool needs { Machine } {
+    let got = std.bytes.Bytes.new()
+    if !tools.has_child_ended(id) {
+        // One that closed its terminal by itself is about to end.
+        if d.ending.is_some() { tools.hang_up(id) }
+        let until = std.sys.Clock.now() + GOODBYE_NS
+        while !tools.has_child_ended(id) && std.sys.Clock.now() < until { let _ = d.read(mut p, mut got, std.sys.Clock.now()); std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+    let is_gone = tools.end_child_session(id, GRACE_NS) { ns => let _ = d.read(mut p, mut got, std.sys.Clock.now()); std.sys.Clock.sleep(std.time.nanos(ns)) }
+    // What it printed last can still be on its way.
+    for _ in 0..64u64 { let before = d.unseen; if d.read(mut p, mut got, std.sys.Clock.now()) || d.unseen == before { break } }
+    d.input.clear()
+    is_gone
+}
+
+// ------------------------------------------------------------------- what to run
+
+/// Those that say something about the terminal that the server was started in, or that we set.
+priv const NOT_PASSED_ON: [str; 14] = ["TERM", "COLORTERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "TERM_SESSION_ID", "COLUMNS", "LINES", "PWD", "OLDPWD", "SHLVL", "TMUX", "TMUX_PANE", "STY", "WINDOWID"]
+
+/// The variables of the server, without our own.
+priv fn environment(variables: Vec<std.sys.EnvEntryBytes>) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "BloodyHarness"), ("TERM_PROGRAM_VERSION", protocol.RELEASE.clone())]
+    let has_language = false
+    for v in variables {
+        let read = try { (v.key.to_str()?, v.value.to_str()?) }
+        let .Ok((name, value)) = read else { continue }
+        if std.text.lower(name).starts_with("bloodyharness_") || NOT_PASSED_ON.any({ n => n == name }) { continue }
+        if (name == "LANG" || name == "LC_ALL" || name == "LC_CTYPE") && !value.is_empty() { has_language = true }
+        all.push((name.clone(), value.clone()))
+    }
+    // An app that was started from the desktop has none, and then programs show anything but English as "?".
+    if !has_language { all.push(("LANG", if std.os.target() is .MacOs { "en_US.UTF-8" } else { "C.UTF-8" })) }
+    all
+}
+
+priv fn shell_of(chosen: str, variables: Vec<std.sys.EnvEntryBytes>) -> str {
+    if !chosen.is_empty() { return chosen.clone() }
+    for v in variables { if (v.key.to_str() ?? "") == "SHELL" && (v.value.to_str() ?? "").starts_with("/") { return v.value.to_str() ?? "/bin/sh" } }
+    if std.os.target() is .MacOs { "/bin/zsh" } else { "/bin/bash" }
+}

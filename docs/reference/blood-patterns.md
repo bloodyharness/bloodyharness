@@ -111,5 +111,6 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - Text fields can't hide what is typed. For keys, draw a field of dots instead. See `packages/app/settings/key_field.blood`.
 - `v.on_key` belongs to the last closed node, so call it right after the control.
 - `v.measure_text` gives a stand-in width until the real one is known. `packages/app/fonts.blood` recognises it by its value, so check that after upgrading Blood.
+- Never wait for a real width before doing something: many code fonts are exactly as wide as the stand-in, and `ui` then draws no second time. Use the first width and correct it when it changes.
 - `text_box` ignores a background colour. Wrap it in a stack.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.

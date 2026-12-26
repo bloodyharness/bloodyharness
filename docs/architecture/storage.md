@@ -43,6 +43,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
     prices.json          the synced price list, safe to delete
     drafts.json          what you typed under New thread, by project
+    terminals.json       which terminals there were and how they ended, nothing of what was in them
 ```
 
 Keys sit outside `data/`, so you can put that folder in a backup or synced drive without sharing them. See [decision 0003](../decisions/0003-api-keys-in-a-file.md).
@@ -116,9 +117,13 @@ In a damaged list of parts, each good part is kept, and the file is reported. A 
 
 A small `threads/index.json` holds titles, dates and status, so startup doesn't read every conversation. It can always be rebuilt from the thread files, and is if missing or damaged. Each entry records the file's size, date and inode, so edits made by hand are noticed.
 
-Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list, and about 1 second to rebuild a missing list. A thread with 200 tool calls of 32 KB opens in 25–42 ms and saves in 62–110 ms, so rewriting the whole file is fast enough. A tool record of 22 MB saves in about 0.1 s.
+**Reading never holds anything up.** The server compares the files with what it knows, and reads only those that are new, changed or damaged: four at a time, the last changed first, and without a lock that others need. A list waits for them for at most 0.1 s. Then it says that more are being read. Each follows as `ThreadChanged` once it is read, and `ThreadsRead` at the end. Until then the app shows "Reading your threads…". An app from before that shows the threads as they come.
 
-An entry also says whether the thread is pinned or archived. Its version is 3, so the first start after an update rebuilds the list once.
+A good copy that is missing is written later in the background, and with long rests. The list remembers which are still due.
+
+Measured on a Mac with 1,000 threads of about 55 KB: 8 ms to open and list. With a missing list, all are read after about 0.14 s on a busy Mac, a Stop meanwhile takes 4 ms, and the good copies are there after 12 s. A thread with 200 tool calls of 32 KB opens in 25–42 ms and saves in 62–110 ms, so rewriting the whole file is fast enough. A tool record of 22 MB saves in about 0.1 s.
+
+An entry also says whether the thread is pinned or archived, and whether another harness writes it. When its version is raised, the first start after an update rebuilds the list once.
 
 **Drafts** are written about 2 seconds after the last change, and when the server stops. A crash can lose those 2 seconds. A thread's draft is in its own file.
 

@@ -1,0 +1,387 @@
+namespace terminals
+
+struct Answer { client: u64, id: u64, screen: Option<protocol.TerminalScreen> }
+
+
+/// An app that looks at a terminal.
+struct Eye {
+    client: u64 = 1
+    asked: u64 = 0
+    number: Option<u64> = .None
+    rows: u64 = 24
+    cols: u64 = 80
+    term: vt.Terminal = vt.Terminal.new(24, 80)
+    last: protocol.TerminalScreen = protocol.TerminalScreen { number: 0, text: "", rows: 1, cols: 1 }
+    /// Everything that was sent.
+    all: str = ""
+}
+
+priv fn Eye.ask(mut e: Eye, box: std.sync.Shared<std.sync.Mutex<Inbox>>) {
+    e.asked += 1
+    let (client, id, after, rows, cols) = (e.client, e.asked, e.number, e.rows, e.cols)
+    box.with_mutex({ mut b => b.post(.Look { client, id, after, rows, cols, past: 100 }) })
+}
+
+/// The answer, if it comes in time.
+priv fn Eye.answer(mut e: Eye, answers: std.sync.Shared<std.sync.Mutex<Vec<Answer>>>, ns: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    loop {
+        let (client, id) = (e.client, e.asked)
+        let found = answers.with_mutex({ mut a => a.find({ x => x.client == client && x.id == id }) })
+        if found is .Some(a) {
+            let .Some(s) = a.screen else { return false }
+            if s.fresh { e.term = vt.Terminal.new(s.rows, s.cols) } else if e.term.size() != (vt.GridSize { rows: s.rows, cols: s.cols }) { e.term.resize(s.rows, s.cols) }
+            e.term.feed_str(s.text)
+            e.number = .Some(s.number)
+            e.last = s.clone()
+            e.all.push(s.text)
+            return true
+        }
+        if std.sys.Clock.now() > until { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn Eye.shows(e: Eye) -> str { let out = ""; for r in 0..e.term.size().rows { out.push(e.term.row_text(r).trim_end()); out.push("\n") }; out }
+
+/// Looks until the screen is as wanted.
+priv fn Eye.wait_for(mut e: Eye, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answers: std.sync.Shared<std.sync.Mutex<Vec<Answer>>>, is_it: |Eye| -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10000000000
+    while std.sys.Clock.now() < until {
+        if is_it(e) { return true }
+        e.ask(box)
+        let _ = e.answer(answers, 10000000000)
+    }
+    is_it(e)
+}
+
+priv fn typed(box: std.sync.Shared<std.sync.Mutex<Inbox>>, client: u64, text: str) { let _ = box.with_mutex({ mut b => b.type_in(client, std.bytes.of_str(text)) }) }
+
+priv fn wait_until(is_it: || -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 10000000000
+    while std.sys.Clock.now() < until { if is_it() { return true }; std.sys.Clock.sleep(std.time.millis(5)) }
+    is_it()
+}
+
+/// A shell in a folder of its own, which is also its home, so that nothing of the user's is read.
+@inline
+priv fn with_shell(folder: str, start: Start, body: |std.sync.Shared<std.sync.Mutex<Inbox>>, std.sync.Shared<std.sync.Mutex<Vec<Answer>>>| -> ()) needs { Machine, std.tasks.Tasks } {
+    let variables: Vec<std.sys.EnvEntryBytes> = [entry("HOME", folder), entry("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"), entry("BLOODYHARNESS_SECRET", "x"), entry("TMUX", "x"), entry("PS1", "ready> ")]
+    let box = new_inbox()
+    defer release_inbox(move box)
+    let answers: std.sync.Shared<std.sync.Mutex<Vec<Answer>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move answers)
+    provide { Live(variables) } {
+        scope {
+            let t = fork { run_it(start, box, answers) }
+            body(box, answers)
+            box.with_mutex({ mut b => b.post(.Close) })
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+}
+
+priv fn run_it(start: Start, box: std.sync.Shared<std.sync.Mutex<Inbox>>, answers: std.sync.Shared<std.sync.Mutex<Vec<Answer>>>) needs { Programs } {
+    Programs.run(start, box, { client, id, screen => note(answers, client, id, screen) }, { => () })
+}
+
+priv fn note(answers: std.sync.Shared<std.sync.Mutex<Vec<Answer>>>, client: u64, id: u64, screen: Option<protocol.TerminalScreen>) {
+    answers.with_mutex({ mut all => all.push(Answer { client, id, screen: screen.clone() }) })
+}
+
+priv fn entry(name: str, value: str) -> std.sys.EnvEntryBytes { std.sys.EnvEntryBytes { key: raw(name), value: raw(value) } }
+priv fn shell(folder: str) -> Start { Start { folder: folder.clone(), shell: "/bin/bash", rows: 24, cols: 80 } }
+
+test "a shell shows what it prints, and the end of it" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "echo a$$((1+1))b [$$BLOODYHARNESS_SECRET$$TMUX] $$TERM\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("a2b [] xterm-256color") })
+            // Nothing new, so nothing is answered until there is.
+            e.ask(box)
+            while e.answer(answers, 500000000) { e.ask(box) }
+            typed(box, 1, "exit 3\n")
+            assert e.answer(answers, 5000000000)
+            assert e.wait_for(box, answers, { e => e.last.ended == .Some(.Exited { code: 3 }) })
+            assert box.with_mutex({ mut b => b.ended.clone() }) == .Some(.Exited { code: 3 })
+            // Its screen stays, also for someone who comes later.
+            let late = Eye { client: 2 }
+            late.ask(box)
+            assert late.answer(answers, 5000000000) && late.shows() == e.shows() && late.last.ended.is_some()
+        }
+    }
+}
+
+test "who comes back sees the same screen" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "i=0; while [ $$i -lt 300 ]; do i=$$((i+1)); printf '\\033[3%dmline %d\\033[0m\\n' $$((i%8)) $$i; done; echo do''ne\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("done") })
+            e.ask(box)
+            while e.answer(answers, 400000000) { e.ask(box) }
+            box.with_mutex({ mut b => b.post(.Left { client: 1 }) })
+            let back = Eye { client: 2 }
+            back.ask(box)
+            assert back.answer(answers, 5000000000)
+            assert back.last.fresh && back.last.lacks_past && back.term.scrollback_len() == 100
+            assert difference(e.term, back.term, 1).is_none()
+        }
+    }
+}
+
+test "endless output goes in single screens and can be stopped" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "yes\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("y\ny\ny\ny\n") })
+            let (began, screens, bytes) = (std.sys.Clock.now(), 0u64, 0u64)
+            while std.sys.Clock.now() < began + 1000000000 { e.ask(box); assert e.answer(answers, 5000000000); screens += 1; bytes += e.last.text.len() }
+            assert screens <= 70 && bytes / screens < 60000
+            typed(box, 1, "\x03")
+            typed(box, 1, "echo sto''pped\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("stopped") })
+        }
+    }
+}
+
+test "a very large screen comes in parts, which are drawn together" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, Start { rows: 500, cols: 1000, ..shell(folder) }) { box, answers =>
+            let e = Eye { rows: 9000, cols: 9000 }
+            typed(box, 1, "awk 'BEGIN { for (r = 0; r < 499; r++) { for (c = 0; c < 200; c++) printf \"\\033[3%dm\\303\\251\\303\\251\", (r + c) % 8; print \"\" } }'; echo do''ne\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("done") })
+            let back = Eye { client: 2, rows: 500, cols: 1000 }
+            let parts = 0u64
+            loop { back.ask(box); assert back.answer(answers, 5000000000); assert back.last.text.len() <= protocol.MAX_SCREEN_TEXT; parts += 1; if !back.last.more { break } }
+            assert parts > 1 && back.term.size().rows == 500 && back.shows() == e.shows() && !back.term.modes().sync_output
+        }
+    }
+}
+
+test "a picture that is held back too long is shown" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "printf '\\033[?2026h'; echo he''ld; sleep 30\n")
+            let began = std.sys.Clock.now()
+            assert e.wait_for(box, answers, { e => e.shows().contains("held") })
+            assert std.sys.Clock.now() - began < 4000000000
+        }
+    }
+}
+
+test "the size is that of who typed last" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let (a, b) = (Eye {}, Eye { client: 2, rows: 30, cols: 100 })
+            a.ask(box)
+            assert a.answer(answers, 5000000000)
+            b.ask(box)
+            assert b.answer(answers, 5000000000) && b.last.cols == 80
+            typed(box, 2, "stty size\n")
+            assert b.wait_for(box, answers, { e => e.shows().contains("30 100") && e.last.cols == 100 })
+            typed(box, 1, "stty size\n")
+            assert a.wait_for(box, answers, { e => e.shows().contains("24 80") && e.last.cols == 80 })
+        }
+    }
+}
+
+test "a prompt for a password is marked, and what is typed isn't shown" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "stty -echo; read word; stty echo; echo le''ngth $${#word}\n")
+            assert e.wait_for(box, answers, { e => e.last.secret })
+            typed(box, 1, "not-a-password\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("length 14") && !e.last.secret })
+            assert !e.shows().contains("not-a-password")
+        }
+    }
+}
+
+test "only a shell that waits at its prompt is ended when nobody is there" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "echo re''ady\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("ready") })
+            assert wait_until({ => box.with_mutex({ mut b => b.is_resting }) })
+            // A program, one in the background, and work of the shell itself.
+            for line in ["sleep 4\n", "sleep 4 &\n", "while [ ! -e go ]; do :; done\n"] {
+                box.with_mutex({ mut b => b.post(.Follow { rules: Rules { is_used: true, idle_ns: .None } }) })
+                typed(box, 1, line)
+                assert !box.with_mutex({ mut b => b.is_resting })
+                box.with_mutex({ mut b => b.post(.Follow { rules: Rules { is_used: false, idle_ns: .Some(1) } }) })
+                std.sys.Clock.sleep(std.time.millis(2600))
+                assert box.with_mutex({ mut b => b.ended.is_none() && !b.is_resting })
+                box.with_mutex({ mut b => b.post(.Follow { rules: Rules {} }) })
+                if line.starts_with("while") { try { std.sys.Fs.write("$folder/go", std.bytes.of_str(""))? } catch { std.sys.IoError { .. } => () } }
+                assert wait_until({ => box.with_mutex({ mut b => b.is_resting }) })
+            }
+            box.with_mutex({ mut b => b.post(.Follow { rules: Rules { is_used: false, idle_ns: .Some(300000000) } }) })
+            assert wait_until({ => box.with_mutex({ mut b => b.ended == .Some(.Idle) }) })
+        }
+    }
+}
+
+test "everything that was started ends with the terminal" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "sh -c 'trap \"\" HUP TERM; echo $$$$ > one; while :; do sleep 1; done' &\n")
+            typed(box, 1, "nohup sleep 100 >/dev/null 2>&1 & echo $$! > two; echo go''od\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("good") })
+            assert wait_until({ => std.sys.Fs.exists("$folder/one") ?? false })
+        }
+        for name in ["one", "two"] {
+            let id = std.sys.Fs.read_text("$folder/$name")?.trim().clone()
+            assert tools.SystemCalls.kill((std.num.parse_i64(id) ?? 0).to_i32(), 0) != 0
+        }
+    }
+}
+
+test "a terminal that can't start says why" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        for start in [Start { folder: "$folder/gone", ..shell(folder) }, Start { shell: "$folder/no-shell", ..shell(folder) }] {
+            with_shell(folder, start) { box, answers =>
+                let e = Eye {}
+                assert e.wait_for(box, answers, { e => e.last.ended is .Some(.NotStarted { message }) && message.contains("Can't start") })
+            }
+        }
+    }
+}
+
+test "typed text that nobody takes is limited" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        with_shell(folder, shell(folder)) { box, _answers =>
+            typed(box, 1, "stty raw; sleep 100\n")
+            std.sys.Clock.sleep(std.time.millis(300))
+            let taken = 0u64
+            while taken < 100 && box.with_mutex({ mut b => b.type_in(1, std.bytes.of_str("x".repeat(200000))) }) { taken += 1 }
+            assert taken < 25
+        }
+    }
+}
+
+priv fn raw(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
+
+// ------------------------------------------------ what a hostile program tries
+
+/// What is in `text` besides letters, line breaks, and the few sequences that we send ourselves.
+priv fn strange_in(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let out = ""
+    let at = 0u64
+    while at < bytes.len() {
+        if bytes[at] == 27 && at + 1 < bytes.len() && bytes[at + 1] == '[' {
+            let end = at + 2
+            while end < bytes.len() && (bytes[end] >= '0' && bytes[end] <= '9' || bytes[end] == ';' || bytes[end] == ':' || bytes[end] == '?' || bytes[end] == ' ' || bytes[end] == '=') { end += 1 }
+            let last: u8 = if end < bytes.len() { bytes[end] } else { 0 }
+            if !"HJKhlmuq".contains(std.text.from_scalar(last.to_u32())) { out.push("CSI ${text[at + 2..std.num.min(end + 1, bytes.len())]} ") }
+            at = end + 1
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        let c: u32 = d.c
+        if c < 32 && c != 13 && c != 10 && c != 8 || c >= 127 && c < 160 || c == 0x200b || c == 0x202e { out.push("$c ") }
+        at += d.len
+    }
+    out
+}
+
+test "of what a program prints, only text, styles, the cursor and our modes reach an app" {
+    assert strange_in("a\x1b[1;31mb\x1b[0m\r\n\x1b[2;3H\x1b[?25l\x1b[4 qé").is_empty()
+    assert strange_in("\x1b]0;x\x07") == "27 7 " && strange_in("\x1b[18t") == "CSI 18t " && strange_in("\x1bP") == "27 " && strange_in("\u{9b}1m") == "155 "
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        let tries: Vec<str> = [
+            // Clipboard, a link with another address, notifications, the folder, fonts, colours, sizes, printing.
+            "\x1b]52;c;aGVsbG8=\x07", "\x1b]52;c;?\x07", "\x1b]1337;Copy=:aGVsbG8=\x07", "\x1b]1337;SetMark\x07", "\x1b]8;;http://evil.example\x07link\x1b]8;;\x07"
+            "\x1b]9;note\x07", "\x1b]777;notify;a;b\x07", "\x1b]99;;a\x1b\\", "\x1b]7;file:///etc\x07", "\x1b]50;x\x07", "\x1b]4;1;red\x07", "\x1b]11;#000000\x07"
+            "\x1b]0;ti\u{202e}tle\x07", "\x1b[8;500;1000t", "\x1b[21t", "\x1b[5i", "\x1b[8mHIDDEN\x1b[0m"
+            // Pictures, tmux, control characters of 8 bits, letters that hide or turn the text around.
+            "\x1bP+q544e\x1b\\", "\x1b_Gf=100;AAAA\x1b\\", "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\", "\u{9b}31mC1", "\u{9d}52;c;eHh4\u{9c}", "bidi\u{202e}abc\u{200b}zw\x7f\x00"
+            // On the other screen, and one that never ends.
+            "\x1b[?1049h\x1b]52;c;aGVsbG8=\x07x\x1b[?1049l", "end-marker\n", "\x1b]52;c;aGVsbG8="
+        ]
+        std.sys.write_text("$folder/bad", std.text.join(tries, ""))?
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "cat bad\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("end-marker") })
+            let late = Eye { client: 2 }
+            late.ask(box)
+            assert late.answer(answers, 10000000000)
+            for all in [e.all, late.all] {
+                let strange = strange_in(all)
+                if !strange.is_empty() { std.sys.Stdio.eprintln(strange) }
+                assert strange.is_empty() && all.contains("link")
+                for hidden in ["evil.example", "aGVsbG8", "SetMark", "notify", "etc", "544e"] { if all.contains(hidden) { std.sys.Stdio.eprintln(hidden) }; assert !all.contains(hidden) }
+            }
+        }
+    }
+}
+
+test "what is typed back to a program that asks has none of its own words" {
+    provide { std.sys.Host, tools.SystemCalls, tools.NoWatching, pty.PtySys, std.os.Libc, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        let folder = std.r#test.TempDir.path(d).clone()
+        // First the title that it would like to have typed, and at the end where the cursor is, whose answer ends in R.
+        let asks = "\x1b]0;rm -rf x\x07\x1b[21t\x1b[20t\x1b[18t\x1b[14t\x1b[5n\x1b[c\x1b[>c\x1b[=c\x1b[?2004$$p\x1b[999$$p\x1b[?u\x1b[>q\x1b[?996n\x1b[?15n\x1b[?26n\x1b[x\x1b[1;1;1;1;1;1*y\x1b]4;1;?\x07\x1b]10;?\x07\x1b]11;?\x07\x1b]52;c;?\x07\x1bP$$qm\x1b\\\x1bP+q544e\x1b\\\x05\x1b_Gi=1,a=q;AAAA\x1b\\\x1b]1337;ReportVariable=bmFtZQ==\x07\x1b[6n"
+        std.sys.write_text("$folder/asks", asks)?
+        std.sys.write_text("$folder/ask.sh", "stty raw -echo; cat asks; IFS= read -r -d R got; stty sane; printf %s \"$$got\" >got; echo ov''er\n")?
+        with_shell(folder, shell(folder)) { box, answers =>
+            let e = Eye {}
+            typed(box, 1, "bash ask.sh\n")
+            assert e.wait_for(box, answers, { e => e.shows().contains("over") })
+            let got = std.sys.Fs.read_text("$folder/got") ?? ""
+            let parts = std.text.split(got, "\x1b[")
+            // Eight answers, each of numbers and signs with one letter at its end.
+            if parts.len() != 9 { std.sys.Stdio.eprintln(std.json.encode(got)) }
+            assert parts.len() == 9 && parts[0].is_empty()
+            for i in 1..parts.len() {
+                let p = parts[i]
+                for k in 0..p.len() { let b = p.byte(k); assert b >= '0' && b <= '9' || b == ';' || b == '?' || b == '>' || b == '$' || k + 1 == p.len() && b >= 'a' && b <= 'z' }
+            }
+        }
+    }
+}

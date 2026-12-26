@@ -9,12 +9,11 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now).
 4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 5. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
-6. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. Blood has the main parts for the terminal, which need an experiment first.
+6. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. The server can run terminals. The app's side comes next.
 7. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
 
 ## Open problems
 
-- **Replies start one after another.** The server saves a thread before its reply starts, and only one at a time for all threads. That takes about 7 ms each, and about 80 ms on a very busy computer. So a slow disk in one thread would delay sending in every other. A lock for each thread would solve it.
 - **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
 - **A test is slow:** "whatever the text size, a long command can be allowed only once its last line was on screen" once took longer than its 30 seconds on a busy computer.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.

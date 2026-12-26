@@ -52,11 +52,77 @@ fn tidy(text: str, max_chars: u64) -> str {
     line
 }
 
-/// Every thread as it is now, the ones used last first.
-fn Core.summaries(core: Core) -> Vec<protocol.ThreadSummary> needs { protocol.Store } fails { protocol.Error } {
-    let threads = protocol.Store.thread_summaries()?
-    core.state.with({ mut s => for t in mut threads { t = s.current(t) } })
-    threads
+/// How many files of threads are read at once.
+priv const READERS: u64 = 4
+/// How long a list may wait for them, so that a few changed files don't show as threads that come later.
+priv const LIST_WAIT_NS: u64 = 100000000
+/// How long the good copies are written at a time.
+priv const COPIES_NS: u64 = 20000000
+priv const COPIES_REST_NS: u64 = 100000000
+
+/// Every thread as it is now, the ones used last first. Reads those that aren't known yet.
+fn Core.summaries(core: Core) -> Vec<protocol.ThreadSummary> needs { protocol.Store, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    protocol.Store.find_threads()?
+    core.read_threads()
+    while protocol.Store.is_reading_threads() && !core.is_stopping() { std.tasks.sleep(std.time.millis(2)) ?? () }
+    core.state.with({ mut s => [s.current(t) for t in protocol.Store.thread_summaries()] })
+}
+
+/// Has new and changed threads read, and waits a moment for them. What isn't read by then follows as events,
+/// and then `ThreadsRead`.
+fn Core.look_for_threads(core: Core) needs { protocol.Store, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    protocol.Store.find_threads()?
+    let now = std.sys.Clock.now()
+    if !protocol.Store.is_reading_threads() {
+        // An earlier run of the server may have left some for later.
+        core.state.with({ mut s => if s.copies_at.is_none() { s.copies_at = .Some(now + COPIES_REST_NS) } })
+        core.waker.wake()
+        return
+    }
+    core.state.with({ mut s => for _ in 0..READERS { s.add_job(.ReadThreads) } })
+    core.waker.wake()
+    let until = now + LIST_WAIT_NS
+    while protocol.Store.is_reading_threads() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(2)) ?? () }
+}
+
+/// Reads threads until none is left. It holds no lock, so nothing waits for it, and each is told as soon as it
+/// is known.
+fn Core.read_threads(core: Core) needs { protocol.Store, std.sys.Clock } {
+    core.state.with({ mut s => s.readers += 1 })
+    while !core.is_stopping() {
+        let .Some(read) = protocol.Store.read_next_thread() else { break }
+        core.state.with({ mut s =>
+            // As it is known now, because it may have been changed since it was read. So no event is older than another.
+            if protocol.Store.thread_summary(read.id) is .Some(t) { let now = s.current(t); s.emit(.ThreadChanged { thread: now }) }
+            if read.has_new_problem { s.has_new_problems = true }
+            s.owes_read = true
+        })
+        core.waker.wake()
+    }
+    let now = std.sys.Clock.now()
+    core.state.with({ mut s =>
+        s.readers -= 1
+        if !s.owes_read || s.is_reading() { return }
+        s.owes_read = false
+        s.emit(.ThreadsRead)
+        if std.mem.replace(mut s.has_new_problems, false) { s.emit(.SettingsChanged) }
+        s.copies_at = .Some(now + COPIES_REST_NS)
+    })
+    core.waker.wake()
+}
+
+/// Whether threads are still being read or told.
+fn State.is_reading(s: State) -> bool needs { protocol.Store } { s.readers > 0 || protocol.Store.is_reading_threads() }
+
+/// Writes the good copies that reading for the list left out: a few at a time, with long rests, because nobody
+/// waits for them and the disk may be busy.
+fn Core.keep_copies(core: Core) needs { protocol.Store, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let more = true
+    while more && !core.is_stopping() && std.sys.Clock.now() < from + COPIES_NS { more = protocol.Store.keep_next_copy() }
+    let now = std.sys.Clock.now()
+    if more { core.state.with({ mut s => s.copies_at = .Some(now + std.num.max(COPIES_REST_NS, (now - from) * 10)) }) }
+    core.waker.wake()
 }
 
 /// What the store doesn't know about a thread with a reply.
@@ -66,38 +132,44 @@ fn State.current(s: State, t: protocol.ThreadSummary) -> protocol.ThreadSummary 
     if t.state == .Working { protocol.ThreadSummary { state: .Idle, ..t.clone() } } else { t.clone() }
 }
 
-/// The archived threads, or the others.
-fn Core.list_threads(core: Core, work: Work, archived: bool) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    let threads = [t.clone() for t in protocol.Store.thread_summaries()? if t.archived == archived]
+/// The archived threads, or the others, as far as they are known.
+fn Core.list_threads(core: Core, work: Work, archived: bool) needs { protocol.Store, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    core.look_for_threads()?
+    // The store knows of a save before its event is sent. So what is missing here comes as a later event.
     core.state.with({ mut s =>
         let seq = s.seq
-        s.answer(work, .Threads { threads: [s.current(t) for t in threads], seq })
+        let reading = s.is_reading()
+        if reading { s.owes_read = true }
+        s.answer(work, .Threads { threads: [s.current(t) for t in protocol.Store.thread_summaries() if t.archived == archived], seq, reading })
     })
+    core.waker.wake()
 }
 
 /// Answers with the thread and the number of the last event it includes. Answer and events share a
 /// queue, so the client sees exactly the later events after it.
 fn Core.open_thread(core: Core, work: Work, id: str) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    let active = core.state.with({ mut s =>
-        let .Some(i) = s.find(id) else { return false }
-        s.send_text(i)
-        let thread = s.shown(s.active[i].thread)
-        let seq = s.seq
-        s.answer(work, .Thread { thread, seq })
-        true
-    })
-    if active { return }
+    // While a reply is active, all of it is in memory.
+    if core.state.with({ mut s => s.show_active(work, id) }) { return }
+    core.hold(id)
+    defer core.let_go(id)
+    if core.state.with({ mut s => s.show_active(work, id) }) { return }
     let thread = load_thread(id)?
     core.state.with({ mut s => let seq = s.seq; s.answer(work, .Thread { thread: s.shown(thread), seq }) })
 }
 
+priv fn State.show_active(mut s: State, work: Work, id: str) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.send_text(i)
+    let thread = s.shown(s.active[i].thread)
+    let seq = s.seq
+    s.answer(work, .Thread { thread, seq })
+    true
+}
+
 fn Core.create_thread(core: Core, work: Work, account_id: str, model: str, project_id: Option<str>) needs { protocol.Store, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    // So that the project isn't forgotten before the thread is there. Nobody knows the thread yet.
+    core.projects.acquire(1)
+    defer core.projects.release(1)
     let harness = harness_for(account_id)?
     if harness.is_none() && !account_id.is_empty() { let _ = find_account(account_id)? }
     if project_id is .Some(p) { let _ = find_project(p)? } else if harness.is_some() { fail error(.Invalid, "A harness works in a folder. Open a project first") }
@@ -177,8 +249,8 @@ fn Core.edit_thread(core: Core, work: Work, id: str, also: Option<protocol.Event
 
 /// The same when nobody waits for an answer.
 fn Core.change_thread(core: Core, work: Option<Work>, id: str, also: Option<protocol.Event>, change: |mut protocol.Thread| -> Option<protocol.Error>) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.hold(id)
+    defer core.let_go(id)
     let refused: Option<protocol.Error> = .None
     let active = core.state.with({ mut s =>
         let .Some(i) = s.find(id) else { return false }
@@ -206,9 +278,10 @@ fn Core.change_thread(core: Core, work: Option<Work>, id: str, also: Option<prot
 /// Deletes a thread, first ending any reply being written to it.
 fn Core.delete_thread(core: Core, work: Work, id: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
     if !is_id(id) { fail error(.NotFound, "No such thread") }
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    core.stop_held(id)
+    let _ = core.halt(id)
+    core.hold(id)
+    defer core.let_go(id)
+    let _ = core.stop_held(id)
     protocol.Store.delete_thread(id)?
     core.state.with({ mut s => let _ = s.drafts.remove(id); if s.programs.contains(id) { s.add_job(.CloseHarness { thread_id: id.clone() }) } })
     core.answer_and_emit(work, .Done, .ThreadDeleted { thread_id: id.clone() })

@@ -1,9 +1,10 @@
 /// Everything the server does, without sockets: clients' commands go in through [[Core.begin]] and
 /// [[Core.run_next]], answers and events come out through [[Core.take]].
 ///
-/// Three locks, always taken in this order:
-/// - `editing` is held across file work by anything that changes accounts, or changes which replies
-///   are active. So whoever holds it sees files and memory agree.
+/// These locks, always taken in this order. docs/architecture/concurrency.md says who needs which.
+/// - Each thread has its own, held across file work by whatever changes it or starts or ends its reply. See
+///   [[Core.hold]].
+/// - `Core.accounts`, and then `Core.projects`, for what those say.
 /// - `Active.saving` is held while one working thread's file is written.
 /// - `state` is held only for moments, never during file or network work. Events are numbered and
 ///   queued under it, so a snapshot taken under it matches its event number exactly.
@@ -36,6 +37,13 @@ enum Job {
     /// See [[Core.find_prices]].
     FindPrices,
     SaveDrafts,
+    SaveTerminals,
+    /// What a killed server left in its terminals.
+    EndLeftTerminals { left: Vec<(str, protocol.CommandRecord)> },
+    /// See [[Core.read_threads]]. Several can run at once.
+    ReadThreads,
+    /// See [[Core.keep_copies]].
+    KeepCopies,
     /// See [[Core.write_title]].
     WriteTitle { thread_id: str },
     /// End what a killed server left running.
@@ -94,6 +102,8 @@ struct Active {
     saving: std.sync.Shared<std.sync.Semaphore>
     /// Its last save has begun. Nothing may change it any more.
     ended: bool = false
+    /// It is being stopped, so its task adds nothing more. See [[Core.halt]].
+    halted: bool = false
     /// What every step sends, apart from the messages.
     base: protocol.ChatRequest
     /// Requests made since the user last sent, retried or continued.
@@ -188,6 +198,9 @@ struct State {
     active: Vec<Active> = Vec.new_linear<Active>()
     /// Threads that are compacted without a reply.
     idle: Vec<Idle> = Vec.new_linear<Idle>()
+    locks: Vec<ThreadLock> = Vec.new_linear<ThreadLock>()
+    /// Threads on which a reply is about to start. See [[Core.take_place]].
+    starting: Vec<str> = []
     outboxes: Vec<Outbox> = []
     jobs: Vec<Job> = []
     /// How many of `jobs` have no task yet.
@@ -215,12 +228,25 @@ struct State {
     new_drafts_unsaved: bool = false
     /// When both are due to be saved.
     drafts_at: Option<u64> = .None
+    terminals: Vec<Terminal> = Vec.new_linear<Terminal>()
+    /// Those of them that have no task yet, and how many of those the loop doesn't know of.
+    new_terminals: Vec<str> = []
+    terminal_starts: u64 = 0
     /// The note of each harness program that runs, by its thread.
     programs: Map<str, str> = Map.new()
+    /// What runs for a model: commands by their call, and harness programs by their thread.
+    families: Map<str, protocol.CommandRecord> = Map.new()
     /// When to look again for harness programs that nobody uses, on the monotonic clock.
     close_at: Option<u64> = .None
     /// Threads whose harness works without being asked.
     loose: Set<str> = Set.new()
+    /// Tasks that read threads for the list.
+    readers: u64 = 0
+    /// The clients wait for `ThreadsRead`, and whether one of the threads has a problem that wasn't known.
+    owes_read: bool = false
+    has_new_problems: bool = false
+    /// When to write more of the good copies that reading left out, on the monotonic clock.
+    copies_at: Option<u64> = .None
     stopping: bool = false
     /// Stop once no reply is active, and start no new ones.
     quiet: bool = false
@@ -231,7 +257,14 @@ struct State {
 
 pub struct Core {
     state: std.sync.Mutex<State>
+    /// From before threads had locks of their own. Taken before all others, by parts that still need to move.
     editing: std.sync.Semaphore
+    /// Held across file work by whatever changes accounts, their keys and models, or harness entries.
+    accounts: std.sync.Semaphore
+    /// Held across file work by whatever changes projects, settings, saved prompts or the drafts of new threads.
+    projects: std.sync.Semaphore
+    /// Held while the list of terminals is written, so that an old one never lands on a newer one.
+    noting_terminals: std.sync.Semaphore
     /// Wakes the connection loop after anything it should look at.
     waker: std.sys.Waker
     /// Cancelled when the server stops, for tests, syncs and prices that wait on another server.
@@ -245,7 +278,10 @@ pub struct Core {
 pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { protocol.Store, std.sys.Clock } {
     // Unreadable settings must not stop the server. `GetSettings` reports the problem.
     let settings = protocol.Store.settings() ?? protocol.Settings {}
-    let state = State { settings, new_drafts: protocol.Store.new_drafts() ?? [] }
+    let records = protocol.Store.terminals() ?? []
+    let state = State { settings, new_drafts: protocol.Store.new_drafts() ?? [], terminals: old_terminals(records) }
+    let left_there = left_in_terminals(records)
+    if !left_there.is_empty() { state.add_job(.EndLeftTerminals { left: left_there }) }
     // Listed before any client can start a command of its own. Usually there is nothing.
     let left = protocol.Store.running_calls() ?? []
     if !left.is_empty() { state.add_job(.CleanUp { calls: left }) }
@@ -255,6 +291,9 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
         folders: folders.clone()
         state: std.sync.Mutex.new(move state)
         editing: std.sync.Semaphore.new(1)
+        accounts: std.sync.Semaphore.new(1)
+        projects: std.sync.Semaphore.new(1)
+        noting_terminals: std.sync.Semaphore.new(1)
         names: std.sync.Mutex.new(.None)
         waker: move waker
         slow_cancel: std.tasks.CancelSource.new()
@@ -266,9 +305,11 @@ pub fn Core.release(move core: Core) {
     let Core { state, waker, slow_cancel, names, .. } = move core
     let _ = std.sync.Mutex.into_inner(move names)
     slow_cancel.close()
-    let State { active, idle, .. } = std.sync.Mutex.into_inner(move state)
+    let State { active, idle, locks, terminals: open, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
     idle.drain_with({ move i => i.close() })
+    locks.drain_with({ move l => l.close() })
+    open.drain_with({ move t => t.close() })
     waker.release()
 }
 
@@ -299,11 +340,16 @@ fn is_id(text: str) -> bool {
 // ------------------------------------------------------------------ clients
 
 pub fn Core.add_client(core: Core, client: u64) {
-    core.state.with({ mut s => s.outboxes.push(Outbox { client }) })
+    core.state.with({ mut s => s.outboxes.push(Outbox { client }); if s.outboxes.len() == 1 { s.tell_terminals() } })
 }
 
 pub fn Core.remove_client(core: Core, client: u64) {
-    core.state.with({ mut s => s.outboxes.retain({ b => b.client != client }); s.drop_saves(client) })
+    core.state.with({ mut s =>
+        s.outboxes.retain({ b => b.client != client })
+        s.drop_saves(client)
+        s.leave_terminals(client)
+        if s.outboxes.is_empty() { s.tell_terminals() }
+    })
 }
 
 /// Greets a client. One that speaks our version is sent events from here on.
@@ -365,6 +411,7 @@ fn is_slow(command: protocol.Command) -> bool { command is .TestAccount { .. } |
 pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Command) {
     core.state.with({ mut s =>
         let .Some(i) = s.outbox(client) else { return }
+        if s.begin_in_terminal(i, id, command) { return }
         if command is .Files { .. } { s.outboxes[i].unanswered += 1; s.begin_files(Work { client, id, command: move command }); return }
         let slow = is_slow(command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
@@ -398,6 +445,10 @@ pub fn Core.run_next(core: Core) needs { Services } {
         .GoOn { reply_id } => core.work_on(reply_id)
         .FindPrices => core.find_prices()
         .SaveDrafts => core.save_drafts(true)
+        .SaveTerminals => core.save_terminals()
+        .EndLeftTerminals { left } => core.end_left_terminals(left)
+        .ReadThreads => core.read_threads()
+        .KeepCopies => core.keep_copies()
         .WriteTitle { thread_id } => core.write_title(thread_id)
         .CleanUp { calls } => core.clean_up(calls)
         .LookAtFiles => core.look_at_files()
@@ -466,6 +517,11 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .SetKey { account_id, key } => core.set_key(work, account_id, key)?
             .TestAccount { account_id } => core.test_account(work, account_id)?
             .SyncModels { account_id } => core.sync_models(work, account_id)?
+            .OpenTerminal { project_id, rows, cols } => core.open_terminal(work, project_id, rows, cols)?
+            .ListTerminals => core.list_terminals(work)
+            .CloseTerminal { terminal_id } => core.close_terminal(work, terminal_id)?
+            // See [[State.begin_in_terminal]].
+            .LookAtTerminal { .. } | .TypeInTerminal { .. } => fail error(.Internal, "This doesn't get here")
             .Files { project_id, ask } => core.show_files(work, project_id, ask)?
             .ListHarnesses => core.answer(work, .Harnesses { harnesses: harness_views()?, kinds: protocol.OtherHarnesses.kinds() })
             .SaveHarness { harness } => core.save_harness(work, harness)?
@@ -476,7 +532,7 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .ListPrompts => core.list_prompts(work)?
             .SavePrompt { prompt } => core.save_prompt(work, prompt)?
             .DeletePrompt { prompt_id } => core.delete_prompt(work, prompt_id)?
-            .GetSettings => core.answer(work, core.shown_settings())
+            .GetSettings => { let _ = try core.look_for_threads(); core.answer(work, core.shown_settings()) }
             .SaveSettings { settings } => core.save_settings(work, settings)?
             .Status => core.answer(work, core.status())
             .RestoreFile { path } => core.restore_file(work, path)?
@@ -503,7 +559,7 @@ fn Core.answer_and_emit(core: Core, work: Work, reply: protocol.Reply, event: pr
 
 priv fn Core.status(core: Core) -> protocol.Reply needs { std.sys.Clock } {
     let uptime_ms = std.sys.Clock.now().saturating_sub(core.started_at) / 1000000
-    core.state.with({ mut s => .Status { active_replies: s.busy(), clients: s.outboxes.len(), uptime_ms } })
+    core.state.with({ mut s => .Status { active_replies: s.busy(), clients: s.outboxes.len(), uptime_ms, busy_terminals: s.busy_terminals() } })
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -512,15 +568,17 @@ pub fn Core.settings(core: Core) -> protocol.Settings { core.state.with({ mut s 
 
 priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) needs { protocol.Store } fails { protocol.Error } {
     if settings.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.projects.acquire(1)
+    defer core.projects.release(1)
     check_instructions(settings.instructions ?? "")?
+    if settings.terminal is .Some(t) { check_terminal_settings(t)? }
     let new = settings.clone()
     if new.instructions.is_none() { new.instructions = core.settings().instructions }
     if new.compact.is_none() { new.compact = core.settings().compact }
+    if new.terminal.is_none() { new.terminal = core.settings().terminal }
     if new.titles.is_none() { new.titles = core.settings().titles }
     protocol.Store.save_settings(new)?
-    core.state.with({ mut s => s.settings = new.clone() })
+    core.state.with({ mut s => s.settings = new.clone(); s.tell_terminals() })
     core.answer_and_emit(work, .Done, .SettingsChanged)
 }
 
@@ -529,12 +587,17 @@ priv fn Core.shown_settings(core: Core) -> protocol.Reply needs { protocol.Store
 }
 
 /// The good copy was in use already, so only the list of problems changes. The store refuses any path
-/// that isn't on it.
+/// that isn't on it, and lets nothing else write the file meanwhile.
 priv fn Core.restore_file(core: Core, work: Work, path: str) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
     protocol.Store.restore(path)?
     core.answer(work, core.shown_settings())
+}
+
+/// Does something short while no project and no setting changes.
+fn Core.with_projects<R>(core: Core, act: || -> R) -> R {
+    core.projects.acquire(1)
+    defer core.projects.release(1)
+    act()
 }
 
 /// Refuses new replies, and cancels the active ones and everything else that waits on a provider.
@@ -545,32 +608,29 @@ pub fn Core.stop(core: Core, reason: protocol.StopReason) {
         s.stopping = true
         for a in s.active { a.cancel.cancel() }
         for i in s.idle { i.cancel.cancel() }
+        s.end_terminals(reason)
         s.emit(.ServerStopping { reason })
     })
     core.slow_cancel.cancel()
     core.waker.wake()
 }
 
-/// Lets the active replies finish first. `editing` keeps a reply that is just starting from being
-/// overlooked.
+/// Lets the active replies finish first, also those that are just starting.
 priv fn Core.stop_when_quiet(core: Core, work: Work) {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
     core.state.with({ mut s => s.quiet = true })
     core.answer(work, .Done)
     core.stop_if_quiet()
 }
 
-/// A reply that waits for the user doesn't hold it up, because that could take forever. The caller holds
-/// `editing`.
+/// A reply that waits for the user doesn't hold it up, because that could take forever.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
-priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES] } }
+priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_SAVE_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL] } }
 
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(s.close_at, s.panels_at())) }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(s.close_at, s.copies_at), s.panels_at())) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -582,6 +642,7 @@ pub fn Core.flush(core: Core, now: u64) {
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
         s.look_if_due(now)
         if s.close_at is .Some(at) && now >= at { s.close_at = .None; s.add_job(.LookAfter) }
+        if s.copies_at is .Some(at) && now >= at { s.copies_at = .None; s.add_job(.KeepCopies) }
     })
 }
 
@@ -591,11 +652,14 @@ fn State.outbox(s: State, client: u64) -> Option<u64> { s.outboxes.find_index({ 
 
 fn State.find(s: State, thread_id: str) -> Option<u64> { s.active.find_index({ a => a.thread.id == thread_id }) }
 
-/// The replies that work, or will as soon as there is room.
-fn State.busy(s: State) -> u64 { s.active.count({ a => a.stage != .Waiting }) + s.idle.len() }
+/// The replies that work, are about to start, or will go on as soon as there is room.
+fn State.busy(s: State) -> u64 { s.active.count({ a => a.stage != .Waiting }) + s.idle.len() + s.starting.len() }
 
-/// The active reply with this message ID, unless it has ended.
-fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }
+/// The active reply with this message ID, unless it has ended or is being stopped.
+fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && !a.halted && a.thread.messages[a.reply()].id == reply_id }) }
+
+/// The same, also when it is being stopped: for saving and ending it.
+fn State.find_unended(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }
 
 fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work, .Reply { id: work.id, reply: reply.clone() }) }
 

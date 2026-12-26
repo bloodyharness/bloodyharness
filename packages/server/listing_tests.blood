@@ -1,0 +1,89 @@
+/// The list of threads while their files are still being read.
+namespace server
+
+/// None of the threads is known at first, and reading one takes `ms`. One called `damaged` gives nothing but a
+/// problem, and every read leaves a copy to write.
+layer Unread(ms: i64, state: std.sync.Shared<std.sync.Mutex<UnreadState>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn find_threads() fails { protocol.Error } {
+        let all = [t.id.clone() for t in protocol.Store.thread_summaries()]
+        std.sync.Shared.with_mutex(state, { mut u => if !u.found { u.found = true; u.waiting = all.clone(); u.waiting.push("damaged"); u.awaited = u.waiting.len() } })
+    }
+    fn read_next_thread() -> Option<protocol.ReadThread> {
+        let Option.Some(id) = std.sync.Shared.with_mutex(state, { mut u => Option.Some(u.waiting.pop() ?? return Option.None) }) else { return .None }
+        std.tasks.sleep(std.time.millis(ms)) catch { _ => () }
+        std.sync.Shared.with_mutex(state, { mut u => u.known.push(id.clone()); u.awaited -= 1; u.copies += 1 })
+        .Some(protocol.ReadThread { has_new_problem: id == "damaged", id })
+    }
+    fn is_reading_threads() -> bool { std.sync.Shared.with_mutex(state, { mut u => u.awaited > 0 }) }
+    fn keep_next_copy() -> bool { std.sync.Shared.with_mutex(state, { mut u => if u.copies > 0 { u.copies -= 1 }; u.copies > 0 }) }
+    fn thread_summary(id: str) -> Option<protocol.ThreadSummary> { protocol.Store.thread_summary(id) }
+    fn thread_summaries() -> Vec<protocol.ThreadSummary> {
+        let known = std.sync.Shared.with_mutex(state, { mut u => u.known.clone() })
+        [t.clone() for t in protocol.Store.thread_summaries() if known.contains(t.id)]
+    }
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        protocol.Store.save_thread(thread)?
+        std.sync.Shared.with_mutex(state, { mut u => if u.found && !u.known.contains(thread.id) { u.known.push(thread.id.clone()) } })
+    }
+    ..
+}
+
+struct UnreadState { found: bool = false, waiting: Vec<str> = [], awaited: u64 = 0, known: Vec<str> = [], copies: u64 = 0 }
+
+priv fn stored(id: str, at: i64) -> protocol.Thread { protocol.Thread { id: id.clone(), title: id.clone(), created_at: 1, updated_at: at } }
+
+test "nothing waits for threads that are still being read, and each comes as soon as it is known" {
+    let state: std.sync.Shared<std.sync.Mutex<UnreadState>> = std.sync.Shared.new_mutex(UnreadState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedProvider(letters(1), 1), Unread(300, state) } {
+        for i in 0..20 { protocol.Store.save_thread(stored("t$i", i.to_i64()))? }
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let .Reply { reply: .Threads { threads, seq, reading }, .. } = t.ask(b, .ListThreads) else { assert false; return }
+            assert reading && threads.len() < 20
+            // The same client's next commands are done while most are still unread.
+            assert is_done(t.ask(b, .RenameThread { thread_id: "t0", title: "mine" }))
+            assert t.ask(b, .GetSettings) is .Reply { .. }
+            assert is_done(t.ask(b, .DeleteThread { thread_id: "t1" }))
+            assert std.sync.Shared.with_mutex(state, { mut u => u.awaited }) > 0
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ThreadsRead })
+            // What a client has now that puts the events on top of the list.
+            let have: Map<str, str> = Map.new()
+            for s in threads { have.insert(s.id.clone(), s.title.clone()) }
+            for o in t.log {
+                if o is .Event { notice } && notice.seq > seq {
+                    if notice.event is .ThreadChanged { thread } { have.insert(thread.id.clone(), thread.title.clone()) }
+                    if notice.event is .ThreadDeleted { thread_id } { let _ = have.remove(thread_id) }
+                }
+            }
+            assert have.len() == 19 && have.lookup("t0") == Option.Some("mine") && have.lookup("t1").is_none() && have.lookup("t19") == Option.Some("t19")
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .SettingsChanged })
+            // The copies are written without anyone asking.
+            let until = std.sys.Clock.now() + PATIENCE
+            while std.sync.Shared.with_mutex(state, { mut u => u.copies }) > 0 && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(5)) catch { _ => () } }
+            assert std.sync.Shared.with_mutex(state, { mut u => u.copies }) == 0
+            assert t.ask(b, .ListThreads) is .Reply { reply: .Threads { threads: all, reading: still, .. }, .. } && all.len() == 19 && !still
+        }
+    }
+}
+
+test "a few changed threads are in the list at once, and a search has them all" {
+    let state: std.sync.Shared<std.sync.Mutex<UnreadState>> = std.sync.Shared.new_mutex(UnreadState {})
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedProvider(letters(1), 1), Unread(1, state) } {
+        for i in 0..3 { protocol.Store.save_thread(stored("t$i", i.to_i64()))? }
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            assert t.ask(b, .Search { text: "t1", project_id: .None, archived: false, from: "" }) is .Reply { reply: .Found { unread, .. }, .. } && unread == 0
+            assert t.ask(b, .ListThreads) is .Reply { reply: .Threads { threads, .. }, .. } && [x.id.clone() for x in threads] == ["t2", "t1", "t0"]
+        }
+    }
+}
