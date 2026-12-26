@@ -1,0 +1,119 @@
+/// Files that messages name with `@`.
+namespace server
+
+priv fn name_at(text: str, path: str, folder: bool = false) -> protocol.NamedFile {
+    let n = protocol.NamedFile { at: 0, path: path.clone(), folder }
+    protocol.NamedFile { at: std.text.find(text, n.written()) ?? 0, ..n }
+}
+
+/// What the model was sent last.
+priv fn echoed(t: protocol.Thread) -> str { if t.messages.is_empty() { t.id.clone() } else { said(t.messages[t.messages.len() - 1]) } }
+
+/// A thread in a project with some files, and the project's folder.
+priv fn Tester.named_thread(mut t: Tester, b: Bench, account: str, project: str) -> (str, str) needs { Services, std.sys.Stdio } fails { std.sys.IoError, protocol.Error } {
+    let root = find_project(project)?.path
+    std.sys.Fs.make_dir_all("$root/src")?
+    std.sys.Fs.write("$root/src/a.c", std.bytes.of_str("int one;\n"))?
+    std.sys.Fs.write("$root/.env", std.bytes.of_str("KEY=hidden-value\n"))?
+    std.sys.Fs.symlink("$root/.env", "$root/harmless")?
+    (t.project_thread(b, account, project, "echo"), root)
+}
+
+test "our own models get the path of what is named, in words that stay" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Echo } {
+        with_tools { b, mut t, account, project =>
+            let (id, _root) = t.named_thread(b, account, project)?
+            let text = "read @src/a.c and @src/ but not @src/b.c"
+            let names: Vec<protocol.NamedFile> = [name_at(text, "src/a.c"), name_at(text, "src", true)]
+            let wrong = protocol.NamedFile { at: 0, path: "../x" }
+            let first = t.told(b, .SendMessage { thread_id: id.clone(), text: text.clone(), names: [names[1].clone(), wrong, names[0].clone()] }, id)
+            let words = "[The user named these files of the project: \"src/a.c\", \"src/\" (a folder).]"
+            assert first.messages[0].names == names && first.messages[0].attachments.is_empty() && said(first.messages[0]) == text
+            assert echoed(first) == "re $words$text"
+            // The same with each later message, and in a copy.
+            let more = t.told(b, .SendMessage { thread_id: id.clone(), text: "more" }, id)
+            assert echoed(more).starts_with("re $words$text/")
+            let copy = thread_in(t.ask(b, .ForkThread { thread_id: id.clone(), message_id: first.messages[1].id.clone() }))
+            assert copy.messages[0].names == names
+            // Another version has the names that it comes with.
+            let edited = t.told(b, .EditMessage { thread_id: id.clone(), message_id: first.messages[0].id.clone(), text: "@src/a.c", names: [protocol.NamedFile { at: 0, path: "src/a.c" }] }, id)
+            assert edited.messages[0].names.len() == 1 && edited.branches[0].messages[0].names == names
+            assert echoed(edited) == "re [The user named these files of the project: \"src/a.c\".]@src/a.c"
+        }?
+    }
+}
+
+test "the content goes along if the user wants it, as it is when the message is sent, and never a secret" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Echo } {
+        with_tools { b, mut t, account, project =>
+            let (id, root) = t.named_thread(b, account, project)?
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { names: .Some(protocol.NameSettings { content: true }) } }))
+            // An older app doesn't know of the setting, and keeps it.
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings {} })) && b.core.settings().naming().content
+            let text = "@src/a.c @.env @harmless @src/ @gone.c @src/a.c"
+            let names: Vec<protocol.NamedFile> = [name_at(text, "src/a.c"), name_at(text, ".env"), name_at(text, "harmless"), name_at(text, "src", true), name_at(text, "gone.c"), protocol.NamedFile { at: text.len() - 8, path: "src/a.c" }]
+            let first = t.told(b, .SendMessage { thread_id: id.clone(), text: text.clone(), names }, id)
+            let m = first.messages[0].clone()
+            assert [n.path.clone() for n in m.names if n.secret] == [".env", "harmless"] && m.names.len() == 6
+            assert m.attachments.len() == 1 && m.attachments[0].path == "src/a.c" && t.content(b, id, m.attachments[0].id) == "int one;\n"
+            assert echoed(first).starts_with("re ${file_words("src/a.c", "int one;\n")}[The user named") && !echoed(first).contains("hidden-value")
+
+            // Sent anew, it is read anew. The first version keeps what was sent.
+            std.sys.Fs.write("$root/src/a.c", std.bytes.of_str("int two;\n"))?
+            let edited = t.told(b, .EditMessage { thread_id: id.clone(), message_id: m.id.clone(), text, attachments: [m.attachments[0].id.clone()], names: m.names }, id)
+            assert edited.messages[0].attachments.len() == 1 && t.content(b, id, edited.messages[0].attachments[0].id) == "int two;\n" && t.content(b, id, m.attachments[0].id) == "int one;\n"
+
+            // What is too large, or no text, goes by its path only.
+            std.sys.Fs.write("$root/src/a.c", std.bytes.of_str(std.text.repeat("x", 300000)))?
+            assert t.told(b, .SendMessage { thread_id: id.clone(), text: "@src/a.c", names: [name_at("@src/a.c", "src/a.c")] }, id).messages[2].attachments.is_empty()
+            std.sys.Fs.write("$root/src/a.c", std.bytes.of_str("a\u{0}b"))?
+            assert t.told(b, .SendMessage { thread_id: id.clone(), text: "@src/a.c", names: [name_at("@src/a.c", "src/a.c")] }, id).messages[4].attachments.is_empty()
+        }?
+    }
+}
+
+test "names wait in the queue and in drafts, and a file goes as it is when its message is sent" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Echo } {
+        with_tools { b, mut t, account, project =>
+            let (id, root) = t.named_thread(b, account, project)?
+            let _ = t.ask(b, .SaveSettings { settings: protocol.Settings { names: .Some(protocol.NameSettings { content: true }) } })
+            let account = t.open(b, id).0.account_id.clone()
+            let n = name_at("x @src/a.c", "src/a.c")
+            assert is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "x @src/a.c", writer: "w", names: [n.clone()] })) && t.open(b, id).0.draft_names == [n.clone()]
+            b.core.save_drafts(false)
+            assert protocol.Store.thread(id)?.draft_names == [n.clone()]
+            assert is_done(t.ask(b, .SetDraft { thread_id: id.clone(), text: "x @src/b.c", writer: "w", names: [n.clone()] })) && t.open(b, id).0.draft_names.is_empty()
+
+            let _ = t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "slow" })
+            assert is_started(t.say(b, id, "first"))
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "x @src/a.c", names: [n.clone()] }))
+            let waiting = t.open(b, id).0.queue.messages.clone()
+            assert waiting.len() == 1 && waiting[0].names == [n.clone()] && waiting[0].attachments.is_empty()
+            assert is_done(t.ask(b, .EditQueued { thread_id: id.clone(), queued_id: waiting[0].id.clone(), text: "y: @src/a.c", names: [protocol.NamedFile { at: 3, ..n.clone() }] }))
+            let _ = t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account, model: "echo" })
+            std.sys.Fs.write("$root/src/a.c", std.bytes.of_str("int newest;\n"))?
+            for _ in 0..3000 { if t.open(b, id).0.messages.len() == 4 { break }; std.tasks.sleep(std.time.millis(2)) ?? () }
+            let sent = t.open(b, id).0.messages[2].clone()
+            assert sent.names[0].at == 3 && sent.attachments.len() == 1 && t.content(b, id, sent.attachments[0].id) == "int newest;\n"
+        }?
+    }
+}
+
+test "whoever is asked for names says which are folders and which are secret" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Echo } {
+        with_tools { b, mut t, account, project =>
+            let (id, _root) = t.named_thread(b, account, project)?
+            let .Reply { reply: .Files { answer: .Names { found, .. } }, .. } = t.ask(b, asking(project, .Find { text: "", folders: true })) else { assert false; return }
+            assert found[0].path == "src" && found[0].folder && found.any({ f => f.path == ".env" && f.secret }) && !found[0].secret
+            assert t.ask(b, asking(project, .Find { text: "env" })) is .Reply { reply: .Files { answer: .Names { found, .. } }, .. } && !found[0].secret
+        }?
+    }
+}
