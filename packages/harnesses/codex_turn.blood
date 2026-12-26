@@ -7,6 +7,10 @@ namespace harnesses
 priv const REPLY_NS: u64 = 60 * SECOND
 /// The most pages of models to ask for.
 priv const MODEL_PAGES: u64 = 10
+/// How long a subagent that got work may take to begin.
+priv const BEGIN_NS: u64 = 10 * SECOND
+/// The most subagents that are known of one conversation.
+priv const MAX_HELPERS: u64 = 1000
 
 linear struct Codex {
     start: protocol.HarnessStart
@@ -38,6 +42,30 @@ linear struct Codex {
     total: u64 = 0
     secrets: Vec<str> = []
     loose: Loose = Loose {}
+    helpers: Vec<CodexHelper> = []
+    /// MCP servers that didn't start, and why. `told_servers` are those that the user has seen.
+    servers: Vec<(str, str)> = []
+    told_servers: Set<str> = Set.new()
+}
+
+/// A subagent, which has a conversation of its own.
+priv struct CodexHelper {
+    thread: str
+    /// Such as "Kepler". Codex tells it when it is asked, in the answer to `asked`.
+    name: str = ""
+    asked: u64 = 0
+    /// It has work since `since`, and `turn` once it has begun with it.
+    works: bool = false
+    since: u64 = 0
+    turn: str = ""
+    was_stopped: bool = false
+    /// The card of the call that gave it the work, which stays open until it is done.
+    card: str = ""
+    act: TeamAct = .Start
+    task: str = ""
+    /// What it said last.
+    said: str = ""
+    total: u64 = 0
 }
 
 priv enum CodexGot { Line { line: CodexLine }, Quiet }
@@ -47,7 +75,8 @@ priv struct CodexOpen {
     id: str
     answer: CodexAnswer
     /// The call whose change was shown, and that change.
-    change: Option<(u64, str)>
+    change: Option<(u64, str)> = .None
+    form: Option<Filling> = .None
 }
 
 /// What is known of a turn.
@@ -58,7 +87,11 @@ priv struct CodexTurn {
     pieces: Set<str> = Set.new()
     /// Its calls that haven't ended.
     open: Set<str> = Set.new()
+    /// Those of MCP tools among them: the call, its conversation and its title.
+    tools: Vec<(str, str, str)> = []
     turn: str = ""
+    /// How it ended. Its subagents may still be at work.
+    end: Option<protocol.Finish> = .None
     usage: Option<protocol.Usage> = .None
 }
 
@@ -165,11 +198,14 @@ priv fn Codex.is_ours(c: Codex, thread: str) -> bool { if c.thread is .Some(t) {
 priv fn Codex.take(mut c: Codex, line: CodexLine) fails { Trouble } {
     match line {
         .MayI { id, asked, .. } => c.send(codex_answer(id, asked.answer, .None, true))?
+        .Form { id, .. } => c.send(codex_form_answer(id, .None, true))?
         .Unknown { id, .. } => c.send(codex_refusal(id))?
+        .Answer { id, result } => c.name_helper(id, result)
         .News { thread, news } => match news {
-            .Usage { total, context, .. } => if c.is_ours(thread) { c.total = total; if context.is_some() { c.context = context } }
+            .Usage { total, context, .. } => if c.is_ours(thread) { c.total = total; if context.is_some() { c.context = context } } else if c.helper(thread) is .Some(i) { c.helpers[i].total = total }
+            .Server { name, trouble } => if c.thread.is_none() || c.is_ours(thread) { c.note_server(name, trouble) }
             .Begins { .. } | .Text { .. } | .Thinking { .. } | .Output { .. } | .Plan { .. } => c.loose.spoke = true
-            .Call { call } => {
+            .Call { call } | .Team { call, .. } => {
                 let key = c.key_of(thread, call.id)
                 let is_open = c.loose.take_call(CallChange { id: key.clone(), ..call.clone() })
                 if is_open && c.loose.open.len() < 1000 { let _ = c.loose.open.insert(key) }
@@ -183,6 +219,125 @@ priv fn Codex.take(mut c: Codex, line: CodexLine) fails { Trouble } {
 
 /// A call of ours keeps its ID. One of a subagent, which has a conversation of its own, gets that in front.
 priv fn Codex.key_of(c: Codex, thread: str, item: str) -> str { if thread.is_empty() || c.is_ours(thread) { item.clone() } else { "$thread/$item" } }
+
+// --------------------------------------------------------------- subagents
+
+priv fn Codex.helper(c: Codex, thread: str) -> Option<u64> { c.helpers.find_index({ h => h.thread == thread }) }
+
+/// The place of a subagent, which may be new. `.None` when there are too many.
+priv fn Codex.meet(mut c: Codex, thread: str, name: str) -> Option<u64> fails { Trouble } {
+    let i = c.helper(thread) ?? c.helpers.len()
+    if i == c.helpers.len() {
+        if i >= MAX_HELPERS || thread.is_empty() { return .None }
+        c.helpers.push(CodexHelper { thread: thread.clone() })
+    }
+    if !name.is_empty() { c.helpers[i].name = name.clone() }
+    if c.helpers[i].name.is_empty() && c.helpers[i].asked == 0 {
+        c.helpers[i].asked = c.next_id
+        c.next_id += 1
+        c.send(codex_request(c.helpers[i].asked, "thread/read", codex_read_params(thread)))?
+    }
+    .Some(i)
+}
+
+priv fn Codex.name_helper(mut c: Codex, id: u64, result: str) { if c.helpers.find_index({ h => h.asked == id }) is .Some(i) && c.helpers[i].name.is_empty() { c.helpers[i].name = read_codex_name(result) } }
+
+/// The same during a turn. Its card gets the name too, which comes a moment after it.
+priv fn Codex.rename_helper(mut c: Codex, mut g: CodexTurn, id: u64, result: str, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    c.name_helper(id, result)
+    let .Some(i) = c.helpers.find_index({ h => h.asked == id }) else { return }
+    if c.helpers[i].card.is_empty() || c.helpers[i].name.is_empty() { return }
+    let title = c.team_title(c.helpers[i].act, [CodexMember { thread: c.helpers[i].thread.clone() }], c.helpers[i].task)
+    g.t.change(CallChange { id: c.helpers[i].card.clone(), title: .Some(title) }, on_event)?
+    if !g.t.changed.is_empty() { g.t.wait_until(now) }
+}
+
+/// For people. "Subagent Kepler", or without its name.
+priv fn Codex.who(c: Codex, thread: str) -> str { if c.helper(thread) is .Some(i) && !c.helpers[i].name.is_empty() { "Subagent ${c.helpers[i].name}" } else { "Subagent" } }
+
+/// The title of a call that has to do with subagents.
+priv fn Codex.team_title(c: Codex, act: TeamAct, members: Vec<CodexMember>, task: str) -> str {
+    let names = [c.helpers[i].name.clone() for i in [c.helper(m.thread) ?? c.helpers.len() for m in members] if i < c.helpers.len() && !c.helpers[i].name.is_empty()]
+    let whom = if names.is_empty() { if act == .Wait || act == .List { "subagents" } else { "a subagent" } } else if names.len() == 1 { "subagent ${names[0]}" } else { "subagents ${std.text.join(names, ", ")}" }
+    let what = match act { .Start => "Start", .Write => "Write to", .Resume => "Go on with", .Wait => "Wait for", .Stop => "Stop", .End => "End", .List => "List" }
+    one_line("$what $whom${if task.is_empty() { "" } else { ": $task" }}")
+}
+
+/// Somebody has work that we wait for. One that doesn't begin with it counts no more after a moment.
+priv fn Codex.is_helped(c: Codex, now: u64) -> bool { c.helpers.any({ h => h.works && (!h.turn.is_empty() || now < h.since + BEGIN_NS) }) }
+
+/// Shows a call that has to do with subagents. One that gives work stays open until that is done.
+priv fn Codex.show_team(mut c: Codex, mut g: CodexTurn, of: str, call: CallChange, act: TeamAct, members: Vec<CodexMember>, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let change = CallChange { id: c.key_of(of, call.id), ..call.clone() }
+    let first: Option<u64> = .None
+    for m in members { let at = c.meet(m.thread, m.name)?; if first.is_none() { first = at } }
+    let task = if act == .Start || act == .Write { one_line((call.input ?? "").trim()) } else { "" }
+    if (act == .Start || act == .Write) && call.state is .Some(.Done) && first is .Some(i) && c.helpers[i].card.is_empty() {
+        change.state = .Some(.Open)
+        c.helpers[i].card = change.id.clone()
+        c.helpers[i].act = act
+        c.helpers[i].task = task.clone()
+        if !c.helpers[i].works { c.helpers[i].works = true; c.helpers[i].since = now; c.helpers[i].turn = ""; c.helpers[i].said = "" }
+    }
+    change.title = .Some(c.team_title(act, members, task))
+    c.show_call(mut g, change, now, on_event)?
+}
+
+/// A subagent is done with what it got, and its answer goes on the card of that.
+priv fn Codex.end_helper(mut c: Codex, mut g: CodexTurn, i: u64, status: str, message: str, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let card = std.mem.replace(mut c.helpers[i].card, "")
+    let said = std.mem.replace(mut c.helpers[i].said, "")
+    let turn = std.mem.replace(mut c.helpers[i].turn, "")
+    c.helpers[i].works = false
+    c.helpers[i].was_stopped = false
+    let words = if status == "failed" && !message.trim().is_empty() { message.clone() } else if status == "interrupted" { "It was stopped.${if said.is_empty() { "" } else { "\n\n$said" }}" } else { said }
+    // Work that no call gave it, as far as we saw.
+    if card.is_empty() && words.is_empty() { return }
+    let member = [CodexMember { thread: c.helpers[i].thread.clone() }]
+    let title = if card.is_empty() { "${c.who(member[0].thread)} answers" } else { "" }
+    let change = CallChange { id: if card.is_empty() { "${member[0].thread}/$turn" } else { card }, state: .Some(if status == "completed" || status.is_empty() { .Done } else { .Failed }) }
+    if !title.is_empty() { change.title = .Some(title); change.kind = .Some(.Think) }
+    if !words.is_empty() { change.output = .Some(start_and_end(words, MAX_OUTPUT)) }
+    c.show_call(mut g, change, now, on_event)?
+}
+
+/// What a subagent says and does. False for anything that is shown as for the conversation itself.
+priv fn Codex.hear_helper(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNews, now: u64, on_event: |protocol.HarnessEvent| -> ()) -> bool fails { Trouble } {
+    let i = match news {
+        .Begins { turn } => {
+            let .Some(i) = c.meet(of, "")? else { return true }
+            c.helpers[i].works = true
+            c.helpers[i].turn = turn.clone()
+            c.helpers[i].since = now
+            c.helpers[i].was_stopped = false
+            return true
+        }
+        _ => c.helper(of) ?? return news is .Ends { .. } | .Gone
+    }
+    match news {
+        .Ends { turn, status, message, .. } => if c.helpers[i].works && (turn == c.helpers[i].turn || c.helpers[i].turn.is_empty()) { c.end_helper(mut g, i, status, message, now, on_event)? }
+        .Gone => if c.helpers[i].works { c.end_helper(mut g, i, "interrupted", "", now, on_event)? }
+        .Text { text, .. } => if g.t.add_output(c.helpers[i].card, text) { g.t.wait_until(now) }
+        .WholeText { text, .. } => if !text.trim().is_empty() { c.helpers[i].said = start_and_end(text, MAX_OUTPUT); let _ = g.t.add_output(c.helpers[i].card, "\n\n") }
+        _ => return false
+    }
+    true
+}
+
+/// Remembers how an MCP server started.
+priv fn Codex.note_server(mut c: Codex, name: str, trouble: str) {
+    c.servers.retain({ s => s.0 != name })
+    if trouble.is_empty() { let _ = c.told_servers.remove(name); return }
+    if !c.told_servers.contains(name) && c.servers.len() < MAX_LIST { c.servers.push((name.clone(), trouble.clone())) }
+}
+
+/// Says which didn't start, once. Codex tries again with each message.
+priv fn Codex.tell_servers(mut c: Codex, mut g: CodexTurn, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    for (name, trouble) in std.mem.take(mut c.servers) {
+        let _ = c.told_servers.insert(name.clone())
+        let _ = g.t.own_card(CallChange { id: "", title: .Some("The MCP server $name didn't start"), kind: .Some(.Other), state: .Some(.Failed), text: .Some("Its tools are missing until it does.\n\n${masked(trouble, c.secrets)}") }, "server-${g.t.question_id(now)}", on_event)?
+    }
+}
 
 /// Takes in what it says without a turn, but no more than a part of it at once. True when it is working.
 fn Codex.tend(mut c: Codex) -> bool needs { AgentNeeds } fails { Trouble } {
@@ -301,17 +456,19 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     }
     c.loose.open = Set.new()
     c.loose.spoke = false
+    for h in mut c.helpers { h.card = ""; h.works = false; h.turn = "" }
     let rights = c.set_up(turn)?
     let .Some(CodexThread { id: thread, .. }) = c.thread.clone() else { fail .Broken { message: "It has no conversation" } }
     on_event(c.offers())
     if c.context is .Some(context) { on_event(.Context { context }) }
+    let g = CodexTurn {}
+    c.tell_servers(mut g, std.sys.Clock.now(), on_event)?
     let id = c.next_id
     c.next_id += 1
     // Its own model and effort are left out, so that a change of the user's settings counts.
     let model = if turn.model.is_empty() && c.thread is .Some(t) && t.model == c.model { "" } else { c.model.clone() }
     let effort = if turn.effort.is_none() && c.thread is .Some(t) && t.model == c.model && t.effort == c.effort { "" } else { c.effort.clone() }
     c.send(codex_request(id, "turn/start", codex_turn_params(thread, turn.text, model, effort, rights)))?
-    let g = CodexTurn {}
     let quiet_since = std.sys.Clock.now()
     let noted_at = quiet_since
     let stopping: Option<u64> = .None
@@ -320,23 +477,26 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         let now = std.sys.Clock.now()
         if stopping.is_none() && is_stopped(cancel) {
             stopping = .Some(now)
-            for q in g.t.questions { c.send(codex_answer(q.request, g.answer_of(q.id), .None, true))? }
+            for q in g.t.questions { c.send(g.answer_text(q, .None, true))? }
             g.t.questions.clear()
         }
         // It can only be stopped once we know which turn it is.
-        if stopping.is_some() && !has_asked_to_stop && !g.turn.is_empty() {
-            has_asked_to_stop = true
-            let number = c.next_id
-            c.next_id += 1
-            c.send(codex_request(number, "turn/interrupt", codex_stop_params(thread, g.turn)))?
+        if stopping.is_some() {
+            if !has_asked_to_stop && !g.turn.is_empty() && g.end.is_none() { has_asked_to_stop = true; c.interrupt(thread, g.turn)? }
+            // Its subagents would go on.
+            for i in 0..c.helpers.len() { if c.helpers[i].works && !c.helpers[i].turn.is_empty() && !c.helpers[i].was_stopped { c.helpers[i].was_stopped = true; c.interrupt(c.helpers[i].thread, c.helpers[i].turn)? } }
+        }
+        if g.end is .Some(end) {
+            // One that never began can't be told to stop.
+            if stopping.is_some() && !c.helpers.any({ h => h.works && !h.turn.is_empty() }) { c.is_spent = !g.open.is_empty() || c.helpers.any({ h => h.works }); break .Cancelled }
+            if stopping.is_none() && !c.is_helped(now) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
         }
         if stopping is .Some(at) && now > at + STOP_NS { fail .Broken { message: "It went on after it was stopped" } }
         for (question, choice) in if stopping.is_none() { answers(0) } else { [] } {
             let .Some(i) = g.t.questions.find_index({ q => q.id == question }) else { continue }
             let .Some(q) = g.t.questions.try_remove(i) else { continue }
             let decided = if g.has_changed(q) { Option<str>.None } else { choice.clone() }
-            c.send(codex_answer(q.request, g.answer_of(q.id), decided, false))?
-            g.t.close_question(q, decided, on_event)
+            c.answer(mut g, q, decided, now, on_event)?
             quiet_since = now
         }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
@@ -348,12 +508,17 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         }
         quiet_since = now
         match line {
-            .Answer { id: i, result } => if i == id { if g.turn.is_empty() { g.turn = read_codex_turn(result) }; c.begin(thread, on_event) }
+            .Answer { id: i, result } => if i != id { c.rename_helper(mut g, i, result, now, on_event)? } else { if g.turn.is_empty() { g.turn = read_codex_turn(result) }; c.begin(thread, on_event) }
             .Refusal { id: i, message } => if i == id { if stopping.is_some() { break .Cancelled }; fail .Refused { code: 0, message: message.clone() } }
             .MayI { id: request, thread: of, asked } => {
                 if stopping.is_some() || g.t.questions.len() >= MAX_QUESTIONS { c.send(codex_answer(request, asked.answer, .None, stopping.is_some()))?; continue }
                 c.begin(thread, on_event)
                 c.put(mut g, request, of, asked, now, on_event)?
+            }
+            .Form { id: request, thread: of, form } => {
+                if stopping.is_some() { c.send(codex_form_answer(request, .None, true))?; continue }
+                c.begin(thread, on_event)
+                c.put_form(mut g, request, of, form, turn.never_asks, now, on_event)?
             }
             .Unknown { id: request, method } => {
                 c.send(codex_refusal(request))?
@@ -361,13 +526,17 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             }
             .News { thread: of, news } => {
                 if news is .Call { call } { if call.state is .Some(.Open) { let _ = g.open.insert(c.key_of(of, call.id)) } else if call.state.is_some() { let _ = g.open.remove(c.key_of(of, call.id)) } }
+                if news is .Call { call } { if call.state is .Some(.Open) { g.note_tool(c.key_of(of, call.id), of, call) } else if call.state.is_some() { let key = c.key_of(of, call.id); g.tools.retain({ x => x.0 != key }) } }
+                if of != thread && c.hear_helper(mut g, of, news, now, on_event)? { continue }
                 if news is .Ends { turn: ended, status, message, reason } {
-                    if of != thread || (!g.turn.is_empty() && !ended.is_empty() && ended != g.turn) { continue }
-                    // A command that was running goes on by itself after `turn/interrupt`.
-                    if stopping.is_some() { c.is_spent = !g.open.is_empty(); break .Cancelled }
-                    if status == "failed" { g.t.tell_changes(on_event); fail codex_trouble(message, reason) }
-                    break if status == "interrupted" { .Cancelled } else { .Complete }
+                    if of != thread || g.end.is_some() || (!g.turn.is_empty() && !ended.is_empty() && ended != g.turn) { continue }
+                    if status == "failed" && stopping.is_none() { c.is_spent = c.is_helped(now); g.t.tell_changes(on_event); fail codex_trouble(message, reason) }
+                    // What its subagents do still belongs to this reply.
+                    g.end = .Some(if status == "interrupted" { .Cancelled } else { .Complete })
+                    continue
                 }
+                // It went on by itself.
+                if news is .Begins { turn: next } && of == thread && g.end.is_some() { g.end = .None; g.turn = next.clone(); has_asked_to_stop = false }
                 if stopping.is_none() { c.pass_on(mut g, of, news, now, on_event)? } else if news is .Usage { .. } { c.count_usage(mut g, of, news) }
             }
             .Other | .Nonsense => ()
@@ -376,6 +545,12 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     g.t.tell_changes(on_event)
     c.note_others(note)
     protocol.HarnessEnding { finish, usage: g.usage }
+}
+
+priv fn Codex.interrupt(mut c: Codex, thread: str, turn: str) fails { Trouble } {
+    let number = c.next_id
+    c.next_id += 1
+    c.send(codex_request(number, "turn/interrupt", codex_stop_params(thread, turn)))?
 }
 
 /// From the first sign of a turn on, there is a conversation to go on with. One without any isn't saved.
@@ -394,6 +569,51 @@ priv fn codex_trouble(message: str, reason: str) -> Trouble {
 
 priv fn CodexTurn.answer_of(g: CodexTurn, question: str) -> CodexAnswer { if g.asked.find({ a => a.id == question }) is .Some(a) { a.answer.clone() } else { .Decision } }
 
+/// What to send for the user's choice. In a form with several fields, that is only right for the last one, and for a no.
+priv fn CodexTurn.answer_text(g: CodexTurn, q: OpenQuestion, choice: Option<str>, stops: bool) -> str {
+    if !(g.asked.find({ a => a.id == q.id }) is .Some(a) && a.form is .Some(_)) { return codex_answer(q.request, g.answer_of(q.id), choice, stops) }
+    codex_form_answer(q.request, .None, stops)
+}
+
+priv fn CodexTurn.note_tool(mut g: CodexTurn, key: str, of: str, call: CallChange) {
+    if call.kind == .Some(.Other) && call.title is .Some(title) && g.tools.len() < 1000 && !g.tools.any({ x => x.0 == key }) { g.tools.push((key.clone(), of.clone(), title.clone())) }
+}
+
+/// The call that a question about an MCP tool is about, which Codex doesn't say. Empty if it could be more than one.
+priv fn CodexTurn.call_of(g: CodexTurn, of: str, tool: str) -> str {
+    let found = [key.clone() for (key, thread, title) in g.tools if thread == of && title == tool && !(g.t.places.lookup(key) is .Some(i) && g.t.calls[i].asked)]
+    if found.len() == 1 { found[0].clone() } else { "" }
+}
+
+/// Passes on what the user answered. A form is asked on until it has all answers.
+priv fn Codex.answer(mut c: Codex, mut g: CodexTurn, q: OpenQuestion, choice: Option<str>, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let filling: Option<Filling> = if g.asked.find({ a => a.id == q.id }) is .Some(a) { a.form.clone() } else { .None }
+    let .Some(f) = filling else { c.send(g.answer_text(q, choice, false))?; g.t.close_question(q, choice, on_event); return }
+    let filled = f.fill(choice)
+    g.t.close_question(q, if filled == .Refused { .None } else { choice }, on_event)
+    match filled {
+        .Refused => c.send(codex_form_answer(q.request, .None, false))?
+        .More => g.ask_field(q.request, f, now, on_event)?
+        .All => c.send(codex_form_answer(q.request, .Some(f.answers), false))?
+    }
+}
+
+/// Shows what an MCP server asks, or tells it that it gets no answer.
+priv fn Codex.put_form(mut c: Codex, mut g: CodexTurn, request: str, of: str, form: Form, never_asks: bool, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    if form.refusal(never_asks, g.t.questions.len()) is .Some(card) {
+        c.send(codex_form_answer(request, .None, false))?
+        let _ = g.t.own_card(card, "form-${g.t.question_id(now)}", on_event)?
+        return
+    }
+    g.ask_field(request, Filling { form: form.clone(), who: if c.is_ours(of) { "" } else { c.who(of) } }, now, on_event)?
+}
+
+/// Shows the field of a form whose turn it is.
+priv fn CodexTurn.ask_field(mut g: CodexTurn, request: str, f: Filling, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let id = f.put(mut g.t, request, now, on_event)?
+    g.asked.push(CodexOpen { id, answer: .Decision, form: .Some(f.clone()) })
+}
+
 /// The change that a question is about is another one now than the one that was shown.
 priv fn CodexTurn.has_changed(g: CodexTurn, q: OpenQuestion) -> bool { g.asked.find({ a => a.id == q.id }) is .Some(a) && a.change is .Some((place, shown)) && g.t.calls[place].diff != shown }
 
@@ -402,7 +622,7 @@ priv fn Codex.put(mut c: Codex, mut g: CodexTurn, request: str, of: str, asked: 
     let change = asked.call.clone()
     let is_whole = !change.partial
     change.partial = false
-    if !change.id.is_empty() { change.id = c.key_of(of, change.id) }
+    if !asked.tool.is_empty() { change.id = g.call_of(of, asked.tool) } else if !change.id.is_empty() { change.id = c.key_of(of, change.id) }
     let known = g.t.places.lookup(change.id)
     let shown: Option<(u64, str)> = .None
     if asked.is_change {
@@ -416,6 +636,7 @@ priv fn Codex.put(mut c: Codex, mut g: CodexTurn, request: str, of: str, asked: 
             shown = .Some((i, k.diff.clone()))
         } else { change.title = .Some("Change files that it doesn't name"); change.kind = .Some(.Edit); is_whole = false }
     }
+    if !c.is_ours(of) && !asked.is_change && change.title is .Some(title) { change.title = .Some("${c.who(of)}: $title") }
     let id = g.t.question_id(now)
     // More rights belong to no call that would end later, so the answer ends that card.
     let is_own = change.id.is_empty() || (asked.answer is .Rights { .. } && known.is_none())
@@ -434,6 +655,9 @@ priv fn Codex.count_usage(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNe
         if context.is_some() { c.context = context; g.t.context = context }
         // After it went on with a conversation, it repeats what the turn before had used, maybe before ours has a name.
         if !turn.is_empty() && turn != g.turn { return }
+    } else if c.helper(of) is .Some(i) {
+        if total != 0 && total == c.helpers[i].total { return }
+        c.helpers[i].total = total
     }
     g.usage = .Some(add_usage(g.usage ?? protocol.Usage {}, last))
 }
@@ -450,17 +674,27 @@ priv fn Codex.pass_on(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNews, 
         .Output { item, text } => if g.t.add_output(c.key_of(of, item), text) { g.t.wait_until(now) }
         .Call { call } => {
             if ours { c.begin(of, on_event) }
-            g.t.message = .None
             let change = CallChange { id: c.key_of(of, call.id), ..call.clone() }
-            if !ours && call.title is .Some(title) { change.title = .Some("Subagent: $title") }
-            let _ = c.loose.take_call(change)
-            g.t.change(change, on_event)?
-            if !g.t.changed.is_empty() { g.t.wait_until(now) }
+            if !ours && call.title is .Some(title) { change.title = .Some("${c.who(of)}: $title") }
+            c.show_call(mut g, change, now, on_event)?
         }
+        .Team { call, act, members } => { if ours { c.begin(of, on_event) }; c.show_team(mut g, of, call, act, members, now, on_event)? }
+        .Server { name, trouble } => if ours { c.note_server(name, trouble); c.tell_servers(mut g, now, on_event)? }
         .Plan { steps } => if ours { g.t.plan = .Some(steps.clone()); g.t.wait_until(now) }
         .Settled { request } => if g.t.questions.find_index({ q => q.request == request }) is .Some(i) && g.t.questions.try_remove(i) is .Some(q) { g.t.close_question(q, .None, on_event) }
         _ => ()
     }
+}
+
+/// `change` has the ID and the title that it is shown with.
+priv fn Codex.show_call(mut c: Codex, mut g: CodexTurn, change: CallChange, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    g.t.message = .None
+    let _ = c.loose.take_call(change)
+    let shown = change.clone()
+    // What a question said about it has done its work, and what came of it counts.
+    if change.state is .Some(.Done) | .Some(.Failed) && change.text.is_none() && change.output is .Some(x) && !x.trim().is_empty() { shown.text = .Some("") }
+    g.t.change(shown, on_event)?
+    if !g.t.changed.is_empty() { g.t.wait_until(now) }
 }
 
 priv fn CodexTurn.say(mut g: CodexTurn, item: str, text: str, on_event: |protocol.HarnessEvent| -> ()) {
