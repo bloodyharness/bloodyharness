@@ -403,6 +403,19 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 
 **Web search** asks nothing. A card says what was looked for, which page was opened, or what was looked for in it.
 
+### Going back in Codex
+
+The same as [in OpenCode](#going-back-in-opencode), with the same code in our server. What is different, tried with version 0.180.0 in the box and pretend models:
+
+- **A place is a turn** (`turn/start` answers with its ID), and not a message. If Codex begins another turn by itself in a reply, the reply ends with that one.
+- **`thread/fork` with `lastTurnId`** copies up to a turn and with it. So for editing a message we look for the turn before it, in Codex's own list (`thread/turns/list`): there may be turns that we have no reply for. If there is none before it, a new conversation begins.
+- **An older Codex** may not know `lastTurnId`, and then copies everything. So we look at the last turn of the copy, and refuse one that has more.
+- A copy keeps the IDs of the turns, the model, the instructions, and also the rights of the last turn. So "Default" is handled as when an old conversation goes on.
+- It can be made while the first conversation is at work, also from another program, but not up to a turn that is still running. A stopped turn is fine.
+- **One program for all versions of a thread.** It stays, with what earlier replies left running. What an old version still says isn't shown, and its questions get a no.
+
+Replies from before this was built have no place, so only the first message of such a thread can be edited, and everything after the next message.
+
 ### What else Codex offers
 
 Not used yet, the most useful first:
@@ -413,7 +426,6 @@ Not used yet, the most useful first:
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
 | Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |
 | Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
-| Forking and going back (`thread/fork`) | Medium: our versions of a message have to match its turns |
 | Login with a link and a code | Medium, and it needs a real login to try |
 | Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
 | State and login of MCP servers | Medium: a page in Settings |
@@ -437,7 +449,7 @@ Summaries of its thinking and its plan are shown already.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
-- **Later:** steering, forking (`thread/fork`, `lastTurnId`), usage limits, and the login with a link and a code.
+- **Later:** steering, usage limits, and the login with a link and a code.
 - **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
 - **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 

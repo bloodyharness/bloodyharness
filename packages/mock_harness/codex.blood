@@ -7,8 +7,8 @@ Usage: mock-harness codex [--start HOW] app-server
 
 It speaks as `codex app-server` does. HOW is `logged-out`, `api-key`, `old` (it lists no models), `restless` (it
 works on after its reply), `keeps` (the last turn of an old conversation had full access, and so it goes on), `mute` (the
-same, and it doesn't say what the settings allow), `profile` (the settings have a permission profile) or `lame` (an MCP
-server doesn't start). The first word of a message says what the reply is:
+same, and it doesn't say what the settings allow), `profile` (the settings have a permission profile), `lame` (an MCP
+server doesn't start), `early` (it can't list turns) or `greedy` (it copies whole conversations only). The first word of a message says what the reply is:
 
   whole        Only the whole text at the end, no pieces
   think        Thinks first
@@ -45,6 +45,7 @@ server doesn't start). The first word of a message says what the reply is:
   later        Waits. When it is stopped, it asks to do something else
   env          The value of the variable named after it
   about        Its conversation, process ID, settings and instructions
+  recall       All that you said in this conversation
 
 "
 
@@ -69,6 +70,7 @@ struct CodexState {
     profile: str = "null"
     turn: str = ""
     turns: u64 = 0
+    threads: u64 = 0
     items: u64 = 0
     total: u64 = 0
     next_request: u64 = 100
@@ -76,10 +78,14 @@ struct CodexState {
     answers: Vec<(u64, str)> = []
     /// The message to answer, as JSON.
     waiting: str = ""
+    /// The conversations that it knows, with the ID and the text of each turn, the oldest first.
+    known: Vec<CodexLog> = []
     stopped: bool = false
     /// The turns of its subagents that were stopped.
     stopped_turns: Vec<str> = []
 }
+
+priv struct CodexLog { thread: str, turns: Vec<(str, str)> = [] }
 
 priv fn answer_to(id: str, result: str) needs { Needs } fails { std.sys.IoError } { say("{\"id\":$id,\"result\":$result}")? }
 priv fn no_to(id: str, message: str) needs { Needs } fails { std.sys.IoError } { say("{\"id\":$id,\"error\":{\"code\":-32600,\"message\":${quoted(message)}}}")? }
@@ -120,8 +126,28 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
         "thread/unsubscribe" => answer_to(id, "{\"status\":\"unsubscribed\"}")?
         // Only to see what the settings allow.
         "thread/start" if is_true_at(p, "ephemeral") => if s.io.how == "mute" { no_to(id, "no")? } else { answer_to(id, "{\"thread\":{\"id\":\"thr-probe\"},\"model\":\"gpt-mock\",\"approvalPolicy\":$OWN_APPROVAL,\"approvalsReviewer\":\"user\",\"activePermissionProfile\":$own_profile,\"sandbox\":$OWN_SANDBOX}")? }
-        "thread/start" | "thread/resume" => {
-            if method == "thread/start" { s.thread = "thr-${std.sys.Process.pid()}" } else {
+        "thread/turns/list" => {
+            if s.io.how == "early" { no_to(id, "Invalid request: unknown variant `thread/turns/list`")?; return }
+            let .Some(log) = s.known.find({ l => l.thread == text_at(p, "threadId") }) else { no_to(id, "no rollout found for thread id ${text_at(p, "threadId")}")?; return }
+            // Two at once, however many are asked for.
+            let all = [t.0.clone() for t in log.turns]
+            all.reverse()
+            let from = std.num.parse_u64(text_at(p, "cursor")) ?? 0
+            let to = std.num.min(all.len(), from + 2)
+            answer_to(id, "{\"data\":[${std.text.join([("{\"id\":\"$t\",\"items\":[],\"itemsView\":\"notLoaded\",\"status\":\"completed\"}") for t in all[from..to]], ",")}],\"nextCursor\":${if to < all.len() { "\"$to\"" } else { "null" }}}")?
+        }
+        "thread/start" | "thread/resume" | "thread/fork" => {
+            if method != "thread/resume" { s.threads += 1 }
+            if method == "thread/start" { s.thread = "thr-${std.sys.Process.pid()}-${s.threads}"; s.is_resumed = false } else if method == "thread/fork" {
+                let (from, last) = (text_at(p, "threadId"), text_at(p, "lastTurnId"))
+                let .Some(log) = s.known.find({ l => l.thread == from }) else { no_to(id, "no rollout found for thread id $from")?; return }
+                let at = log.turns.find_index({ t => t.0 == last })
+                if at.is_none() && s.io.how != "greedy" { no_to(id, "turn not found: $last")?; return }
+                let turns: Vec<(str, str)> = [t.clone() for t in log.turns[0..if s.io.how == "greedy" { log.turns.len() } else { (at ?? 0) + 1 }]]
+                s.thread = "thr-${std.sys.Process.pid()}-${s.threads}"
+                s.is_resumed = false
+                s.known.push(CodexLog { thread: s.thread.clone(), turns: move turns })
+            } else {
                 s.thread = text_at(p, "threadId")
                 s.is_resumed = true
                 if s.io.how == "keeps" || s.io.how == "mute" { s.approval = "\"never\""; s.sandbox = "{\"type\":\"dangerFullAccess\"}" }
@@ -137,6 +163,7 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
         "turn/start" if line.contains("\"text\":\"unwanted\"") => no_to(id, "not now")?
         "turn/start" => {
             if text_at(p, "model") != "" { s.model = text_at(p, "model") }
+            if !s.known.any({ l => l.thread == s.thread }) { s.known.push(CodexLog { thread: s.thread.clone() }) }
             if text_at(p, "effort") != "" { s.effort = text_at(p, "effort") }
             if p.get("approvalPolicy") is .Some(_) { s.approval = json_at(p, "approvalPolicy"); s.sandbox = json_at(p, "sandboxPolicy") }
             if p.get("approvalsReviewer") is .Some(_) { s.reviewer = json_at(p, "approvalsReviewer") }
@@ -362,6 +389,7 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
             std.sys.Stdio.eprintln("answered: ${s.answer(request)? ?? return .None}")
         }
         "env" => s.text("$rest=${std.sys.Env.var(rest) ?? "nothing"}")?
+        "recall" => { let said: Vec<str> = if s.known.find({ l => l.thread == s.thread }) is .Some(l) { [t.1.clone() for t in l.turns] } else { [] }; s.text("You said ${std.text.join(said, "|")}")? }
         "about" => s.text("session ${s.thread}, process ${std.sys.Process.pid()}, message ${s.turns}, ${if s.is_resumed { "resumed" } else { "new" }}, model ${s.model}, effort ${s.effort}, approval ${s.approval}, reviewer ${s.reviewer}, sandbox ${s.sandbox}, instructions: ${s.instructions}")?
         _ => s.text("You said: $text")?
     }
@@ -381,6 +409,7 @@ fn CodexState.run(mut s: CodexState) needs { Needs } fails { std.sys.IoError } {
         s.items = 0
         s.turn = "turn-${s.turns}"
         let text = if n.get("params") is .Some(p) && p.get("input") is .Some(i) { words_of(i) } else { "" }
+        for l in mut s.known { if l.thread == s.thread { l.turns.push((s.turn.clone(), text.clone())) } }
         answer_to(json_at(n, "id"), "{\"turn\":{\"id\":\"${s.turn}\",\"status\":\"inProgress\",\"items\":[]}}")?
         s.tell("turn/started", "\"turn\":{\"id\":\"${s.turn}\",\"status\":\"inProgress\",\"items\":[]}")?
         let .Some(end) = s.reply(text)? else { while !s.io.ended { let _ = s.io.line(1000)? }; return }
