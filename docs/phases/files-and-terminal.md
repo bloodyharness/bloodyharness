@@ -190,7 +190,7 @@ Commands and harness programs have a record on disk instead, and the next server
 **What other programs of yours can do.** This is so for every terminal on a Mac, and nothing in our code can change it:
 
 - **They can read what you type, also a password,** and print something of their own on the screen. Both go through the terminal's device, which belongs to your user. We tried it: another program got some of the typed lines. They can't type for you there, the system refuses that.
-- **They can use the server's socket,** as our app does. The server refuses the commands of our tools, harnesses, and all that they started, so a model can't list, read or type into your terminals that way. Programs that you start in a terminal are yours, so they are let in.
+- **They can use the server's socket,** as our app does. The server refuses the commands of our tools, harnesses, and all that they started, so a model can't list, read or type into your terminals that way. What it couldn't end of them stays refused as long as there is a note about it, also after a restart. Programs that you start in a terminal are yours, so they are let in.
 - That refusal is a hurdle and not a boundary, see [the server's part of harnesses](harnesses.md#the-server). A command that you allow a model runs with your rights. Only a [sandbox](later.md#a-sandbox-for-commands) would change that.
 
 **What can stay behind:**
