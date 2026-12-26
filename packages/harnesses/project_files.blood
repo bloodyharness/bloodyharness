@@ -13,6 +13,11 @@ priv const MAX_FILES: u64 = 1000
 priv const MAX_READ: u64 = 16777216
 priv const MAX_TOTAL: u64 = 67108864
 priv const MAX_DEPTH: u64 = 20
+/// How many folders are listed for that. Links can go round in circles.
+priv const MAX_FOLDERS: u64 = 2000
+/// The longest changed file that is shown because something else may run it, and the most of them together.
+priv const MAX_CHANGED: u64 = 16384
+priv const MAX_ALL_CHANGED: u64 = 40000
 /// How many files a question names one by one.
 priv const MAX_NAMED: u64 = 40
 /// How many files and folders are looked at for a skill below the project.
@@ -25,6 +30,9 @@ struct Brought {
     name: str
     /// It starts programs or allows something, or nobody can tell. Then `text` has what it says.
     matters: bool = true
+    /// Markdown that a model reads, and that nothing runs.
+    is_reading: bool = false
+    /// Of one that doesn't matter by itself, only if it isn't as it was allowed.
     text: str = ""
     /// All of that is in `text`.
     is_whole: bool = true
@@ -39,6 +47,9 @@ struct Bringing {
     notes: Vec<str> = []
     /// Where all this may be: the `.claude` folders, and `.mcp.json` beside them.
     places: Vec<str> = []
+    /// Folders elsewhere that the project's settings name. Claude Code may take skills, commands and agents from
+    /// them (`permissions`, "Load skills from a directory listed in `settings.local.json`"). Nobody looks into them.
+    further: Vec<str> = []
 }
 
 /// Looks through the places of a project.
@@ -46,15 +57,19 @@ priv struct Look {
     found: Bringing = Bringing {}
     project: str
     patterns: Vec<str>
+    /// What was allowed before.
+    known: Vec<protocol.ProjectFile> = []
     seen: Set<str> = Set.new()
     count: u64 = 0
+    folders: u64 = 0
     total: u64 = 0
 }
 
 /// What the project at `folder` brings. `own` are folders whose settings are the user's in any case. What can't be
-/// read counts, because Claude Code may see it otherwise. `patterns` are names of values not to show.
-fn brought_by(folder: str, own: Vec<str>, patterns: Vec<str>) -> Bringing needs { std.sys.Fs } {
-    let l = Look { project: folder.clone(), patterns: patterns.clone() }
+/// read counts, because Claude Code may see it otherwise. `patterns` are names of values not to show,
+/// and `before` is what the user answered last.
+fn brought_by(folder: str, own: Vec<str>, patterns: Vec<str>, before: Option<protocol.ProjectFiles> = .None) -> Bringing needs { std.sys.Fs } {
+    let l = Look { project: folder.clone(), patterns: patterns.clone(), known: if before is .Some(b) { b.seen.clone() } else { [] } }
     let at = folder.clone()
     let above: Vec<str> = []
     let top: Option<str> = .None
@@ -69,25 +84,62 @@ fn brought_by(folder: str, own: Vec<str>, patterns: Vec<str>) -> Bringing needs 
         // Up to the top of the repository (`skills`, `sub-agents`, `settings`). Without one, nobody says where it
         // ends. Instructions are looked for in every folder above (`memory`).
         if !is_above_top { l.add_place(place, own.contains(place)) }
-        if !own.contains(place) { for name in ["CLAUDE.md", "CLAUDE.local.md"] { if (try std.sys.Fs.lstat("$place/$name")) is .Ok(_) { l.found.notes.push(shown_name("$place/$name", folder)) } } }
+        if !own.contains(place) { for name in INSTRUCTIONS { if (try std.sys.Fs.lstat("$place/$name")) is .Ok(_) { l.found.notes.push(shown_name("$place/$name", folder)) } } }
         if top == .Some(place.clone()) {
             is_above_top = true
             // A linked worktree also uses what the main checkout has (`worktrees`).
-            if main_checkout(place) is .Some(main) { l.add_place(main, own.contains(main)) }
+            match main_checkout(place) {
+                .At { path } => l.add_place(path, own.contains(path))
+                .Unclear => l.add_unread("$place/.git", "It leads to another checkout, and nobody can tell which.")
+                .None => ()
+            }
         }
     }
     l.found
 }
 
-/// Where the repository of a linked worktree is.
-priv fn main_checkout(place: str) -> Option<str> needs { std.sys.Fs } {
+/// Files with instructions for the model (`memory`). `AGENTS.md` counts where there is no `CLAUDE.md`.
+priv const INSTRUCTIONS: Vec<str> = ["CLAUDE.md", "CLAUDE.local.md", "AGENTS.md"]
+
+/// What a project brings only once Claude Code works in folders below it: instructions, and `.claude` folders. For
+/// one that brings nothing else, or people wonder why it isn't used. What Git ignores isn't looked at.
+fn brought_below(folder: str, is_stopped: || -> bool) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let looked = 0u64
+    tools.each_file(folder, { path =>
+        looked += 1
+        let parts = std.text.split(path, "/")
+        let at = parts.find_index({ x => x == ".claude" })
+        let name = if at is .Some(i) && i > 0 { std.text.join([x.clone() for x in parts[0..i + 1]], "/") } else if at.is_none() && parts.len() > 1 && INSTRUCTIONS.contains(parts[parts.len() - 1]) { path.clone() } else { "" }
+        if !name.is_empty() { let shown = tools.visible_name(name); if !found.contains(shown) { found.push(shown) } }
+        looked < MAX_LOOKED_AT && found.len() < MAX_FILES && !is_stopped()
+    })
+    found
+}
+
+@derive(Eq, Show)
+enum Main { None, At { path: str }, Unclear }
+
+/// The main checkout, if `place` is a linked worktree of it. Its `.git` is a file then, which names a folder in
+/// `worktrees` of the repository, in full or from there.
+fn main_checkout(place: str) -> Main needs { std.sys.Fs } {
     let .Ok(stat) = try std.sys.Fs.stat("$place/.git") else { return .None }
-    if !(stat.kind is .File) || stat.len > MAX_FILE { return .None }
-    let text = std.sys.Fs.read_text("$place/.git") ?? ""
-    let to = std.text.find(text, "/.git/worktrees/") ?? return .None
-    if !text.starts_with("gitdir: /") { return .None }
-    let main = text[8..to].clone()
-    if main == place { .None } else { .Some(main) }
+    if !(stat.kind is .File) { return .None }
+    let text = if stat.len > MAX_FILE { "" } else { std.sys.Fs.read_text("$place/.git") ?? "" }
+    let to = if text.starts_with("gitdir:") { text[7..text.len()].trim() } else { "" }
+    if to.is_empty() || to.contains("\n") { return .Unclear }
+    let own = std.path.normalize(if to.starts_with("/") { to } else { "$place/$to" })
+    let all = std.path.parent(own) ?? ""
+    // Another repository of its own, such as a submodule.
+    if !all.ends_with("/worktrees") { return .None }
+    let repository = std.path.parent(all) ?? ""
+    if repository.ends_with("/.git") {
+        let main = std.path.parent(repository) ?? "/"
+        return if main == place { .None } else { .At { path: main } }
+    }
+    // Without a checkout of its own.
+    let config = std.sys.Fs.read_text("$repository/config") ?? ""
+    if config.lines().any({ l => l.replace(" ", "").replace("\t", "") == "bare=true" }) { .None } else { .Unclear }
 }
 
 /// Whether the user allowed all of this as it is now.
@@ -121,17 +173,28 @@ fn files_question(b: Bringing, before: Option<protocol.ProjectFiles>) -> (str, b
     let is_whole = asked.all({ f => f.is_whole })
     let serious = [f.clone() for f in asked if f.matters]
     let others = [f.name.clone() for f in asked if !f.matters]
-    if serious.is_empty() { parts.push("Nothing in ${if is_again { "them" } else { "it" }} that we know of starts programs or allows Claude Code more.") } else {
+    let runnable = [f.clone() for f in asked if !f.matters && !f.is_reading]
+    if !serious.is_empty() {
         parts.push("${if serious.len() == 1 { "This starts" } else { "These start" }} programs, or ${if serious.len() == 1 { "allows" } else { "allow" }} Claude Code more:")
         for f in serious { parts.push("${f.name}:\n${f.text}") }
+        if serious.any({ f => f.text.lines().any({ l => l.starts_with("  disableAllHooks:") && l.trim() != "disableAllHooks: false" }) }) {
+            parts.push("It turns hooks off. Without them, Claude Code can't ask you anything here, so it will start without all of this.")
+        }
+    } else if runnable.is_empty() { parts.push("Nothing in ${if is_again { "them" } else { "it" }} that we know of starts programs or allows Claude Code more.") }
+    if is_again && !runnable.is_empty() {
+        parts.push("${if runnable.len() == 1 { "This is" } else { "These are" }} new or changed, and a hook, a skill or a command may run ${if runnable.len() == 1 { "it" } else { "them" }}:")
+        let used = 0u64
+        for f in runnable { used += f.text.len(); parts.push("${f.name}:\n${if used > MAX_ALL_CHANGED { NOT_SHOWN } else { f.text }}") }
     }
-    if !others.is_empty() && !is_again { parts.push("Other files that Claude Code may use (${others.len()}):\n${folded(others)}") }
+    if !others.is_empty() && !is_again { parts.push("Other files that Claude Code may use${if runnable.is_empty() { "" } else { " or run" }} (${others.len()}):\n${folded(others)}") }
+    if !b.further.is_empty() { parts.push("The project's settings name these folders. Claude Code may take skills, commands and agents from them, and nobody has looked through them:\n${folded(b.further)}") }
     if !b.notes.is_empty() && !is_again { parts.push("Instructions for Claude, which may change without a new question:\n${folded(b.notes)}") }
     if is_again { parts.push("Unchanged: ${counted(b.files.len() - asked.len(), "file")}") }
-    parts.push("If you refuse, Claude Code uses nothing of this, not even the project's CLAUDE.md, and only your own settings. You can change that in the project's permissions.")
-    let text = tools.visible(std.text.join(parts, "\n\n"))
-    if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_whole) }
+    parts.push("If you refuse, Claude Code uses nothing of this, not even the instructions in CLAUDE.md or AGENTS.md, and only your own settings. You can change that in the project's permissions.")
+    whole_question(parts, is_whole)
 }
+
+priv const NOT_SHOWN: str = "  Its text can't be shown here. Look at the file before you allow this."
 
 priv fn Bringing.project_of(b: Bringing) -> str { if b.places.is_empty() { "" } else { std.path.parent(b.places[0]) ?? "" } }
 
@@ -176,7 +239,9 @@ priv fn Look.add_unread(mut l: Look, path: str, why: str) { l.found.files.push(B
 
 /// Everything below `path`, which is `within` the `.claude` folder.
 priv fn Look.add_folder(mut l: Look, path: str, within: str, depth: u64) needs { std.sys.Fs } {
-    if l.count > MAX_FILES { return }
+    if l.count > MAX_FILES || l.folders > MAX_FOLDERS { return }
+    l.folders += 1
+    if l.folders > MAX_FOLDERS { l.add_unread(path, "There are more than $MAX_FOLDERS folders, which is too many to look through."); return }
     let got = try std.sys.Fs.list_lossless(path)
     let entries = match move got {
         .Ok(all) => { if !all.invalid.is_empty() { l.add_unread(path, "It has files whose names can't be read.") }; all.entries.clone() }
@@ -192,32 +257,63 @@ priv fn Look.add_folder(mut l: Look, path: str, within: str, depth: u64) needs {
         let .Ok(stat) = try std.sys.Fs.stat(full) else { l.count += 1; l.add_unread(full, "It can't be read."); continue }
         if stat.kind is .Dir {
             // Whole checkouts. What Claude Code would load of them counts, and the rest is ordinary work.
-            if within == "worktrees" { l.add_worktree(full) } else { l.add_folder(full, inner, depth + 1) }
+            if within == "worktrees" { l.add_worktrees(full, std.path.parent(std.path.parent(path) ?? "") ?? "", depth + 1) } else { l.add_folder(full, inner, depth + 1) }
             continue
         }
         // What subagents noted for themselves. It is part of what a model reads (`sub-agents`), as `CLAUDE.md` is.
         if inner.starts_with("agent-memory/") || inner.starts_with("agent-memory-local/") { if e.name.ends_with(".md") { continue } }
-        if inner == "CLAUDE.md" { l.found.notes.push(shown_name(full, l.project)); continue }
+        if inner == "CLAUDE.md" || inner == "AGENTS.md" { l.found.notes.push(shown_name(full, l.project)); continue }
         l.count += 1
         if l.count > MAX_FILES { l.add_unread(path, "There are more than $MAX_FILES files, which is too many to look through."); return }
         if stat.kind is .File { l.add_file(full, inner) } else { l.add_unread(full, "It isn't a file that can be read.") }
     }
 }
 
+/// The worktree at `path`, or those below it: a branch such as `feature/x` can have a folder in a folder. `own` is
+/// the checkout that has them.
+priv fn Look.add_worktrees(mut l: Look, path: str, own: str, depth: u64) needs { std.sys.Fs } {
+    l.add_worktree(path, own)
+    if (try std.sys.Fs.lstat("$path/.git")) is .Ok(_) || l.folders > MAX_FOLDERS { return }
+    l.folders += 1
+    if l.folders > MAX_FOLDERS || depth > MAX_DEPTH { l.add_unread(path, "There are too many folders in it to look for worktrees."); return }
+    let .Ok(entries) = try std.sys.Fs.list(path) else { l.add_unread(path, "It can't be listed."); return }
+    entries.sort_by({ a, b => std.Ord.cmp(a.name, b.name) })
+    for e in entries {
+        if e.name == ".claude" { continue }
+        if (try std.sys.Fs.stat("$path/${e.name}")) is .Ok(s) && s.kind is .Dir { l.add_worktrees("$path/${e.name}", own, depth + 1) }
+    }
+}
+
 /// Claude Code can go into one without a question, and then loads what is there (`worktrees`). One that brings only
-/// the same as the project is nothing new.
-priv fn Look.add_worktree(mut l: Look, path: str) needs { std.sys.Fs } {
+/// the same as the project is nothing new, and doesn't count as more files.
+priv fn Look.add_worktree(mut l: Look, path: str, own: str) needs { std.sys.Fs } {
     let from = l.found.files.len()
-    l.add_folder("$path/.claude", "", 1)
-    if (try std.sys.Fs.lstat("$path/.mcp.json")) is .Ok(_) { l.add_file("$path/.mcp.json", ".mcp.json") }
-    let own = std.path.parent(std.path.parent(std.path.parent(path) ?? "") ?? "") ?? ""
+    let before = l.count
+    l.add_checkout(path)
     let kept = [f.clone() for f in l.found.files[0..from]]
     for f in l.found.files[from..l.found.files.len()] {
         let twin = "$own${f.file.path[path.len()..f.file.path.len()]}"
         // An empty one is what couldn't be read.
         if f.file.hash.is_empty() || hash_at(twin, mut l.total) != f.file.hash { kept.push(f.clone()) }
     }
+    // Too many in one stays too many.
+    if l.count <= MAX_FILES { l.count = before + (kept.len() - from) }
     l.found.files = kept
+}
+
+priv fn Look.add_checkout(mut l: Look, path: str) needs { std.sys.Fs } {
+    l.add_folder("$path/.claude", "", 1)
+    if (try std.sys.Fs.lstat("$path/.mcp.json")) is .Ok(_) { l.add_file("$path/.mcp.json", ".mcp.json") }
+}
+
+/// What counts in the worktree at `path`, which may be anywhere, and isn't in `allowed` as it is, there or at the same
+/// place of the project.
+fn brought_by_worktree(folder: str, path: str, patterns: Vec<str>, allowed: Vec<protocol.ProjectFile>) -> Bringing needs { std.sys.Fs } {
+    let l = Look { project: folder.clone(), patterns: patterns.clone(), known: allowed.clone() }
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { l.add_unread(path, "There is no such folder."); return l.found }
+    l.add_checkout(real)
+    l.found.files.retain({ f => !allowed.contains(f.file) && !allowed.any({ a => a.hash == f.file.hash && a.path == "$folder${f.file.path[real.len()..f.file.path.len()]}" }) })
+    l.found
 }
 
 priv fn hash_at(path: str, mut total: u64) -> str needs { std.sys.Fs } { if read_bytes(path, mut total) is .Some(b) { hash_of(b.view_of()) } else { "?" } }
@@ -240,25 +336,32 @@ priv fn Look.add_file(mut l: Look, path: str, within: str) needs { std.sys.Fs } 
     let name = shown_name(path, l.project)
     let text = (try bytes.to_str()).ok()
     let low = std.text.lower(within)
-    let is_json = low == ".mcp.json" || (low.starts_with("settings") && low.ends_with(".json") && !low.contains("/"))
+    // A skill's folder can be a plugin, with hooks and servers of its own (`skills`, "Skill folder as a plugin").
+    let is_json = low == ".mcp.json" || (low.starts_with("skills/") && low.ends_with(".json")) || (low.starts_with("settings") && low.ends_with(".json") && !low.contains("/"))
     let is_markdown = low.ends_with(".md") && (low.starts_with("skills/") || low.starts_with("commands/") || low.starts_with("agents/"))
     // Scripts that start agents (`claude-directory`).
     let is_script = low.starts_with("workflows/")
-    if !(is_json || is_markdown || is_script) { l.found.files.push(Brought { file, name, matters: false }); return }
+    let is_new = !l.known.is_empty() && !l.known.contains(file)
+    let changed = if !is_new { "" } else if text is .Some(t) && t.len() <= MAX_CHANGED { std.text.join(["  $x" for x in t.lines()], "\n") } else { NOT_SHOWN.clone() }
+    let harmless = Brought { file: file.clone(), name: name.clone(), matters: false, is_reading: low.ends_with(".md"), text: changed }
+    if !(is_json || is_markdown || is_script) { l.found.files.push(harmless); return }
     let .Some(t) = text else { l.found.files.push(Brought { file, name, text: "  It isn't text, so it can't be shown.", is_whole: false }); return }
     let lines: Vec<str> = []
     let is_whole = true
     if is_json {
         match move (try std.json.Doc.parse(t)) {
             .Ok(d) => {
-                if d.root().is_object() && d.root().len() == 0 { l.found.files.push(Brought { file, name, matters: false }); return }
+                if d.root().is_object() && d.root().len() == 0 { l.found.files.push(harmless); return }
+                if low.starts_with("settings") && d.root().get("permissions") is .Some(p) && p.get("additionalDirectories") is .Some(list) && list.is_array() {
+                    for i in 0..list.len() { if list.at(i) is .Some(x) && x.as_str() is .Some(f) { l.found.further.push(tools.visible_name(f)) } }
+                }
                 is_whole = add_lines(mut lines, "", d.root(), [], .Shown, l.patterns)
             }
             // Claude Code may read it more kindly than we do.
             .Err(_) => for line in t.lines() { lines.push(line.clone()) }
         }
     } else {
-        let shown = if is_script { t.clone() } else if telling_part(t) is .Some(part) { part } else { l.found.files.push(Brought { file, name, matters: false }); return }
+        let shown = if is_script { t.clone() } else if telling_part(t) is .Some(part) { part } else { l.found.files.push(harmless); return }
         for line in shown.lines() { lines.push(line.clone()) }
     }
     let all = std.text.join(["  $x" for x in lines], "\n")
@@ -292,7 +395,7 @@ priv fn add_lines(mut lines: Vec<str>, name: str, n: std.json.DocNode, keys: Vec
         return is_whole
     }
     let is_empty = n.is_str() && (n.as_str() ?? "").is_empty()
-    let is_hidden = !(showing is .Shown) && !is_empty && !(n.as_bool() is .Some(_)) && !n.is_null()
+    let is_hidden = !(showing is .Shown) && !is_empty && !(n.as_bool() is .Some(_)) && !n.is_null() && !n.is_num()
     // Further in than all of ours, so that a text with lines can't look like one of them.
     let value = "$name: ${if is_hidden { "[a value that is not shown here]" } else { raw_text(n, MAX_FILE) }}"
     lines.push(value.replace("\n", "\n      "))
@@ -369,7 +472,7 @@ fn skills_below(folder: str, name: str, patterns: Vec<str>) -> (Bringing, bool) 
             let path = "$at/${e.name}"
             if e.kind is .Symlink {
                 // Not followed further, because links can go round in circles.
-                if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .Dir { l.add_skill("$path/.claude", wanted) }
+                if (try std.sys.Fs.stat(path)) is .Ok(s) && s.kind is .Dir { l.add_skill(if std.text.lower(e.name) == ".claude" { path } else { "$path/.claude" }, wanted) }
                 continue
             }
             if !(e.kind is .Dir) || e.name == ".git" { continue }
@@ -397,14 +500,32 @@ priv fn Look.add_skill(mut l: Look, claude: str, wanted: str) needs { std.sys.Fs
 
 /// What a question about a skill says that wasn't there when the turn began, and whether that is all that it can do.
 fn skill_question(name: str, below: Bringing, is_all: bool) -> (str, bool) {
-    let shown = tools.visible_name(name)
-    let parts: Vec<str> = ["The skill $shown wasn't there when this turn began, or a folder below the project has one with the same name. A skill can start programs and allow Claude Code more."]
-    for f in below.files { if f.matters { parts.push("${f.name}:\n${f.text}") } }
-    let others = [f.name.clone() for f in below.files if !f.matters]
-    if !others.is_empty() { parts.push("Files that say nothing of that kind (${others.len()}):\n${folded(others)}") }
+    let parts: Vec<str> = ["The skill ${tools.visible_name(name)} wasn't there when this turn began, or a folder below the project has one with the same name. A skill can start programs and allow Claude Code more."]
+    parts.append_move(all_shown(below))
     if below.files.is_empty() { parts.push("Its file wasn't found in the project, so what it does can't be shown.") } else if !is_all { parts.push("The project is too large to look through all of it, so there may be more of that name.") }
+    whole_question(parts, is_all && !below.files.is_empty() && below.files.all({ f => f.is_whole }))
+}
+
+/// The same for a worktree. `.None` is one that Claude Code makes now.
+fn worktree_question(path: Option<str>, b: Bringing) -> (str, bool) {
+    let .Some(p) = path else {
+        return whole_question(["Claude Code wants to make a new copy of this repository, a worktree, and to work in it. The settings, hooks, skills and agents of its branch count there. They can't be shown, because the copy isn't there yet."], true)
+    }
+    let parts: Vec<str> = ["Claude Code wants to work in another copy of this repository: ${tools.visible_name(p)}\n\nIts settings, hooks, skills and agents count there. These aren't what you allowed for the project:"]
+    parts.append_move(all_shown(b))
+    whole_question(parts, b.files.all({ f => f.is_whole }))
+}
+
+priv fn all_shown(b: Bringing) -> Vec<str> {
+    let parts = ["${f.name}:\n${f.text}" for f in b.files if f.matters]
+    let others = [f.name.clone() for f in b.files if !f.matters]
+    if !others.is_empty() { parts.push("Other files that it may use or run (${others.len()}):\n${folded(others)}") }
+    parts
+}
+
+priv fn whole_question(parts: Vec<str>, is_whole: bool) -> (str, bool) {
     let text = tools.visible(std.text.join(parts, "\n\n"))
-    if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_all && !below.files.is_empty() && below.files.all({ f => f.is_whole })) }
+    if text.len() > MAX_ASKED { (start_and_end(text, MAX_ASKED), false) } else { (text, is_whole) }
 }
 
 // ----------------------------------------------------- what the user remembers

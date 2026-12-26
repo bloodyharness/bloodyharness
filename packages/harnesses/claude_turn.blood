@@ -20,6 +20,8 @@ priv const MATCH_NS: u64 = 300 * MS
 priv const MAX_PROMPT: u64 = 10000000
 /// How long to look at what it leaves running, so that what is just ending isn't named.
 priv const SETTLING_NS: u64 = 300 * MS
+/// How long after its first message the hook at the start may still come.
+priv const PROOF_NS: u64 = 3 * SECOND
 /// Its own commands that work without a terminal. A project too large to look through needs no question for them.
 priv const OWN_COMMANDS: Vec<str> = ["compact", "context", "usage", "cost"]
 /// How long `--version` and the like may take.
@@ -54,9 +56,22 @@ linear struct Claude {
     agreed: Option<protocol.ProjectFiles> = .None
     /// Rules for this project that the user chose to remember: the file, and the rule.
     rules: Vec<(str, str)> = []
+    /// The hook at its start has run, so it can ask us.
+    is_proven: bool = false
+    begun_at: Option<u64> = .None
+    unfit: Option<Unfit> = .None
+}
+
+/// Why a run can't go on with the project.
+enum Unfit {
+    /// Hooks are turned off, so it couldn't ask before it uses something new.
+    NoHooks,
+    /// It went back into a worktree, which brings something that nobody has allowed.
+    Elsewhere { path: str, brought: Bringing },
 }
 
 /// Whether and how a run loads what the project brings.
+@derive(Eq, Show)
 priv struct Loading {
     with_project: bool
     agreed: Option<protocol.ProjectFiles> = .None
@@ -67,7 +82,7 @@ priv struct Loading {
 enum Heard { Said { said: Said }, Quiet, End }
 
 /// What a turn came to.
-struct Turned { ending: protocol.HarnessEnding, stays: bool }
+struct Turned { ending: protocol.HarnessEnding, stays: bool, unfit: Option<Unfit> = .None }
 
 // ---------------------------------------------------------------- starting
 
@@ -218,12 +233,23 @@ priv fn Claude.left_running(mut c: Claude) -> Vec<str> needs { AgentNeeds } {
     lines
 }
 
-/// The names of programs that it started and that stay for longer than a moment.
+/// The names of programs that it started and that stay for longer than a moment, one for each.
 priv fn Claude.programs_left(mut c: Claude) -> Vec<str> needs { AgentNeeds } {
     let first = c.program.names_left()
     if first.is_empty() { return first }
     std.sys.Clock.sleep(std.time.nanos(SETTLING_NS))
-    [n.clone() for n in c.program.names_left() if first.contains(n)]
+    let stay: Vec<str> = []
+    for n in c.program.names_left() { if times(stay, n) < times(first, n) { stay.push(n.clone()) } }
+    stay
+}
+
+priv fn times(all: Vec<str>, one: str) -> u64 { all.count({ x => x == one }) }
+
+/// Each once, and how often.
+priv fn counted_lines(all: Vec<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for x in all { let line = if times(all, x) == 1 { x.clone() } else { "$x (${times(all, x)} times)" }; if !lines.contains(line) { lines.push(line) } }
+    lines
 }
 
 /// Asks whether to end it, and again when more runs by then. `.None` when the turn was stopped.
@@ -231,9 +257,9 @@ priv fn Claude.may_end(mut c: Claude, name: str, cancel: std.tasks.CancelToken, 
     let named: Vec<str> = []
     loop {
         let left = c.left_running()
-        if !named.is_empty() && left.all({ l => named.contains(l) }) { return .Some(true) }
+        if !named.is_empty() && left.all({ l => times(left, l) <= times(named, l) }) { return .Some(true) }
         let more = if named.is_empty() { "" } else { "More runs now than when you allowed this. " }
-        let answer = ask_user(answers, "end", "End what $name left running", "${more}Your message needs a new run of $name, and that ends what the last one still has running:\n\n${std.text.join(["  $l" for l in left], "\n")}", true, "End it and go on", "Keep it", cancel, on_event)
+        let answer = ask_user(answers, "end", "End what $name left running", "${more}Your message needs a new run of $name, and that ends what the last one still has running:\n\n${std.text.join(["  $l" for l in counted_lines(left)], "\n")}", true, "End it and go on", "Keep it", cancel, on_event)
         if answer != .Some(true) { return answer }
         named = left
         // What it said while the question waited.
@@ -300,26 +326,33 @@ priv fn own_folders(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Harne
     own
 }
 
-priv fn tell_left_out(on_event: |protocol.HarnessEvent| -> ()) needs { std.sys.Clock } {
-    tell_user("This project's CLAUDE.md and settings aren't used", "Claude Code only uses your own settings here. You can change that in the project's permissions.", on_event)
-}
+priv fn tell_left_out(why: str, on_event: |protocol.HarnessEvent| -> ()) needs { std.sys.Clock } { tell_user("This project's instructions and settings aren't used", why, on_event) }
+
+priv const BY_ANSWER: str = "Claude Code only uses your own settings here, and not the project's CLAUDE.md or AGENTS.md. You can change that in the project's permissions."
 
 /// Whether to load what the project brings. `.None` when the turn was stopped. Without a clear yes, it is a no.
 priv fn may_load(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Loading> needs { ClaudeNeeds, std.tasks.Tasks } {
-    if turn.start.entry.loads == .OwnOnly { return .Some(Loading { with_project: false }) }
-    // The user chose to be asked nothing.
-    if turn.never_asks { return .Some(Loading { with_project: true }) }
     let known = turn.project_files.clone()
     let own = own_folders(variables, turn.start)
-    loop {
-        let found = brought_by(turn.start.folder, own, turn.start.secret_variables)
-        // If something is there that we don't see, it is left out.
-        if found.files.is_empty() && found.notes.is_empty() { return .Some(Loading { with_project: false }) }
-        if known is .Some(k) && !k.allowed {
-            // Once in each thread, or people wonder why it ignores their instructions.
-            if turn.session_id.is_empty() { tell_left_out(on_event) }
-            return .Some(Loading { with_project: false })
+    let is_own_only = turn.start.entry.loads == .OwnOnly
+    if is_own_only || (known is .Some(k) && !k.allowed) {
+        // Once in each conversation, or people wonder why it ignores their instructions.
+        if turn.session_id.is_empty() {
+            let found = brought_by(turn.start.folder, own, [])
+            if !found.files.is_empty() || !found.notes.is_empty() || !brought_below(turn.start.folder, { => is_stopped(cancel) }).is_empty() {
+                tell_left_out(if is_own_only { "${turn.start.entry.name} is set to load only your own settings. You can change that in Settings, under Harnesses." } else { BY_ANSWER }, on_event)
+            }
         }
+        return if is_stopped(cancel) { .None } else { .Some(Loading { with_project: false }) }
+    }
+    // The user chose to be asked nothing, and hasn't answered this yet.
+    if turn.never_asks { return .Some(Loading { with_project: true }) }
+    loop {
+        let found = brought_by(turn.start.folder, own, turn.start.secret_variables, known)
+        if known.is_none() { for name in brought_below(turn.start.folder, { => is_stopped(cancel) }) { found.notes.push(name) } }
+        if is_stopped(cancel) { return .None }
+        // If something is there that we don't see, it is left out.
+        if known.is_none() && are_allowed(found, .None) { return .Some(Loading { with_project: false }) }
         let texts = settings_texts(found)
         if are_allowed(found, known) { return .Some(Loading { with_project: true, agreed: known.clone(), texts }) }
         let (text, is_whole) = files_question(found, known)
@@ -327,7 +360,7 @@ priv fn may_load(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTu
         let .Some(allowed) = answer else { return .None }
         let new = if allowed { found.agreed(known) } else { protocol.ProjectFiles { allowed: false } }
         on_event(.ProjectFiles { files: new.clone() })
-        if !allowed { tell_left_out(on_event); return .Some(Loading { with_project: false }) }
+        if !allowed { tell_left_out(BY_ANSWER, on_event); return .Some(Loading { with_project: false }) }
         known = .Some(new)
         // Once more, because they may have changed while the question waited.
     }
@@ -409,44 +442,66 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
         }
         let _ = note(program_after(old.end(END_NS)))
     }
+    // Before anything of the project is looked at, because it takes a moment, and the project could change meanwhile.
+    let fits = try check_least(checked, variables, turn.start, cancel, note)
+    if is_stopped(cancel) { return (.None, stopped) }
+    if fits is .Err(e) { return (.None, .Err(e.clone())) }
     let .Some(loading) = may_load(variables, turn, cancel, answers, on_event) else { return (.None, stopped) }
     if typed_skill(turn.text) is .Some(name) {
         let answer = may_call(variables, turn, name, mut loading, cancel, answers, on_event)
         if answer is .None { return (.None, stopped) }
         if answer is .Some(false) { return (.None, .Err(problem(.Busy, "Your message wasn't sent, because you refused the skill ${one_line(name)}"))) }
     }
-    // Right before the start, so that the server still sees whether its entry has changed.
-    let fits = try check_least(checked, variables, turn.start, cancel, note)
-    if is_stopped(cancel) { return (.None, stopped) }
-    if fits is .Err(e) { return (.None, .Err(e.clone())) }
-    let started = try start_claude(variables, turn, loading, note)
-    match move started {
-        .Err(e) => (.None, .Err(e.clone()))
-        .Ok(c) => {
-            let run = move c
-            let result = try run.go(turn, cancel, answers, note, on_event)
-            run.keep_rules(variables, loading, on_event)
-            // Commands started with `&` belong to nothing that it told us of, and they end with it.
-            if !is_stopped(cancel) && !(result is .Ok(t) && t.stays) {
-                let left = run.programs_left()
-                if !left.is_empty() { tell_user("${turn.start.entry.name} has ended, and with it what it had started", std.text.join(left, "\n"), on_event) }
+    let hint = claude_login(turn.start.entry)
+    loop {
+        let started = try start_claude(variables, turn, loading, note)
+        let run = match move started { .Err(e) => return (.None, .Err(e.clone())), .Ok(c) => move c }
+        let result = try run.go(turn, cancel, answers, note, on_event)
+        run.keep_rules(variables, loading, on_event)
+        let secrets = run.secrets.clone()
+        if result is .Ok(t) && t.unfit is .Some(why) {
+            // It has said nothing yet. So it ends, and begins again as it may.
+            let _ = note(program_after(run.end(0)))
+            let next = without_project(turn, why, loading, cancel, answers, on_event)
+            if next is .Some(l) { loading = l; continue }
+            return (.None, stopped)
+        }
+        // Commands started with `&` belong to nothing that it told us of, and they end with it.
+        if !is_stopped(cancel) && !(result is .Ok(t) && t.stays) {
+            let left = run.programs_left()
+            if !left.is_empty() { tell_user("${turn.start.entry.name} has ended, and with it what it had started", std.text.join(counted_lines(left), "\n"), on_event) }
+        }
+        match move result {
+            .Ok(turned) => {
+                if turned.stays { return (.Some(move run), .Ok(turned.ending)) }
+                let _ = note(program_after(run.end(if turned.ending.finish == .Cancelled { 0 } else { END_NS })))
+                return (.None, .Ok(turned.ending))
             }
-            let hint = claude_login(turn.start.entry)
-            let secrets = run.secrets.clone()
-            match move result {
-                .Ok(turned) => {
-                    if turned.stays { return (.Some(move run), .Ok(turned.ending)) }
-                    let _ = note(program_after(run.end(if turned.ending.finish == .Cancelled { 0 } else { END_NS })))
-                    (.None, .Ok(turned.ending))
-                }
-                .Err(t) => {
-                    let _ = note(program_after(run.end(0)))
-                    if t is .Stopped { return (.None, stopped) }
-                    (.None, .Err(told(turn.start.entry.name, secrets, t, hint)))
-                }
+            .Err(t) => {
+                let _ = note(program_after(run.end(0)))
+                return (.None, if t is .Stopped { stopped } else { .Err(told(turn.start.entry.name, secrets, t, hint)) })
             }
         }
     }
+}
+
+/// How to begin again after a run that couldn't go on. `.None` when the turn was stopped.
+priv fn without_project(turn: protocol.HarnessTurn, why: Unfit, before: Loading, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Loading> needs { ClaudeNeeds, std.tasks.Tasks } {
+    match why {
+        .NoHooks => tell_left_out("Hooks are turned off, in the project's settings or in your own (disableAllHooks). Without them, Claude Code can't ask you before it uses something new of this project, so it works without the project.", on_event)
+        .Elsewhere { path, brought } => {
+            let (text, is_whole) = worktree_question(.Some(path), brought)
+            let answer = ask_user(answers, "worktree", "Go on in the worktree ${shortened(tools.visible_name(path), 200)}", text, is_whole, "Allow", "Refuse", cancel, on_event)
+            let .Some(allowed) = answer else { return .None }
+            if allowed && before.agreed is .Some(agreed) {
+                let all = with_files(agreed, brought)
+                on_event(.ProjectFiles { files: all.clone() })
+                return .Some(Loading { agreed: .Some(all), ..before.clone() })
+            }
+            tell_left_out("You refused the files of the worktree in which this conversation goes on. The next message asks again.", on_event)
+        }
+    }
+    .Some(Loading { with_project: false })
 }
 
 /// What is known of a turn.
@@ -481,8 +536,8 @@ priv struct Going {
     done_at: Option<u64> = .None
     /// What the answers of open questions would remember.
     kept: Vec<(str, Vec<(str, str)>)> = []
-    /// The skills that open questions are about.
-    skills: Vec<(str, str, Bringing)> = []
+    /// The skills and worktrees that open questions are about.
+    guarded: Vec<(str, Guarded, Bringing)> = []
 }
 
 priv fn add_usage(a: protocol.Usage, b: protocol.Usage) -> protocol.Usage {
@@ -506,6 +561,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             c.program.interrupt()
         }
         if stopping is .Some(at) && now > at + STOP_NS { break }
+        // First, or an answer could count that nobody gets any more.
+        c.drop_gone(mut g, on_event)
         for (question, choice) in answers(0) {
             let .Some(i) = g.t.questions.find_index({ q => q.id == question }) else { continue }
             let .Some(q) = g.t.questions.try_remove(i) else { continue }
@@ -514,12 +571,12 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             if choice is .Some(chosen) && kept.find({ k => k.0 == chosen }) is .Some((_, raw)) { for r in project_rules(raw) { c.rules.push(r.clone()) } }
             let decided = choice.clone()
             let why = "The user refused this."
-            if g.skills.find_index({ s => s.0 == question }) is .Some(at) && g.skills.try_remove(at) is .Some((_, name, below)) && choice == .Some(ALLOW.clone()) {
-                if skills_below(c.start.folder, name, c.start.secret_variables).0 != below {
+            if g.guarded.find_index({ s => s.0 == question }) is .Some(at) && g.guarded.try_remove(at) is .Some((_, what, shown)) && choice == .Some(ALLOW.clone()) {
+                if c.look_at(what).0 != shown {
                     decided = .None
-                    why = "The skill changed while the user was asked, so the answer doesn't count. It can be used again, and then the user is asked again."
-                } else if c.agreed is .Some(agreed) {
-                    let all = with_files(agreed, below)
+                    why = "The ${if what is .Skill { .. } { "skill" } else { "worktree" }} changed while the user was asked, so the answer doesn't count. Try it again, and then the user is asked again."
+                } else if !shown.files.is_empty() && c.agreed is .Some(agreed) {
+                    let all = with_files(agreed, shown)
                     c.agreed = .Some(all.clone())
                     on_event(.ProjectFiles { files: all })
                 }
@@ -528,7 +585,6 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             g.t.close_question(q, decided, on_event)
             quiet_since = now
         }
-        c.drop_gone(mut g, on_event)
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let got = c.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
@@ -537,6 +593,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
                 quiet_since = now
                 let had_agent = c.has_agent
                 c.note_background(said)
+                // Its hook comes before the first message, and we have looked for it since.
+                if stopping.is_none() && !c.is_proven { c.take_questions(mut g, false, on_event)?; if !c.is_proven && is_work(said) && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks) } }
                 if had_agent && !c.has_agent { g.over_at = now + FOLLOW_NS; if g.done_at.is_some() { g.done_at = .Some(now + FOLLOW_NS) } }
                 c.take(mut g, said, now, on_event)?
                 if stopping.is_none() { c.take_questions(mut g, false, on_event)? }
@@ -544,7 +602,10 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             .Quiet => if stopping.is_none() { c.take_questions(mut g, true, on_event)? } else { c.desk.refuse_all("The user stopped this.", true) }
             .End => { has_ended = true; break }
         }
+        if stopping.is_none() && c.unfit is .Some(why) { return unfit_turn(why) }
+        if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks) }
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
+        if is_too_silent(turn.start.entry, std.num.max(quiet_since, c.spoke_at), now) { fail .Broken { message: too_silent(turn.start.entry) } }
         if c.has_agent && !(g.end is .Some(e) && e.failed) { continue }
         if g.end.is_some() && now > g.over_at { break }
         // Its answer is whole, but the result doesn't come because something still runs.
@@ -567,6 +628,22 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     // One that only answers a command of its own says so in its result alone.
     if !g.has_text && !end.text.trim().is_empty() { g.begin(mut c, on_event); on_event(.Text { text: end.text.clone(), starts: true }) }
     Turned { ending, stays: !has_ended }
+}
+
+priv fn unfit_turn(why: Unfit) -> Turned { Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(why.clone()) } }
+
+/// Whether the model works, or the turn is over. A failure before that has nothing to do with hooks.
+priv fn is_work(said: Said) -> bool {
+    match said { .Message { .. } | .Calling { .. } | .TextPiece { .. } | .ThinkingPiece { .. } | .Whole { problem: "", .. } | .Results { .. } => true, .Ended { end } => !end.failed, _ => false }
+}
+
+/// Its hooks don't run. True when it may not go on like this. Without the project it may, because it refuses what it
+/// can't ask, and then the user should know why.
+priv fn Claude.lacks_hooks(mut c: Claude, turn: protocol.HarnessTurn, on_event: |protocol.HarnessEvent| -> ()) -> bool needs { std.sys.Clock } {
+    if c.agreed.is_some() { return true }
+    c.is_proven = true
+    if turn.session_id.is_empty() { tell_user("Claude Code can't ask you anything here", "Hooks are turned off (disableAllHooks), and its questions come through one. So it refuses whatever it would ask about.", on_event) }
+    false
 }
 
 /// What a failure means. The words are those of `errors`, "Error reference".
@@ -597,6 +674,7 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
         .Begins { session, mode, effort, commands, skills } => {
             // One that goes on by itself says it again. By then a mode of the project's can count, which nobody chose.
             let is_first = c.skills.is_none()
+            if is_first { c.begun_at = .Some(now) }
             if is_first { c.skills = .Some(skills.clone()) }
             if !session.is_empty() { c.session = session.clone() }
             on_event(.Offers { can: claude_can(), efforts: claude_efforts(), modes: claude_modes(), commands: commands.clone(), effort: if effort.is_empty() { .None } else { .Some(effort.clone()) }, mode: if mode.is_empty() || !is_first { .None } else if mode == "manual" { .Some("default") } else { .Some(mode.clone()) } })
@@ -707,10 +785,17 @@ priv fn Claude.take_questions(mut c: Claude, mut g: Going, quiet: bool, on_event
     for (number, text, since) in waiting {
         let caller = "$number"
         if g.t.questions.any({ q => q.request == caller }) { continue }
-        if read_skill(text) is .Some(name) {
+        if read_start(text) is .Some(place) {
+            c.is_proven = true
+            c.unfit = c.elsewhere(place)
+            // Until then it does nothing.
+            if c.unfit.is_none() { c.desk.answer(number, NO_OPINION) }
+            continue
+        }
+        if read_guarded(text, c.start.folder) is .Some(what) {
             // Its first message says which skills are there, and may not have been read yet.
-            if c.skills.is_none() && !quiet { continue }
-            c.take_skill(mut g, number, name, now, on_event)?
+            if what is .Skill { .. } && c.skills.is_none() && !quiet { continue }
+            c.take_guarded(mut g, number, what, now, on_event)?
             continue
         }
         let .Some(asked) = read_asked(text, c.start.folder) else { c.desk.answer(number, decision_text(.None, [], "BloodyHarness doesn't understand this question.", false)); continue }
@@ -734,20 +819,49 @@ priv fn Claude.take_questions(mut c: Claude, mut g: Going, quiet: bool, on_event
     }
 }
 
-/// A skill that was there from the start needs no question of ours.
-priv fn Claude.take_skill(mut c: Claude, mut g: Going, number: u64, name: str, now: u64, on_event: |protocol.HarnessEvent| -> ()) needs { DeskNeeds } fails { Trouble } {
-    if name.is_empty() { c.desk.answer(number, decision_text(.None, [], "BloodyHarness can't tell which skill this is.", false)); return }
-    if (c.skills ?? []).contains(name) { c.desk.answer(number, NO_OPINION); return }
+/// A conversation that ended in a worktree goes on there (`worktrees`, "Resume without `--worktree`"). Whether that one
+/// brings something that nobody has allowed.
+priv fn Claude.elsewhere(c: Claude, place: str) -> Option<Unfit> needs { std.sys.Fs } {
+    let .Some(agreed) = c.agreed.clone() else { return .None }
+    if place.is_empty() || (std.sys.Fs.resolve(place) ?? place) == (std.sys.Fs.resolve(c.start.folder) ?? c.start.folder) { return .None }
+    let brought = brought_by_worktree(c.start.folder, place, c.start.secret_variables, agreed.seen)
+    if brought.files.is_empty() { .None } else { .Some(.Elsewhere { path: place.clone(), brought }) }
+}
+
+/// What it brings, and whether that is all.
+priv fn Claude.look_at(c: Claude, what: Guarded) -> (Bringing, bool) needs { std.sys.Fs } {
+    match what {
+        .Skill { name } => skills_below(c.start.folder, name, c.start.secret_variables)
+        .Worktree { path: .Some(path) } => (brought_by_worktree(c.start.folder, path, c.start.secret_variables, if c.agreed is .Some(a) { a.seen.clone() } else { [] }), true)
+        .Worktree { path: .None } => (Bringing {}, true)
+    }
+}
+
+/// A skill that was there from the start needs no question of ours, and a worktree that brings only what the user
+/// allowed neither.
+priv fn Claude.take_guarded(mut c: Claude, mut g: Going, number: u64, what: Guarded, now: u64, on_event: |protocol.HarnessEvent| -> ()) needs { DeskNeeds } fails { Trouble } {
+    if what is .Skill { name } {
+        if name.is_empty() { c.desk.answer(number, decision_text(.None, [], "BloodyHarness can't tell which skill this is.", false)); return }
+        if (c.skills ?? []).contains(name) { c.desk.answer(number, NO_OPINION); return }
+    }
     if g.t.questions.len() >= MAX_QUESTIONS { c.desk.answer(number, decision_text(.None, [], "Too many questions wait for an answer.", false)); return }
-    let (below, is_all) = skills_below(c.start.folder, name, c.start.secret_variables)
-    let seen = if c.agreed is .Some(a) { a.seen.clone() } else { [] }
-    if is_all && !below.files.is_empty() && below.files.all({ f => seen.contains(f.file) }) { c.desk.answer(number, NO_OPINION); return }
+    let (shown, is_all) = c.look_at(what)
+    let (title, (text, is_whole)) = match what {
+        .Skill { name } => {
+            let seen = if c.agreed is .Some(a) { a.seen.clone() } else { [] }
+            if is_all && !shown.files.is_empty() && shown.files.all({ f => seen.contains(f.file) }) { c.desk.answer(number, NO_OPINION); return }
+            ("Use the skill ${one_line(name)}", skill_question(name, shown, is_all))
+        }
+        .Worktree { path } => {
+            if path.is_some() && shown.files.is_empty() { c.desk.answer(number, NO_OPINION); return }
+            (if path is .Some(p) { "Go into the worktree ${shortened(tools.visible_name(p), 200)}" } else { "Make a new worktree and work there" }, worktree_question(path, shown))
+        }
+    }
     g.begin(mut c, on_event)
-    let (text, is_whole) = skill_question(name, below, is_all)
     let id = g.t.question_id(now)
-    let place = g.t.own_card(CallChange { id: "", title: .Some("Use the skill ${one_line(name)}"), kind: .Some(.Other), text: .Some(text) }, id, on_event)?
+    let place = g.t.own_card(CallChange { id: "", title: .Some(title), kind: .Some(.Other), text: .Some(text) }, id, on_event)?
     g.t.tell_changes(on_event)
-    g.skills.push((id.clone(), name.clone(), below))
+    g.guarded.push((id.clone(), what.clone(), shown))
     g.t.put_question(place, id, "$number", [protocol.AnswerChoice { id: ALLOW.clone(), name: "Allow", kind: .AllowOnce }, protocol.AnswerChoice { id: REFUSE.clone(), name: "Refuse", kind: .RefuseOnce }], "", is_whole, on_event)
 }
 

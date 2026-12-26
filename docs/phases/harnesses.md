@@ -108,19 +108,20 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - What it says within a second after its result still belongs to the reply, since another turn can follow by itself (`headless`).
 - **Guess: the result comes before the background work ends.** If it is held back instead, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
 - **A subagent in the background always ends,** and then Claude goes on with its answer (`agent-sdk/typescript`, task messages). So the reply waits for it, and up to 15 seconds longer for the answer to begin.
-- **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands and programs that end with it. If more of them run by the time of your yes, it asks again.
+- **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands and programs that end with it. If more of them run by the time of your yes, it asks again. Several with the same name are counted.
 - **When the process ends by itself,** what a command started with `&` ends too, and the reply names those programs.
 - **The mode is what the first message of a run says.** When the run begins again by itself, its mode doesn't change yours.
 - After a no, the message isn't sent, and says so. "Never asks" ends it.
+- **A reply without any sign ends** after 60 minutes, also with ACP. The time is a setting of each entry, and blank is no limit. A question that waits for you doesn't count.
 
 **A question** comes through a `PermissionRequest` hook, which runs only when Claude Code would ask (`hooks`). We add it with `--settings`, beside the user's own hooks.
 
 1. The hook is our server program, `bloodyharness-server ask`, started without a shell. It gets the question as JSON, and passes it on through a socket that exists only for this turn, in a folder that only this user can open. After `kill -9` of our server that folder stays, until the next turn of Claude Code removes it.
 2. The server shows the question, and the answer goes back over the same connection. That is the only way an answer can go.
-3. **If anything breaks, it is a no.** Without our server, or when the connection ends before a whole answer, the hook answers "deny". If the hook itself fails or can't start, `"onFailure": "block"` makes that a no (`hooks`, needs version 2.1.295). Without any hook, `-p` refuses what it would have asked (`headless`). That also happens when the user's settings turn all hooks off.
+3. **If anything breaks, it is a no.** Without our server, or when the connection ends before a whole answer, the hook answers "deny". If the hook itself fails or can't start, `"onFailure": "block"` makes that a no (`hooks`, needs version 2.1.295). Without any hook, `-p` refuses what it would have asked (`headless`). That also happens when the settings turn all hooks off, see "Hooks have to prove themselves" below.
 4. **A program that a model started shouldn't answer.** At our socket it can only ask. But it runs with your rights, so it can put a socket of its own in the place of ours and answer the next question. So the hook takes an answer only from a program that it was started by, directly or through others, which is our server. Our main socket refuses harnesses and the commands of our tools, with all that they started: one answer, and then it closes. All this is a hurdle and not a boundary, see [the server](#the-server). A program with your rights could, for example, change the hook program itself. So a question is no sandbox.
 5. Whoever connects to the turn's socket and says nothing is dropped after 5 seconds, or at once when all 64 places are taken.
-6. **The version is checked before the first message** to each program file, because an older one doesn't know `onFailure`. Too old, and the message isn't sent.
+6. **The version is checked before the first message** to each program file, because an older one doesn't know `onFailure`. Too old, and the message isn't sent. This comes before we look at the project, so that nothing changes between that look and the start.
 
 **All that a question carries is shown, or it can only be refused,** as with ACP. The input is shown as it is, and a file's change as a diff. Fields that we don't know are shown as JSON, also who asks if that is a subagent. The hook doesn't get the ID of the call (`hooks`), so a question belongs to a call only if the tool and its whole input are the same. Otherwise it has a card of its own. Answers: "Allow once", "Refuse", and what Claude Code suggests to remember, only if we know what it means, with the exact rule and where it is kept.
 
@@ -128,21 +129,27 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 **Without a yes, Claude Code itself leaves the project out:** we start it with `--setting-sources user`. By the documentation (`permissions`, "What runs before you trust a folder", and `agent-sdk/claude-code-features`, read on 2026-12-26) that leaves out settings, hooks, `.mcp.json`, skills, commands, agents, rules and `CLAUDE.md`. So it doesn't matter whether we know every place where a project can give itself something. **What we don't see is left out, not let in.**
 
-- **When it asks:** if there is a `CLAUDE.md`, a `.mcp.json`, or anything in a `.claude` folder, in the project or above it up to the top of the repository. In a linked worktree also in the main checkout, whose skills and agents count there (`worktrees`). Once for each project.
+- **When it asks:** if there is a `CLAUDE.md`, an `AGENTS.md`, a `.mcp.json`, or anything in a `.claude` folder, in the project or above it up to the top of the repository. In a linked worktree also in the main checkout, whose skills and agents count there (`worktrees`). Also if only folders below the project have instructions or a `.claude`, apart from what Git ignores. Once for each project.
 - **A yes holds for all of it as it is,** with a hash of every file below each `.claude`, and of `.mcp.json`, whatever the file is. When one is new or has changed, it asks again, and says first what is new, changed and gone. A file that only goes brings no question.
-- **What the question shows:** first, in full, what starts programs or allows something: settings, MCP servers, and the heads of skills, commands and agents that say more than a name and a description. Then the names of all the others, folded by folder when there are many.
+- **What the question shows:** first, in full, what starts programs or allows something: settings, MCP servers, and the heads of skills, commands and agents that say more than a name and a description. Then the names of all the others, folded by folder when there are many. Each `.json` in a skill's folder is shown too, because such a folder can be a plugin with hooks and servers (`skills`).
+- **After a change, everything new or changed is shown,** also a script that a hook may run. If such a text is longer than 16 kB or isn't text, the question says that it can't be shown. "Nothing starts programs" is only said when nothing but Markdown changed.
+- **Folders elsewhere** that the settings name in `additionalDirectories` are named in the question. If you have trusted them in a terminal, Claude Code takes skills, commands and agents from them (`permissions`). We don't look into them, and a change there isn't noticed.
 - **Only values below `env` and `headers` are hidden,** when they look like secrets. If another value looks like one, it is hidden too, and then the question can only be refused.
-- **It can only be refused** when something can't be read, listed or shown whole. That includes a file that matters over 64 kB, more than 1,000 files, and more than 64 MB.
-- **Not in the hash:** the text of `CLAUDE.md`, and the notes of subagents in `agent-memory`. Both are only text for the model, and it changes them often. Rules in `.claude/rules` are in the hash.
-- **Worktrees in `.claude/worktrees`** are whole checkouts. Claude Code can go into one without a question, and loads what is there. So their `.claude` and `.mcp.json` count, unless they are the same as the project's.
-- **After a no,** each new thread says once that `CLAUDE.md` and the project's settings aren't used, and where to change it. The no stays until you change it in the project's permissions.
-- **"Never asks" loads the project without a question.** That isn't remembered as a yes. The two hooks below aren't used then either.
+- **It can only be refused** when something can't be read, listed or shown whole. That includes a file that matters over 64 kB, more than 1,000 files, more than 2,000 folders, and more than 64 MB. Also when a linked worktree doesn't say clearly which its main checkout is.
+- **Not in the hash:** the text of `CLAUDE.md` and `AGENTS.md`, and the notes of subagents in `agent-memory`. They are only text for the model, and it changes them often. If a hook runs such a file as a program, a change isn't noticed. Rules in `.claude/rules` are in the hash.
+- **Worktrees in `.claude/worktrees`** are whole checkouts. Claude Code can go into one without a question, and loads what is there. So their `.claude` and `.mcp.json` count, unless they are the same as the project's. They are found at any depth.
+- **What isn't loaded is said:** after a no, or with "Only my own", each new thread says once that the project's instructions and settings aren't used, and where to change it. The no stays until you change it in the project's permissions. If you change your answer there while a turn runs, that counts, and not what the turn finds out later.
+- **"Never asks" loads the project without a question,** but only if you haven't answered yet: a no stays a no. It isn't remembered as a yes. The two hooks below aren't used then either.
 - **"Always allow" doesn't bring a new question,** if the file is exactly what it was plus the rule that you just chose. Anything else in it asks.
 - If something changes while the question waits, it is asked again.
+
+**Hooks have to prove themselves.** `disableAllHooks`, in the project's or your own settings, also turns ours off (`hooks`). We don't turn them on again, because you may want them off. Instead a `SessionStart` hook of ours reports to us at the start of each run. If the model begins without that, or 3 seconds after the first message, we end the run, begin again without the project, and say why. **Guess:** by then nothing has run that we would have asked about. In a conversation that goes on, Claude Code may have noted your message twice. If your own settings turn hooks off, a new thread says that Claude Code can't ask you, and it refuses what it would ask.
 
 **Two more hooks watch what appears after the start,** only while the project is loaded:
 
 - `ConfigChange` keeps changed settings, skills, commands and agents from being taken up during a turn. The next message asks about them.
+- **`PreToolUse` for `EnterWorktree`:** Claude Code can go into a worktree during a turn, and then the settings of that branch count (`worktrees`). For one that is there, we look, and ask if it brings something that you haven't allowed. A new one can't be looked at, so it always asks.
+- **A conversation that ended in a worktree goes on there** (`worktrees`). Our hook at the start is told where. If that worktree brings something new, the run ends before your message counts, and the thread asks. **Guess:** it waits for that hook.
 - `PreToolUse` for the tool `Skill` asks about each skill that wasn't in the first message of the run. That covers skills in folders below the project, which load once Claude works there (`skills`). A yes is kept with the hash of the skill's folder. A skill whose file isn't found can only be refused.
 - **A skill that you type,** such as `/deploy`, doesn't pass that hook. So we look through the project before the message is sent, and ask if a folder below has one of that name. In a project with more than 100,000 files and folders nobody can tell, so it asks each time.
 
@@ -153,6 +160,10 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - A script outside `.claude` that a hook starts can change without a question.
 - **Guess:** the name of a skill is in `tool_input.skill`. If it isn't, each skill is refused.
 - **Guess:** a run that goes on with an old conversation doesn't count a skill from below as there from the start.
+- A changed script inside `.claude` that a hook starts probably counts in the same turn. The next message asks.
+- A subagent with `isolation: worktree`, or a workflow, makes a worktree without that tool, so nothing asks. We don't know whether the settings there count for it.
+- A skill whose head has another `name` than its folder, and a command in a folder of `commands`, aren't found below the project. When the model uses one, it can only be refused. When you type one, nothing asks, but by the documentation it can't be called then.
+- We look up to the first folder with a `.git`, also if that is empty or broken. What Claude Code does there isn't documented.
 - What it leaves running with `&` is found by looking at the processes. An MCP server that ends slowly could be named too.
 
 **"Never asks"** answers yes to each question that arrives. It never chooses to remember something. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
@@ -171,7 +182,7 @@ Rules that follow from the traps:
 
 ### The first real try
 
-One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about twelve messages, and settles every guess but those about later versions. The first row matters most, and can be sent once Claude Code is added.
+One short conversation on your own plan, with a cheap model such as `haiku`, in a folder without anything important. It needs about twenty messages, and settles every guess but those about later versions. The first row matters most, and can be sent once Claude Code is added.
 
 | Do | Expected | Settles |
 |---|---|---|
@@ -184,6 +195,10 @@ One short conversation on your own plan, with a cheap model such as `haiku`, in 
 | Send `/context` | An answer of Claude Code itself | Commands work through the input |
 | Before any yes, put a skill with `allowed-tools: Bash` into `.claude/skills/one`, one into `sub/.claude/skills/two`, an agent with `permissionMode: acceptEdits` into `.claude/agents`, and a `CLAUDE.md` and a skill into the folder above, all in one git repository. Refuse the question. Ask "Which skills and agents do you have, and what does CLAUDE.md say?" Then ask it to read `sub/a.txt` and to use the skill `two` | It knows none of them, also none from above | **That `--setting-sources user` leaves out all of the project**, also in subfolders and above |
 | In the project's permissions choose Ask, send "Hello" and allow. Let it read `sub/a.txt` and use the skill `two` | A question shows the skill before it is used | That the hook for `Skill` runs with `-p`, and where the name is |
+| Put `.claude/settings.json` with a harmless `Stop` hook, such as `touch hook-ran`, on another branch, and add a worktree of that branch beside the project with `git worktree add`. Ask Claude to work in it, refuse, then ask again and allow | A question names the hook. After the no, `hook-ran` never appears | That the hook for `EnterWorktree` runs, and where the path is |
+| Ask in the same thread "Where are you?" | It is in the worktree, and nothing asks | That a conversation goes on there, and that our hook is told |
+| Take a project that only has an `AGENTS.md`. Refuse, and ask what the instructions say. Then allow it in the project's permissions, and ask again | It asks, and says that the instructions aren't used. After the yes it knows them | `AGENTS.md`, and what `--setting-sources user` does with it |
+| Put `"disableAllHooks": true` into the project's `.claude/settings.json`, allow it, and send "Hello" | The thread says that the project isn't used, and "Hello" is answered once | That a run without hooks is noticed in time |
 | Ask the agent with the mode to change `a.txt` | Its edit asks nothing, because you allowed the agent | That the question said what the agent does |
 | Ask it to run `date`, and choose "Always allow". Then send "Hello" | No new question about the project | How the rule is written |
 | Ask it to add `"model": "haiku"` to `.claude/settings.json` with a shell command, and send "Hello" | The next message asks, and says that this file changed | `ConfigChange`, and the hash |
