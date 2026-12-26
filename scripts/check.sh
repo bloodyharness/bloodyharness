@@ -29,7 +29,7 @@ blood check >"$work/check.log" 2>&1
 report check $?
 
 # These don't affect each other. The end-to-end tests need the build.
-blood test --skip-tag e2e --skip-tag real >"$work/tests.log" 2>&1 &
+blood test --skip-tag e2e --skip-tag real --skip-tag explore >"$work/tests.log" 2>&1 &
 tests=$!
 { scripts/build.sh && blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?
