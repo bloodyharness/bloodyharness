@@ -221,12 +221,12 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), not tried.
+Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), mostly not tried.
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
 - It listens on `127.0.0.1` and a free port, and prints one line, `{"url":"http://127.0.0.1:…"}`.
-- It ends when its input closes, so also when our server is killed.
+- It ends when its input closes, so also when our server is killed. Tried: 0.1 seconds after a pipe closed. With a named pipe (`mkfifo`) as its input it didn't notice within 10 seconds.
 - We make a password of 32 random bytes for each start and give it as `OPENCODE_PASSWORD`. Each request carries it as Basic login with the name `opencode`. OpenCode takes it out of the environment before it runs any tool. It is never stored or logged. Other programs of the same user could still read it from the process, as they could read everything else of that user.
 - The user's own OpenCode server is left alone. The conversations are in the same store as today, so the user's own OpenCode lists them too.
 - `--stdio` isn't in the documentation, only in the source. The documented `opencode serve` takes the same password and prints `server listening on http://…`, but doesn't end with its input. Then only our own ending of processes would stop it, as for the other harnesses. If no address comes within the time for a start, Test says so and names ACP as the other way.
@@ -265,7 +265,7 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 
 **Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works. Agreed by the coordinator, 26 December 2026.
 
-**First it has to be shown** with the real OpenCode and pretend models that a conversation begun through ACP goes on through the server and back, with its messages. If that fails, only new threads take the new way.
+**Shown** on 26 December 2026 with the real OpenCode and pretend models (`packages/e2e/opencode_tests.blood`, tag `real`): two messages through ACP, one through the server, one through ACP again, in one session, and the model got all earlier messages each time. So existing threads can change too. Not tried: a session that the server began and ACP only then takes up.
 
 **Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
 
@@ -285,7 +285,7 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 3. Sending during a turn, together with the same for Codex.
 4. Sharing one program, as a setting.
 
-**To be found out with the real program:** whether `serve --stdio` behaves as its source says, whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
+**To be found out with the real program:** whether `fork` copies the files' state, how long an unread event stream lasts (its limit is 4096 events), and what happens to a session that both the user's OpenCode and ours have open.
 
 ## Codex
 
