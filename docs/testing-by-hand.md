@@ -232,6 +232,35 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
+## New: the project's files
+
+Open a thread that belongs to a project. A model never learns what you look at here.
+
+- [ ] ⇧⌘E shows the files beside the conversation, and hides them again. Drag the edge between them. In a narrow window they cover the conversation.
+- [ ] Open folders and files with the pointer and with the arrows. Files that Git ignores are paler. **Settings > General > On this computer** can hide them.
+- [ ] ⌘P finds a file by a few letters of its name.
+- [ ] Open a long file. Scrolling is smooth to its end, the colors are right, and ⌘F finds words in it.
+- [ ] Open a picture. It shows at its own size or smaller.
+- [ ] Select some lines and click **Add lines … to message**. They are in the message box, and nothing is sent.
+- [ ] Do the same in a file such as `.env`. It opens, but adding from it asks first.
+- [ ] Let a model change a file (`mock-tool-steps` writes `mock-openai-demo.txt`). The change shows by itself, the file is marked in the tree, and "1 change" in the file shows what was changed.
+- [ ] Change a file in another editor while it is open here. The new text appears at the same place.
+- [ ] Right-click a file: Finder, your editor and copying its path work. For a server on another machine the first two aren't there.
+
+## New: changing files
+
+Try this in a folder that you can lose.
+
+- [ ] Click into a file and type. ● and **Save** appear, and ⌘S saves. ⌘Z also works after saving.
+- [ ] Moving with the arrows, ⌥ and ⌘, selecting with ⇧, Tab and Enter feel like in your editor.
+- [ ] Accents and Nepali input work, and the input popup is at the caret.
+- [ ] Type something, don't save, and quit after two seconds. Start again: the text is there, still unsaved, and the panel lists it under **Unsaved**.
+- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back.
+- [ ] Type something into a file such as `.env` and close the window without saving. It asks first.
+- [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
+- [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
+- [ ] Lines that you didn't touch stay as they were. `git diff` shows only what you typed.
+
 ## Not in this version
 
 The rest of the [small features](phases/small-features.md) is planned.

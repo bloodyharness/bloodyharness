@@ -62,7 +62,7 @@ A terminal prints text from anywhere, so escape sequences count as hostile: no w
 
 ## Editing: the design
 
-Accepted on 2026-12-26, before any of it was built. Two rules decide everything else: **a save never replaces something you haven't seen**, and **what you typed is on the disk of this computer a few seconds later**, whatever happens to the server or the connection.
+Accepted on 2026-12-26, before any of it was built, and corrected where building it showed something else. Two rules decide everything else: **a save never replaces something you haven't seen**, and **what you typed is on the disk of this computer a few seconds later**, whatever happens to the server or the connection.
 
 ### Who can change a file at the same time
 
@@ -83,7 +83,7 @@ What then happens:
 
 - **Nothing unsaved:** the new text appears by itself, at the same place, as today.
 - **Something unsaved:** your text stays, and a line above it says "This file changed on disk." with **Compare**, **Take the one on disk** and **Keep mine**. Taking the other one is one step of Undo, so your text isn't lost. Keeping yours allows the next save over exactly that version, not over a later one. Nothing is merged by itself.
-- **Gone or renamed:** "This file is no longer there." Saving then makes it again, but never over something new with that name.
+- **Gone or renamed:** "This file is gone." Saving then makes it again, but never over something new with that name.
 
 ### How a save works
 
@@ -95,7 +95,7 @@ What then happens:
 
 Where the disk can't exchange names, such as on memory cards, it compares and renames directly. A write between these two steps would be lost. The same is true for a program that keeps the old file open and goes on writing into it. No editor can prevent that. If the server is killed within step 4, the temporary file can stay behind.
 
-Line endings and a missing last line break stay as they were, also in a file that mixes them. Files that aren't UTF-8 open for reading only, since saving would damage them. A link inside the project is followed, one that leads out is refused. Changing a file that Git ignores or that holds secrets asks nothing, because you do it yourself.
+Line endings and a missing last line break stay as they were. A file that mixes them shows the `\r` of its Windows lines, so that you see what you change. Files that aren't UTF-8 open for reading only, since saving would damage them. A link inside the project is followed, one that leads out is refused. Changing a file that Git ignores or that holds secrets asks nothing, because you do it yourself.
 
 ### What else belongs to a file
 
@@ -103,7 +103,8 @@ Exchanging the names puts a new file in the place of the old one. What the old o
 
 | | What a save does |
 |---|---|
-| Permissions, ACLs, extended attributes | Copied to the new file |
+| Permissions, extended attributes, ACLs on Linux | Copied to the new file |
+| An ACL on a Mac | It can forbid deleting, also our temporary file, so it writes into the existing file |
 | Owner and group | Set on the new file, where the system allows it |
 | Several names (hard links) | A new file would leave the other names with the old text, so it writes into the existing one |
 | A folder that you can't write in | The same: no new file is possible there |
@@ -118,14 +119,14 @@ Exchanging the names puts a new file in the place of the old one. What the old o
 - It is written one second after the last key, at least every 5 seconds while you type, and before a file, thread, project or window closes. So a crash or a power cut costs at most about 5 seconds. Quitting doesn't ask, since the text is there again next time.
 - It is deleted only after the server has answered that exactly this text was saved, and that answer comes after the sync to its disk.
 - Unsaved text of a file on a remote server is on **this** computer. Settings shows the folder, how many files and how much, with "Show in Finder" and "Throw away".
-- **The connection breaks during a save:** the app can't know whether it worked. When the server is back, it reads the file. Has it our text, then it was saved. Is it still the version we started from, then the app saves again. Otherwise it is the case "changed on disk".
-- **The server is away:** you go on typing. Save says "Saved on this computer. It goes to the server when it is back.", and then does so by the rules above, never without the comparison.
-- **The project is removed or the folder is gone:** the text stays and is listed in the panel under "Unsaved", which counts everything that isn't saved,, where it can be copied or thrown away.
+- **The connection breaks during a save:** the app can't know whether it worked. When the server is back, the app sends the save once more. The server compares: if the file already has exactly this text, it answers "saved", if it still has the text we started from, it saves, and otherwise it is the case "changed on disk".
+- **The server is away:** you go on typing. Save says "Kept here. It is saved once the server is back.", and then does so by the rules above, never without the comparison.
+- **The project is removed or the folder is gone:** the text stays in the app's folder, and Settings counts it, shows it in Finder or throws it away. The panel lists what isn't saved in the open project under "Unsaved".
 - If the app can't write its own copy, for example on a full disk, it says so above the text.
 
 ### The editor itself
 
-Blood's `ui.doc.Document` keeps a text with Undo and moves selections along with edits. The app's own view of a file already draws only the lines in sight, with colours. Together they make an editor, without the text field of the message box. Measured in a release build on a busy computer:
+The app's own view of a file already draws only the lines in sight, with colours. It got a caret, input methods, and an Undo of its own that notes only what each change replaced, up to 32 MB. Blood's `ui.doc.Document` was tried first. Measured with it, in a release build on a busy computer:
 
 | Text | One key | Finding all lines again |
 |---|---|---|

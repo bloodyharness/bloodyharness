@@ -66,11 +66,17 @@ pub struct FilesPanel {
     pub touched_folders: Set<str> = Set.new()
     recount: bool = true
     pub adding: Option<Adding> = .None
+    pub unsaved: Unsaved = Unsaved {}
+    pub asking: Option<FileQuestion> = .None
 }
+
+/// Something that can't be brought back waits for a yes.
+@derive(Eq, Show)
+pub enum FileQuestion { Discard { path: str }, Quit }
 
 /// Why we asked about files.
 @derive(Eq, Show)
-pub enum FilesAskFor { Folder { path: str }, Piece { path: str }, Names, Watch }
+pub enum FilesAskFor { Folder { path: str }, Piece { path: str }, Names, Watch, Save { path: str } }
 
 pub enum FilesMsg {
     /// To a file. `line` counts from 0.
@@ -100,6 +106,14 @@ pub enum FilesMsg {
     AddLines
     AddAnyway
     DontAdd
+    AskDiscard
+    DontAsk
+    /// Closing the window would lose text of secret files.
+    AskQuit
+    Quit
+    /// Our copies of unsaved text from before, and how writing them goes. Empty is well.
+    FoundTexts { all: Vec<UnsavedText> }
+    KeepingFailed { why: str }
     ImageReady { project_id: str, path: str, version: str, image: ui.ImageId, w: u64, h: u64, problem: str }
 }
 
@@ -165,7 +179,27 @@ pub fn opens(e: protocol.FileEntry) -> bool { e.kind == .Folder || (e.kind == .L
 // ---------------------------------------------------------------- the user
 
 fn State.update_files(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
-    if msg is .ImageReady { .. } { s.image_came(move msg); return }
+    match move msg {
+        .FoundTexts { all } => { s.found_texts(move all); return }
+        .KeepingFailed { why } => { s.files.unsaved.problem = why; return }
+        .AskQuit => { s.files.asking = .Some(.Quit); return }
+        .Quit => { cmds.quit(); return }
+        .DontAsk => { s.files.asking = .None; cmds.focus(if s.shows_files() { file_view_id() } else { composer_id() }); return }
+        .ImageReady { project_id, path, version, image, w, h, problem } => { s.image_came(.ImageReady { project_id, path, version, image, w, h, problem }); return }
+        other => s.update_place(move other, mut cmds)
+    }
+}
+
+/// Closes the menu of a file or folder, and gives the keyboard back to where it was opened.
+fn State.leave_file_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.menu is .File { path, .. } {
+        let in_text = s.files_place() is .Some(p) && p.file_first && p.file is .Some(f) && f.path == path
+        cmds.focus(if in_text { file_view_id() } else { tree_entry_id(path) })
+    }
+    s.menu = .None
+}
+
+priv fn State.update_place(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
     let .Some(i) = s.place_index() else { return }
     match move msg {
         .Open { path, line } => {
@@ -209,15 +243,21 @@ fn State.update_files(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<Msg>) 
             s.look_for_names(i)
         }
         .Mark { at, scroll } => { s.files.places[i].search.at = at; s.files.places[i].search.scroll = scroll }
-        .ShowMenu { path, folder, x, y } => { s.menu_x = x; s.menu_y = y; s.menu = .File { path: move path, folder }; cmds.focus(menu_item_id("path")) }
+        .ShowMenu { path, folder, x, y } => {
+            let items = s.file_items(path, folder)
+            s.menu_x = x
+            s.menu_y = y
+            s.menu = .File { path: move path, folder }
+            cmds.focus(menu_item_id(items[0].key))
+        }
         .AddPath { path } => { s.menu = .None; s.put_in_message("`${revealed(path)}` ", mut cmds) }
         .CopyPath { path, full } => {
-            s.menu = .None
+            s.leave_file_menu(mut cmds)
             let root = if s.current_project() is .Some(p) { p.path } else { "" }
             s.copy_text(if full { join_path(root, path) } else { path }, mut cmds)
         }
         .ShowOutside { path, edit } => {
-            s.menu = .None
+            s.leave_file_menu(mut cmds)
             // The files of another machine aren't here.
             if s.is_far() { return }
             if s.current_project() is .Some(p) { s.notice = .None; s.wants.push(.ShowFile { root: p.path, path, edit }) }
@@ -233,7 +273,8 @@ fn State.update_files(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<Msg>) 
         }
         .AddAnyway => { if std.mem.take(mut s.files.adding) is .Some(a) { s.put_in_message(a.text, mut cmds) } }
         .DontAdd => { s.files.adding = .None; cmds.focus(file_view_id()) }
-        .ImageReady { .. } => ()
+        .AskDiscard => { s.menu = .None; if s.files.places[i].file is .Some(f) { s.files.asking = .Some(.Discard { path: f.path.clone() }) } }
+        .FoundTexts { .. } | .KeepingFailed { .. } | .AskQuit | .Quit | .DontAsk | .ImageReady { .. } => ()
     }
 }
 
@@ -281,6 +322,8 @@ priv fn State.list_on(mut s: State, i: u64, path: str) needs { protocol.Harness 
 /// Called after everything that happens. Fetches what is on screen and not up to date, and tells the
 /// server what to watch.
 fn State.follow_files(mut s: State) needs { protocol.Harness } {
+    s.resume_saves()
+    s.note_unsaved()
     if s.files.recount && s.shows_files() { s.files.recount = false; s.count_touched() }
     let on: Option<str> = if s.shows_files() && s.connection is .Connected && s.is_shown() && s.current_project() is .Some(p) { .Some(p.id) } else { .None }
     if s.files.watching.is_some() { return }
@@ -350,7 +393,7 @@ fn State.files_answered(mut s: State, id: u64, project_id: str, what: FilesAskFo
             s.look_for_names(i)
         }
         .Watching => ()
-        .Taken { .. } | .Saved { .. } | .NotSaved { .. } => ()
+        other => s.save_answered(id, move other)
     }
 }
 
@@ -366,6 +409,7 @@ fn State.files_refused(mut s: State, id: u64, project_id: str, what: FilesAskFor
             if s.files.places[i].search.asked == Option.Some(id) { s.files.places[i].search.asked = .None; s.files.places[i].search.problem = why; s.files.places[i].search.found = [] }
             s.look_for_names(i)
         }
+        .Save { .. } => s.save_refused(id, error)
         // Changes from outside won't appear by themselves then, but everything else works.
         .Watch => ()
     }
@@ -386,6 +430,7 @@ fn State.files_changed(mut s: State, project_id: str, folders: Vec<str>, files: 
 fn State.files_lost(mut s: State) {
     s.files.active = .None
     s.files.watching = .None
+    s.saves_lost()
     for i in 0..s.files.places.len() {
         let paths = [k.clone() for k in s.files.places[i].folders.keys()]
         for path in paths { change_folder(mut s.files.places[i], path, { mut f => f.fetching = .None; f.coming = []; f.stale = true }) }

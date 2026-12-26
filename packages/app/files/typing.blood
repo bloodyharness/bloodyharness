@@ -1,0 +1,270 @@
+/// Typing into an open file: caret, selection, and Undo that remembers only what changed.
+///
+/// Offsets are bytes of [[FileLoad.text]] and lie between whole characters.
+namespace app
+
+/// How much old and new text Undo remembers for a file. The oldest steps go first.
+priv const MOST_HISTORY: u64 = 33554432
+
+/// `old` at `at` became `new`.
+priv struct Step { at: u64, old: str, new: str, caret: u64, before: u64, after: u64 }
+
+/// What a file on disk had.
+@derive(Eq, Show)
+pub struct FileBase {
+    /// `.None` if there is no file, so that saving makes one.
+    pub version: Option<str> = .None
+    pub hash: str = ""
+}
+
+/// The file on disk is another one than the text is based on.
+pub enum DiskNews { Changed { now: FileLoad }, Gone }
+
+pub struct FileEdit {
+    pub base: FileBase
+    /// See [[UnsavedText.sent]].
+    sent: str = ""
+    pub disk: Option<DiskNews> = .None
+    steps: Vec<Step> = []
+    /// How many of them are in the text. The others were undone.
+    done: u64 = 0
+    bytes: u64 = 0
+    /// Each text that ever was has a number: the one now, the one on disk, and the one that we keep a copy of.
+    now: u64 = 0
+    saved: u64 = 0
+    kept: u64 = 0
+    last: u64 = 0
+    /// More typing joins the last step.
+    joins: bool = false
+    /// When the first change since the last copy was, and the last one.
+    since: i64 = 0
+    typed_at: i64 = 0
+    /// A save of it is under way, and another one is wanted.
+    saving: bool = false
+    again: bool = false
+    pub problem: str = ""
+}
+
+pub fn FileEdit.is_unsaved(e: FileEdit) -> bool { e.now != e.saved || e.base.version.is_none() }
+pub fn FileEdit.is_saving(e: FileEdit) -> bool { e.saving }
+pub fn FileView.is_unsaved(f: FileView) -> bool { f.edit is .Some(e) && e.is_unsaved() }
+
+pub enum Typing {
+    Insert { text: str }
+    Enter
+    Tab
+    Caret { to: u64, extend: bool, goal: Option<f32> }
+    Key { key: ui.EditKey }
+    Composing { text: str }
+    Focus { on: bool }
+}
+
+pub fn hash_of_text(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
+
+/// The text as the file has it.
+pub fn FileLoad.raw(l: FileLoad) -> str { if l.is_windows { l.text.replace("\n", "\r\n") } else { l.text.clone() } }
+
+/// A whole text that didn't come from the server.
+fn FileLoad.of(raw: str) -> FileLoad {
+    let l = FileLoad {}
+    l.add(protocol.FilePiece { path: "", version: "", size: raw.len(), content: .Text, text: raw.clone() })
+    l
+}
+
+/// Puts `text` in the place of `lo..hi`.
+priv fn FileLoad.splice(mut l: FileLoad, lo: u64, hi: u64, text: str) {
+    let line = l.line_of(lo)
+    let lines = Vec.with_capacity<u64>(l.lines.len() + 8)
+    for i in 0..line + 1 { lines.push(l.lines[i]) }
+    for i in 0..text.len() { if text.byte(i) == '\n' { lines.push(lo + i + 1) } }
+    let k = lines.len()
+    for i in line + 1..l.lines.len() { if l.lines[i] > hi { lines.push(l.lines[i] - (hi - lo) + text.len()) } }
+    let out = ""
+    out.push(l.text[0..lo])
+    out.push(text)
+    out.push(l.text[hi..l.text.len()])
+    l.text = move out
+    l.lines = move lines
+    for i in line..k { let (from, to) = l.line_at(i); l.longest = std.num.max(l.longest, to - from + 1) }
+    l.rev += 1
+    l.changed_line = line
+    l.size = l.text.len() + if l.is_windows { l.lines.len() - 1 } else { 0 }
+}
+
+// ----------------------------------------------------------------- changes
+
+/// Changes the text, as something that can be undone. `typed` joins what was typed right before.
+fn FileView.change(mut f: FileView, lo: u64, hi: u64, text: str, typed: bool) {
+    if lo == hi && text.is_empty() { return }
+    let e = std.mem.take(mut f.edit) ?? FileEdit { base: FileBase { version: .Some(f.shown.version.clone()), hash: hash_of_text(f.shown.raw()) } }
+    while e.steps.len() > e.done { if e.steps.try_remove(e.steps.len() - 1) is .Some(x) { e.bytes -= x.old.len() + x.new.len() } }
+    let old = f.shown.text[lo..hi].clone()
+    e.last += 1
+    let joined = false
+    if typed && e.joins && e.done > 0 && e.now != e.saved {
+        let s = e.steps.try_remove(e.done - 1) ?? return
+        if old.is_empty() && !s.new.is_empty() && s.at + s.new.len() == lo { s.new.push(text); s.after = e.last; joined = true }
+        else if text.is_empty() && s.new.is_empty() && (hi == s.at || lo == s.at) { s.old = if hi == s.at { "$old${s.old}" } else { "${s.old}$old" }; s.at = lo; s.after = e.last; joined = true }
+        e.steps.push(move s)
+    }
+    e.bytes += old.len() + text.len()
+    if !joined { e.steps.push(Step { at: lo, old, new: text.clone(), caret: f.caret, before: e.now, after: e.last }) }
+    while e.bytes > MOST_HISTORY && e.steps.len() > 1 { if e.steps.try_remove(0) is .Some(x) { e.bytes -= x.old.len() + x.new.len() } }
+    e.done = e.steps.len()
+    e.now = e.last
+    e.joins = typed && !text.contains("\n")
+    f.shown.splice(lo, hi, text)
+    f.edit = .Some(move e)
+    f.put_caret(lo + text.len())
+}
+
+/// One step back, or forward again.
+priv fn FileView.travel(mut f: FileView, back: bool) {
+    let e = std.mem.take(mut f.edit) ?? return
+    let k = if back { e.done.wrapping_sub(1) } else { e.done }
+    if k < e.steps.len() {
+        let s = e.steps[k]
+        let caret = if back { f.shown.splice(s.at, s.at + s.new.len(), s.old); s.caret } else { f.shown.splice(s.at, s.at + s.old.len(), s.new); s.at + s.new.len() }
+        e.now = if back { s.before } else { s.after }
+        e.done = if back { k } else { k + 1 }
+        f.put_caret(caret)
+    }
+    e.joins = false
+    f.edit = .Some(move e)
+}
+
+/// The whole text becomes another one, in one step that only has what differs. So the place on screen stays.
+fn FileView.become(mut f: FileView, text: str) {
+    let old: view str = f.shown.text
+    let most = std.num.min(old.len(), text.len())
+    let lo: u64 = 0
+    while lo < most && old.byte(lo) == text.byte(lo) { lo += 1 }
+    lo = std.num.min(old.floor_char_boundary(lo), text.floor_char_boundary(lo))
+    let end: u64 = 0
+    while end < most - lo && old.byte(old.len() - 1 - end) == text.byte(text.len() - 1 - end) { end += 1 }
+    while end > 0 && (!text.is_char_boundary(text.len() - end) || !old.is_char_boundary(old.len() - end)) { end -= 1 }
+    let (hi, caret, at) = (old.len() - end, f.caret, f.at)
+    let new = text[lo..text.len() - end].clone()
+    f.change(lo, hi, new, false)
+    // Where the user was, unless that is gone.
+    f.put_caret(if caret <= lo { caret } else if caret >= hi { caret - hi + (text.len() - end) } else { lo })
+    f.at = if at.at <= lo { at } else if at.at >= hi { PaneAt { at: at.at - hi + (text.len() - end) } } else { PaneAt { at: lo } }
+    f.follow = false
+}
+
+fn FileView.put_caret(mut f: FileView, at: u64) {
+    f.caret = f.shown.text.floor_char_boundary(std.num.min(at, f.shown.text.len()))
+    f.selection = .None
+    f.spot = .None
+    f.goal = .None
+    f.follow = true
+}
+
+/// Moves the caret, and with `extend` one end of the selection.
+priv fn FileView.go(mut f: FileView, to: u64, extend: bool, goal: Option<f32>) {
+    let (lo, hi) = f.selected()
+    let anchor = if hi > lo { if f.caret == lo { hi } else { lo } } else { f.caret }
+    f.put_caret(to)
+    f.goal = goal
+    if extend && anchor != f.caret { f.selection = .Some(FileSelection { anchor: (anchor, anchor), now: (f.caret, f.caret), grain: .Letter }) }
+    if f.edit is .Some(_) { let e = std.mem.take(mut f.edit) ?? return; e.joins = false; f.edit = .Some(move e) }
+}
+
+/// Where a line ends for the caret, which never goes into a line's end.
+priv fn FileLoad.end_of(l: FileLoad, line: u64) -> u64 {
+    let (from, to) = l.line_at(line)
+    if to > from && to < l.text.len() && l.text.byte(to - 1) == '\r' { to - 1 } else { to }
+}
+
+/// The first character of a line that isn't space.
+priv fn FileLoad.indent_of(l: FileLoad, line: u64) -> u64 {
+    let (at, end) = (l.line_at(line).0, l.end_of(line))
+    while at < end && (l.text.byte(at) == ' ' || l.text.byte(at) == '\t') { at += 1 }
+    at
+}
+
+/// Where one step from the caret leads.
+priv fn FileView.reach(f: FileView, right: bool, unit: ui.CaretUnit) -> u64 {
+    let l = f.shown
+    let line = l.line_of(f.caret)
+    if unit is .Line {
+        if right { return l.end_of(line) }
+        let first = l.indent_of(line)
+        return if f.caret == first { l.line_at(line).0 } else { first }
+    }
+    // Only the lines around it, because a word can end in the next one.
+    let from = l.line_at(line.saturating_sub(1)).0
+    let to = std.num.min(l.line_at(line + 1).1 + 1, l.text.len())
+    from + ui.edit_step(std.bytes.of_str(l.text), from, to - from, f.caret - from, right, unit)
+}
+
+/// What Tab writes: the file's own way.
+priv fn FileLoad.tab(l: FileLoad) -> str {
+    for n in 0..std.num.min(l.lines.len(), 2000) {
+        let from = l.line_at(n).0
+        if from >= l.text.len() { break }
+        if l.text.byte(from) == '\t' { return "\t" }
+        let wide = l.indent_of(n) - from
+        if wide == 2 || wide == 4 || wide == 8 { return " ".repeat(wide) }
+    }
+    "    "
+}
+
+/// Without what a file can't be asked to show, and with its own line ends.
+priv fn clean_text(text: str) -> str {
+    let out = ""
+    for c in text.replace("\r\n", "\n").replace("\r", "\n").chars() { if c == '\n' || c == '\t' || (c >= 32 && c != 127) { out.push_char(c) } }
+    out
+}
+
+/// Replaces what is selected.
+fn FileView.write(mut f: FileView, text: str, typed: bool) {
+    let (lo, hi) = f.selected()
+    if hi == lo { lo = f.caret; hi = f.caret }
+    f.change(lo, hi, text, typed && hi == lo)
+}
+
+/// Does what the user did. What it returns is for the clipboard, and `.Paste` is for the caller.
+fn FileView.type_in(mut f: FileView, move what: Typing) -> Option<str> {
+    match move what {
+        .Insert { text } => { f.composing = ""; let t = clean_text(text); if !t.is_empty() { f.write(t, true) } }
+        .Enter => {
+            let line = f.shown.line_of(f.caret)
+            let from = f.shown.line_at(line).0
+            let indent = f.shown.text[from..std.num.max(std.num.min(f.shown.indent_of(line), f.caret), from)].clone()
+            let end = if f.shown.end_of(line) < f.shown.line_at(line).1 { "\r\n" } else { "\n" }
+            f.write("$end$indent", false)
+        }
+        .Tab => { let t = f.shown.tab(); f.write(t, true) }
+        .Caret { to, extend, goal } => f.go(to, extend, goal)
+        .Composing { text } => { f.composing = printable(text); f.follow = true }
+        .Focus { on } => { f.focused = on; if !on { f.composing = "" } }
+        .Key { key } => match key {
+            .Move { unit, right, extend } => {
+                let (lo, hi) = f.selected()
+                let to = if hi > lo && !extend && unit is .Grapheme { if right { hi } else { lo } } else { f.reach(right, unit) }
+                f.go(to, extend, .None)
+            }
+            .Delete { unit, right } => {
+                let (lo, hi) = f.selected()
+                if hi > lo { f.change(lo, hi, "", false); return .None }
+                let to = f.reach(right, unit)
+                // At the start of a line, Command and Backspace takes the line break.
+                if to == f.caret { to = f.reach(right, .Grapheme) }
+                f.change(std.num.min(to, f.caret), std.num.max(to, f.caret), "", true)
+            }
+            .SelectAll => { f.caret = f.shown.text.len(); f.selection = .Some(FileSelection { anchor: (0, 0), now: (f.caret, f.caret), grain: .Letter }) }
+            .Copy | .Cut => {
+                let (lo, hi) = f.selected()
+                if hi == lo { return .None }
+                let text = f.shown.text[lo..hi].clone()
+                if key is .Cut { f.change(lo, hi, "", false) }
+                return .Some(text)
+            }
+            .Undo => f.travel(true)
+            .Redo => f.travel(false)
+            .Paste | .Pass => ()
+        }
+    }
+    .None
+}
