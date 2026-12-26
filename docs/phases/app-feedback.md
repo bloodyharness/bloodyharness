@@ -10,6 +10,9 @@ Numbers in brackets are the user's points.
 - [x] **Collapsing the sidebar (2).** A button in the top strip, and ⌘B, or Ctrl+B on Linux. The app remembers it.
 - [x] **Shortcuts are shown on hover (2)**, on every button that has one, written the way the system does. The usual ones: ⌘N new thread, ⌘, settings.
 - [x] **Order at the bottom (3).** The connection status first, then later buttons, then Settings at the very bottom.
+- [x] **One line for all words.** Every row of the sidebar has two columns: an icon, a dot or an arrow, and then the words. The columns grow with the text. The actions look like the rows of threads.
+- [x] **Our own icons**, in `packages/app/icons.blood`: lines on a grid of 16 by 16, drawn with `ui`'s canvas. So they are the same on macOS and Linux, in any size and colour. The signs in the conversation's header and below messages are still Apple's, with words in their place on Linux.
+- [x] **The sidebar's width can be dragged**, from 230 to 480 points, and leaves 380 for the rest. A double click resets it. It is kept on this computer, like the sizes of the other panels.
 - [x] **Thread options (4)** open as a dropdown over the list, so that nothing moves. The same for projects, and for a right-click.
 - [x] **New threads keep the model (8).** The first that exists counts: the open thread's model, the model of the newest thread, the default in Settings, the first model in the list.
 
