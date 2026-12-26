@@ -40,7 +40,7 @@ priv fn arrange_files(locks: FileLocks, place: protocol.ToolPlace, own: Vec<str>
         // The model's tools hold the same lock while they change a file.
         .Move { from, to } => { let (old, new) = (find_spot(place, own, from)?, find_spot(place, own, to)?); with_lock(locks, old.path, { => move_spot(old, new)? })? }
         .Copy { from, to } => { let (old, new) = (find_spot(place, own, from)?, find_spot(place, own, to)?); with_lock(locks, old.path, { => copy_spot(old, new)? })? }
-        .Delete { path, for_good } => { let at = find_spot(place, own, path)?; with_lock(locks, at.path, { => delete_spot(at, for_good)? })? }
+        .Delete { path, for_good, seen } => { let at = find_spot(place, own, path)?; with_lock(locks, at.path, { => if for_good { delete_for_good(at, seen)? } else { delete_spot(at)? } })? }
         .Count { path } => count_spot(find_spot(place, own, path)?)?
         _ => fail wrong("This isn't about whole files")
     }
@@ -124,10 +124,14 @@ priv fn remove_empty(path: str) needs { std.sys.Fs } { if (std.sys.Fs.list(path)
 
 // ------------------------------------------------------------------ copying
 
-priv struct Content { files: u64 = 0, folders: u64 = 0, bytes: u64 = 0, partial: bool = false }
+priv struct Content {
+    files: u64 = 0, folders: u64 = 0, bytes: u64 = 0, partial: bool = false
+    /// What is in it, each folder before what is in that. Relative to where the count began.
+    inner: Vec<str> = []
+}
 
 /// Counts what is in it, and it. Follows no link.
-priv fn Content.add(mut c: Content, path: str, st: std.sys.Stat) needs { std.sys.Fs } {
+priv fn Content.add(mut c: Content, path: str, st: std.sys.Stat, shown: str = "") needs { std.sys.Fs } {
     if c.files + c.folders >= MOST_ARRANGED { c.partial = true; return }
     if !(st.kind is .Dir) { c.files += 1; c.bytes += st.len; return }
     c.folders += 1
@@ -136,14 +140,18 @@ priv fn Content.add(mut c: Content, path: str, st: std.sys.Stat) needs { std.sys
     for e in (move listed).ok() ?? [] {
         if c.partial && c.files + c.folders >= MOST_ARRANGED { return }
         let inner = std.path.join(path, e.name)
-        if (try std.sys.Fs.stat(inner)) is .Ok(s) { c.add(inner, s) }
+        let name = if shown.is_empty() { e.name.clone() } else { "$shown/${e.name}" }
+        c.inner.push(name.clone())
+        if (try std.sys.Fs.stat(inner)) is .Ok(s) { c.add(inner, s, name) }
     }
 }
 
 priv fn count_spot(at: Spot) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    let st = spot_info(at)?
     let c = Content {}
-    c.add(at.path, spot_info(at)?)
-    .Counted { files: c.files, folders: c.folders, bytes: c.bytes, partial: c.partial }
+    c.add(at.path, st)
+    let seen = c.mark(st)
+    .Counted { files: c.files, folders: c.folders, bytes: c.bytes, partial: c.partial, seen }
 }
 
 priv fn copy_spot(old: Spot, new: Spot) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
@@ -187,13 +195,61 @@ priv fn copy_tree(from: str, st: std.sys.Stat, to: str, mut made: Vec<(str, bool
 
 // ----------------------------------------------------------------- deleting
 
-priv fn delete_spot(at: Spot, for_good: bool) -> protocol.FilesAnswer needs { Trash, std.sys.Fs } fails { protocol.Error } {
-    let st = spot_info(at)?
+priv fn delete_spot(at: Spot) -> protocol.FilesAnswer needs { Trash, std.sys.Fs } fails { protocol.Error } {
+    let _ = spot_info(at)?
     if !at.is_unmoved() { fail is_replaced(at) }
-    if !for_good { return if Trash.put(at.path) { .Done } else { .NotDone { why: .NoTrash } } }
-    try { if st.kind is .Dir { std.sys.Fs.remove_tree(at.path)? } else { std.sys.Fs.remove(at.path)? } } catch { e => fail problem("Can't delete all of", at.shown, e.kind) }
-    sync_folder(at.path)
-    .Done
+    if Trash.put(at.path) { .Done } else { .NotDone { why: .NoTrash } }
+}
+
+/// Another one for another file, and for a folder with other names in it. What is written into the files of a folder
+/// makes no difference, or one with a log in it could never go.
+priv fn Content.mark(c: Content, st: std.sys.Stat) -> str {
+    if !(st.kind is .Dir) { return "${st.dev}.${st.inode}.${st.len}.${st.modified.ns}" }
+    let names = c.inner.clone()
+    names.sort()
+    let sum = std.crypto.Sha256.new()
+    // No name has a zero in it.
+    for n in names { sum.update(std.bytes.of_str("$n\0")) }
+    "${st.dev}.${st.inode}.${std.enc.hex_32(sum.finish())}"
+}
+
+/// Deletes only what the user was asked about. `seen` is its mark from then, or empty.
+///
+/// By name we could remove something that another program just put there. So it gets a name of ours first, and goes
+/// only if it is still what it was.
+priv fn delete_for_good(at: Spot, seen: str) -> protocol.FilesAnswer needs { Renames, std.sys.Fs } fails { protocol.Error } {
+    let st = spot_info(at)?
+    let before = Content {}
+    before.add(at.path, st)
+    let meant = before.mark(st)
+    if !seen.is_empty() && seen != meant { return .NotDone { why: .Changed } }
+    if !at.is_unmoved() { fail is_replaced(at) }
+    let aside = aside_name(at.path)
+    if (try Renames.to_new(at.path, aside, st.kind is .Dir)) is .Err(e) { fail problem("Can't delete", at.shown, e.kind) }
+    let now = Content {}
+    let is_meant = (try std.sys.Fs.stat(aside)) is .Ok(s) && { now.add(aside, s); now.mark(s) == meant }
+    let failed: Option<std.sys.IoKind> = if is_meant { remove_counted(aside, now) } else { .None }
+    if is_meant && failed.is_none() { sync_folder(at.path); return .Done }
+    let is_dir = (try std.sys.Fs.stat(aside)) is .Ok(s) && s.kind is .Dir
+    if (try Renames.to_new(aside, at.path, is_dir)) is .Err(_) { fail protocol.Error { kind: .Storage, message: "Not all of ${visible_name(at.shown)} was deleted. The rest is in ${visible_name(std.path.file_name(aside) ?? "")} beside it" } }
+    if failed is .Some(kind) { fail if is_not_empty(kind) { protocol.Error { kind: .Busy, message: "Something new came into ${visible_name(at.shown)} while it was deleted, and that is still there" } } else { problem("Can't delete all of", at.shown, kind) } }
+    .NotDone { why: .Changed }
+}
+
+priv fn is_not_empty(kind: std.sys.IoKind) -> bool { kind is .NotEmpty }
+
+/// Removes what was counted and nothing else, so a folder with something newer in it stays. Goes on after a failure,
+/// and answers with the first one.
+priv fn remove_counted(path: str, c: Content) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    // Nobody has seen all of it, so nothing can be told from it.
+    if c.files + c.folders >= MOST_ARRANGED { return if (try std.sys.Fs.remove_tree(path)) is .Err(e) { .Some(e.kind) } else { .None } }
+    let failed: Option<std.sys.IoKind> = .None
+    for n in 0..c.inner.len() {
+        let gone = try std.sys.Fs.remove(std.path.join(path, c.inner[c.inner.len() - 1 - n]))
+        if gone is .Err(e) && !(e.kind is .NotFound) && failed.is_none() { failed = .Some(e.kind) }
+    }
+    if (try std.sys.Fs.remove(path)) is .Err(e) && failed.is_none() { failed = .Some(e.kind) }
+    failed
 }
 
 /// The user's Trash on the server's machine. A test has one of its own.

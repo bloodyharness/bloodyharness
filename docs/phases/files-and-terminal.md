@@ -354,6 +354,7 @@ All four steps are built.
 - **New, rename, move, copy and delete** are in the menus, on keys and by dragging. A name that is taken is refused while you type it, and by the server again at the moment of doing it, so nothing is ever replaced.
 - **Several rows** can be chosen with ⌘ and ⇧ and moved, copied or deleted together.
 - **Delete** puts things into the Trash on this computer. If the Trash refuses, nothing is deleted and the panel says so. On a remote server it asks, with the number of files.
+- **Deleting for good** takes only what the question was about. If a file was changed or replaced since, or a folder has a name in it that is new or has gone, nothing is deleted and the panel says so. New text in a file of the folder is no reason, or a folder with a growing log could never go. What is deleted first gets a name beside it (`NAME.other-1`), and then only the names that were counted go, one by one. So something that comes in at the last moment stays. It isn't checked in a folder with more than 200,000 files, where the question says "more than".
 - **Copies** keep permissions, but not dates or extended attributes.
 - **Not tried yet:** the real Trash of macOS, and all of it on Linux.
 
