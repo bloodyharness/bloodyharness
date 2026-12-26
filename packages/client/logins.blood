@@ -1,9 +1,9 @@
 /// What `ssh` asks while it logs in, and the way to the user and back. `ssh` starts our server program for each
 /// question, which connects to a socket of ours and waits. One task answers all of them: [[Fleet.answer_ssh]].
 ///
-/// What the user types is only ever here, in memory, and on its way over that socket. An answer that let us in is
-/// kept until the app ends, so that a lost connection comes back by itself. It is given once to each `ssh`: when that
-/// asks again, it was wrong.
+/// What the user types is only ever here, in memory, on its way over that socket, and in the computer's keychain if the
+/// user wants that (`keychain.blood`). An answer that let us in is kept until the app ends, so that a lost connection
+/// comes back by itself. It is given once to each `ssh`: when that asks again, it was wrong.
 ///
 /// Who gets an answer has to pass three checks, or its connection just ends:
 /// - It knows the secret of a login. Each `ssh` gets a new one, in its variables, and it dies with the login.
@@ -39,6 +39,15 @@ struct Logins {
     running: Vec<Login> = []
     open: Vec<OpenQuestion> = []
     kept: Vec<Kept> = []
+    /// There is a keychain that we can use.
+    has_chain: bool = false
+    /// What is in it.
+    remembered: Vec<store.KeptLogin> = []
+    /// For [[keep_keys]].
+    jobs: Vec<KeyJob> = []
+    searching: Vec<Search> = []
+    /// Callers whose answer came from the keychain, and that answer.
+    replies: Vec<(u64, str)> = []
     stopping: bool = false
 }
 
@@ -68,8 +77,19 @@ struct Login {
 }
 
 /// An answer that can be given again. It has no `Show`. `way` is empty for a key's passphrase, which is the same
-/// for every machine.
-struct Kept { way: str, prompt: str, text: str }
+/// for every machine, and `login_way` is where it was used.
+struct Kept {
+    way: str
+    prompt: str
+    text: str
+    login_way: str = ""
+    /// The user wants it in the keychain.
+    remember: bool = false
+    in_chain: bool = false
+}
+
+/// A question that the keychain may have the answer to.
+struct Search { id: u64, login: u64, caller: u64, parent: i32, asked: protocol.LoginPrompt, name: KeyName, problem: protocol.Problem, since: u64 }
 
 struct OpenQuestion { id: u64, login: u64, caller: u64, parent: i32, prompt: str, wants: protocol.Wanted, problem: protocol.Problem, since: u64, answer: Option<protocol.LoginAnswer> = .None }
 
@@ -155,6 +175,7 @@ fn Logins.stop(mut l: Logins, number: u64) {
     let .Some(i) = l.at(number) else { return }
     l.running[i].over = true
     l.close_questions({ o => o.login == number })
+    l.searching.retain({ s => s.login != number })
     // Those who still wait see the connection end.
     l.wake()
 }
@@ -170,7 +191,7 @@ fn Logins.look(mut l: Logins, number: u64, said: str) -> Going {
     let .Some(i) = l.at(number) else { return .Well }
     if l.running[i].said != said { l.running[i].said = said.clone() }
     if l.running[i].ended is .Some(p) { return .Ended { problem: p.clone() } }
-    if l.open.any({ o => o.login == number }) { .Asking } else { .Well }
+    if l.open.any({ o => o.login == number }) || l.searching.any({ s => s.login == number }) { .Asking } else { .Well }
 }
 
 /// Nothing more is asked for it. `worked` when the login did, so what was given is right. Answers the problem if
@@ -181,8 +202,12 @@ fn Logins.end(mut l: Logins, number: u64, worked: bool, refused: bool) -> Option
     let .Some(login) = l.running.try_remove(i) else { return .None }
     for g in login.given {
         if worked || refused { l.forget(g.way, g.prompt) }
-        if worked { l.kept.push(Kept { way: g.way.clone(), prompt: g.prompt.clone(), text: g.text.clone() }) }
+        if worked { l.kept.push(g.clone()) }
+        // A machine that takes no key refuses us with the right passphrase too.
+        else if refused && g.in_chain && !g.way.is_empty() { l.jobs.push(.Drop { name: KeyName { way: g.way.clone(), prompt: g.prompt.clone() } }) }
     }
+    if worked && login.given.any({ g => g.remember }) { l.jobs.push(.Settle) }
+    l.wake()
     if worked { .None } else { login.late.clone() }
 }
 
@@ -196,6 +221,15 @@ priv fn Logins.forget(mut l: Logins, way: str, prompt: str) { l.kept.retain({ k 
 /// The user took a server away, or doesn't want to be asked any more.
 fn Logins.forget_way(mut l: Logins, way: str) { l.kept.retain({ k => k.way != way }) }
 fn Logins.forget_all(mut l: Logins) { l.kept.clear() }
+/// The same in the keychain, with the passphrases that were typed for it.
+fn Logins.forget_everywhere(mut l: Logins, way: str) {
+    let shared = [k.prompt.clone() for k in l.remembered if k.way == way && k.is_key]
+    l.kept.retain({ k => k.way != way && k.login_way != way && !(k.way.is_empty() && shared.contains(k.prompt)) })
+    l.jobs.push(.ForgetWay { way: way.clone() })
+    l.wake()
+}
+/// The list of servers has changed.
+fn Logins.settle(mut l: Logins) { l.jobs.push(.Settle); l.wake() }
 
 fn Logins.answer(mut l: Logins, id: u64, answer: protocol.LoginAnswer) {
     let .Some(i) = l.open.find_index({ o => o.id == id }) else { return }
@@ -203,8 +237,9 @@ fn Logins.answer(mut l: Logins, id: u64, answer: protocol.LoginAnswer) {
     l.wake()
 }
 
-/// Someone asks. Answers what to say when that is known already.
-fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protocol.LoginPrompt, now: u64) -> Option<str> {
+/// Someone asks. Answers what to say when that is known already. With `may_search` the keychain is asked first, if it
+/// has something for this.
+fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protocol.LoginPrompt, now: u64, may_search: bool = true) -> Option<str> {
     let .Some(i) = l.live(number) else { return .None }
     let (wants, from, text) = read_prompt(p.prompt, p.hint)
     let way = if wants is .Passphrase { .. } { "" } else { l.running[i].way.clone() }
@@ -213,12 +248,21 @@ fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protoco
     let again = l.running[i].answered.any({ a => (a.0 == parent || !is_key) && a.1 == p.prompt })
     if again {
         l.forget(way, p.prompt)
+        if l.running[i].given.any({ g => g.in_chain && g.way == way && g.prompt == p.prompt }) { l.jobs.push(.Drop { name: KeyName { way: way.clone(), prompt: p.prompt.clone() } }) }
         l.running[i].given.retain({ g => !(g.way == way && g.prompt == p.prompt) })
     } else if l.known(i, way, p.prompt) is .Some(known) {
         l.running[i].answered.push((parent, p.prompt.clone()))
         return .Some(known)
     }
     let problem: protocol.Problem = .NeedsAnswer { machine: if from.is_empty() { l.running[i].machine.clone() } else { from.clone() }, wants: wants.clone() }
+    let name = KeyName { way, prompt: p.prompt.clone() }
+    if may_search && !again && l.has_chain && l.remembered.any({ k => name_of(k) == name }) {
+        let id = l.next
+        l.next += 1
+        l.jobs.push(.Find { search: id, name: name.clone(), asks: l.running[i].may_ask })
+        l.searching.push(Search { id, login: number, caller, parent, asked: protocol.LoginPrompt { secret: "", prompt: p.prompt.clone(), hint: p.hint.clone() }, name, problem, since: now })
+        return .None
+    }
     if !l.running[i].may_ask {
         // Saying no here ends it with the right words.
         if wants is .Trust { return .Some("no") }
@@ -229,24 +273,48 @@ fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protoco
     l.next += 1
     l.news.push(.Asks { question: protocol.ServerQuestion {
         id, server_id: l.running[i].server_id.clone(), request: l.running[i].request, wants: wants.clone(), from, text
-        said: short(l.running[i].said, MAX_SAID), is_again: again
+        said: short(l.running[i].said, MAX_SAID), is_again: again, can_remember: l.has_chain && wants is .Password | .Passphrase { .. }
     } })
     l.open.push(OpenQuestion { id, login: number, caller, parent, prompt: p.prompt.clone(), wants, problem, since: now })
     .None
+}
+
+/// What the keychain said. If that is no help, the user is asked as if there were no keychain.
+fn Logins.found(mut l: Logins, search: u64, found: KeyFound, now: u64) {
+    let .Some(n) = l.searching.find_index({ s => s.id == search }) else { return }
+    let .Some(s) = l.searching.try_remove(n) else { return }
+    let .Some(i) = l.live(s.login) else { return }
+    if found is .Text { text } && !text.value.is_empty() && text.value.len() <= protocol.MAX_LOGIN_ANSWER && !text.value.contains("\n") {
+        l.running[i].answered.push((s.parent, s.name.prompt.clone()))
+        l.running[i].given.push(Kept { way: s.name.way.clone(), prompt: s.name.prompt.clone(), text: text.value.clone(), login_way: l.running[i].way.clone(), remember: true, in_chain: true })
+        if late(s.problem, s.since, now) is .Some(p) { l.running[i].late = .Some(p) }
+        l.replies.push((s.caller, text.value.clone()))
+    } else {
+        if found is .Nothing { l.jobs.push(.Drop { name: s.name.clone() }) }
+        if l.asked(s.login, s.caller, s.parent, s.asked, now, false) is .Some(text) { l.replies.push((s.caller, text)) }
+    }
+    l.wake()
+}
+
+/// The problem if the login fails now, because the user, or the system's own question, took too long.
+priv fn late(problem: protocol.Problem, since: u64, now: u64) -> Option<protocol.Problem> {
+    if now.saturating_sub(since) > LATE_NS && problem is .NeedsAnswer { machine, wants, .. } { .Some(.NeedsAnswer { machine: machine.clone(), wants: wants.clone(), late: true }) } else { .None }
 }
 
 /// An answer from the same login, or one kept from an earlier one.
 fn Logins.known(mut l: Logins, i: u64, way: str, prompt: str) -> Option<str> {
     for g in l.running[i].given { if g.way == way && g.prompt == prompt { return .Some(g.text.clone()) } }
     let .Some(k) = l.kept.find_index({ k => k.way == way && k.prompt == prompt }) else { return .None }
-    let text = l.kept[k].text.clone()
-    l.running[i].given.push(Kept { way: way.clone(), prompt: prompt.clone(), text: text.clone() })
+    let one = l.kept[k].clone()
+    one.login_way = l.running[i].way.clone()
+    let text = one.text.clone()
+    l.running[i].given.push(one)
     .Some(text)
 }
 
 /// What the user has answered since the last call: to whom, and what to say.
 fn Logins.take_answers(mut l: Logins, now: u64) -> Vec<(u64, str)> {
-    let out: Vec<(u64, str)> = []
+    let out = std.mem.take(mut l.replies)
     let n = 0u64
     while n < l.open.len() {
         if l.open[n].answer.is_none() { n += 1; continue }
@@ -254,23 +322,24 @@ fn Logins.take_answers(mut l: Logins, now: u64) -> Vec<(u64, str)> {
         l.news.push(.AskedEnough { question: o.id })
         let .Some(i) = l.live(o.login) else { continue }
         let is_key = o.wants is .Passphrase { .. }
+        let remember = o.answer is .Some(.Text { remember, .. }) && remember && l.has_chain
         let said: Option<str> = match o.answer ?? .Cancel {
-            .Text { text } => if text.value.is_empty() || text.value.len() > protocol.MAX_LOGIN_ANSWER || text.value.contains("\n") || o.wants is .Trust | .Touch { .None } else { .Some(text.value.clone()) }
+            .Text { text, .. } => if text.value.is_empty() || text.value.len() > protocol.MAX_LOGIN_ANSWER || text.value.contains("\n") || o.wants is .Trust | .Touch { .None } else { .Some(text.value.clone()) }
             .Skip => if is_key { .Some("") } else { .None }
             .Trust => if o.wants is .Trust { .Some("yes") } else { .None }
             .Cancel => if o.wants is .Trust { .Some("no") } else { .None }
         }
         let .Some(text) = said else { l.running[i].ended = .Some(o.problem.clone()); continue }
         l.running[i].answered.push((o.parent, o.prompt.clone()))
-        if now.saturating_sub(o.since) > LATE_NS && o.problem is .NeedsAnswer { machine, wants, .. } { l.running[i].late = .Some(.NeedsAnswer { machine: machine.clone(), wants: wants.clone(), late: true }) }
-        if !text.is_empty() && o.wants is .Password | .Passphrase { .. } { l.running[i].given.push(Kept { way: if is_key { "" } else { l.running[i].way.clone() }, prompt: o.prompt.clone(), text: text.clone() }) }
+        if late(o.problem, o.since, now) is .Some(p) { l.running[i].late = .Some(p) }
+        if !text.is_empty() && o.wants is .Password | .Passphrase { .. } { l.running[i].given.push(Kept { way: if is_key { "" } else { l.running[i].way.clone() }, prompt: o.prompt.clone(), text: text.clone(), login_way: l.running[i].way.clone(), remember }) }
         out.push((o.caller, text))
     }
     out
 }
 
 /// Caller `number` has gone, for example because a security key was touched.
-fn Logins.gone(mut l: Logins, number: u64) { l.close_questions({ o => o.caller == number }) }
+fn Logins.gone(mut l: Logins, number: u64) { l.close_questions({ o => o.caller == number }); l.searching.retain({ s => s.caller != number }) }
 
 // ------------------------------------------------------- those with an ssh
 
@@ -349,7 +418,7 @@ priv linear struct Visitor {
     gone: bool = false
 }
 
-priv bundle DeskNeeds = { tools.SystemCalls, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+priv bundle DeskNeeds = { Keychain, tools.SystemCalls, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
 
 fn Visitor.close(move v: Visitor) needs { std.sys.Net } {
     let Visitor { fd, .. } = move v
@@ -374,11 +443,21 @@ fn make_login_folder() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Rando
 }
 priv const LOGIN_FOLDER: str = "bh-login-"
 
-/// Answers every `ssh` that asks, until [[stop_answering]]. Removes the folder at the end.
-fn answer_ssh(logins: std.sync.Shared<std.sync.Mutex<Logins>>, folder: str) needs { DeskNeeds } {
+/// Answers every `ssh` that asks, until [[stop_answering]]. Removes the folder at the end. `base` has the app's own
+/// files, and `home` is the user's folder.
+fn answer_ssh(logins: std.sync.Shared<std.sync.Mutex<Logins>>, folder: str, base: str, home: str) needs { DeskNeeds } {
     let opened = try { let l = std.sys.Unix.listen_with_mode("$folder/s", 16, 0o600)?; l }
     if move opened is .Ok(listener) {
-        serve_logins(logins, listener) ?? ()
+        // The keychain can wait for the user, and others who ask mustn't wait for that.
+        let jobs = std.sync.Channel.new<KeyJob>(0)
+        scope {
+            let work = fork { keep_keys(logins, jobs, base, home) }
+            serve_logins(logins, listener, jobs) ?? ()
+            hand_out(logins, jobs)
+            std.sync.Channel.close(jobs)
+            std.tasks.Task.join_ok(move work)
+        }
+        std.sync.Channel.release(move jobs)
         std.sys.Net.close(move listener) ?? ()
     }
     std.sync.Shared.with_mutex(logins, { mut l => l.set_waker(.None) })
@@ -387,7 +466,11 @@ fn answer_ssh(logins: std.sync.Shared<std.sync.Mutex<Logins>>, folder: str) need
 
 fn stop_answering(logins: std.sync.Shared<std.sync.Mutex<Logins>>) { std.sync.Shared.with_mutex(logins, { mut l => l.stopping = true; l.kept.clear(); l.wake() }) }
 
-priv fn serve_logins(logins: std.sync.Shared<std.sync.Mutex<Logins>>, listener: std.os.Fd) needs { DeskNeeds } fails { std.sys.IoError } {
+priv fn hand_out(logins: std.sync.Shared<std.sync.Mutex<Logins>>, jobs: std.sync.Channel<KeyJob>) {
+    for j in move std.sync.Shared.with_mutex(logins, { mut l => std.mem.take(mut l.jobs) }) { let _ = jobs.try_send(move j) }
+}
+
+priv fn serve_logins(logins: std.sync.Shared<std.sync.Mutex<Logins>>, listener: std.os.Fd, jobs: std.sync.Channel<KeyJob>) needs { DeskNeeds } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(listener, true)?
     let poller = std.sys.Poll.open()?
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -410,6 +493,7 @@ priv fn serve_logins(logins: std.sync.Shared<std.sync.Mutex<Logins>>, listener: 
         for (number, text) in std.sync.Shared.with_mutex(logins, { mut l => l.take_answers(now) }) {
             for i in 0..visitors.len() { if visitors[i].number == number { visitors[i].say(text) } }
         }
+        hand_out(logins, jobs)
         let i = 0u64
         while i < visitors.len() {
             if !visitors[i].gone { i += 1; continue }

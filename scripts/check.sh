@@ -27,9 +27,12 @@ report() {
 # with "superseded before execution".
 blood check >"$work/check.log" 2>&1
 report check $?
+# Blood builds a test program for each folder of a package with over 512 tests. See docs/reference/blood-patterns.md.
+astray=$(find packages/app -mindepth 2 -name '*_tests.blood' -not -path 'packages/app/tests/*')
+[ -z "$astray" ] || printf 'Slow: tests of the app outside packages/app/tests, about 20 s more for each folder:\n%s\n' "$astray"
 
 # These don't affect each other. The end-to-end tests need the build.
-blood test --skip-tag e2e --skip-tag alone --skip-tag real >"$work/tests.log" 2>&1 &
+blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore >"$work/tests.log" 2>&1 &
 tests=$!
 { scripts/build.sh && blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?

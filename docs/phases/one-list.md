@@ -1,11 +1,14 @@
 # One list for all machines
 
-Status: agreed, 2026-12-26. Steps 1 to 4 are built. The rest of the table (step 5) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. All five steps are built. It changes how [remote servers](phase-2.md) look, not how they are reached.
 
 ## What became different while building
 
-- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K and the first line of Settings lead there too.
-- **Settings and Reports** are those of the shown machine. "Another machine…" in Settings and the buttons in **Machines** lead to the others. Closing them leads back.
+- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K leads there too.
+- **Settings** are those of one machine, and "For: … ▾" at the top names it. Another choice shows the same page of that machine. Closing Settings leads back to where you were. Notifications, updates and the look of the app are the same for all, so "For" isn't there.
+- **Reports** has one "For: … ▾" for both Export and Delete, not a name on each. Choosing one machine in the filter chooses it there too. The Reports button in **Machines** opens the page with that filter set.
+- **Adding up** happens in the app: each server counts its own records, and none learns of the others. What was read before a connection was lost still counts.
+- **A search in messages** runs on each machine by itself, at most a few hundred matches from each. Matches of other machines stand below those of the shown one, with the machine's name.
 - **A machine's name** in the list stands where + and ⋯ appear when you point at a project, so nothing moves.
 - **The archive** of all machines is one list already in step 1.
 - **The first connection** is not one dialog with three steps. The questions that already existed come in turn, with "Connecting to…" between them.
@@ -78,13 +81,13 @@ The server menu, its shortcut and "Add a server…" go. The line about the conne
 |---|---|---|
 | Filter, "Next thread" | All | |
 | ⌘K: threads and projects | All | The machine's name behind each remote one |
-| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected" |
+| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected". A machine whose server is too old has a line of its own: "lab, which has an older server. Update it in Machines" |
 | ⌘K: actions and models | The machine of the open thread | |
 | Selecting several threads | All. Each machine gets its part | A failure names the machine |
-| Archived threads | All, grouped by time | Names those that aren't connected |
+| Archived threads | All, grouped by time | Names those that aren't connected or are too old, unless they were read before. Each row says its machine, until the pointer brings ⋯ |
 | Unread marks | All, at the thread | |
 | Notifications, number on the icon | All, as today | With "Show titles and text" on, the machine's name stands in the title |
-| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected". Accounts of two machines are never one line, even with the same name |
+| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected", or "which has an older server", as for the search. Accounts of two machines are never one line, even with the same name |
 | Files and terminals | The machine of the open thread | |
 | Export and delete in Reports | One machine, chosen first | The button names it |
 

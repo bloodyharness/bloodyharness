@@ -273,3 +273,19 @@ int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t n
     return -PDF_NOBODY;
 }
 int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) { (void)number; (void)w; (void)h; return PDF_NOBODY; }
+
+// ------------------------------------------------------------------ the keychain
+
+// `client` asks the program `secret-tool` instead.
+int64_t bloodyharness_system_key_find(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, int32_t asks, uint8_t *out, size_t cap) {
+    (void)service, (void)service_len, (void)account, (void)account_len, (void)asks, (void)out, (void)cap;
+    return BLOODYHARNESS_KEY_NONE;
+}
+int32_t bloodyharness_system_key_keep(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len) {
+    (void)service, (void)service_len, (void)account, (void)account_len, (void)label, (void)label_len, (void)secret, (void)secret_len;
+    return 0;
+}
+int32_t bloodyharness_system_key_forget(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len) {
+    (void)service, (void)service_len, (void)account, (void)account_len;
+    return 0;
+}
