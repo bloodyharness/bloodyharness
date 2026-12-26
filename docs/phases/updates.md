@@ -27,7 +27,7 @@ build-box
   We don't know how it is updated. You can write the command into its settings.
 
 old-box
-  BloodyHarness server    0.1.0 (build 398) → 0.1.0 (build 412)  [Update…]
+  BloodyHarness server    0.1.0 (build 398 → 412)  [Update…]
 
 lab
   BloodyHarness server    Will be updated when its work is done  [Update now…]
