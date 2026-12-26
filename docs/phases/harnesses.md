@@ -416,13 +416,23 @@ The same as [in OpenCode](#going-back-in-opencode), with the same code in our se
 
 Replies from before this was built have no place, so only the first message of such a thread can be edited, and everything after the next message.
 
+### The limits of the plan
+
+Codex says how much of the user's plan is used in some hours and in a week, in percent, and when that begins anew. We ask once for each program (`account/rateLimits/read`), without waiting for it, and take its news during replies (`account/rateLimits/updated`), which may have only a part. They belong to the entry and not to a thread (`HarnessAbout.limits`).
+
+- Beside the message box: "42% of 5 hours, 9% of the week used". From 80% on it is a warning.
+- In **Settings > Harnesses**, with the time when it begins anew.
+- With an API key, or when Codex says nothing, nothing is shown. A time that is over isn't shown either.
+- Limits of something else, such as a single model, aren't shown.
+
+**Not tried with a real login:** made after the schema, and tested with the pretend Codex only.
+
 ### What else Codex offers
 
 Not used yet, the most useful first:
 
 | What | Cost |
 |---|---|
-| Limits of the plan (`account/rateLimits/read`) | Small, but it needs a real login to try |
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
 | Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |
 | Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
@@ -449,7 +459,7 @@ Summaries of its thinking and its plan are shown already.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
-- **Later:** steering, usage limits, and the login with a link and a code.
+- **Later:** steering, and the login with a link and a code.
 - **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
 - **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 
