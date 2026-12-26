@@ -84,7 +84,7 @@ This path was [tested over real SSH](../reference/experiments.md#the-bridge-over
 
 ### Several servers at once
 
-The app connects to the local server and the last one you used. A server you open stays connected until you disconnect it or quit, so its unread marks keep working.
+The app connects to every saved machine at the start, except those you switched off in **Machines**. At the start it never asks anything by itself: a machine that needs an answer from you gets a row in the list. All threads stand in [one list](one-list.md).
 
 Each server gets its own `client.Link` and its own `app.State`. IDs and event numbers are only unique per server, so nothing is shared between them. `protocol.Harness` stays as it is: the layer `protocol.At(id)` leads to one server. `app.servers.State` holds the list, one set of screens for each server, and which one is shown.
 
@@ -278,18 +278,9 @@ Each server has its own accounts, models and keys, in its own files. Settings al
 
 ### What the user sees
 
-```
-┌────────────────┐
-│ build-box    ▾ │   ● This Mac
-│ ● Connected    │   ● build-box
-├────────────────┤   ○ pi          reconnecting
-│ + New thread   │   ─────────────
-│ Thread A  ●    │   + Add server…
-```
+The menu for switching servers is gone since there is [one list for all machines](one-list.md). **Machines**, at the bottom of the sidebar and in ⌘K, lists them all, with their settings, reports and address.
 
-With only this computer there is no menu, just **Add a server…** at the bottom of the sidebar. With more servers, the name of the shown one stands above **New thread**, or in the top strip while the sidebar is hidden. ⌘K has an entry for the servers too.
-
-The menu marks servers with unread threads. **Add a server…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
+**Add a machine…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
 
 ## Security
 

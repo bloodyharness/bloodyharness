@@ -134,6 +134,8 @@ It is made once, when the server starts. A folder that is new since then, such a
 - **`protocol.At(id)`** makes a `protocol.Harness` for one server from that. So the screens don't know that there is more than one.
 - **`client.Fleet`** does the work, in one task and one more for each connection, test and installation.
 - **A request is noted before its task starts.** A task may begin much later than `fork`. A stop that came in between was once forgotten, and the app then waited forever when closing.
+- **One list shows all of them.** Every machine has its own `app.State` (a `Room`). Rows are keyed `server/…`, and what a click in one does is wrapped in `Msg.In`, so it reaches that machine even while another is shown. IDs may be equal on two machines.
+- **Nothing is asked at the start.** Only a click lets a connection ask for a password or show a fingerprint.
 - **Every answer goes back to the server that asked:** a saved file, pasted text, a timer or a click on a notification. A notification's ID is `server/thread`.
 - **A path from another machine is never opened here.** "Show in Finder" and "Open in editor" are only for the server on this computer.
 - **Nothing meant for one address goes to another.** After a change of the address, what the old connection still had is thrown away and the screens start afresh.

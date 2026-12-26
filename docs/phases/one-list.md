@@ -1,6 +1,17 @@
 # One list for all machines
 
-Status: agreed, 2026-12-26. Only the merging of the lists is written, and not tested yet. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. Steps 1 and 2 are written. Updating our server by itself (step 3) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
+
+## What became different while building
+
+- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K and the first line of Settings lead there too.
+- **Settings and Reports** are those of the shown machine. "Another machine…" in Settings and the buttons in **Machines** lead to the others. Closing them leads back.
+- **A machine's name** in the list stands where + and ⋯ appear when you point at a project, so nothing moves.
+- **The archive** of all machines is one list already in step 1.
+- **The first connection** is not one dialog with three steps. The questions that already existed come in turn, with "Connecting to…" between them.
+- **Cancel** before a new machine was reached once removes it again. An installation that has begun goes on.
+- **Choosing several threads** stays on one machine.
+- **A harness that is found there** opens its filled-in form in that machine's Settings, with one click to save.
 
 ## Goal
 
