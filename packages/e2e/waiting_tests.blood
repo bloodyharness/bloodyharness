@@ -1,0 +1,116 @@
+/// Questions that wait while the server ends and another one begins. See docs/phases/waiting-questions.md.
+namespace e2e
+
+priv fn Home.ends(h: Home, mut server: std.sys.IoChild, is_killed: bool) -> bool needs { Machine } fails { std.sys.IoError } {
+    signal(server, if is_killed { std.sys.SIGKILL } else { std.os.SIGTERM })
+    let end = ending(mut server)
+    // Both leave the question on the disk, and nothing else.
+    let left = std.sys.Process.run_status(h.shell("ls .bloodyharness/data/waiting | wc -l"))?.stdout.trim().clone()
+    end == .Some(if is_killed { .Signal { number: 9 } } else { .Code { code: 0 } }) && (is_killed || left.len() == 1)
+}
+
+@tag("e2e")
+test "a command and edits that wait for a yes are asked again by the next server, and run once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for is_killed in [false, true] {
+            let .Some(home) = Home.open_named(if is_killed { "k" } else { "e" })? else { return }
+            defer home.close()
+            let p = home.make_project("p")?
+            std.sys.write_text("$p/b.txt", "one\ntwo\n")?
+            let provider = Provider.open()?
+            defer provider.close()
+            scope {
+                let serving = fork { provider.serve() }
+                defer std.tasks.Task.cancel(move serving)
+                let (ids, calls) = {
+                    let server = home.serve()?
+                    defer std.sys.IoChild.abort(move server)
+                    let c = home.join()?
+                    defer c.close()
+                    let account = c.add_account("Work", provider.url, "key-1")?
+                    let project = c.add_project(p, .None)?
+                    let ids = [c.add_tool_thread(account, project)?, c.add_tool_thread(account, project)?, c.add_tool_thread(account, project)?]
+                    c.say(ids[0], run("echo once >> made"))?
+                    c.say(ids[1], steps([read("a.txt"), edit("a.txt", "two", "2")]))?
+                    c.say(ids[2], steps([read("b.txt"), edit("b.txt", "two", "2")]))?
+                    let calls: Vec<str> = []
+                    for id in ids { let call = c.waiting_call(id)?; calls.push(call) }
+                    assert home.ends(mut server, is_killed)?
+                    (ids, calls)
+                }
+                std.sys.write_text("$p/b.txt", "zero\none\ntwo\n")?
+                let server = home.serve()?
+                defer std.sys.IoChild.abort(move server)
+                let c = home.join()?
+                defer c.close()
+                // The model has read another file than there is now, so there is nothing to ask. It hears that and goes on.
+                for _ in 0..500 { if c.state_of(ids[2])? == .Idle { break }; std.tasks.sleep(std.time.millis(10))? }
+                let told = last_message(c.open_thread(ids[2])?)
+                assert ok(told.status == .Complete && outcomes_of(told) == [.Done, .Failed] && std.sys.Fs.read_text("$p/b.txt")? == "zero\none\ntwo\n", "$told")
+                assert c.threads()?.all({ t => t.id == ids[2] || t.state == .Waiting })
+                for i in 0..2 {
+                    let call = c.waiting_call(ids[i])?
+                    assert call != calls[i]
+                    assert (try c.answer_tool(ids[i], calls[i], .Allow)) is .Err(e) && e.kind == .NotFound
+                    if i == 1 { assert c.detail(ids[i], call)?.diff.contains("-two\n+2\n") }
+                    assert !std.sys.Fs.exists("$p/made")? || i == 1
+                    c.answer_tool(ids[i], call, .Allow)?
+                    c.wait_ended(ids[i])?
+                    let reply = last_message(c.open_thread(ids[i])?)
+                    assert reply.status == .Complete && outcomes_of(reply).all({ o => o == .Done }) && said(reply) == "Done."
+                }
+                assert std.sys.Fs.read_text("$p/made")? == "once\n" && std.sys.Fs.read_text("$p/a.txt")? == "one\n2\nthree\n"
+                assert home.count_of("ls .bloodyharness/data/waiting")? == 0
+            }
+        }
+    }
+}
+
+/// The call that this thread asks about now, also when that was before we came.
+priv fn Client.waiting_call(mut c: Client, id: str) -> str needs { Wire } fails { protocol.Error } {
+    for _ in 0..500 {
+        for p in last_message(c.open_thread(id)?).parts { if p.body is .ToolCall { id: call, state: .Waiting, .. } { return call.clone() } }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+    fail told("Nothing was asked")
+}
+
+priv fn Home.count_of(h: Home, command: str) -> u64 needs { Machine } fails { std.sys.IoError } { std.num.parse_u64(std.sys.Process.run_status(h.shell("$command | wc -l"))?.stdout.trim()) ?? 99 }
+
+@tag("e2e")
+test "a harness that waited for an answer when the server ended goes on with Continue, and asks again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in ["ACP", "Claude Code", "Codex", "OpenCode"] { for is_killed in [false, true] {
+            let .Some(home) = Home.open_named("${kind[0..2]}${if is_killed { "k" } else { "e" }}")? else { return }
+            defer home.close()
+            let opened = match kind { "ACP" => home.workshop([])?, "Claude Code" => home.claude([])?, "Codex" => home.codex([])?, _ => home.opencode_served("")? }
+            let .Some(w) = move opened else { return }
+            let Workshop { server, c, first: id, .. } = move w
+            let call = {
+                defer std.sys.IoChild.abort(move server)
+                defer c.close()
+                c.say(id, "ask")?
+                let call = c.waiting_call(id)?
+                assert ok(home.ends(mut server, is_killed)?, "$kind, killed: $is_killed")
+                call
+            }
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let left = last_message(c.open_thread(id)?)
+            assert ok(left.status == .Failed && left.finish == .Some(.StepLimit) && left.error is .Some(e) && e.message.contains("before you answered"), "$kind, killed: $is_killed, $left")
+            assert outcomes_of(left) == [.Stopped] && results_of(left)[0].starts_with("Nothing was done") && c.threads()?.all({ t => t.id != id || t.state == .Failed })
+            assert (try c.answer_tool(id, call, .Allow)) is .Err(e) && e.kind == .NotFound
+            let _ = c.ask(.ContinueReply { thread_id: id.clone() })?
+            c.wait_finished(id)?
+            let reply = last_message(c.open_thread(id)?)
+            assert ok(reply.id == left.id && reply.status == .Complete && reply.error.is_none() && calls_of(reply)[0] == call && said(reply).contains("never answered"), "$kind, killed: $is_killed, ${said(reply)}")
+            // The conversation goes on, so it can ask as before.
+            let (asked, questions) = c.work(id, "ask", .Allow)?
+            assert ok(asked.status == .Complete && questions == 1, "$kind again, killed: $is_killed, $asked")
+            signal(server, std.os.SIGTERM)
+            let _ = ending(mut server)
+        } }
+    }
+}

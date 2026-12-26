@@ -28,7 +28,7 @@ Taken in this order, and never the other way round:
 1. **A thread's own lock** (`Core.hold`). Nobody holds two, except `save_copy` in a fork: it also takes that of the new thread. Only the clean-up of files can want that one too, and it holds no other, so nobody can wait in a circle.
 2. **`accounts`**: accounts with their keys and model lists, and harness entries with what they say about themselves.
 3. **`projects`**: projects, settings, saved prompts and the drafts of threads that don't exist yet.
-4. **`Active.saving`**: one save of a reply at a time. **`noting_terminals`**: the same for the list of terminals. Nobody holds both.
+4. **`Active.saving`**: one save of a reply at a time. **`noting_terminals`**: the same for the list of terminals. **`questions`**: whoever changes `waits` in a call's record, so that it can't come back once the call has begun. Nobody holds two of these.
 5. **`state`**: everything in memory. Never held during any disk, network or tool work. Reading the store's list of threads is allowed, because that is in memory too.
 6. The store's own locks, for each file. The inbox of a terminal is also taken while `state` is held, and never the other way round.
 
@@ -57,6 +57,8 @@ Until December 2026 one lock, `editing`, covered all of this. It is gone, and th
 | `create_thread` | its project isn't forgotten between check and save | projects. An account or harness entry that goes meanwhile is found by the start of its first reply |
 | `list_threads` | nothing: the store knows of a save before its event is sent | none |
 | `judge`, `ask`, `take_question` | no answer or change of permissions comes between deciding and waiting | thread for all of it. The question is saved without `projects`. Then, holding it, the permissions are read again: if they changed, it is decided again, otherwise the question is shown |
+| `begin_wait`, `end_wait`, `note_starts`: whether a call has asked and not begun | a command never runs while its record says that nothing has begun | questions, for reading, changing and saving the record |
+| `take_up`, a job at the start: [questions of the last server](../phases/waiting-questions.md) | nobody sees such a thread before its reply goes on | thread, already held when the server begins. Then accounts and questions |
 | `answer_tool`, `answer_harness` | the first answer counts | thread. "Allow in this project" also takes projects |
 | `answer_tool` letting other threads of the project go on | that each goes on once | `state`: whoever finds the question still open. So a thread's own answer has to look again as well |
 | `save_drafts` of threads | reading, changing and saving a thread | each thread's, one after another |
@@ -126,6 +128,6 @@ A Blood trap, such as an out-of-range index or integer overflow, ends the whole 
 - Treat all provider and client data as untrusted. Use lookups and arithmetic that return errors, not ones that trap.
 - Save partial replies about once a second while streaming, and less often when saving is slow: the wait is at least ten times as long as the last save took.
 - Stop a reply at 8 MiB and keep its text. Take no new message in a thread over 7 MiB.
-- After a restart, mark unfinished replies as stopped, with their saved text. The user can retry.
+- After a restart, mark unfinished replies as stopped, with their saved text. The user can retry. One that waited for the user [asks again](../phases/waiting-questions.md).
 
 If this proves a problem in practice, moving risky work such as tools into separate processes is the next step.
