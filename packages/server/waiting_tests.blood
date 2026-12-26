@@ -1,0 +1,276 @@
+/// Questions that wait while one server ends and another begins, over the same files.
+namespace server
+
+/// How far a server gets until it is killed, and what came of it over all of them.
+struct Life {
+    /// How many more steps it does: saves, and calls that begin.
+    left: u64 = 1000000000
+    dead: bool = false
+    /// The IDs of calls that began.
+    ran: Vec<str> = []
+    /// Where each call that was ever saved is in its thread.
+    places: Map<str, str> = Map.new()
+}
+
+fn Life.takes_step(mut l: Life) -> bool {
+    if l.left == 0 { l.dead = true }
+    if !l.dead { l.left -= 1 }
+    !l.dead
+}
+
+priv fn killed() -> protocol.Error { protocol.Error { kind: .Storage, message: "This server was killed" } }
+
+/// After a server was killed, nothing of it reaches the files any more.
+layer Mortal(life: std.sync.Shared<std.sync.Mutex<Life>>): protocol.Store needs { protocol.Store } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        if !life.with_mutex({ mut l => l.takes_step() }) { fail killed() }
+        protocol.Store.save_thread(thread)?
+        life.with_mutex { mut l => for m in thread.messages { for i in 0..m.parts.len() { if m.parts[i].body is .ToolCall { id, .. } { l.places.insert(id.clone(), "${m.id} $i") } } } }
+    }
+    fn save_tool_record(thread_id: str, call_id: str, record: protocol.ToolRecord) fails { protocol.Error } {
+        if !life.with_mutex({ mut l => l.takes_step() }) { fail killed() }
+        protocol.Store.save_tool_record(thread_id, call_id, record)?
+    }
+    ..
+}
+
+/// Nor does it start anything.
+layer MortalTools(life: std.sync.Shared<std.sync.Mutex<Life>>): protocol.Tools needs { protocol.Tools } {
+    fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun fails { protocol.Error } {
+        if !life.with_mutex({ mut l => let goes = l.takes_step(); if goes { l.ran.push(plan.place.call.clone()) }; goes }) { fail killed() }
+        protocol.Tools.run(plan, cancel, { command => started(command) })?
+    }
+    ..
+}
+
+/// One server from its start to its end. It leaves only what is in the files.
+@inline
+priv fn one_server(folder: str, life: std.sync.Shared<std.sync.Mutex<Life>>, body: |Bench, mut Tester| -> () fails E) needs { std.sys.Stdio, Services, std.sys.Env, std.sys.Poll } fails { std.sys.IoError, E } {
+    life.with_mutex { mut l => l.dead = false }
+    let b = Bench.saving_in("$folder/.saving")?
+    defer b.close()
+    scope {
+        let pump = fork { b.pump() }
+        defer std.tasks.Task.cancel(move pump)
+        let t = b.join(1)
+        body(b, mut t)?
+    }
+}
+
+priv fn state_of(mut t: Tester, b: Bench, id: str) -> Option<protocol.ThreadState> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if t.ask(b, .ListThreads) is .Reply { reply: .Threads { threads, .. }, .. } && threads.find({ x => x.id == id }) is .Some(x) { .Some(x.state) } else { .None }
+}
+
+priv fn detail_of(mut t: Tester, b: Bench, id: str, call: str) -> protocol.ToolDetail needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } { detail.clone() } else { protocol.ToolDetail { question: "none" } }
+}
+
+/// Changes what the files say about the only question that waits, while no server runs.
+priv fn change_waits(change: |mut protocol.Waits| -> ()) needs { protocol.Store } fails { protocol.Error } {
+    for c in protocol.Store.waiting_calls()? {
+        let record = protocol.Store.tool_record(c.thread_id, c.call_id)?
+        if record.waits is .Some(w) { let new = w.clone(); change(mut new); record.waits = .Some(new) }
+        protocol.Store.save_tool_record(c.thread_id, c.call_id, record)?
+    }
+}
+
+test "the next server asks again, whether the last one ended or was killed, and an old answer is worth nothing" {
+    for is_killed in [false, true] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let life = std.sync.Shared.new_mutex<Life>(Life {})
+        defer std.sync.Shared.release_mutex(move life)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+            let d = std.r#test.TempDir.with_prefix("waiting")?
+            defer std.r#test.TempDir.close(move d)?
+            let (id, first, second) = ("", "", "")
+            let asked_at = 0i64
+            one_server(d.path(), life) { b, mut t =>
+                let account = t.account(b, "Work")
+                id = t.project_thread(b, account, t.project(b, d.path()), "read-run")
+                assert is_started(t.say(b, id, "go"))
+                first = t.question(b, id)
+                asked_at = detail_of(mut t, b, id, first).asked_at
+                assert asked_at > 0 && is_let_go(b)
+                if is_killed { life.with_mutex { mut l => l.dead = true } }
+            }?
+            assert protocol.Store.waiting_calls()? == [protocol.WaitingCall { thread_id: id.clone(), call_id: first.clone() }]
+            // Twice, so that a question that was asked again also waits.
+            for _ in 0..2 {
+                one_server(d.path(), life) { b, mut t =>
+                    assert state_of(mut t, b, id) == .Some(.Waiting)
+                    second = t.question(b, id)
+                    assert second != first && !second.is_empty()
+                    for answer in [protocol.Answer.Allow, .Refuse { note: "" }] { assert refused_with(t.reply_with(b, id, first, answer)) == .Some(.NotFound) }
+                    assert refused_with(t.say(b, id, "more")) == .Some(.Busy)
+                    let detail = detail_of(mut t, b, id, second)
+                    assert detail.question == "ls" && detail.asked_at == asked_at && detail.reason.starts_with("Commands ask first")
+                    assert outline(t.last(b, id)) == "Let me look. read Done And run. run?"
+                    first = second.clone()
+                    if is_killed { life.with_mutex { mut l => l.dead = true } }
+                }?
+            }
+            one_server(d.path(), life) { b, mut t =>
+                let call = t.question(b, id)
+                assert is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+                let reply = t.last(b, id)
+                assert outline(reply) == "Let me look. read Done And run. run Done done" && reply.status == .Complete
+                assert reply.stats is .Some(s) && s.steps == 3
+                assert testkit.lines_of(log).count({ x => x == "run run ls" }) == 1 && life.with_mutex({ mut l => l.ran.clone() }).contains(call)
+                assert protocol.Store.waiting_calls()?.is_empty() && state_of(mut t, b, id) == .Some(.Idle)
+            }?
+        }
+    }
+}
+
+test "after a restart, only what the user has set since lets a call run without a yes" {
+    let never = protocol.Permissions { mode: .Some(.NeverAsk) }
+    // What the user had set when it asked, and whether it runs now, when the project never asks.
+    for (before, runs) in [(protocol.Permissions {}, true), (never.clone(), false)] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let life = std.sync.Shared.new_mutex<Life>(Life {})
+        defer std.sync.Shared.release_mutex(move life)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+            let d = std.r#test.TempDir.with_prefix("waiting")?
+            defer std.r#test.TempDir.close(move d)?
+            let id = ""
+            one_server(d.path(), life) { b, mut t =>
+                let account = t.account(b, "Work")
+                id = t.project_thread(b, account, t.project(b, d.path()), "ls")
+                assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+            }?
+            let project = protocol.Store.projects()?[0]
+            project.permissions = never.clone()
+            protocol.Store.save_project(project)?
+            // With the same settings as now it asked, so an update of ours has changed what they mean.
+            change_waits({ mut w => w.project = before.clone() })?
+            one_server(d.path(), life) { b, mut t =>
+                if runs { for _ in 0..5000 { if t.last(b, id).status == .Complete { break }; std.tasks.sleep(std.time.millis(1))? } }
+                else {
+                    let call = t.question(b, id)
+                    assert detail_of(mut t, b, id, call).reason.starts_with("Commands ask first")
+                    // Another thread that is allowed everything takes nothing along that asks for this reason.
+                    assert testkit.lines_of(log).count({ x => x == "run run ls" }) == 0
+                    assert is_done(t.reply_with(b, id, call, .Refuse { note: "" })) && t.wait_finished(b, id)
+                }
+                assert outline(t.last(b, id)) == if runs { "run Done done" } else { "run Refused done" }
+            }?
+        }
+    }
+}
+
+test "every rule that asked must be allowed by the user since" {
+    let none = protocol.Permissions {}
+    let all = protocol.Permissions { mode: .Some(.NeverAsk) }
+    let edits = protocol.Permissions { mode: .Some(.AllowEdits) }
+    let hidden: protocol.Action = .Edit { path: ".x", hidden: true, secret: false }
+    let w = protocol.Waits { asks: [.Edit, .EditHidden] }
+    assert !allowed_since(w, none, none, none, hidden) && !allowed_since(w, edits, none, none, hidden) && allowed_since(w, all, none, none, hidden) && allowed_since(w, none, none, all, hidden)
+    // One of them was allowed before, as far as we can tell now.
+    assert !allowed_since(protocol.Waits { thread: edits.clone(), ..w.clone() }, all, none, none, hidden)
+    // The user took away what had kept it back.
+    assert allowed_since(protocol.Waits { thread: protocol.Permissions { mode: .Some(.Ask) }, project: all.clone(), ..w.clone() }, none, all, none, hidden)
+    let run: protocol.Action = .Command { text: "make" }
+    let make = protocol.Permissions { commands: ["make"] }
+    let r = protocol.Waits { asks: [.Run] }
+    assert allowed_since(r, none, make, none, run) && !allowed_since(r, none, protocol.Permissions { commands: ["ls"] }, none, run)
+    assert !allowed_since(protocol.Waits { project: make.clone(), ..r }, none, make, none, run) && !allowed_since(protocol.Waits {}, all, none, none, run)
+}
+
+test "a question that can't be asked again ends its reply, and says why" {
+    for what in ["project", "account", "off", "starts"] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let life = std.sync.Shared.new_mutex<Life>(Life {})
+        defer std.sync.Shared.release_mutex(move life)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+            let d = std.r#test.TempDir.with_prefix("waiting")?
+            defer std.r#test.TempDir.close(move d)?
+            let id = ""
+            one_server(d.path(), life) { b, mut t =>
+                let account = t.account(b, "Work")
+                id = t.project_thread(b, account, t.project(b, d.path()), "twice")
+                assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+            }?
+            let account = protocol.Store.accounts()?[0]
+            match what {
+                "project" => protocol.Store.delete_project(protocol.Store.projects()?[0].id)?
+                "account" => protocol.Store.save_account(protocol.Account { base_url: .Some("http://127.0.0.1:1"), ..account.clone() })?
+                "off" => protocol.Store.save_account(protocol.Account { enabled: false, ..account.clone() })?
+                _ => change_waits({ mut w => w.starts = 3 })?
+            }
+            let why = match what { "project" => "this thread's project was removed", "account" => "the account was changed", "off" => "the account \"Work\" is turned off", _ => "the server ended 3 times soon after it did" }
+            one_server(d.path(), life) { b, mut t =>
+                let reply = t.last(b, id)
+                assert reply.status == .Stopped && results(reply) == ["Nothing was done. The server was ended before the user answered whether this may run, and it can't ask again: $why.", "Nothing was done, because the server was ended before this call's turn."]
+                assert state_of(mut t, b, id) == .Some(.Idle) && protocol.Store.waiting_calls()?.is_empty()
+                assert !testkit.lines_of(log).any({ x => x.starts_with("run ") })
+            }?
+        }
+    }
+}
+
+test "only servers that end soon after they ask again are counted" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        let id = ""
+        one_server(d.path(), life) { b, mut t =>
+            let account = t.account(b, "Work")
+            id = t.project_thread(b, account, t.project(b, d.path()), "ls")
+            assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+        }?
+        // Killed at once, killed after a while, ended at once, and then killed until it stops asking.
+        let counts: Vec<u64> = []
+        for how in ["killed", "killed", "calm", "killed", "ended", "killed", "killed", "killed"] {
+            one_server(d.path(), life) { b, mut t =>
+                assert !t.question(b, id).is_empty()
+                if how == "calm" { b.core.note_calm() }
+                if how != "ended" { life.with_mutex { mut l => l.dead = true } }
+            }?
+            let c = protocol.Store.waiting_calls()?[0]
+            counts.push((protocol.Store.tool_record(c.thread_id, c.call_id)?.waits ?? protocol.Waits {}).starts)
+        }
+        assert counts == [1, 2, 0, 1, 0, 1, 2, 3]
+        one_server(d.path(), life) { b, mut t => assert t.last(b, id).status == .Stopped }?
+    }
+}
+
+test "an edit is asked about again with the change as it would be made now, and Stop ends the wait" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        let id = ""
+        one_server(d.path(), life) { b, mut t =>
+            let account = t.account(b, "Work")
+            id = t.project_thread(b, account, t.project(b, d.path()), "edit")
+            assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+            // The queue waits with it.
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "later" }))
+        }?
+        let c = protocol.Store.waiting_calls()?[0]
+        let record = protocol.Store.tool_record(c.thread_id, c.call_id)?
+        record.detail.diff = "-what it was then\n"
+        protocol.Store.save_tool_record(c.thread_id, c.call_id, record)?
+        one_server(d.path(), life) { b, mut t =>
+            let call = t.question(b, id)
+            assert detail_of(mut t, b, id, call).diff == "-old\n+new\n"
+            assert protocol.Store.tool_record(id, c.call_id)? == protocol.ToolRecord {}
+            let (thread, _) = t.open(b, id)
+            assert thread.queue.messages.len() == 1 && !thread.queue.paused
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            let reply = t.last(b, id)
+            assert reply.status == .Stopped && results(reply) == ["Nothing was done, because the user stopped the reply before the user answered whether this may run."] && protocol.Store.waiting_calls()?.is_empty()
+        }?
+        one_server(d.path(), life) { b, mut t => assert t.last(b, id).status == .Stopped && t.open(b, id).0.queue.paused }?
+    }
+}

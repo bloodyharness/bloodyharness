@@ -16,13 +16,15 @@ priv fn store_record(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, t
     let path = file_of(folder, call_id)
     if json.len() + 64 > MAX_FILE_BYTES { fail storage_error("Not saved, because $path would be too large") }
     let mark = std.path.join(running_dir(s.places), "$thread_id.$call_id")
+    let asked = std.path.join(waiting_dir(s.places), "$thread_id.$call_id")
     // The thread's lock covers its records too, or they could be written while it is being deleted.
     with_file(s, thread, { =>
-        if !(std.sys.Fs.exists(thread) ?? true) { let _ = try remove_if_there(mark); fail protocol.Error { kind: .NotFound, message: "No such thread" } }
+        if !(std.sys.Fs.exists(thread) ?? true) { let _ = try remove_if_there(mark); let _ = try remove_if_there(asked); fail protocol.Error { kind: .NotFound, message: "No such thread" } }
         make_folder(folder)?
         tidy(folder)
         // First, so that no record of a running command is ever without it.
         if record.running.is_some() { try { write_file(mark, "", .None)? } catch { e => fail io_error("Can't save", mark, e.kind) } }
+        if record.waits.is_some() { try { write_file(asked, "", .None)? } catch { e => fail io_error("Can't save", asked, e.kind) } }
         // The command runs already, and would be lost if this program were killed before the record is there. A
         // power cut ends the command too, so there is no need to wait for the disk.
         let sync: Option<std.os.SyncMode> = if record.running.is_some() { .None } else { .Some(.Ordered) }
@@ -30,6 +32,7 @@ priv fn store_record(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, t
         try { if there is .Some(text) { write_joined(path, "", text, sync)? } else { write_joined(path, "{\"version\":$FILE_VERSION,", json[1..json.len()], sync)? } } catch { e => fail io_error("Can't save", path, e.kind) }
         note(memory, path, .None)
         if record.running.is_none() { let _ = try remove_if_there(mark) }
+        if record.waits.is_none() { let _ = try remove_if_there(asked) }
     })?
 }
 
@@ -44,14 +47,33 @@ priv fn kept_of_record(path: str, record: protocol.ToolRecord) -> Option<str> ne
     .Some(with_unknown(versioned(record), doc.root(), There { is_damaged: bad.any(is_damage), unchanged: .Some(versioned(old)) }))
 }
 
+/// The marks in `folder` that name a thread and a call.
+priv fn list_marks(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { protocol.Error } {
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail io_error("Can't list", folder, e.kind) }
+    entries.retain({ e => let ids = e.name.split("."); ids.len() == 2 && is_id(ids[0]) && is_id(ids[1]) })
+    entries
+}
+
+/// The same for questions. A record that can't be read says nothing, so its mark stays for a later start.
+priv fn list_waiting(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.WaitingCall> needs { std.sys.Fs } fails { protocol.Error } {
+    let folder = waiting_dir(s.places)
+    let found: Vec<protocol.WaitingCall> = []
+    for e in list_marks(folder)? {
+        let ids = e.name.split(".")
+        match try load_record(s, memory, ids[0], ids[1]) {
+            .Ok(r) => if r.waits.is_some() { found.push(protocol.WaitingCall { thread_id: ids[0].clone(), call_id: ids[1].clone() }) } else { let _ = try remove_if_there(std.path.join(folder, e.name)) }
+            .Err(e2) => if e2.kind == .NotFound { let _ = try remove_if_there(std.path.join(folder, e.name)) }
+        }
+    }
+    found
+}
+
 /// Reads the marked records, and removes marks that no longer mean anything.
 priv fn list_running(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.RunningCall> needs { std.sys.Fs } fails { protocol.Error } {
     let folder = running_dir(s.places)
-    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail io_error("Can't list", folder, e.kind) }
     let found: Vec<protocol.RunningCall> = []
-    for e in entries {
+    for e in list_marks(folder)? {
         let ids = e.name.split(".")
-        if ids.len() != 2 || !is_id(ids[0]) || !is_id(ids[1]) { continue }
         let record = try load_record(s, memory, ids[0], ids[1])
         if record is .Ok(r) && r.running is .Some(command) { found.push(protocol.RunningCall { thread_id: ids[0].clone(), call_id: ids[1].clone(), command }) } else {
             let _ = try std.sys.Fs.remove(std.path.join(folder, e.name))
@@ -78,8 +100,9 @@ priv fn read_record(n: std.json.DocNode, mut bad: Vec<str>) -> protocol.ToolReco
     let change = value_or<Option<protocol.FileChange>>(n, "change", .None, mut bad)
     let change_known = bad.len() == before
     let running = value_or<Option<protocol.CommandRecord>>(n, "running", .None, mut bad)
-    let .Some(d) = n.get("detail") else { bad.push("detail"); return protocol.ToolRecord { change, running } }
-    if !d.is_object() { bad.push("detail"); return protocol.ToolRecord { change, running } }
+    let waits = value_or<Option<protocol.Waits>>(n, "waits", .None, mut bad)
+    let .Some(d) = n.get("detail") else { bad.push("detail"); return protocol.ToolRecord { change, running, waits } }
+    if !d.is_object() { bad.push("detail"); return protocol.ToolRecord { change, running, waits } }
     let inner: Vec<str> = []
     let detail = protocol.ToolDetail {
         question: value_or<str>(d, "question", "", mut inner),
@@ -91,9 +114,10 @@ priv fn read_record(n: std.json.DocNode, mut bad: Vec<str>) -> protocol.ToolReco
         choices: value_or<Vec<protocol.AnswerChoice>>(d, "choices", [], mut inner),
         can_undo: value_or(d, "can_undo", false, mut inner) && change_known,
         undone: value_or(d, "undone", false, mut inner),
+        asked_at: value_or(d, "asked_at", 0, mut inner),
     }
     for name in inner { bad.push("detail.$name") }
-    protocol.ToolRecord { detail, change, running }
+    protocol.ToolRecord { detail, change, running, waits }
 }
 
 /// Removes the records of a thread that is gone. Answers with the problem if that fails; the next
