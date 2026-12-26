@@ -1,0 +1,292 @@
+/// Files and folders of the project, offered while the user types `@` in the message box, and how a name that was
+/// chosen stays one while the text around it changes. See `docs/phases/names-in-messages.md`.
+///
+/// Only a typed `@` opens the list, so a mail address, code or pasted text never does.
+namespace app
+
+pub struct AtList {
+    /// Where the `@` is that the list is for. `.None` while there is no list.
+    at: Option<u64> = .None
+    /// The message box and the project it was typed in.
+    key: str = ""
+    project_id: str = ""
+    /// What was typed when `index` was chosen. Another word starts at the top again.
+    word: str = ""
+    index: u64 = 0
+    /// What was asked for last, and the answer to the one before or to that one.
+    looked: Option<str> = .None
+    asked: Option<u64> = .None
+    found: Vec<protocol.FoundFile> = []
+}
+
+pub enum AtMsg {
+    Point { index: u64 }
+    Pick { path: str, folder: bool, secret: bool }
+    /// What is typed stays as text.
+    Hide
+    /// One in a message that was sent.
+    Open { path: str, folder: bool }
+}
+
+/// A longer word is no name that somebody looks for.
+priv const LONGEST_WORD: u64 = 100
+priv const MOST_NAMED: u64 = 8
+priv const AT_ROW_H: f32 = 28.0
+
+// ------------------------------------------------------------------- a name
+
+priv fn goes_on(b: u8) -> bool { b >= 128 || std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '/' }
+
+/// Nothing is written right before or after it that would make it another name, or a mail address.
+priv fn stands_alone(text: str, n: protocol.NamedFile) -> bool {
+    let b = std.bytes.of_str(text)
+    if n.at > 0 && !opens_name(b[n.at - 1]) { return false }
+    let end = n.end()
+    if n.is_quoted() || end >= b.len() { return true }
+    !goes_on(b[end]) && !(b[end] == '.' && end + 1 < b.len() && goes_on(b[end + 1]))
+}
+
+/// What can stand before the `@` of a name.
+priv fn opens_name(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '(' || b == '[' || b == '{' || b == '"' || b == '\'' }
+
+/// Those that are still names in `text`.
+fn kept_names(text: str, all: Vec<protocol.NamedFile>) -> Vec<protocol.NamedFile> {
+    if all.is_empty() { return [] }
+    [n.clone() for n in protocol.names_in(text, all) if stands_alone(text, n)]
+}
+
+/// Before the text from `lo` to `hi` is replaced by `n` bytes. One that this touches is only text.
+fn Editor.move_names(mut e: Editor, lo: u64, hi: u64, n: u64) {
+    let kept: Vec<protocol.NamedFile> = []
+    for x in e.names { if x.at >= hi { kept.push(protocol.NamedFile { at: x.at - (hi - lo) + n, ..x.clone() }) } else if x.end() <= lo { kept.push(x.clone()) } }
+    e.names = move kept
+}
+
+/// Whether `at` is in a block of code, or in code on its line.
+priv fn is_in_code(text: str, at: u64) -> bool {
+    let block = false
+    let from = 0u64
+    loop {
+        let end = text.find_from("\n", from) ?? text.len()
+        let line = text[from..std.num.min(end, at)].clone()
+        if end >= at {
+            if block { return true }
+            let ticks = 0u64
+            for b in std.bytes.of_str(line) { if b == '`' { ticks += 1 } }
+            return ticks % 2 == 1
+        }
+        if line.trim_start().starts_with("```") { block = !block }
+        from = end + 1
+    }
+}
+
+// ----------------------------------------------------------------- the list
+
+/// The user has just typed an `@`.
+fn State.begin_at_list(mut s: State) {
+    s.at_list = AtList {}
+    let e = s.composer
+    let .Some(p) = s.current_project() else { return }
+    if e.caret == 0 || !s.can(protocol.CAN_NAMES) || !s.can(protocol.CAN_FILES) || !s.prefs.naming().offer { return }
+    let at = e.caret - 1
+    if at > 0 && !opens_name(std.bytes.of_str(e.text)[at - 1]) || is_in_code(e.text, at) { return }
+    s.at_list = AtList { at: .Some(at), key: s.draft_key(), project_id: p.id.clone() }
+}
+
+/// What is typed after the `@`, or `.None` where the list can't be any more.
+priv fn State.at_word(s: State) -> Option<str> {
+    let at = s.at_list.at ?? return .None
+    let e = s.composer
+    if s.page != Page.Chat || e.anchor != e.caret || e.caret <= at || e.text.byte(at) != '@' || s.at_list.key != s.draft_key() { return .None }
+    if !(s.current_project() is .Some(p) && p.id == s.at_list.project_id) { return .None }
+    let word = e.text[at + 1..e.caret].clone()
+    if word.len() > LONGEST_WORD || std.bytes.of_str(word).any({ b => b == ' ' || b == '\n' || b == '\t' }) { return .None }
+    .Some(if word.starts_with("\"") { word[1..word.len()].clone() } else { word })
+}
+
+/// Called after everything that happens. Closes the list, or asks for what is typed now, one question at a time.
+fn State.follow_at_list(mut s: State) needs { protocol.Harness } {
+    if s.at_list.at.is_none() { return }
+    let .Some(word) = s.at_word() else { s.at_list = AtList {}; return }
+    if s.at_list.asked.is_some() || s.at_list.looked == Option.Some(word.clone()) || !(s.connection is .Connected) { return }
+    let id = s.ask_files(s.at_list.project_id, .Find { text: word.clone(), folders: true }, .AtNames)
+    s.at_list.asked = .Some(id)
+    s.at_list.looked = .Some(word)
+}
+
+/// `found` is empty when the server refused.
+fn State.at_names_came(mut s: State, id: u64, move found: Vec<protocol.FoundFile>) {
+    if s.at_list.asked != Option.Some(id) { return }
+    s.at_list.asked = .None
+    s.at_list.found = move found
+}
+
+priv fn small_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Whether `word` is in `path` as a whole, or as the beginnings of its parts: `srcpar` is in `src/parser.c`. A looser
+/// likeness would make Enter choose a file for somebody who only wrote `@Override`.
+fn is_like(path: str, word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    let p = std.bytes.of_str(path)
+    if w.is_empty() { return true }
+    // Whether the first k signs end right here, and whether they were found somewhere before.
+    let here: Vec<bool> = [false for _ in 0..w.len() + 1]
+    let before: Vec<bool> = [false for _ in 0..w.len() + 1]
+    for i in 0..p.len() {
+        let c = small_ascii(p[i])
+        let begins = i == 0 || p[i - 1] == '/' || p[i - 1] == '.' || p[i - 1] == '_' || p[i - 1] == '-' || p[i - 1] == ' ' || (p[i] >= 'A' && p[i] <= 'Z' && !(p[i - 1] >= 'A' && p[i - 1] <= 'Z'))
+        let k = w.len()
+        while k > 0 {
+            let fits = c == small_ascii(w[k - 1]) && (k == 1 || here[k - 1] || (begins && before[k - 1]))
+            // The one before moves on only after this, because k goes down.
+            here[k] = fits
+            k -= 1
+        }
+        if here[w.len()] { return true }
+        for k in 1..w.len() + 1 { if here[k] { before[k] = true } }
+    }
+    std.text.lower(path).contains(std.text.lower(word))
+}
+
+/// What is offered now. While an answer is on its way, those of the one before that still fit.
+pub fn State.at_offers(s: State) -> Vec<protocol.FoundFile> {
+    if s.at_list.at.is_none() || s.at_list.found.is_empty() || !s.composer.composing.is_empty() { return [] }
+    let .Some(word) = s.at_word() else { return [] }
+    [f.clone() for f in s.at_list.found if protocol.can_be_named(f.path) && revealed(f.path) == f.path && is_like(if f.folder { "${f.path}/" } else { f.path.clone() }, word)]
+}
+
+fn State.at_index(s: State, count: u64) -> u64 { if s.at_word() == Option.Some(s.at_list.word.clone()) { std.num.min(s.at_list.index, count.saturating_sub(1)) } else { 0 } }
+
+/// What a key does while names are offered.
+fn State.at_key(s: State, key: ui.KeyIn, mods: ui.Mods) -> Option<AtMsg> {
+    if mods != (ui.Mods {}) || !(key is .Up | .Down | .Enter | .Tab | .Escape) { return .None }
+    let all = s.at_offers()
+    if all.is_empty() { return .None }
+    let i = s.at_index(all.len())
+    .Some(match key {
+        .Up => .Point { index: if i == 0 { all.len() - 1 } else { i - 1 } }
+        .Down => .Point { index: if i + 1 >= all.len() { 0 } else { i + 1 } }
+        .Escape => .Hide
+        _ => pick_of(all[i])
+    })
+}
+
+priv fn pick_of(f: protocol.FoundFile) -> AtMsg { .Pick { path: f.path.clone(), folder: f.folder, secret: f.secret } }
+
+fn State.update_at_list(mut s: State, move msg: AtMsg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Point { index } => { s.at_list.word = s.at_word() ?? ""; s.at_list.index = index }
+        .Hide => { s.at_list = AtList {} }
+        .Pick { path, folder, secret } => {
+            cmds.focus(composer_id())
+            let .Some(at) = s.at_list.at else { return }
+            if s.at_word().is_none() { return }
+            s.at_list = AtList {}
+            s.composer.name_file(protocol.NamedFile { at, path, folder, secret })
+            s.drafting.typed_at = .Some(s.now_ms)
+        }
+        .Open { path, folder } => {
+            if s.current_project().is_none() || !s.can(protocol.CAN_FILES) { return }
+            cmds.send(.Files { msg: if folder { .ShowFolder { path } } else { .Open { path, line: .None } } })
+        }
+    }
+}
+
+/// Puts the name in place of what is typed from its `@` to the caret. Undo brings that back.
+priv fn Editor.name_file(mut e: Editor, n: protocol.NamedFile) {
+    e.select(n.at, e.caret)
+    let after = if e.end() < e.text.len() { e.text.byte(e.end()) } else { 0 }
+    e.insert(if after == ' ' || after == '\n' { n.written() } else { "${n.written()} " })
+    if after == ' ' { e.place(e.caret + 1, false) }
+    let all = e.names.clone()
+    all.push(n.clone())
+    e.names = kept_names(e.text, all)
+}
+
+// ------------------------------------------------------------------ drawing
+
+priv fn at_panel_id() -> ui.Id { ui.key("window").child("page").child("main").child("chat").child("view").child("names").child("across").child("panel") }
+pub fn at_row_id(path: str) -> ui.Id { at_panel_id().child("name $path") }
+
+/// What goes along with a name in this thread, in words for the user.
+pub fn State.naming_words(s: State) -> str {
+    let how = s.prefs.naming()
+    let .Some(name) = s.harness_name() else { return if how.content { "The content goes along with your message" } else { "The model gets the path and can read it" } }
+    let kind = if s.harness_of(s.current_model().account_id) is .Some(h) { h.harness.kind } else { protocol.HarnessKind.Unknown }
+    match kind {
+        .ClaudeCode | .OpenCode if how.harnesses => "$name reads it right away"
+        .AcpCompatible if how.harnesses => "$name gets a link to it"
+        _ => "$name gets the path and can read it"
+    }
+}
+
+/// Above the message box, over the end of the conversation. False when nothing is offered.
+fn draw_at_list(s: State, column: f32, look: Look, mut v: ui.View<Msg>) -> bool {
+    let all = s.at_offers()
+    if all.is_empty() { return false }
+    let width = std.num.min(column, 520.0)
+    let room = width - 28.0
+    let panel = v.style(ui.Style { bg: .Some(look.c.surface), border_w: 1.0, border: .Some(look.c.border), radius: 10.0, pad: ui.Insets.all(6.0), blocks_input: true, shadow_blur: 24.0, shadow_dy: 4.0, shadow_alpha: 0.3 })
+    v.col("names", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0, specified: true } }) { mut v =>
+        v.row("across", ui.Box { justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed { pt: width }, h: .Hug, style: panel }) { mut v =>
+                let at = s.at_index(all.len())
+                let first = if at < MOST_NAMED { 0 } else { at + 1 - MOST_NAMED }
+                for i in first..std.num.min(first + MOST_NAMED, all.len()) { draw_at_row(s, all[i], i == at, width, look, mut v) }
+                let place = if all.len() > MOST_NAMED { "${at + 1} of ${all.len()} · " } else { "" }
+                line(mut v, "about", look.small.fit("  $place${s.naming_words()}", room), look.small.font, look.c.muted, look.room(22.0))
+            }
+        }
+    }
+    true
+}
+
+priv fn draw_at_row(s: State, f: protocol.FoundFile, chosen: bool, width: f32, shared: Look, mut v: ui.View<Msg>) {
+    let look = shared.clone()
+    look.small.learn(mut v, f.path)
+    let name = file_name(f.path)
+    let folder = folder_of(f.path)
+    let secret = if f.secret { "asks first" } else { "" }
+    v.stack("name ${f.path}", ui.Box { h: .Fixed { pt: look.room(AT_ROW_H) } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(if chosen { look.faint } else { ui.Color.clear() }), hover_bg: .Some(look.faint), radius: 6.0, color: .Some(ui.Color.clear()) })
+        v.button_box("button", if f.folder { "Folder ${f.path}" } else { f.path.clone() }, .Fill, .Fill, style, .Named { msg: pick_of(f) })
+        v.describe(if chosen { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, if f.secret { "Its name usually means a secret, so it asks before it is read" } else { "" })
+        v.row("words", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.row("sign", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fixed { pt: look.small.line_h }, align: .Center }) { mut v => if f.folder { draw_icon(mut v, "icon", .Folder, 14.0, look.c.muted) } }
+            let room = width - 12.0 - 20.0 - 14.0 - 8.0 - if secret.is_empty() { 0.0 } else { look.small.width(secret) + 8.0 }
+            let shown = look.small.fit(name, if folder.is_empty() { room } else { room * 0.7 })
+            v.text("name", shown, v.style(ui.Style { font: look.small.font, color: .Some(look.c.text) }))
+            line(mut v, "folder", look.small.fit(folder, std.num.max(room - look.small.width(shown) - 8.0, 0.0)), look.small.font, look.c.muted, look.small.line_h)
+            if !secret.is_empty() { v.text("secret", secret, v.style(ui.Style { font: look.small.font, color: .Some(look.c.muted) })) }
+        }
+    }
+}
+
+/// The text of a message box, with the names in it in the colour of links.
+fn draw_typed(e: Editor, n: Input, look: Look, mut v: ui.View<Msg>) {
+    for i in n.top..n.top + n.shown() {
+        let l = n.lines[i]
+        // What an input method is composing stands at the caret, and moves what comes after.
+        let here: Vec<(u64, u64)> = []
+        for x in e.names {
+            let more = if x.at >= e.caret { e.composing.len() } else { 0 }
+            if x.at + more < l.end && x.end() + more > l.start { here.push((x.at + more, x.end() + more)) }
+        }
+        if here.is_empty() { line(mut v, "line $i", line_text(n.text, l), look.user.font, look.c.text, n.line_h); continue }
+        v.row("line $i", ui.Box { h: .Fixed { pt: n.line_h } }) { mut v =>
+            let at = l.start
+            for (from, to) in here {
+                let (a, b) = (std.num.max(from, l.start), std.num.min(to, l.end))
+                if a > at { draw_stretch(n, at, a, look.c.text, look, mut v) }
+                draw_stretch(n, a, b, look.info, look, mut v)
+                at = b
+            }
+            if at < l.end { draw_stretch(n, at, l.end, look.c.text, look, mut v) }
+        }
+    }
+}
+
+priv fn draw_stretch(n: Input, from: u64, to: u64, ink: ui.Color, look: Look, mut v: ui.View<Msg>) {
+    v.text_box("at $from", line_text(n.text, Line { start: from, end: to }), .Hug, .Fixed { pt: n.line_h }, v.style(ui.Style { font: look.user.font, color: .Some(ink) }))
+}
