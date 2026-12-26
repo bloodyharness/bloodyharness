@@ -27,7 +27,7 @@ A reply asks whether a command may run, and the server restarts before you answe
 4. **It runs without a yes only if you have allowed it since.** The record keeps the rules that asked, and what you had set for the thread, the project and everywhere. Those old settings go through today's rules too. If they would allow it now, then an update of ours has changed what they mean, and that is no yes: you are asked all the same. A rule that refuses it by now refuses it.
 5. If you had answered yes and the server died before it began, you are asked once more.
 
-**No loop.** If a question is what brings the server down, it mustn't do so forever. Each start that takes a question up counts in its record, before anything else. A server that is still there after a minute, or that ends normally, sets the count back to 0. After three that weren't, the reply ends as stopped and says so.
+**No loop.** If a question is what brings the server down, it mustn't do so forever. Each start that takes a question up counts in its record, before anything else. A server that is still there after a minute, or that ends normally, also while it takes the question up, sets the count back to 0. After three that weren't, the reply ends as stopped and says so.
 
 **A normal end of the server** no longer ends such a reply. It saves the thread as it is and leaves the record. That also holds for a server that ends because nobody uses it.
 
