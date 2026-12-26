@@ -311,6 +311,7 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Add a photo with the paperclip. The tile says "made smaller", and a photo taken upright stands upright.
 - [ ] Send it. It stands above your message. A click shows it large, and Esc or a click beside it closes it. Save it.
 - [ ] Add an iPhone photo (HEIC). The tile says to save it as JPEG first.
+- [ ] Drag a picture from the files panel onto the conversation, or choose "Add to message" in its menu. It is a tile then. A folder only gives its name.
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
 - [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.

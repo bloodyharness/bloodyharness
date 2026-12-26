@@ -191,6 +191,7 @@ Before 2, someone with keys should send one small picture to each provider that 
 - The desktop program decodes, turns, makes smaller and writes anew in a task of its own, one picture at a time, with the same helper that shows pictures in the files panel (`packages/desktop/pictures.blood`). The `app` package only says which side is allowed.
 - **"Keep the original size"** still has the providers' limits. A picture above 7 MB or 8,000 points is made smaller in steps to 70% until it fits, and the tile says "made smaller".
 - A copied picture without a file, such as a part of the screen, is pasted as "Pasted picture.png". If the clipboard has text too, the text is pasted.
+- A file of the files panel goes with the message when it is dragged onto the conversation or by "Add to message" in its menu. The app reads it from this computer, so with a server on another machine, with a harness, and for a folder, only its name goes into the text. A file that was copied with ⌘C in the panel isn't on the clipboard of the computer, so it can only be pasted in the panel.
 
 **What a model gets**
 
