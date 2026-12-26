@@ -13,10 +13,16 @@ pub struct FilesPlace {
     pub scroll: f32 = 0.0
     pub search: FileSearch = FileSearch {}
     pub file: Option<FileView> = .None
+    /// The folders, or what has changed.
+    pub tab: FilesTab = .Files
+    pub changes_scroll: f32 = 0.0
+    /// `.None` until the user has chosen.
+    pub changes_of: Option<ChangesOf> = .None
+    pub since: SinceCommit = SinceCommit {}
     /// Without room for both, the file covers the folders.
     pub file_first: bool = false
-    /// What the server watches for us: folders, and files.
-    watched: Option<(Vec<str>, Vec<str>)> = .None
+    /// What the server watches for us: folders, files, and the repository.
+    watched: Option<(Vec<str>, Vec<str>, Option<protocol.WatchChanges>)> = .None
     pub manage: Managing = Managing {}
 }
 
@@ -65,7 +71,11 @@ pub struct FilesPanel {
     pub touched: Map<str, Vec<str>> = Map.new()
     /// The folders around them.
     pub touched_folders: Set<str> = Set.new()
+    /// How many commands the open thread has run, which may have changed anything.
+    commands: u64 = 0
     recount: bool = true
+    /// How changes were looked for. Another choice of the user asks again.
+    asked_with: settings.ChangesPlace = settings.ChangesPlace {}
     pub adding: Option<Adding> = .None
     pub unsaved: Unsaved = Unsaved {}
     pub asking: Option<FileQuestion> = .None
@@ -84,7 +94,7 @@ pub enum FileQuestion { Discard { path: str }, Quit, Delete { what: Deleting } }
 
 /// Why we asked about files.
 @derive(Eq, Show)
-pub enum FilesAskFor { Folder { path: str }, Piece { path: str }, Names, Watch, Save { path: str }, Arrange, Count }
+pub enum FilesAskFor { Folder { path: str }, Piece { path: str }, Names, Watch, Save { path: str }, Arrange, Count, Changes, Change { path: str } }
 
 pub enum FilesMsg {
     /// To a file. `line` counts from 0.
@@ -92,6 +102,18 @@ pub enum FilesMsg {
     /// From the file to the folders, where there is no room for both.
     Back
     CloseFile
+    Tab { tab: FilesTab }
+    /// The list of changes, or away with it.
+    ToggleChanges
+    OpenChange { path: str }
+    /// What the call `id` of the open thread changed in a file.
+    OpenCall { path: str, id: str }
+    ShowChangesOf { what: ChangesOf }
+    /// At the repository, now.
+    LookAgain
+    /// The keyboard goes to another row, which `y` brings into view.
+    FocusChange { path: str, y: f32 }
+    ScrollChanges { y: f32 }
     Toggle { path: str }
     More { path: str }
     /// Try once more to read what failed.
@@ -227,7 +249,28 @@ priv fn State.update_place(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<M
             s.open_file(i, path, line)
             cmds.focus(file_view_id())
         }
-        .Back => { s.files.places[i].file_first = false; cmds.focus(file_search_id()) }
+        .Back => {
+            s.files.places[i].file_first = false
+            let p = s.files.places[i]
+            // A row can have the keyboard only once it has been drawn.
+            if p.tab == .Changes && p.file is .Some(f) && s.lists_change(f.path) { cmds.after(std.time.millis(1), .Files { msg: .FocusChange { path: f.path.clone(), y: p.changes_scroll } }) }
+            else { cmds.focus(p.list_id()) }
+        }
+        .Tab { tab } => s.show_tab(i, tab, mut cmds)
+        .ToggleChanges => s.toggle_changes(i, mut cmds)
+        .OpenChange { path } => s.open_change(i, path, mut cmds)
+        .OpenCall { path, id } => {
+            if !s.shows_files() { s.update_panels(.Show { panel: .Files, on: true }, mut cmds) }
+            s.show_tab(i, .Changes, mut cmds)
+            s.files.places[i].changes_of = .Some(.Thread)
+            s.open_file(i, path, .None)
+            s.update_view(i, .Change { index: s.changes_of(path).find_index({ x => x == id }) }, mut cmds)
+            cmds.focus(change_lines_id())
+        }
+        .ShowChangesOf { what } => { s.files.places[i].changes_of = .Some(what); s.files.places[i].changes_scroll = 0.0; s.files.changed = true; cmds.focus(changes_of_id(what)) }
+        .LookAgain => { s.files.places[i].since.stale = true; s.files.places[i].since.again = true; s.files.places[i].against_is_old(); s.files.changed = true }
+        .FocusChange { path, y } => { s.files.places[i].changes_scroll = y; cmds.focus(changed_row_id(path)) }
+        .ScrollChanges { y } => { s.files.places[i].changes_scroll = y }
         .CloseFile => { s.close_file(i); cmds.focus(s.resting_id()) }
         .Toggle { path } => {
             s.menu = .None
@@ -253,6 +296,7 @@ priv fn State.update_place(mut s: State, move msg: FilesMsg, mut cmds: ui.Cmds<M
         .FocusSearch => {
             s.menu = .None
             if !s.shows_files() { s.update_panels(.Show { panel: .Files, on: true }, mut cmds) }
+            s.files.places[i].tab = .Files
             s.files.places[i].search.field.select_all()
             s.files.places[i].file_first = false
             cmds.focus(file_search_id())
@@ -350,6 +394,7 @@ fn State.follow_files(mut s: State) needs { protocol.Harness } {
     s.go_on_with_files()
     s.note_unsaved()
     if s.files.recount && s.shows_files() { s.files.recount = false; s.count_touched() }
+    if s.files.asked_with != s.settings.local.changes { s.files.asked_with = s.settings.local.changes; s.files.changed = true }
     let on: Option<str> = if s.shows_files() && s.connection is .Connected && s.is_shown() && s.current_project() is .Some(p) { .Some(p.id) } else { .None }
     if s.files.watching.is_some() { return }
     if on != s.files.active {
@@ -361,6 +406,8 @@ fn State.follow_files(mut s: State) needs { protocol.Harness } {
             let paths = [k.clone() for k in s.files.places[i].folders.keys()]
             for path in paths { change_folder(mut s.files.places[i], path, { mut f => f.stale = true; f.failed = "" }) }
             if std.mem.take(mut s.files.places[i].file) is .Some(f) { f.stale = true; f.failed = ""; s.files.places[i].file = .Some(move f) }
+            s.files.places[i].since.stale = true
+            s.files.places[i].against_is_old()
             s.files.changed = true
         }
     }
@@ -371,9 +418,9 @@ fn State.follow_files(mut s: State) needs { protocol.Harness } {
     // The nearest ones, if there are more than the server takes.
     let watched = [folders[k].clone() for k in 0..std.num.min(folders.len(), MOST_WATCHED)]
     let files: Vec<str> = if s.files.places[i].file is .Some(f) { [f.path.clone()] } else { [] }
-    let now = (watched, files)
+    let now = (watched, files, s.wants_commits(s.files.places[i]))
     if s.files.places[i].watched != Option.Some(now.clone()) {
-        s.files.watching = .Some(s.ask_files(project_id, .Watch { folders: now.0.clone(), files: now.1.clone() }, .Watch))
+        s.files.watching = .Some(s.ask_files(project_id, .Watch { folders: now.0.clone(), files: now.1.clone(), changes: now.2.clone() }, .Watch))
         s.files.places[i].watched = .Some(move now)
         return
     }
@@ -384,7 +431,8 @@ fn State.follow_files(mut s: State) needs { protocol.Harness } {
         let asked = s.ask_files(project_id, .List { folder: path.clone() }, .Folder { path: path.clone() })
         change_folder(mut s.files.places[i], path, { mut f => f.stale = false; f.fetching = .Some(asked); f.coming = []; f.wanted = std.num.max(f.entries.len(), 1) })
     }
-    s.read_file(i)
+    if s.files.places[i].file is .Some(f) && f.shows_itself() { s.read_file(i) }
+    s.ask_changes(i)
 }
 
 fn State.files_answered(mut s: State, id: u64, project_id: str, what: FilesAskFor, move reply: protocol.Reply) needs { protocol.Harness } {
@@ -418,6 +466,9 @@ fn State.files_answered(mut s: State, id: u64, project_id: str, what: FilesAskFo
             s.look_for_names(i)
         }
         .Watching => ()
+        .Changes { list } => s.changes_came(i, id, what, .Changes { list })
+        .NoChanges { why } => s.changes_came(i, id, what, .NoChanges { why })
+        .Change { change } => s.changes_came(i, id, what, .Change { change })
         .Done => s.arranged(i, id, .Done)
         .NotDone { why } => s.arranged(i, id, .NotDone { why })
         .Counted { files, folders, bytes, partial } => s.arranged(i, id, .Counted { files, folders, bytes, partial })
@@ -439,19 +490,23 @@ fn State.files_refused(mut s: State, id: u64, project_id: str, what: FilesAskFor
         }
         .Save { .. } => s.save_refused(id, error)
         .Arrange | .Count => s.arrange_refused(id, error)
+        .Changes | .Change { .. } => s.changes_refused(i, id, what, why)
         // Changes from outside won't appear by themselves then, but everything else works.
         .Watch => ()
     }
 }
 
 /// Something that the server watches for us has changed.
-fn State.files_changed(mut s: State, project_id: str, folders: Vec<str>, files: Vec<str>) {
+fn State.files_changed(mut s: State, project_id: str, folders: Vec<str>, files: Vec<str>, changes: bool) {
     let .Some(i) = s.files.places.find_index({ p => p.project_id == project_id }) else { return }
     for path in folders { if s.files.places[i].folders.contains(path) { change_folder(mut s.files.places[i], path, { mut f => f.stale = true; f.failed = "" }) } }
     if std.mem.take(mut s.files.places[i].file) is .Some(f) {
         if files.contains(f.path) { f.stale = true; f.failed = "" }
+        let touched = files.contains(f.path)
         s.files.places[i].file = .Some(move f)
+        if touched { s.files.places[i].against_is_old() }
     }
+    if changes { s.files.places[i].since.stale = true }
     s.files.changed = true
 }
 
@@ -467,6 +522,7 @@ fn State.files_lost(mut s: State) {
         s.files.places[i].watched = .None
         s.files.places[i].search.asked = .None
         s.files.places[i].search.looking = ""
+        s.files.places[i].changes_lost()
         if std.mem.take(mut s.files.places[i].file) is .Some(f) { f.fetching = .None; f.coming = .None; f.stale = true; s.files.places[i].file = .Some(move f) }
     }
 }
@@ -482,15 +538,17 @@ pub fn in_project(root: str, path: str) -> Option<str> {
 }
 
 /// Finds which files the calls of the open thread have changed.
-priv fn State.count_touched(mut s: State) {
+fn State.count_touched(mut s: State) {
     let touched: Map<str, Vec<str>> = Map.new()
     let folders: Set<str> = Set.new()
+    let commands = 0u64
     if s.thread is .Some(t) && s.open_root() is .Some(root) {
         for m in t.messages {
             let done: Set<str> = Set.new()
             for p in m.parts { if p.body is .ToolResult { id, outcome: .Done, .. } { let _ = done.insert(id.clone()) } }
             for p in m.parts {
                 let .ToolCall { id, tool, arguments, .. } = p.body else { continue }
+                if done.contains(id) && is_command(tool, arguments) { commands += 1 }
                 if !(tool == "edit" || tool == "write" || tool == protocol.HARNESS_TOOL) || !done.contains(id) { continue }
                 let words = CallWords.of(tool, arguments)
                 let paths: Vec<str> = if words.file.is_empty() { words.touched.clone() } else if words.touched.is_empty() { [] } else { [words.file.clone()] }
@@ -505,8 +563,16 @@ priv fn State.count_touched(mut s: State) {
             }
         }
     }
+    s.files.commands = commands
     s.files.touched = move touched
     s.files.touched_folders = move folders
+}
+
+/// Commands of ours and of harnesses, and what a harness doesn't name.
+fn is_command(tool: str, arguments: str) -> bool {
+    if tool != protocol.HARNESS_TOOL { return tool == "run" }
+    let kind = protocol.harness_call(arguments).kind
+    kind == .Run || kind == .Other
 }
 
 /// The calls that changed `path` in the open thread, without those that were undone.

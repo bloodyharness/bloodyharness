@@ -270,6 +270,21 @@ Try this in a folder that you can lose.
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
 - [ ] Lines that you didn't touch stay as they were. `git diff` shows only what you typed.
 
+## New: what has changed
+
+You need a thread in a project with Git. On Linux the key is Ctrl+Shift+D.
+
+- [ ] ⇧⌘D opens the files panel at **Changes**, and once more closes it. **All** lists the same files as `git status` in a terminal, with the lines that came and went. A dot marks files that are staged.
+- [ ] Click a file: its difference shows. "Show the file" leads to its text, and "‹ Changes" back to the list. The arrow keys, Enter and Escape do the same.
+- [ ] Let an agent work, with our own tools and with Claude Code, Codex or OpenCode. The list follows a few seconds later, also after a command that it ran.
+- [ ] Commit in the terminal: the list is empty a moment later.
+- [ ] **This thread** has only what this thread changed, and says how many commands ran. "Undo" there takes back a change of our own tools.
+- [ ] Click a file name in the line of a card that changed it. The change opens. A click beside the name still opens the card.
+- [ ] A picture, a deleted file and a file kept by Git LFS say what they are instead of showing lines.
+- [ ] A project without Git has only "This thread", and a line says why.
+- [ ] A project on another machine works the same once its server is updated.
+- [ ] Settings > General > On this computer > What has changed: try each.
+
 ## New: managing files
 
 Try this in a folder that you can lose.
