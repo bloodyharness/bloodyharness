@@ -81,13 +81,13 @@ The server menu, its shortcut and "Add a server…" go. The line about the conne
 |---|---|---|
 | Filter, "Next thread" | All | |
 | ⌘K: threads and projects | All | The machine's name behind each remote one |
-| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected" |
+| ⌘K: words in messages | All that are connected | "Not searched: pi, which isn't connected". A machine whose server is too old has a line of its own: "lab, which has an older server. Update it in Machines" |
 | ⌘K: actions and models | The machine of the open thread | |
 | Selecting several threads | All. Each machine gets its part | A failure names the machine |
-| Archived threads | All, grouped by time | Names those that aren't connected |
+| Archived threads | All, grouped by time | Names those that aren't connected or are too old, unless they were read before. Each row says its machine, until the pointer brings ⋯ |
 | Unread marks | All, at the thread | |
 | Notifications, number on the icon | All, as today | With "Show titles and text" on, the machine's name stands in the title |
-| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected". Accounts of two machines are never one line, even with the same name |
+| Reports | All added up, with a filter "Machine" | "Without pi, which isn't connected", or "which has an older server", as for the search. Accounts of two machines are never one line, even with the same name |
 | Files and terminals | The machine of the open thread | |
 | Export and delete in Reports | One machine, chosen first | The button names it |
 
