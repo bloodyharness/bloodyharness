@@ -1,0 +1,139 @@
+/// Search in what a terminal has printed: words, what they are found in, and the way from one to the next.
+///
+/// `ui.terminal` has a search too, but while that is open no key reaches the program, and it draws a bar of its own.
+/// So its search stays closed, and this one asks `vt` directly.
+namespace app
+
+pub struct TermFind {
+    pub field: ui.TextField = ui.TextField {}
+    /// What `hits` belong to: the terminal, the words, and how many lines had left its memory by then.
+    id: str = ""
+    needle: str = ""
+    gone: u64 = 0
+    pub hits: Vec<vt.SearchMatch> = []
+    pub at: u64 = 0
+    searched_at: i64 = -10000
+    /// Something was printed since.
+    pub stale: bool = false
+    /// All of the past was asked for, so what was found before stands at the end of what is found now.
+    grown: bool = false
+}
+
+/// A program that prints without end shouldn't keep the app busy with searching.
+priv const SEARCH_MS: i64 = 200
+/// How many rows the bar covers.
+priv const BAR_ROWS: u64 = 3
+
+fn TermView.screen_of_find(v: TermView) -> u64 { if v.pane.term.is_alt_screen() { v.pane.term.alt.evicted_rows } else { v.pane.term.primary.evicted_rows } }
+
+fn State.open_term_find(mut s: State, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    let .Some(i) = s.shown_view() else { return }
+    let f = std.mem.take(mut s.terminals.find) ?? TermFind {}
+    let selected = s.selected_in_terminal(i)
+    if !selected.is_empty() && selected.len() <= 200 && !selected.contains("\n") { f.field.set(selected) }
+    f.field.select_all()
+    s.terminals.find = .Some(move f)
+    if s.terminals.views[i].lacks_past { f_grows(mut s.terminals.find); s.fetch_past(i) }
+    s.search_terminal(true)
+    cmds.focus(term_find_id())
+}
+
+priv fn f_grows(mut find: Option<TermFind>) { if std.mem.take(mut find) is .Some(f) { f.grown = true; find = .Some(move f) } }
+
+fn State.type_term_find(mut s: State, change: ui.FieldChange) {
+    if std.mem.take(mut s.terminals.find) is .Some(f) { let _ = f.field.apply_change(change); s.terminals.find = .Some(move f) }
+    s.search_terminal(true)
+}
+
+/// Up is towards what is older.
+fn State.step_term_find(mut s: State, up: bool) {
+    let .Some(f) = std.mem.take(mut s.terminals.find) else { return }
+    let n = f.hits.len()
+    if n > 0 { f.at = if up { (f.at + n - 1) % n } else { (f.at + 1) % n } }
+    s.terminals.find = .Some(move f)
+    s.show_term_hit()
+}
+
+/// Whether to look again soon, so that the app stays awake until then.
+fn State.term_find_waits(s: State) -> bool { s.terminals.find is .Some(f) && f.stale }
+
+/// Looks again if the words, the terminal or its text are new. The newest match comes first.
+fn State.search_terminal(mut s: State, now: bool = false) {
+    let .Some(f) = std.mem.take(mut s.terminals.find) else { return }
+    let .Some(i) = s.shown_view() else { return }
+    let v = s.terminals.views[i]
+    let other = f.id != v.id || f.needle != f.field.value
+    if !other && !(f.stale && (now || s.now_ms - f.searched_at >= SEARCH_MS)) { s.terminals.find = .Some(move f); return }
+    let gone = v.screen_of_find()
+    let screen_hits = if v.pane.term.is_alt_screen() { vt.search_find_all_icase(v.pane.term.alt, f.field.value) } else { vt.search_find_all_icase(v.pane.term.primary, f.field.value) }
+    let last = screen_hits.len().saturating_sub(1)
+    let at = last
+    if !other && f.at < f.hits.len() {
+        if f.grown { at = last.saturating_sub(f.hits.len() - 1 - f.at) } else {
+            // Lines that have left the memory at the top move all others up.
+            let was = f.hits[f.at]
+            let row = was.abs_row + f.gone
+            at = std.num.min(screen_hits.find_index({ h => h.abs_row + gone > row || h.abs_row + gone == row && h.start_col >= was.start_col }) ?? last, last)
+        }
+    }
+    // The past is there now, or this terminal has nothing more.
+    if v.pane.snap.scroll.scrollback_len > 0 && !v.lacks_past { f.grown = false }
+    f.id = v.id.clone()
+    f.needle = f.field.value.clone()
+    f.gone = gone
+    f.hits = move screen_hits
+    f.at = at
+    f.stale = false
+    f.searched_at = s.now_ms
+    s.terminals.find = .Some(move f)
+    if other { s.show_term_hit() }
+}
+
+/// Scrolls only if it isn't in sight.
+priv fn State.show_term_hit(mut s: State) {
+    let .Some(i) = s.shown_view() else { return }
+    let hit = if s.terminals.find is .Some(f) && f.at < f.hits.len() { f.hits[f.at].abs_row } else { return }
+    let v = s.terminals.views[i]
+    if v.pane.term.is_alt_screen() { return }
+    let past = v.pane.term.scrollback_len()
+    let offset = v.pane.term.viewport_offset()
+    let rows = v.pane.term.rows()
+    let top = past.saturating_sub(offset)
+    if hit >= top + (if top == 0 { 0 } else { std.num.min(BAR_ROWS, rows / 2) }) && hit < top + rows { return }
+    let wanted = past.saturating_sub(hit.saturating_sub(rows / 3))
+    s.terminals.views[i].scroll(wanted.to_i64() - offset.to_i64())
+}
+
+/// The cells of a match that are on screen: row, first column, and how many. One can go on in the next rows.
+pub fn TermFind.shown(f: TermFind, v: TermView) -> Vec<(u64, u64, u64, bool)> {
+    let out: Vec<(u64, u64, u64, bool)> = []
+    if f.id != v.id { return out }
+    let cols = v.pane.snap.size.cols
+    if cols == 0 { return out }
+    let rows = v.pane.snap.rows.len()
+    let top = v.pane.snap.scroll.scrollback_len.saturating_sub(v.pane.snap.scroll.viewport_offset)
+    let gone = v.screen_of_find()
+    let moved = gone.saturating_sub(f.gone)
+    // They are in order, and there can be very many.
+    let (lo, hi) = (0u64, f.hits.len())
+    while lo < hi { let mid = (lo + hi) / 2; let h = f.hits[mid]; if h.abs_row + h.end_col / cols + 1 < top + moved { lo = mid + 1 } else { hi = mid } }
+    for k in lo..f.hits.len() {
+        let h = f.hits[k]
+        if h.abs_row < moved { continue }
+        let row = h.abs_row - moved
+        if row >= top + rows { break }
+        let from = h.start_col
+        while from < h.end_col {
+            let line = from / cols
+            let to = std.num.min(h.end_col, (line + 1) * cols)
+            if row + line >= top && row + line < top + rows { out.push((row + line - top, from - line * cols, to - from, k == f.at)) }
+            from = to
+        }
+    }
+    out
+}
+
+fn TermFind.count_words(f: TermFind, v: TermView) -> str {
+    let more = if v.lacks_past || f.grown { "+" } else { "" }
+    if f.field.value.is_empty() { "" } else if f.hits.is_empty() { "None" } else { "${f.at + 1} of ${f.hits.len()}$more" }
+}
