@@ -30,10 +30,12 @@ enum Step { Looking, Question { plan: protocol.InstallPlan }, Working { state: p
 
 /// What lies over the window. Only one thing at a time.
 @derive(Copy, Eq, Show)
-pub enum Panel { Closed, Menu, Form, Advice, Job }
+pub enum Panel { Closed, Menu, Form, Advice, Job, Login }
 
 enum Why {
     Save
+    /// Then the attempt that needed the key goes on.
+    Protect
     Test, Plan, Install, Hurry, Disconnect { server_id: str }, Move { server_id: str }, Other,
 }
 
@@ -45,6 +47,11 @@ pub struct State {
     pub list: protocol.ServerList = protocol.ServerList {}
     pub panel: Panel = .Closed
     pub form: Form = Form {}
+    /// What `ssh` asks now, for any server. The field is for the one that is shown.
+    questions: Vec<protocol.ServerQuestion> = []
+    answer: app.settings.KeyField = app.settings.KeyField.new()
+    /// What the client was told last about the user's setting.
+    may_ask: bool = true
     /// The list has arrived.
     began: bool = false
     /// The server and the thread to open once it is shown.
@@ -67,6 +74,18 @@ pub enum Msg {
     Change
     ChooseWay { by_command: bool }
     Type { slot: Slot, change: ui.FieldChange }
+    TypeAnswer { change: ui.FieldChange }
+    /// Shows what was typed, or hides it again.
+    ShowAnswer
+    SendAnswer
+    SkipKey
+    TrustMachine
+    CancelAnswer
+    ChooseKey
+    /// Empty when this computer can't ask for a file.
+    KeyChosen { path: str }
+    /// Makes a key file readable only for the user, and tries again.
+    ProtectKey { path: str }
     Test
     Save
     AskRemove { on: bool }
@@ -97,14 +116,20 @@ pub fn State.reopen(mut d: State, what: str) {
 }
 
 /// Connects to the server on this computer. Once, before anything else.
-pub fn State.begin(mut d: State) needs { protocol.Servers } { let _ = d.ask(.Connect { server_id: protocol.HERE_ID.clone() }, .Other) }
+pub fn State.begin(mut d: State) needs { protocol.Servers } { d.tell_asking(); let _ = d.ask(.Connect { server_id: protocol.HERE_ID.clone() }, .Other) }
+
+/// The setting is one of this computer's.
+priv fn State.tell_asking(mut d: State) needs { protocol.Servers } {
+    let on = d.rooms[d.at].app.settings.local.ask_logins
+    if on != d.may_ask { d.may_ask = on; let _ = d.ask(.SetAsking { on }, .Other) }
+}
 
 /// Keys go to a terminal, whose answers should show without a delay.
 pub fn State.is_typing_in_terminal(d: State) -> bool { d.rooms[d.at].app.is_typing_in_terminal() }
 /// Whether news is expected, so the platform should send `Tick` often.
 pub fn State.is_active(d: State) -> bool { d.rooms[d.at].app.is_active() || d.asks.len() > 0 || d.rooms.any({ r => r.job is .Some(j) && j.step is .Looking | .Working { .. } }) }
 
-priv fn State.ask(mut d: State, request: protocol.ServerRequest, move why: Why) -> u64 needs { protocol.Servers } {
+fn State.ask(mut d: State, request: protocol.ServerRequest, move why: Why) -> u64 needs { protocol.Servers } {
     let id = protocol.Servers.ask(request)
     d.asks.insert(id, move why)
     id
@@ -121,6 +146,7 @@ pub fn update(mut d: State, move msg: app.Msg, mut cmds: ui.Cmds<app.Msg>) needs
             for news in move protocol.Servers.poll() { d.hear(move news, mut cmds) }
             for id in [r.server_id.clone() for r in d.rooms] { d.pass(id, .Tick, mut cmds) }
             d.look(mut cmds)
+            d.tell_asking()
         }
         // The palette passes on what was chosen there.
         .At { server_id, msg: inner } => match move inner {
@@ -213,7 +239,7 @@ priv fn State.begin_anew(mut d: State, id: str, mut cmds: ui.Cmds<app.Msg>) need
     let .Some(i) = d.find(id) else { return }
     provide { protocol.At(id.clone()) } { let _ = protocol.Harness.poll() }
     d.rooms[i].app = d.rooms[i].app.another()
-    if !d.rooms[i].is_off { d.connect(i) }
+    if !d.rooms[i].is_off { d.connect(i, i == d.at) }
     if i == d.at && d.panel is .Closed { cmds.focus(app.composer_id()) }
 }
 
@@ -272,7 +298,7 @@ priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs
         .Close => d.close(mut cmds)
         .FocusOn { id } => cmds.focus(id)
         .Open { server_id } => { d.panel = .Closed; d.open(server_id, true, mut cmds) }
-        .Connect => { d.panel = .Closed; d.connect(d.at) }
+        .Connect => { d.panel = .Closed; d.connect(d.at, true) }
         .Disconnect => {
             d.close(mut cmds)
             let id = d.shown()
@@ -293,6 +319,24 @@ priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs
         .Change => { d.close(mut cmds); if d.current() is .Some(s) && !(s.reach is .Here) { d.close_menus(); d.form = Form.of(s); d.panel = .Form; cmds.focus(field_id(.Name)) } }
         .ChooseWay { by_command } => { d.end_test(); d.form.by_command = by_command; d.form.error = .None }
         .Type { slot, change } => { d.form.type_in(slot, change); if d.form.result is .None { d.end_test() } }
+        .TypeAnswer { change } => d.answer.apply(change)
+        .ShowAnswer => {
+            d.answer.shows = !d.answer.shows
+            if d.question() is .Some(q) { cmds.focus(first_of(q, d.panel is .Form)) }
+        }
+        .SendAnswer => { if !d.answer.is_empty() { let value = d.answer.exact(); d.reply(.Text { text: protocol.Secret { value } }, mut cmds) } }
+        .SkipKey => d.reply(.Skip, mut cmds)
+        .TrustMachine => d.reply(.Trust, mut cmds)
+        .CancelAnswer => d.reply(.Cancel, mut cmds)
+        .ChooseKey => d.rooms[d.at].app.wants.push(.ChooseKey)
+        .KeyChosen { path } => {
+            if !(d.panel is .Form) { return }
+            if path.is_empty() { d.form.error = .Some("This computer can't ask for a file here. Type its path instead."); return }
+            d.end_test()
+            d.form.key.set(path)
+            d.form.error = .None
+        }
+        .ProtectKey { path } => { let _ = d.ask(.ProtectKey { path }, .Protect) }
         .Test => {
             if !d.check_form() { return }
             d.end_test()
@@ -336,6 +380,7 @@ priv fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs
 }
 
 priv fn State.close(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
+    if d.panel is .Login { d.reply(.Cancel, mut cmds) }
     if d.panel is .Form { d.end_test(); d.form = Form {} }
     // A question that is closed is answered with no, and a failure that was read is done with.
     if d.panel is .Job && d.rooms[d.at].job is .Some(j) && !(j.step is .Working { .. }) && !(j.agreed && j.step is .Looking) {
@@ -346,7 +391,7 @@ priv fn State.close(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.S
     if d.rooms[d.at].app.page == app.Page.Chat { cmds.focus(app.composer_id()) }
 }
 
-priv fn State.close_menus(mut d: State) {
+fn State.close_menus(mut d: State) {
     d.rooms[d.at].app.menu = .None
     d.rooms[d.at].app.palette = .None
 }
@@ -385,18 +430,21 @@ priv fn State.open(mut d: State, id: str, asked: bool, mut cmds: ui.Cmds<app.Msg
         d.rooms[i].app.look_again()
     }
     let _ = d.ask(.Use { server_id: id.clone() }, .Other)
-    if is_new || d.rooms[i].is_off { d.connect(i) }
+    if is_new || d.rooms[i].is_off { d.connect(i, asked) }
     d.rooms[i].asked = asked && !(d.rooms[i].app.connection is .Connected { .. })
     // A problem that is known already is worth saying again.
     if d.rooms[i].asked { d.look(mut cmds) }
+    // It was asked for a server that wasn't shown any more when it came.
+    if asked && d.panel is .Closed && d.questions.any({ q => q.server_id == id }) { d.panel = .Login; d.answer.clear(); if d.question() is .Some(q) { cmds.focus(first_of(q, false)) }; return }
     if d.panel is .Closed && d.rooms[i].app.page == app.Page.Chat { cmds.focus(app.composer_id()) }
 }
 
-priv fn State.connect(mut d: State, i: u64) needs { protocol.Servers } {
+/// `asked` when the user did it, so that `ssh` may ask them something.
+priv fn State.connect(mut d: State, i: u64, asked: bool) needs { protocol.Servers } {
     d.rooms[i].is_off = false
     d.rooms[i].trouble = .None
     d.rooms[i].asked = true
-    let _ = d.ask(.Connect { server_id: d.rooms[i].server_id.clone() }, .Other)
+    let _ = d.ask(.Connect { server_id: d.rooms[i].server_id.clone(), asks: asked }, .Other)
 }
 
 /// Shows what the user can do about the problem with the shown server.
@@ -433,6 +481,7 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
         .Done { request } => match d.asks.remove(request) ?? .Other {
             .Disconnect { server_id } => { if d.find(server_id) is .Some(i) && d.rooms[i].is_off { d.cut(server_id, mut cmds) } }
             .Move { server_id } => d.begin_anew(server_id, mut cmds)
+            .Protect => match d.panel { .Form => d.act(.Test, mut cmds), .Job => { d.close(mut cmds); d.prepare(mut cmds) }, .Advice => d.act(.TryNow, mut cmds), _ => () }
             _ => ()
         }
         .Refused { request, message } => {
@@ -443,6 +492,7 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
                 .Plan | .Install => d.job_news(request, .Failed { trouble: protocol.Trouble { problem: .NotInstalled { why: message } } })
                 // The one that is under way was told, which this answer says.
                 .Hurry => ()
+                .Protect => { if d.panel is .Form { d.form.error = .Some(message) } else { d.rooms[d.at].app.notice = .Some(app.printable(message)) } }
                 .Disconnect { .. } | .Move { .. } | .Other => d.rooms[d.at].app.notice = .Some(app.printable(message))
             }
         }
@@ -450,6 +500,8 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
             if state.finished { let _ = d.asks.remove(request) }
             if d.panel is .Form && d.form.testing == request { d.form.result = .Some(move state) }
         }
+        .Asks { question } => d.hear_question(move question, mut cmds)
+        .AskedEnough { question } => d.forget_question(question, mut cmds)
         .Plan { request, plan } => { let _ = d.asks.remove(request); d.job_news(request, .Question { plan }) }
         .NoPlan { request, trouble } => { let _ = d.asks.remove(request); d.job_news(request, .Failed { trouble }) }
         .Installing { request, state } => {

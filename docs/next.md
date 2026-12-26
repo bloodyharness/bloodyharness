@@ -9,7 +9,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now).
 4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 5. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
-6. **[Images and files in messages](phases/attachments.md):** text files are built. Pictures are next. Before them, someone with keys should send one small picture to each provider.
+6. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF is next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
 7. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. The server can run terminals. The app's side comes next.
 8. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
 

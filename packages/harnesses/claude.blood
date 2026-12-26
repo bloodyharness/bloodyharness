@@ -1,0 +1,564 @@
+/// The messages of Claude Code: what `claude -p --output-format stream-json --verbose --include-partial-messages`
+/// prints, and what its hook gets and answers. Only their form is here. What to do with them is in
+/// `claude_turn.blood`.
+///
+/// Made after the pages under https://code.claude.com/docs/en/ as they were on 2026-12-25: `headless`, `hooks`,
+/// `agent-sdk/typescript`, `agent-sdk/cost-tracking`, `permission-modes` and `model-config`. "Guess" marks what they
+/// leave open. Everything read is data from outside, as in `acp.blood`.
+namespace harnesses
+
+/// The first version whose hooks can count a failure as a no (`hooks`, "Command hook fields").
+const CLAUDE_LEAST: Vec<u64> = [2, 1, 295]
+
+/// One line that Claude Code printed.
+@derive(Eq, Show)
+enum Said {
+    /// The first message of a run, apart from those of hooks that run at the start.
+    /// `skills` are the names of all that can be called now.
+    Begins { session: str, mode: str, effort: str, commands: Vec<protocol.HarnessCommand>, skills: Vec<str> },
+    /// A message of the model begins, with so many tokens to read.
+    Message { id: str, used: u64 },
+    /// It begins to write a call, whose input comes later.
+    Calling { id: str, name: str },
+    TextPiece { text: str },
+    ThinkingPiece { text: str },
+    /// Why the message ends, and what it wrote.
+    Stopping { reason: str, usage: protocol.Usage },
+    /// One finished part of a message, with all of it. `nested` when a subagent wrote it.
+    Whole { id: str, nested: bool, problem: str, parts: Vec<Piece> },
+    Results { results: Vec<CallResult> },
+    /// All that runs in the background now, in its words, and whether a subagent is among it.
+    Background { tasks: Vec<str>, has_agent: bool },
+    Ended { end: RunEnd },
+    /// One that we don't know, or don't need.
+    Other,
+    Nonsense,
+}
+
+@derive(Eq, Show)
+enum Piece { Text { text: str }, Thinking { text: str }, Call { id: str, name: str, input: str } }
+
+@derive(Eq, Show)
+struct CallResult { id: str, text: str, failed: bool }
+
+/// The `result` at the end of a turn.
+@derive(Eq, Show)
+struct RunEnd {
+    /// Its last text, or what went wrong.
+    text: str = ""
+    failed: bool = false
+    finish: protocol.Finish = .Complete
+    usage: protocol.Usage = protocol.Usage {}
+    /// Of the whole conversation so far, also of earlier runs (`agent-sdk/cost-tracking`).
+    total: Option<f64> = .None
+    /// The size of the context of each model that was used.
+    sizes: Vec<(str, u64)> = []
+}
+
+fn read_said(bytes: [u8]) -> Said {
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch { _ => return .Nonsense }
+    let n = doc.root()
+    if !n.is_object() { return .Nonsense }
+    let nested = n.get("parent_tool_use_id") is .Some(p) && p.is_str()
+    match text_at(n, "type", 100) {
+        "" => .Nonsense
+        "system" => match text_at(n, "subtype", 100) { "init" => read_beginning(n), "background_tasks_changed" => read_background(n), _ => .Other }
+        // Only the main conversation streams (`agent-sdk/streaming-output`).
+        "stream_event" => if nested { .Other } else if n.get("event") is .Some(e) { read_event(e) } else { .Other }
+        "assistant" => {
+            let .Some(m) = n.get("message") else { return .Other }
+            .Whole { id: text_at(m, "id", MAX_ID), nested, problem: text_at(n, "error", 100), parts: read_pieces(m) }
+        }
+        "user" => if n.get("message") is .Some(m) { .Results { results: read_results(m) } } else { .Other }
+        "result" => .Ended { end: read_end(n) }
+        _ => .Other
+    }
+}
+
+priv fn read_beginning(n: std.json.DocNode) -> Said {
+    let in_terminal = texts_in(n.get("terminal_slash_commands"))
+    // They are names only (`agent-sdk/typescript`, SDKSystemMessage).
+    let commands = [protocol.HarnessCommand { name: name.clone() } for name in texts_in(n.get("slash_commands")) if !in_terminal.contains(name) && !name.contains(" ")]
+    .Begins { session: text_at(n, "session_id", MAX_ID), mode: text_at(n, "permissionMode", 100), effort: text_at(n, "effort", 100), commands, skills: all_names(n) }
+}
+
+/// As they are, because what is asked about later is compared with them.
+priv fn all_names(n: std.json.DocNode) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in ["skills", "slash_commands"] {
+        let .Some(list) = n.get(key) else { continue }
+        let all = list.elems()
+        while list.is_array() && names.len() < 5000 && all.next(list) is .Some(x) { if x.as_str() is .Some(name) { names.push(name.clone()) } }
+    }
+    names
+}
+
+/// `agent-sdk/typescript`, SDKBackgroundTasksChangedMessage.
+priv fn read_background(n: std.json.DocNode) -> Said {
+    let tasks: Vec<str> = []
+    let has_agent = false
+    if n.get("tasks") is .Some(list) {
+        let all = list.elems()
+        while list.is_array() && tasks.len() < MAX_LIST && all.next(list) is .Some(t) { if text_at(t, "task_type", 100) == "local_agent" { has_agent = true }; let words = line_at(t, "description"); tasks.push(if words.is_empty() { "something without a name" } else { words }) }
+    }
+    .Background { tasks, has_agent }
+}
+
+priv fn texts_in(list: Option<std.json.DocNode>) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(l) = list else { return found }
+    let all = l.elems()
+    while l.is_array() && found.len() < MAX_LIST && all.next(l) is .Some(x) { let text = one_line(x.as_str() ?? ""); if !text.is_empty() { found.push(text) } }
+    found
+}
+
+/// An event of the Messages API.
+priv fn read_event(e: std.json.DocNode) -> Said {
+    match text_at(e, "type", 100) {
+        "message_start" => {
+            let .Some(m) = e.get("message") else { return .Other }
+            .Message { id: text_at(m, "id", MAX_ID), used: read_usage(m.get("usage")).input_tokens }
+        }
+        "content_block_start" => {
+            let .Some(b) = e.get("content_block") else { return .Other }
+            if text_at(b, "type", 100) == "tool_use" { .Calling { id: text_at(b, "id", MAX_ID), name: line_at(b, "name") } } else { .Other }
+        }
+        "content_block_delta" => {
+            let .Some(d) = e.get("delta") else { return .Other }
+            match text_at(d, "type", 100) {
+                "text_delta" => .TextPiece { text: any_text(d, "text") }
+                "thinking_delta" => .ThinkingPiece { text: any_text(d, "thinking") }
+                _ => .Other
+            }
+        }
+        "message_delta" => {
+            let .Some(d) = e.get("delta") else { return .Other }
+            .Stopping { reason: text_at(d, "stop_reason", 100), usage: read_usage(e.get("usage")) }
+        }
+        _ => .Other
+    }
+}
+
+priv fn any_text(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+
+priv fn read_pieces(m: std.json.DocNode) -> Vec<Piece> {
+    let found: Vec<Piece> = []
+    let .Some(list) = m.get("content") else { return found }
+    let all = list.elems()
+    while list.is_array() && found.len() < MAX_LIST && all.next(list) is .Some(b) {
+        match text_at(b, "type", 100) {
+            "text" => found.push(.Text { text: any_text(b, "text") })
+            "thinking" => found.push(.Thinking { text: any_text(b, "thinking") })
+            "tool_use" => {
+                let id = text_at(b, "id", MAX_ID)
+                if !id.is_empty() { found.push(.Call { id, name: line_at(b, "name"), input: if b.get("input") is .Some(i) { std.text.from_utf8_lossy(i.raw_bytes()) } else { "{}" } }) }
+            }
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn read_results(m: std.json.DocNode) -> Vec<CallResult> {
+    let found: Vec<CallResult> = []
+    let .Some(list) = m.get("content") else { return found }
+    let all = list.elems()
+    while list.is_array() && found.len() < MAX_LIST && all.next(list) is .Some(b) {
+        let id = text_at(b, "tool_use_id", MAX_ID)
+        if text_at(b, "type", 100) != "tool_result" || id.is_empty() { continue }
+        let text = ""
+        if b.get("content") is .Some(c) {
+            if c.is_str() { text = c.as_str() ?? "" }
+            let parts = c.elems()
+            while c.is_array() && text.len() < MAX_COMPARED && parts.next(c) is .Some(p) {
+                if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+                match text_at(p, "type", 100) { "text" => text.push(any_text(p, "text")), "image" => text.push("[An image that can't be shown here]"), _ => () }
+            }
+        }
+        found.push(CallResult { id, text: start_and_end(text, MAX_OUTPUT), failed: is_true(b.get("is_error")) })
+    }
+    found
+}
+
+/// Its input doesn't count what came from the cache (`agent-sdk/cost-tracking`), and ours does.
+priv fn read_usage(n: Option<std.json.DocNode>) -> protocol.Usage {
+    let .Some(u) = n else { return protocol.Usage {} }
+    let cached = count(u.get("cache_read_input_tokens"))
+    let written = count(u.get("cache_creation_input_tokens"))
+    let thought = if u.get("output_tokens_details") is .Some(d) { count(d.get("thinking_tokens")) } else { 0 }
+    let output = count(u.get("output_tokens"))
+    protocol.Usage { input_tokens: count(u.get("input_tokens")) + cached + written, output_tokens: output, cached_tokens: cached, cache_write_tokens: written, reasoning_tokens: std.num.min(thought, output) }
+}
+
+priv fn read_end(n: std.json.DocNode) -> RunEnd {
+    let subtype = text_at(n, "subtype", 100)
+    let end = RunEnd { usage: read_usage(n.get("usage")), text: start_and_end(any_text(n, "result"), MAX_OUTPUT) }
+    // A failed request has the subtype "success" too (`headless`, "Get structured output").
+    end.failed = is_true(n.get("is_error")) || !(subtype is "success" | "error_max_turns" | "error_max_budget_usd")
+    if end.text.is_empty() { end.text = std.text.join(texts_in(n.get("errors")), "\n") }
+    end.finish = if subtype is "error_max_turns" | "error_max_budget_usd" { .StepLimit } else { match text_at(n, "stop_reason", 100) { "max_tokens" => .MaxTokens, "refusal" => .Refused, _ => .Complete } }
+    if end.finish == .StepLimit { end.failed = false }
+    if text_at(n, "terminal_reason", 100).starts_with("aborted") { end.finish = .Cancelled; end.failed = false }
+    if n.get("total_cost_usd") is .Some(c) && c.as_f64() is .Some(total) && total >= 0.0 && total < 1000000000.0 { end.total = .Some(total) }
+    if n.get("modelUsage") is .Some(models) {
+        let all = models.fields()
+        while models.is_object() && end.sizes.len() < 50 && all.next(models) is .Some(f) { end.sizes.push((f.key_str(), count(f.value.get("contextWindow")))) }
+    }
+    end
+}
+
+/// The context of `model`, or of the only one that was used.
+fn RunEnd.size_for(e: RunEnd, model: str) -> u64 {
+    if e.sizes.find({ s => s.0 == model }) is .Some((_, size)) { return size }
+    if e.sizes.len() == 1 { e.sizes[0].1 } else { 0 }
+}
+
+// ------------------------------------------------------------------- calls
+
+/// The file that a call writes as a whole, whose old text belongs into its change.
+fn written_path(name: str, input: str) -> Option<str> {
+    if name != "Write" { return .None }
+    let doc = try { std.json.Doc.parse(input)? } catch { _ => return .None }
+    let path = any_text(doc.root(), "file_path")
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// What a file held before it is written.
+@derive(Eq, Show)
+enum Before { Nothing, Text { text: str }, Unreadable }
+
+/// A call for people. `input` is JSON.
+fn claude_call(id: str, name: str, input: str, nested: bool, before: Before) -> CallChange {
+    let call = CallChange { id: id.clone(), name: .Some(name.clone()), kind: .Some(kind_of_tool(name)) }
+    let title = name.clone()
+    let shown = input.clone()
+    let doc = try std.json.Doc.parse(input)
+    if move doc is .Ok(d) {
+        let n = d.root()
+        for key in ["command", "file_path", "notebook_path", "pattern", "url", "query", "skill", "description", "path"] {
+            let line = line_at(n, key)
+            if !line.is_empty() { title = line; break }
+        }
+        let path = any_text(n, "file_path")
+        if path.is_empty() { path = any_text(n, "notebook_path") }
+        if !path.is_empty() { call.paths = .Some([one_line(path)]); if path.len() > MAX_LINE { call.partial = true } }
+        let new = n.get(if name == "Write" { "content" } else { "new_string" })
+        let old = n.get("old_string")
+        if (name == "Write" || (name == "Edit" && old is .Some(o) && o.is_str())) && new is .Some(t) && t.is_str() {
+            let from: Option<str> = if name == "Edit" { if old is .Some(o) { o.as_str() } else { .None } } else { match before { .Text { text } => .Some(text.clone()), _ => .None } }
+            let to = t.as_str() ?? ""
+            let r = Rest {}
+            // The change has them, and as JSON nobody could read them.
+            r.fields(n, ["file_path", "content", "old_string", "new_string"])
+            if name == "Edit" && n.get("content") is .Some(c) { r.field("content", c) }
+            if name == "Write" { for key in ["old_string", "new_string"] { if n.get(key) is .Some(x) { r.field(key, x) } } }
+            if before == .Unreadable { if !r.text.is_empty() { r.text.push("\n") }; r.text.push("It takes the place of a file that can't be compared.") }
+            shown = r.text.clone()
+            call.partial = call.partial || !r.is_whole
+            if to.len() + (from ?? "").len() > MAX_COMPARED { call.diff = .Some(("[The change is too large to show]\n", true)) } else { call.diff = .Some(tools.show_change(shortened(path, MAX_LINE), from, to, MAX_DIFF)) }
+        }
+    }
+    call.title = .Some(if nested { "Subagent: $title" } else { title })
+    call.input = .Some(tools.visible(shortened(shown, MAX_INPUT)))
+    call.partial = call.partial || shown.len() > MAX_INPUT
+    call
+}
+
+priv fn kind_of_tool(name: str) -> protocol.HarnessToolKind {
+    match name {
+        "Read" | "NotebookRead" => .Read
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => .Edit
+        "Bash" | "PowerShell" | "Monitor" => .Run
+        "Glob" | "Grep" | "LS" | "ToolSearch" => .Search
+        "WebFetch" | "WebSearch" => .Fetch
+        _ => .Other
+    }
+}
+
+/// The steps of its list of things to do, which some models keep (`agent-sdk/typescript`, TodoWrite).
+fn read_todos(input: str) -> Option<Vec<protocol.PlanStep>> {
+    let doc = try { std.json.Doc.parse(input)? } catch { _ => return .None }
+    let .Some(list) = doc.root().get("todos") else { return .None }
+    if !list.is_array() { return .None }
+    let steps: Vec<protocol.PlanStep> = []
+    let all = list.elems()
+    while steps.len() < MAX_LIST && all.next(list) is .Some(t) {
+        let text = line_at(t, "content")
+        if !text.is_empty() { steps.push(protocol.PlanStep { text, state: match text_at(t, "status", 100) { "completed" => .Done, "in_progress" => .Working, _ => .Pending } }) }
+    }
+    .Some(steps)
+}
+
+/// The command that a call leaves running in the background, for people.
+fn background_command(name: str, input: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(input)? } catch { _ => return .None }
+    let n = doc.root()
+    if !is_true(n.get("run_in_background")) { return .None }
+    let command = line_at(n, "command")
+    .Some(if command.is_empty() { "$name ${line_at(n, "description")}".trim() } else { command })
+}
+
+// --------------------------------------------------------------- questions
+
+/// What the hook gets for `PermissionRequest` (`hooks`, "PermissionRequest input").
+@derive(Eq, Show)
+struct Asked {
+    tool: str
+    /// JSON.
+    input: str
+    /// All that has no place of its own on a card.
+    more: str = ""
+    is_whole: bool = true
+    choices: Vec<protocol.AnswerChoice> = []
+    /// What to remember with some of the choices, as JSON.
+    kept: Vec<(str, str)> = []
+    /// A subagent asks (`hooks`, "Common input fields").
+    nested: bool = false
+}
+
+const ALLOW: str = "allow"
+const REFUSE: str = "refuse"
+
+/// `.None` when it isn't such a question, which then can only be refused. `folder` is where it works.
+fn read_asked(text: str, folder: str) -> Option<Asked> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    let n = doc.root()
+    if text_at(n, "hook_event_name", 100) != "PermissionRequest" { return .None }
+    let tool = line_at(n, "tool_name")
+    if tool.is_empty() { return .None }
+    let .Some(input) = n.get("tool_input") else { return .None }
+    let a = Asked { tool, input: std.text.from_utf8_lossy(input.raw_bytes()), nested: n.get("agent_id") is .Some(_) }
+    let r = Rest {}
+    // Documented ones that say nothing about what it would do. Who asks and which server it is for aren't among them.
+    r.fields(n, ["session_id", "transcript_path", "cwd", "permission_mode", "hook_event_name", "tool_name", "tool_input", "permission_suggestions", "prompt_id", "scratchpad_dir", "effort", "model", "context_window"])
+    if n.get("cwd") is .Some(c) && c.as_str() != .Some(folder.clone()) { r.field("cwd", c) }
+    // It waits for an answer of its own form, which we don't have (`hooks`, "Allow with updatedInput").
+    if a.tool is "AskUserQuestion" | "ExitPlanMode" { r.text = "This can't be answered here. Refuse it, and write your answer as a message.${if r.text.is_empty() { "" } else { "\n" }}${r.text}" } else {
+        a.choices.push(protocol.AnswerChoice { id: ALLOW.clone(), name: "Allow once", kind: .AllowOnce })
+        if n.get("permission_suggestions") is .Some(list) && !list.is_null() {
+            let all = list.elems()
+            while list.is_array() && all.next(list) is .Some(s) {
+                let raw = std.text.from_utf8_lossy(s.raw_bytes())
+                if a.kept.len() < 8 && raw.len() <= 16384 && kept_words(s) is .Some(words) {
+                    let id = "keep-${a.kept.len()}"
+                    a.kept.push((id.clone(), raw))
+                    a.choices.push(protocol.AnswerChoice { id, name: words, kind: .AllowAlways })
+                } else { r.field("Claude Code also suggests, but it can't be chosen here", s) }
+            }
+            if !list.is_array() { r.field("permission_suggestions", list) }
+        }
+    }
+    a.choices.push(protocol.AnswerChoice { id: REFUSE.clone(), name: "Refuse", kind: .RefuseOnce })
+    a.is_whole = r.is_whole && r.text.len() <= MAX_INPUT
+    a.more = start_and_end(r.text, MAX_INPUT)
+    .Some(a)
+}
+
+/// What a suggestion would remember, in words that leave nothing out. `.None` when we don't know all that it means
+/// (`hooks`, "Permission update entries").
+priv fn kept_words(s: std.json.DocNode) -> Option<str> {
+    let place = match text_at(s, "destination", 100) {
+        // Guess: a run is a session here, so it ends with this reply.
+        "session" => "for this reply"
+        "localSettings" => "in this project, for you"
+        "projectSettings" => "in this project, for everyone"
+        "userSettings" => "in all projects"
+        _ => return .None
+    }
+    let words = match text_at(s, "type", 100) {
+        "addRules" => {
+            if !has_only(s, ["type", "rules", "behavior", "destination"]) || text_at(s, "behavior", 100) != "allow" { return .None }
+            let .Some(rules) = s.get("rules") else { return .None }
+            let names: Vec<str> = []
+            let all = rules.elems()
+            while rules.is_array() && all.next(rules) is .Some(rule) {
+                if !has_only(rule, ["toolName", "ruleContent"]) { return .None }
+                let tool = any_text(rule, "toolName")
+                let what = any_text(rule, "ruleContent")
+                if tool.is_empty() || (rule.get("ruleContent") is .Some(c) && !c.is_str()) { return .None }
+                names.push(if what.is_empty() { tool } else { "$tool($what)" })
+            }
+            if names.is_empty() { return .None }
+            "Always allow ${std.text.join(names, ", ")}"
+        }
+        "addDirectories" => {
+            if !has_only(s, ["type", "directories", "destination"]) { return .None }
+            let folders = texts_in(s.get("directories"))
+            if folders.is_empty() || folders.any({ f => f.ends_with("…") }) || (s.get("directories") is .Some(d) && d.len() != folders.len()) { return .None }
+            "Always allow work in ${std.text.join(folders, ", ")}"
+        }
+        "setMode" => {
+            if !has_only(s, ["type", "mode", "destination"]) { return .None }
+            // Nothing that asks less than its name says.
+            match text_at(s, "mode", 100) { "acceptEdits" => "Allow all edits", "plan" => "Allow, and go on only planning", "default" | "manual" => "Allow, and ask each time", _ => return .None }
+        }
+        _ => return .None
+    }
+    let line = "$words, $place"
+    if line.len() > MAX_LINE { .None } else { .Some(one_line(line)) }
+}
+
+/// The rules that a suggestion would add to the settings of the project, and the name of the file.
+fn project_rules(raw: str) -> Vec<(str, str)> {
+    let found: Vec<(str, str)> = []
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return found }
+    let s = doc.root()
+    let file = match text_at(s, "destination", 100) { "localSettings" => "settings.local.json", "projectSettings" => "settings.json", _ => return found }
+    if text_at(s, "type", 100) != "addRules" || text_at(s, "behavior", 100) != "allow" { return found }
+    let .Some(rules) = s.get("rules") else { return found }
+    let all = rules.elems()
+    while rules.is_array() && all.next(rules) is .Some(r) { let what = any_text(r, "ruleContent"); found.push((file.clone(), if what.is_empty() { any_text(r, "toolName") } else { "${any_text(r, "toolName")}($what)" })) }
+    found
+}
+
+/// What the hook prints. Anything but a clear yes is a no.
+fn decision_text(choice: Option<str>, kept: Vec<(str, str)>, why: str, ends: bool) -> str {
+    let decision = "{\"behavior\":\"deny\",\"message\":${std.json.encode(why)}${if ends { ",\"interrupt\":true" } else { "" }}}"
+    if choice is .Some(c) {
+        if c == ALLOW { decision = "{\"behavior\":\"allow\"}" }
+        else if kept.find({ k => k.0 == c }) is .Some((_, raw)) { decision = "{\"behavior\":\"allow\",\"updatedPermissions\":[$raw]}" }
+    }
+    // In one line, whatever a suggestion looked like.
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":$decision}}".replace("\r", " ").replace("\n", " ")
+}
+
+/// Whether two texts are the same JSON, whatever the order of their fields.
+fn is_same_json(a: str, b: str) -> bool {
+    if a == b { return true }
+    let x = try { std.json.Doc.parse(a)? } catch { _ => return false }
+    let y = try { std.json.Doc.parse(b)? } catch { _ => return false }
+    is_same_node(x.root(), y.root(), 0)
+}
+
+priv fn is_same_node(a: std.json.DocNode, b: std.json.DocNode, depth: u64) -> bool {
+    if depth > 50 { return false }
+    if a.is_object() {
+        if !b.is_object() || a.len() != b.len() { return false }
+        let all = a.fields()
+        while all.next(a) is .Some(f) {
+            let .Some(other) = b.get(f.key_str()) else { return false }
+            if !is_same_node(f.value, other, depth + 1) { return false }
+        }
+        return true
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at(i) else { return false }
+            let .Some(y) = b.at(i) else { return false }
+            if !is_same_node(x, y, depth + 1) { return false }
+        }
+        return true
+    }
+    if a.is_str() { return b.is_str() && a.as_str() == b.as_str() }
+    a.raw_bytes() == b.raw_bytes()
+}
+
+// ---------------------------------------------------------------- starting
+
+/// Settings that go beside the user's own (`cli-reference`, `--settings`), so that each question starts `program`
+/// with the path of our socket. Lists of hooks are added to those that are there (`settings`). One runs at the start,
+/// to prove that hooks run at all (`hooks`, "Disable or remove hooks"). With `guards`, it also asks before each skill
+/// and before it goes into a worktree, and doesn't take up settings, skills, commands or agents of the project that change while
+/// it runs (`hooks`, "PreToolUse" and "ConfigChange"): the user agreed to those that were there at the start.
+fn hook_settings(program: str, socket: str, guards: bool) -> str {
+    let all = "${hook_entry("PermissionRequest", "*", program, socket, "")},${hook_entry("SessionStart", "*", program, socket, START_HOOK)}"
+    if guards { all = "$all,${hook_entry("PreToolUse", "Skill|EnterWorktree", program, socket, TOOL_HOOK)},${hook_entry("ConfigChange", "project_settings|local_settings|skills", program, socket, CHANGE_HOOK)}" }
+    "{\"hooks\":{$all}}"
+}
+
+priv fn hook_entry(event: str, matcher: str, program: str, socket: str, about: str) -> str {
+    let args = if about.is_empty() { std.json.encode(socket) } else { "${std.json.encode(socket)},\"$about\"" }
+    // Milliseconds in 31 bits are the most that a timer of Node can wait. Without a limit of ours, it is 10 minutes.
+    "\"$event\":[{\"matcher\":\"$matcher\",\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode(program)},\"args\":[\"ask\",$args],\"timeout\":2147483,\"onFailure\":\"block\"}]}]"
+}
+
+/// What a `PreToolUse` question is about.
+@derive(Eq, Show)
+enum Guarded {
+    /// Empty when it doesn't say which.
+    Skill { name: str },
+    /// `.None` is a new one, which isn't there yet.
+    Worktree { path: Option<str> },
+}
+
+/// `.None` when it isn't such a question. Guess: a skill's name is in `skill`, as in rules for this tool (`skills`).
+/// A worktree's place is in `path` (`tools-reference`, "EnterWorktree tool behavior"). `folder` is where it works.
+fn read_guarded(text: str, folder: str) -> Option<Guarded> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    let n = doc.root()
+    if text_at(n, "hook_event_name", 100) != "PreToolUse" { return .None }
+    match line_at(n, "tool_name") {
+        "Skill" => .Some(.Skill { name: input_text(n, "skill") })
+        "EnterWorktree" => {
+            let path = input_text(n, "path")
+            let from = any_text(n, "cwd")
+            .Some(.Worktree { path: if path.is_empty() { .None } else if path.starts_with("/") { .Some(path) } else { .Some(std.path.normalize("${if from.starts_with("/") { from } else { folder }}/$path")) } })
+        }
+        _ => .None
+    }
+}
+
+priv fn input_text(n: std.json.DocNode, key: str) -> str { if n.get("tool_input") is .Some(i) { any_text(i, key) } else { "" } }
+
+/// Where a run begins, as the hook at its start says.
+fn read_start(text: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    if text_at(doc.root(), "hook_event_name", 100) != "SessionStart" { return .None }
+    .Some(any_text(doc.root(), "cwd"))
+}
+
+/// Answers that the usual checks may go on, without a word of ours.
+const NO_OPINION: str = "{}"
+
+/// What the hook before a tool prints, for an answer as `decision_text` writes it (`hooks`, "PreToolUse decision
+/// control").
+fn skill_decision(answer: str) -> str {
+    if answer.trim() == NO_OPINION { return NO_OPINION.clone() }
+    let allowed = false
+    let why = "BloodyHarness didn't allow this."
+    let read = try std.json.Doc.parse(answer)
+    if read is .Ok(doc) && doc.root().get("hookSpecificOutput") is .Some(out) && out.get("decision") is .Some(d) {
+        allowed = text_at(d, "behavior", 100) == "allow"
+        if !any_text(d, "message").is_empty() { why = any_text(d, "message") }
+    }
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"${if allowed { "allow" } else { "deny" }}\"${if allowed { "" } else { ",\"permissionDecisionReason\":${std.json.encode(why)}" }}}}"
+}
+
+/// `permission-modes`, "Available modes".
+fn claude_modes() -> Vec<protocol.HarnessChoice> {
+    [
+        protocol.HarnessChoice { id: "default", name: "Ask", description: "Asks before edits and most commands" }
+        protocol.HarnessChoice { id: "acceptEdits", name: "Accept edits", description: "Edits files in the project without asking" }
+        protocol.HarnessChoice { id: "plan", name: "Plan", description: "Looks around and plans, and changes nothing" }
+        protocol.HarnessChoice { id: "auto", name: "Auto", description: "Claude Code checks each action by itself, and asks seldom" }
+        protocol.HarnessChoice { id: "dontAsk", name: "Refuse instead of asking", description: "Does only what your rules allow" }
+        protocol.HarnessChoice { id: "bypassPermissions", name: "Bypass permissions", description: "Does everything without asking. Only for a machine that you can afford to lose" }
+    ]
+}
+
+/// `model-config`, "Adjust effort level". One that a model doesn't have falls back to another.
+fn claude_efforts() -> Vec<str> { ["low", "medium", "high", "xhigh", "max"] }
+
+/// `model-config`, "Model aliases". No command lists what an account can use. `default` isn't here: every
+/// harness can be used without a model, which the app calls "Default".
+fn claude_models() -> Vec<protocol.ModelInfo> {
+    [protocol.ModelInfo { id: a.clone(), name: b.clone() } for (a, b) in [
+        ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("fable", "Fable"), ("opusplan", "Opus to plan, Sonnet to work"), ("opus[1m]", "Opus, 1M context"), ("sonnet[1m]", "Sonnet, 1M context")
+    ]]
+}
+
+fn claude_can() -> protocol.HarnessCan { protocol.HarnessCan { models: true, efforts: true, modes: true, commands: true, resume: true, instructions: true } }
+
+/// The numbers at the start of "2.1.358 (Claude Code)".
+fn read_version(text: str) -> Option<Vec<u64>> {
+    let word = std.text.split(text.trim(), " ")[0].clone()
+    let parts: Vec<u64> = []
+    for p in std.text.split(word, ".") { parts.push((try std.num.parse_u64(p)).ok() ?? return .None) }
+    if parts.len() == 3 { .Some(parts) } else { .None }
+}
+
+fn is_older(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] < b[i] } }
+    false
+}

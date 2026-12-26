@@ -171,7 +171,7 @@ Sync the models of the **Mock** account first. Use a project whose permissions a
 
 `build/latest/bloodyharness --demo` shows pretend servers without any real machine: `build-box` works, `off-pi` is turned off, and `new-box` asks to install.
 
-You need a machine that `ssh` reaches from a terminal without asking for a password. Connect once in a terminal first, so that your computer knows it. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
+You need a machine that takes SSH connections. On a Mac, that is **System Settings > General > Sharing > Remote Login**. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
 
 - [ ] With only this computer, the app looks as before, apart from "Add a server…" at the bottom of the sidebar.
 - [ ] Add a server. Test shows each step. After saving, the app asks before it installs, and shows the progress.
@@ -222,6 +222,8 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 
 `build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
 
+- [ ] **Settings > Harnesses > Add harness** lists OpenCode, Codex, Gemini CLI and others by name. Those on this computer come first. Choose OpenCode and add it: you type nothing, and the test runs by itself.
+- [ ] Choose one that isn't installed. It shows a command to copy and the vendor's page, and what login or plan it needs.
 - [ ] In **Settings > Harnesses**, add an **ACP compatible** one with the full path of `build/latest/mock-harness`. **Test** shows five steps with a check mark.
 - [ ] Start a thread in a project and choose it in the list of models. Type `/`: it offers `review` and `init`.
 - [ ] Send `think`, `plan` and `tools`. Thinking, the plan and the cards look right.
@@ -229,6 +231,11 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
+- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered.
+- [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
+- [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
+- [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
@@ -308,10 +315,21 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Send it with a question. The tile stands above your message, and a click on it copies or saves the text.
 - [ ] Edit the message, take the file away and send. The version before still has it.
 - [ ] Add a file called `.env`. The tile asks first.
-- [ ] Add a picture. The tile says that only text files work for now.
 - [ ] Add a file, quit without sending and start again. It is still there.
 - [ ] Settings > General > Files in messages has the two limits.
 - [ ] **With a real model:** ask about something that is only in the file.
+
+## New: pictures in messages
+
+- [ ] Paste a part of the screen (⌃⇧⌘4, then ⌘V). A tile shows it small, with its size.
+- [ ] Add a photo with the paperclip. The tile says "made smaller", and a photo taken upright stands upright.
+- [ ] Send it. It stands above your message. A click shows it large, and Esc or a click beside it closes it. Save it.
+- [ ] Add an iPhone photo (HEIC). The tile says to save it as JPEG first.
+- [ ] Drag a picture from the files panel onto the conversation, or choose "Add to message" in its menu. It is a tile then. A folder only gives its name.
+- [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
+- [ ] Settings > General > Files in messages: another size, and "Keep the original size".
+- [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
+- [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## New: a panel over the whole window
 
@@ -322,6 +340,11 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
 - [ ] Right-click a file and add its name to the message. The conversation is back.
 
+## New: a connection that breaks while you send
+
+- [ ] With a server on another computer, turn off the network, send a message at once, and turn it on again after a minute. The message is there once, or back in the message box, never both.
+- [ ] Do the same with a message for the queue, and with one that you changed.
+
 ## New: a tidy thread list
 
 - [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
@@ -329,6 +352,23 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Drag the right edge of the list. Long titles show more. Double-click the edge: it has its usual width again. The width stays after a restart.
 - [ ] Do it once with the files open, once with them expanded, and in a narrow window.
 - [ ] **Settings > Appearance**: make the text of the thread list large and small. The icons follow.
+
+## New: servers with a password or a key file
+
+You need another machine. Tests can't log in with a real password.
+
+- [ ] Without a machine: in `build/latest/bloodyharness --demo`, add `pass-box` (its password is `tea`), `fresh-box` or `new-logout-box`. They ask as real ones do.
+- [ ] **Add a server…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
+- [ ] Type a wrong password first. It says so and asks again. **Show** shows what you type.
+- [ ] Click **Add**. Installing the server and connecting ask nothing again.
+- [ ] Turn the network off and on. It connects by itself, without a question.
+- [ ] Close and open the app. The server says "Needs your password", and only **Log in…** asks for it.
+- [ ] Open a folder of that machine as a project, and get a reply there.
+- [ ] Add Claude Code or another harness there in Settings. It is found without its full path if a terminal on that machine finds it. **On another Mac, Claude Code may say that you aren't logged in**, because it keeps its login in the keychain, which stays locked for SSH.
+- [ ] Linux: while a reply runs, close the app for a minute. The reply has gone on. If the app said before installing that the machine ends your programs, run the command that it shows there first.
+- [ ] A cloud machine with a new `.pem` file: choose it as **Key file**. The app says that others can read it. **Let only me read it** solves that.
+- [ ] A machine that works without anything still does.
+- [ ] If you have them: a code from an app, a security key.
 
 ## Not in this version
 

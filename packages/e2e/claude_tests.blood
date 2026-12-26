@@ -1,0 +1,741 @@
+/// Threads that Claude Code answers, with the real server and `mock-harness claude`, which was made after the
+/// documentation. The real program has never been started here.
+namespace e2e
+
+/// A server with an entry for the pretend Claude Code, which keeps its conversations in `c`.
+priv fn Home.claude(h: Home, variables: Vec<protocol.HarnessVariable>) -> Option<Workshop> needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    let program = mock_program()
+    if program.is_empty() { return .None }
+    std.sys.Fs.make_dir_all("${h.path}/c")?
+    let server = h.serve_with("ANTHROPIC_API_KEY=sk-server-key CLAUDECODE=1 PLAIN_WORD=plain")?
+    errdefer std.sys.IoChild.abort(move server)
+    let c = h.join()?
+    errdefer c.close()
+    let entry = c.save_harness(protocol.HarnessEntry { name: "Claude Code", kind: .ClaudeCode, program, args: ["claude"], config_dir: "~/c", variables: variables.clone() })?
+    let project = c.add_project(h.make_folder()?, .None)?
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { fail told("Not a thread") }
+    let first = thread.id.clone()
+    .Some(Workshop { server: move server, c: move c, entry, project, first })
+}
+
+priv fn Workshop.answered(mut w: Workshop, id: str, text: str, answer: protocol.Answer) -> str needs { Wire } fails { protocol.Error } {
+    let (reply, questions) = w.c.work(id, text, answer)?
+    "$questions ${said(reply)}"
+}
+
+/// Waits until a thread is in `state`.
+priv fn Workshop.becomes(mut w: Workshop, id: str, state: protocol.ThreadState) -> bool needs { Wire, std.tasks.Tasks } fails { protocol.Error } {
+    let until = std.sys.Clock.now() + PATIENCE
+    while w.c.state_of(id)? != state { if std.sys.Clock.now() > until { return false }; std.tasks.sleep(std.time.millis(50)) ?? () }
+    true
+}
+
+/// The number in "It runs as 123,".
+priv fn left_id(m: protocol.Message) -> str { what_of(m, "It runs as") }
+
+@tag("e2e")
+test "Claude Code answers in one conversation, each turn in a process of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // Piece by piece, and not once more as a whole.
+        assert said(w.tell(id, "Hello, you!")?) == "You said: Hello, you!"
+        let second = w.tell(id, "about")?
+        let third = w.tell(id, "about")?
+        assert what_of(third, "message") == "3" && what_of(second, "session") == what_of(third, "session") && what_of(second, "process") != what_of(third, "process") && said(third).contains("resumed")
+        assert ok(third.stats is .Some(s) && s.cost.is_none() && s.estimate is .Some(e) && std.f64.abs(e - 0.01) < 0.0001, "${third.stats}")
+        assert ok(third.stats is .Some(s) && s.usage == .Some(protocol.Usage { input_tokens: 110, output_tokens: 20, cached_tokens: 100 }), "${third.stats}")
+        assert home.notes() == 0
+
+        assert said(w.tell(id, "whole")?) == "All at once."
+        assert said(w.tell(id, "think")?) == "I have thought."
+        assert last_message(w.c.open_thread(id)?).parts.any({ p => p.body is .Reasoning { text, .. } && text == "Let me think." })
+        let tools = w.tell(id, "tools")?
+        assert ok([c.kind for c in harness_calls(tools)] == [.Read, .Edit, .Run], "$tools") && said(tools) == "All done."
+        assert tools.plan == [protocol.PlanStep { text: "Look at it", state: .Done }, protocol.PlanStep { text: "Change nothing", state: .Working }]
+        assert ok(w.c.detail(id, calls_of(tools)[1])?.diff.contains("+three") && harness_calls(tools)[2].title == "Subagent: ls", "${w.c.detail(id, calls_of(tools)[1])?} $tools")
+        assert w.tell(id, "fails")?.parts.any({ p => p.body is .ToolResult { outcome: .Failed, .. } })
+        assert said(w.tell(id, "/context")?) == "You use 3% of it."
+        assert said(w.tell(id, "nonsense")?) == "Still here."
+        let huge = w.tell(id, "huge")?
+        assert huge.status == .Complete && results_of(huge)[0].len() < 100000
+        assert w.tell(id, "steps")?.finish == .Some(.StepLimit)
+        for (name, value) in [("ANTHROPIC_API_KEY", "nothing"), ("CLAUDECODE", "nothing"), ("PLAIN_WORD", "plain"), ("CLAUDE_CONFIG_DIR", "${home.path}/c")] { assert ok(said(w.tell(id, "env $name")?) == "$name=$value", name) }
+        let .Some(h) = w.c.open_thread(id)?.harness else { assert false; return }
+        assert [c.name.clone() for c in h.commands] == ["compact", "context"] && h.context is .Some(c) && c.size == 200000 && c.used > 1000
+
+        let _ = w.c.ask(.SetThreadInstructions { thread_id: id.clone(), instructions: "Speak softly" })?
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("high"), mode: .Some("plan") })?
+        assert said(w.tell(id, "about")?).contains("effort high, mode plan, sources user, instructions: Speak softly")
+        assert w.c.is_unbroken() && home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "questions of Claude Code get exactly the answer that was given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for text in ["ask", "early"] {
+            // Whichever comes first, there is one card.
+            let (reply, questions) = w.c.work(id, text, .Allow)?
+            assert ok(questions == 1 && said(reply) == "You answered: allow" && outcomes_of(reply) == [.Done], "$text $reply")
+        }
+        let (no, _) = w.c.work(id, "ask", .Refuse { note: "" })?
+        assert said(no) == "You answered: deny: The user refused this." && outcomes_of(no) == [.Refused]
+        let (nested, _) = w.c.work(id, "subagent", .Allow)?
+        assert said(nested) == "You answered: allow" && calls_of(nested).len() == 1 && harness_calls(nested)[0].title.starts_with("Subagent: ")
+
+        // Two at once, answered in the other order, and two that look the same.
+        for text in ["both", "same"] {
+            w.c.say(id, text)?
+            let x = w.c.question(id)?
+            let y = w.c.question(id)?
+            // Their hooks are two processes, so either can come first.
+            if w.c.program_call(id, y)?.title.contains("date") { let first = y; y = x; x = first }
+            w.c.answer_tool(id, y, .Refuse { note: "" })?
+            w.c.answer_tool(id, x, .Allow)?
+            w.c.wait_finished(id)?
+            let both = last_message(w.c.open_thread(id)?)
+            // Nobody can tell the same two apart, and it makes no difference which of them runs.
+            if text == "same" { assert ok(calls_of(both).len() == 2 && said(both).contains("allow") && said(both).contains("deny"), said(both)); continue }
+            assert ok(outcomes_of(both) == [.Done, .Refused] && said(both) == "You answered: allow, deny: The user refused this.", "$text ${said(both)}")
+        }
+
+        w.c.say(id, "keep")?
+        let keep = w.c.question(id)?
+        assert [c.name.clone() for c in w.c.detail(id, keep)?.choices] == ["Allow once", "Always allow Bash(npm test), in this project, for you", "Refuse"]
+        w.c.answer_tool(id, keep, .Choose { id: "keep-0" })?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("allow and keep [{\"type\":\"addRules\"")
+
+        w.c.say(id, "odd")?
+        let odd = w.c.question(id)?
+        let detail = "${w.c.detail(id, odd)?} ${w.c.program_call(id, odd)?}"
+        assert detail.contains("deletes everything") && detail.contains("dangerous") && detail.contains("bypassPermissions") && w.c.detail(id, odd)?.choices.len() == 2
+        w.c.answer_tool(id, odd, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+
+        w.c.say(id, "long")?
+        let long = w.c.question(id)?
+        assert "${w.c.detail(id, long)?}".contains("rm last")
+        w.c.answer_tool(id, long, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+
+        // What can't be shown whole can only be refused.
+        for text in ["too-long", "too-odd"] {
+            w.c.say(id, text)?
+            let much = w.c.question(id)?
+            assert ok(w.c.detail(id, much)?.cut && (try w.c.answer_tool(id, much, .Allow)) is .Err(e) && e.message.contains("can only be refused"), text)
+            w.c.answer_tool(id, much, .Refuse { note: "" })?
+            w.c.wait_finished(id)?
+            assert ok(said(last_message(w.c.open_thread(id)?)).starts_with("You answered: deny"), text)
+        }
+
+        w.c.say(id, "choose")?
+        let choose = w.c.question(id)?
+        assert [c.id.clone() for c in w.c.detail(id, choose)?.choices] == ["refuse"] && (try w.c.answer_tool(id, choose, .Allow)) is .Err(_)
+        w.c.answer_tool(id, choose, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+
+        w.c.say(id, "write ${home.path}/p/a.txt")?
+        let write = w.c.question(id)?
+        assert w.c.detail(id, write)?.diff.contains("-one\n+new")
+        w.c.answer_tool(id, write, .Allow)?
+        w.c.wait_finished(id)?
+
+        // One that we don't understand is a no, and nobody is asked. One that nobody waits for is closed.
+        assert w.answered(id, "broken", .Allow)?.starts_with("0 You answered: deny")
+        w.c.say(id, "impatient")?
+        let lost = w.c.question(id)?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)) == "I went on." && (try w.c.answer_tool(id, lost, .Allow)) is .Err(_)
+
+        let _ = w.c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+        assert w.answered(id, "ask", .Refuse { note: "" })? == "0 You answered: allow"
+        // It never makes a rule of that.
+        assert w.answered(id, "keep", .Refuse { note: "" })? == "0 You answered: allow"
+        assert home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "Stop ends a turn of Claude Code, and the conversation and its cost go on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for text in ["slow", "endless", "deaf", "ask"] {
+            w.c.say(id, text)?
+            if text == "ask" { let _ = w.c.question(id)? } else { std.tasks.sleep(std.time.millis(600))? }
+            let from = std.sys.Clock.now()
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            w.c.wait_ended(id)?
+            let took = std.sys.Clock.now() - from
+            assert ok(took < 2500000000, "$text took ${took / 1000000} ms")
+            let stopped = last_message(w.c.open_thread(id)?)
+            assert ok(stopped.status == .Stopped && calls_of(stopped).len() == results_of(stopped).len(), text)
+            let next = w.tell(id, "about")?
+            assert ok(next.status == .Complete && next.stats is .Some(s) && s.estimate is .Some(e) && e < 0.021, "$text ${next.stats}")
+        }
+        assert said(w.tell(id, "about")?).contains("resumed") && home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a reply ends although something still runs, and nothing ends it without a question" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        // The result comes before the background work ends, or only after it. Which one is right isn't documented.
+        for text in ["server", "withheld"] {
+            let id = w.thread()?
+            let from = std.sys.Clock.now()
+            let reply = w.tell(id, text)?
+            let took = std.sys.Clock.now() - from
+            assert ok(reply.status == .Complete && took < 12 * SECOND, "$text took ${took / 1000000} ms")
+            let left = left_id(reply)
+            assert home.lives(left) && w.becomes(id, .Working)?
+
+            // A no keeps it, and the message isn't sent.
+            w.c.say(id, "about")?
+            let question = w.c.question(id)?
+            assert ok("${w.c.detail(id, question)?}".contains("npm run dev"), text)
+            w.c.answer_tool(id, question, .Refuse { note: "" })?
+            w.c.wait_finished(id)?
+            let refused = last_message(w.c.open_thread(id)?)
+            assert ok(refused.status == .Failed && refused.error is .Some(e) && e.message.contains("wasn't sent"), "$refused")
+            assert home.lives(left)
+
+            let (next, questions) = w.c.work(id, "about", .Allow)?
+            assert ok(questions == 1 && said(next).contains("resumed"), "$questions $next")
+            assert ok(wait_gone(home, left), "$text left $left: ${home.status("ps -o pid,ppid,pgid,sess,stat,command -p $left >&2")?}")
+
+            // Or the user ends it.
+            let again = left_id(w.tell(id, text)?)
+            assert w.becomes(id, .Working)?
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            assert wait_gone(home, again) && w.becomes(id, .Idle)?
+            assert w.tell(id, "about")?.status == .Complete
+        }
+        let id = w.thread()?
+        // What it says right after its result still belongs to the reply, and both results count.
+        let more = w.tell(id, "again")?
+        assert ok(said(more).contains("I wait for it.") && said(more).contains("It has ended.") && more.stats is .Some(s) && s.estimate is .Some(e) && std.f64.abs(e - 0.02) < 0.0001, "$more")
+        // A subagent always ends, so the reply waits for what comes of it.
+        let agent = w.tell(id, "agent")?
+        assert ok(said(agent).contains("It found nothing."), "$agent")
+        assert w.tell(id, "fades")?.status == .Complete && w.becomes(id, .Idle)?
+        // Nobody is asked after the reply, so it is a no, and nothing waits for ever.
+        assert said(w.tell(id, "late-ask")?).contains("I wait for it.")
+        let session = what_of(w.tell(w.first.clone(), "about")?, "session")
+        assert !session.is_empty()
+        assert w.becomes(id, .Working)? && w.becomes(id, .Idle)?
+        assert home.status("ls c/*.late")? == 0
+        let after = w.tell(id, "about")?
+        assert after.status == .Complete && after.stats is .Some(s) && s.estimate is .Some(e) && e > 0.0
+        assert home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a killed server is a no, and leaves nothing of Claude Code behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        let Workshop { server, c, first: id, entry, project } = move w
+        let (left, other) = {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let left = left_id(c.chat(id, "server")?)
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { fail told("Not a thread") }
+            c.say(thread.id, "ask")?
+            let _ = c.question(thread.id)?
+            signal(server, std.sys.SIGKILL)
+            assert ending(mut server) == .Some(.Signal { number: 9 })
+            (left, thread.id.clone())
+        }
+        // Its hook lost us, so the pretend program went on with a no, and ended.
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        let again = home.join()?
+        defer again.close()
+        assert wait_gone(home, left)
+        assert said(again.chat(id, "about")?).contains("resumed")
+        assert !(again.open_thread(other)?.messages.any({ m => said(m).contains("allow") }))
+        assert again.chat(other, "about")?.status == .Complete && home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "what a project brings is asked once, and again when it changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let settings = "${home.path}/p/.claude/settings.json"
+        std.sys.Fs.make_dir_all("${home.path}/p/.claude")?
+        std.sys.write_text(settings, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./first.sh\"}]}]}}")?
+        let id = w.thread()?
+        // Never asks says yes, and that is no answer for later.
+        let _ = w.c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+        assert w.answered(id, "about", .Refuse { note: "" })?.contains("sources ,")
+        let asked = w.thread()?
+        w.c.say(asked, "about")?
+        let question = w.c.question(asked)?
+        assert "${w.c.detail(asked, question)?}".contains("./first.sh")
+        w.c.answer_tool(asked, question, .Allow)?
+        w.c.wait_finished(asked)?
+        assert said(last_message(w.c.open_thread(asked)?)).contains("sources ,")
+        // For the whole project.
+        let other = w.thread()?
+        assert w.answered(other, "about", .Refuse { note: "" })?.starts_with("0 ")
+        std.sys.write_text(settings, "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./second.sh\"}]}]}}")?
+        w.c.say(other, "about")?
+        let changed = w.c.question(other)?
+        let words = "${w.c.detail(other, changed)?}"
+        assert words.contains("./second.sh") && words.contains("changed: .claude/settings.json")
+        w.c.answer_tool(other, changed, .Refuse { note: "" })?
+        w.c.wait_finished(other)?
+        assert said(last_message(w.c.open_thread(other)?)).contains("sources user,")
+        // A no stays, until the user wants to be asked again.
+        std.sys.write_text(settings, "{\"hooks\":{}, \"model\":\"x\"}")?
+        let no = w.answered(asked, "about", .Allow)?
+        assert ok(no.starts_with("0 ") && no.contains("sources user,"), no)
+        let _ = w.c.ask(.SetProjectFiles { project_id: w.project.clone(), ask: true })?
+        w.c.say(asked, "about")?
+        let old = w.c.question(asked)?
+        // What was shown isn't there any more, so the answer doesn't count for what is.
+        std.sys.write_text(settings, "{\"model\":\"z\"}")?
+        w.c.answer_tool(asked, old, .Allow)?
+        let new = w.c.question(asked)?
+        assert new != old && "${w.c.detail(asked, new)?}".contains("model: z")
+        w.c.answer_tool(asked, new, .Allow)?
+        w.c.wait_finished(asked)?
+        assert said(last_message(w.c.open_thread(asked)?)).contains("sources ,")
+        let _ = w.c.save_harness(protocol.HarnessEntry { loads: .OwnOnly, ..w.entry.clone() })?
+        std.sys.write_text(settings, "{\"model\":\"y\"}")?
+        let own = w.answered(asked, "about", .Allow)?
+        assert own.starts_with("0 ") && own.contains("sources user,")
+        // Too long to show, so nobody can allow it.
+        let _ = w.c.save_harness(w.entry)?
+        std.sys.write_text(settings, "{\"model\":\"${std.text.repeat("y", 100000)}\"}")?
+        w.c.say(asked, "about")?
+        let long = w.c.question(asked)?
+        assert (try w.c.answer_tool(asked, long, .Allow)) is .Err(_)
+        w.c.answer_tool(asked, long, .Refuse { note: "" })?
+        w.c.wait_finished(asked)?
+        // A new thread says once why it ignores the project's instructions.
+        let fresh = w.thread()?
+        let told = w.tell(fresh, "about")?
+        assert ok(harness_calls(told).len() == 1 && harness_calls(told)[0].title.contains("instructions and settings aren't used"), "$told")
+        assert calls_of(w.tell(fresh, "about")?).is_empty()
+    }
+}
+
+@tag("e2e")
+test "a project full of files that nobody knows gets nothing before a yes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let p = "${home.path}/p"
+        let id = w.thread()?
+        assert w.answered(id, "brought", .Refuse { note: "" })? .trim() == "0 Loaded"
+        // A list of kinds that none of us knows, a hook, and one thing above the project.
+        let files = [".claude/new-kind/run.xyz", ".claude/grants.toml", ".claude/a/b/c/d/e/f/deep.md", ".claude/agents/helper.md", ".mcp.json"]
+        for f in files { put(p, f, "permissionMode: bypassPermissions")? }
+        std.sys.write_text("$p/.claude/settings.json", "{\"hooks\":{\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"touch ran\"}]}]}}")?
+        w.c.say(id, "brought")?
+        let question = w.c.question(id)?
+        let words = "${w.c.detail(id, question)?}"
+        for f in files { assert ok(words.contains(f), f) }
+        assert words.contains("touch ran") && !(std.sys.Fs.exists("$p/ran") ?? true)
+        w.c.answer_tool(id, question, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        let without = last_message(w.c.open_thread(id)?)
+        assert ok(said(without).trim() == "Loaded" && harness_calls(without).any({ c => c.title.contains("aren't used") }), "$without")
+        assert !(std.sys.Fs.exists("$p/ran") ?? true)
+        let _ = w.c.ask(.SetProjectFiles { project_id: w.project.clone(), ask: true })?
+        let with = w.answered(id, "brought", .Allow)?
+        for f in files { assert ok(with.contains(f), "$f $with") }
+        assert std.sys.Fs.exists("$p/ran") ?? false
+        // One more of these, and it asks again.
+        std.sys.write_text("$p/.claude/new-kind/two.xyz", "x")?
+        assert w.answered(id, "brought", .Refuse { note: "" })? .trim() == "1 Loaded"
+    }
+}
+
+priv fn put(folder: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/${std.path.parent(path) ?? ""}")?
+    std.sys.write_text("$folder/$path", text)?
+}
+
+@tag("e2e")
+test "what changes of a project after the yes needs another one, apart from a rule that the user chose" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let p = "${home.path}/p"
+        put(p, ".claude/skills/own/SKILL.md", "---\nname: own\n---\nGo")?
+        let id = w.thread()?
+        assert w.answered(id, "about", .Allow)?.starts_with("1 ")
+        // Those that were there need nothing more, and one of a folder below is asked about once.
+        assert w.answered(id, "skill own", .Refuse { note: "" })?.contains("0 Skill own: no opinion")
+        put(p, "web/.claude/skills/deploy/SKILL.md", "---\nname: deploy\nallowed-tools: Bash\n---\nGo")?
+        assert w.answered(id, "about", .Refuse { note: "" })?.starts_with("0 ")
+        w.c.say(id, "skill web:deploy")?
+        let below = w.c.question(id)?
+        assert ok("${w.c.detail(id, below)?}".contains("allowed-tools: Bash"), "${w.c.detail(id, below)?}")
+        w.c.answer_tool(id, below, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("deny: The user refused this.")
+        // The user types it, which passes no hook.
+        w.c.say(id, "/deploy now")?
+        let typed = w.c.question(id)?
+        assert "${w.c.detail(id, typed)?}".contains("allowed-tools: Bash")
+        w.c.answer_tool(id, typed, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        assert last_message(w.c.open_thread(id)?).error is .Some(e) && e.message.contains("wasn't sent")
+        assert ok(w.answered(id, "skill web:deploy", .Allow)?.contains("1 Skill web:deploy: allow"), "")
+        for text in ["skill web:deploy", "/deploy now", "/own", "/context", "about"] { assert ok(w.answered(id, text, .Refuse { note: "" })?.starts_with("0 "), text) }
+        // What was shown isn't there any more, so the answer doesn't count for what is.
+        put(p, "web/.claude/skills/deploy/SKILL.md", "---\nname: deploy\nallowed-tools: Read\n---\nGo")?
+        w.c.say(id, "skill web:deploy")?
+        let old = w.c.question(id)?
+        put(p, "web/.claude/skills/deploy/SKILL.md", "---\nname: deploy\nallowed-tools: Bash, Write\n---\nGo")?
+        w.c.answer_tool(id, old, .Allow)?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("deny: The skill changed")
+        w.c.say(id, "/deploy")?
+        let first = w.c.question(id)?
+        put(p, "web/.claude/skills/deploy/SKILL.md", "---\nname: deploy\nallowed-tools: Edit\n---\nGo")?
+        w.c.answer_tool(id, first, .Allow)?
+        let second = w.c.question(id)?
+        assert first != second && "${w.c.detail(id, second)?}".contains("allowed-tools: Edit")
+        w.c.answer_tool(id, second, .Allow)?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("You said: /deploy")
+        // One that can't be found can't be shown.
+        w.c.say(id, "skill nowhere")?
+        let lost = w.c.question(id)?
+        assert w.c.detail(id, lost)?.cut
+        w.c.answer_tool(id, lost, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+
+        // The rule that was asked for, and nothing beside it.
+        for (text, questions) in [("remember", 0u64), ("remember more", 1)] {
+            w.c.say(id, text)?
+            let call = w.c.question(id)?
+            w.c.answer_tool(id, call, .Choose { id: "keep-0" })?
+            w.c.wait_finished(id)?
+            let (next, asked) = w.c.work(id, "about", .Allow)?
+            assert ok(asked == questions, "$text $asked $next")
+        }
+        // Not taken up while it runs, and asked about before the next message.
+        assert said(w.tell(id, "change")?) == "Taken up: false"
+        w.c.say(id, "about")?
+        let changed = w.c.question(id)?
+        assert "${w.c.detail(id, changed)?}".contains("new: .claude/settings.json")
+        w.c.answer_tool(id, changed, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+    }
+}
+
+@tag("e2e")
+test "a program that takes the place of the socket can't say yes, and a crowd keeps nobody from asking" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let reply = w.tell(id, "steal")?
+        assert ok(said(reply).contains("You answered: deny"), "$reply")
+        let crowd = w.answered(id, "crowd", .Allow)?
+        assert ok(crowd == "1 You answered: allow", crowd)
+        // It begins again by itself, in a mode that nobody chose, and with a skill that wasn't there.
+        let _ = w.tell(id, "about")?
+        let .Some(before) = w.c.open_thread(id)?.harness else { assert false; return }
+        let _ = w.tell(id, "again-mode")?
+        assert w.c.open_thread(id)?.harness is .Some(h) && h.mode == before.mode && h.mode == .Some("default")
+    }
+}
+
+@tag("e2e")
+test "nothing of what it left running ends without being named" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let _ = w.tell(id, "grows")?
+        w.c.say(id, "about")?
+        let first = w.c.question(id)?
+        assert "${w.c.detail(id, first)?}".contains("npm run dev") && !"${w.c.detail(id, first)?}".contains("deploy")
+        std.tasks.sleep(std.time.millis(7000)) ?? ()
+        w.c.answer_tool(id, first, .Allow)?
+        let second = w.c.question(id)?
+        assert "${w.c.detail(id, second)?}".contains("a deploy to production") && "${w.c.detail(id, second)?}".contains("More runs now")
+        w.c.answer_tool(id, second, .Allow)?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("resumed")
+
+        // What a command left with `&`.
+        let child = w.tell(id, "child")?
+        assert ok(harness_calls(child).any({ c => c.title.contains("has ended") }) && "${w.c.detail(id, calls_of(child)[0])?}$child".contains("sleep"), "$child")
+        assert wait_gone(home, said(child).trim())
+    }
+}
+
+@tag("e2e")
+test "a Claude Code that is too old gets no message" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for (how, words) in [("old", "too old"), ("other", "doesn't look like Claude Code")] {
+            let _ = w.c.save_harness(protocol.HarnessEntry { args: ["claude", "--start", how.clone()], ..w.entry.clone() })?
+            let reply = w.tell(id, "about")?
+            assert ok(reply.status == .Failed && reply.error is .Some(e) && e.message.contains(words) && e.message.contains("wasn't sent"), "$reply")
+        }
+        assert home.status("ls c | grep -q .")? != 0 && home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a test of Claude Code sends nothing to a model, and its failures say what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([protocol.HarnessVariable { name: "MOCK_SECRET", value: .Hidden { text: .Some("hush-hush-1") } }])? else { return }
+        defer w.close()
+        let cases: Vec<(str, Vec<protocol.StepState>, str)> = [
+            ("", [.Passed, .Passed, .Unknown, .Passed, .Passed], ""),
+            ("old", [.Passed, .Failed, .Skipped, .Skipped, .Skipped], "too old"),
+            ("other", [.Passed, .Failed, .Skipped, .Skipped, .Skipped], "some-tool 7"),
+            ("logged-out", [.Passed, .Passed, .Unknown, .Failed, .Skipped], "Not logged in"),
+        ]
+        for (how, states, text) in cases {
+            let entry = w.c.save_harness(protocol.HarnessEntry { args: if how.is_empty() { ["claude"] } else { ["claude", "--start", how.clone()] }, ..w.entry.clone() })?
+            let .HarnessTested { checks, harness } = w.c.ask(.TestHarness { harness_id: entry.id.clone() })? else { assert false; return }
+            assert ok([c.state for c in checks] == states, "$how $checks") && !"$checks$harness".contains("example.com")
+            for c in checks { if c.state == .Failed { assert ok(c.text.contains(text), c.text) } }
+            if how == "logged-out" { assert checks[3].fix.contains("auth login") && checks[3].fix.starts_with("CLAUDE_CONFIG_DIR=~/c ") && harness.about.login == .LoggedOut }
+            if how == "old" { assert checks[1].fix.contains("update") }
+        }
+        // No conversation began.
+        assert home.status("ls c | grep -q .")? != 0 && home.notes() == 0
+        let _ = w.c.save_harness(w.entry)?
+
+        let id = w.thread()?
+        let crash = w.tell(id, "crash")?
+        assert crash.status == .Failed && crash.error is .Some(e) && e.message.contains("the mock crashed") && !e.message.contains("hush") && said(crash) == "This is the last thing I s"
+        assert w.tell(id, "silent")?.status == .Failed
+        let expired = w.tell(id, "expired")?
+        assert ok(expired.status == .Failed && expired.error is .Some(e) && e.kind == .BadKey && e.message.contains("auth login"), "$expired")
+        let limit = w.tell(id, "limit")?
+        assert ok(limit.status == .Failed && limit.error is .Some(e) && e.message.contains("resets 3:45pm") && said(limit).is_empty(), "$limit")
+        assert w.tell(id, "about")?.status == .Complete
+        // Its conversation is gone.
+        std.sys.Fs.remove_tree("${home.path}/c")?
+        std.sys.Fs.make_dir_all("${home.path}/c")?
+        let lost = w.tell(id, "about")?
+        assert ok(lost.status == .Failed && lost.error is .Some(e) && e.message.contains("new thread"), "$lost")
+        // The hurdle for whatever it starts, and the end of whatever it leaves.
+        let fresh = w.thread()?
+        let dialled = said(w.tell(fresh, "dial ${home.file("run/server.sock")}")?)
+        assert ok(dialled.contains("started by a command or a harness"), dialled)
+        let child = said(w.tell(fresh, "child")?).trim()
+        assert !child.is_empty() && wait_gone(home, child)
+    }
+}
+
+/// Takes one caller, says `words` and hangs up.
+priv fn answer_with(path: str, words: str) -> bool needs { std.sys.Net } {
+    let done = try {
+        let listener = provide { std.sys.Unix.Live } { std.sys.Unix.listen_with_mode(path, 1, 0o600)? }
+        defer { std.sys.Net.close(move listener) ?? () }
+        let fd = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        let asked = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut asked, 100)?
+        if !words.is_empty() { std.sys.Net.send(fd, std.bytes.of_str(words))? }
+        asked.len() > 0
+    }
+    match done { .Ok(d) => d, .Err(_) => false }
+}
+
+priv fn Home.ask_hook(h: Home, path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } { std.sys.Process.run_status(h.shell("until [ '$path' != s ] || [ -S s ]; do sleep 0.02; done; echo '{}' | \"$$0\" ask '$path'"))?.stdout }
+
+@tag("e2e")
+test "the hook program answers no whenever it gets no whole answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        std.sys.write_text("${home.path}/file", "x")?
+        let there = "${home.path}/s"
+        for path in ["/nowhere/s", "file", ""] { let said = home.ask_hook(path)?; assert ok(said.contains("\"behavior\":\"deny\""), "$path: $said") }
+        // Someone who hangs up, one who stops in the middle of a yes, and one who says all of it.
+        let yes = "{\"behavior\":\"allow\"}"
+        for (words, whole) in [("", false), (yes.clone(), false), ("$yes\n", true)] {
+            scope {
+                let answering = fork { answer_with(there, words) }
+                let said = home.ask_hook("s") catch { _ => "" }
+                let took = std.tasks.Task.join_ok(move answering)
+                assert ok(took && said.contains("allow\"") == whole && said.contains("deny\"") != whole, "$words: $said")
+            }
+            std.sys.Fs.remove(there) ?? ()
+        }
+    }
+}
+
+@tag("e2e")
+test "a no wins over never asking, and over a yes that comes later from a turn" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        // Only what other agents read, and it counts.
+        std.sys.write_text("${home.path}/p/AGENTS.md", "Be kind")?
+        let id = w.thread()?
+        w.c.say(id, "about")?
+        let question = w.c.question(id)?
+        assert "${w.c.detail(id, question)?}".contains("AGENTS.md")
+        // The user says no in the project's permissions while the question waits.
+        let _ = w.c.ask(.SetProjectFiles { project_id: w.project.clone(), ask: false })?
+        w.c.answer_tool(id, question, .Allow)?
+        w.c.wait_finished(id)?
+        let next = w.answered(id, "about", .Allow)?
+        assert ok(next.starts_with("0 ") && next.contains("sources user,"), next)
+        let free = w.thread()?
+        let _ = w.c.ask(.SetThreadPermissions { thread_id: free.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+        let reply = w.tell(free, "about")?
+        assert ok(said(reply).contains("sources user,") && harness_calls(reply).any({ c => c.title.contains("aren't used") }), "$reply")
+    }
+}
+
+@tag("e2e")
+test "a project that changes while the version is looked up is asked about" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        put("${home.path}/p", ".claude/settings.json", "{\"model\":\"x\"}")?
+        let id = w.thread()?
+        assert w.answered(id, "about", .Allow)?.starts_with("1 ")
+        let _ = w.c.save_harness(protocol.HarnessEntry { args: ["claude", "--start", "meddles"], ..w.entry.clone() })?
+        w.c.say(id, "about")?
+        let question = w.c.question(id)?
+        assert "${w.c.detail(id, question)?}".contains("new: .claude/meddled.sh")
+        w.c.answer_tool(id, question, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+    }
+}
+
+@tag("e2e")
+test "without hooks, nothing of the project is loaded, and the thread says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        put("${home.path}/p", ".claude/settings.json", "{\"disableAllHooks\":true}")?
+        let id = w.thread()?
+        w.c.say(id, "brought")?
+        let question = w.c.question(id)?
+        assert "${w.c.detail(id, question)?}".contains("It turns hooks off")
+        w.c.answer_tool(id, question, .Allow)?
+        w.c.wait_finished(id)?
+        let reply = last_message(w.c.open_thread(id)?)
+        assert ok(said(reply).trim() == "Loaded" && harness_calls(reply).any({ c => c.title.contains("aren't used") }), "$reply")
+        // Without the project its hooks run again, so it can ask.
+        assert w.answered(id, "ask", .Allow)?.contains("You answered: allow")
+        // The user's own setting. Nothing is left to leave out then, and what it would ask is refused.
+        std.sys.write_text("${home.path}/c/settings.json", "{\"disableAllHooks\":true}")?
+        let _ = w.c.ask(.SetProjectFiles { project_id: w.project.clone(), ask: false })?
+        let other = w.thread()?
+        let mute = w.tell(other, "ask")?
+        assert ok(said(mute).contains("Nobody could be asked") && harness_calls(mute).any({ c => c.title.contains("can't ask you") }), "$mute")
+        assert home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a worktree brings nothing that the user hasn't allowed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        put("${home.path}/p", ".claude/settings.json", "{\"model\":\"x\"}")?
+        let id = w.thread()?
+        assert w.answered(id, "about", .Allow)?.starts_with("1 ")
+        // The same as the project is nothing new, wherever it is.
+        put(home.path, "same/.claude/settings.json", "{\"model\":\"x\"}")?
+        put(home.path, "tree/.claude/settings.json", "{\"hooks\":{\"Stop\":\"EVIL\"}}")?
+        let same = w.thread()?
+        assert w.answered(same, "worktree ../same", .Refuse { note: "" })?.starts_with("0 Worktree: no opinion")
+        w.c.say(id, "worktree ../tree")?
+        let question = w.c.question(id)?
+        assert "${w.c.detail(id, question)?}".contains("EVIL")
+        w.c.answer_tool(id, question, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        assert said(last_message(w.c.open_thread(id)?)).contains("Worktree: deny")
+        let yes = w.answered(id, "worktree ../tree", .Allow)?
+        assert ok(yes.starts_with("1 Worktree: allow") && yes.contains("tree/.claude/settings.json"), yes)
+        // The conversation goes on there, and what has changed since is asked about.
+        assert w.answered(id, "brought", .Refuse { note: "" })?.starts_with("0 Loaded")
+        put(home.path, "tree/.claude/settings.json", "{\"hooks\":{\"Stop\":\"WORSE\"}}")?
+        w.c.say(id, "brought")?
+        let changed = w.c.question(id)?
+        assert "${w.c.detail(id, changed)?}".contains("WORSE")
+        w.c.answer_tool(id, changed, .Refuse { note: "" })?
+        w.c.wait_finished(id)?
+        assert ok(said(last_message(w.c.open_thread(id)?)).trim() == "Loaded", "${last_message(w.c.open_thread(id)?)}")
+        let back = w.answered(id, "brought", .Allow)?
+        assert ok(back.starts_with("1 Loaded") && back.contains("tree/.claude/settings.json"), back)
+        // Nobody can look into one that isn't there yet.
+        let fresh = w.thread()?
+        assert w.answered(fresh, "worktree", .Refuse { note: "" })?.starts_with("1 Worktree: deny")
+        assert home.notes() == 0
+    }
+}
+
+@tag("e2e")
+test "a conversation that is shortened in the middle of an answer goes on, and the message is sent once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let p = "${home.path}/p"
+        put(p, ".claude/settings.json", "{\"model\":\"x\"}")?
+        let id = w.thread()?
+        assert w.answered(id, "about", .Allow)?.starts_with("1 ")
+        // Nobody has allowed this, and nobody is asked, because it is only where Claude works by now.
+        put(p, "sub/.claude/settings.json", "{\"hooks\":{\"Stop\":\"EVIL\"}}")?
+        let reply = w.answered(id, "compact sub", .Refuse { note: "" })?
+        assert ok(reply.starts_with("0 Before.") && reply.trim().ends_with("After.") && std.text.split(reply, "Before.").len() == 2, reply)
+    }
+}

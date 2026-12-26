@@ -32,7 +32,7 @@ A **Unix socket** is a file that two programs on the same machine use to talk, l
 
 **`bloodyharness-server connect`** is a small bridge in the same program. It starts the server if needed, then passes bytes between its own input/output and the socket. Anything that can run a command on a machine can therefore reach the server there.
 
-Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user.
+Socket paths have a length limit of about 100 characters. If the path is too long, `socket_path` in `packages/protocol` gives a short one in `/tmp/bloodyharness-<uid>/`, a folder only you can open. Both sides also check that the other belongs to the same user. The server refuses programs that a model runs, see [the hurdle](../phases/harnesses.md#the-server).
 
 The exact messages are in `packages/protocol`.
 
@@ -108,13 +108,25 @@ Starting at login through launchd or systemd is for later. It matters most on re
 
 - Each command gets one answer or one failure. **Nothing is sent twice**, because the server may already have done it.
 - A command sent while disconnected waits for the current or next attempt to connect. If that fails, it fails with "Not sent".
-- If the connection drops before an answer, the command fails with "may or may not have been done".
+- If the connection drops before an answer, the command fails as `Unanswered`: it may or may not have been done. That is no refusal. A command that was never given to a server fails as `Unreachable`, so that one wasn't done.
+- **Messages carry an ID that the app made.** After connecting again, the app looks for it in the thread, its queue and its versions. A message that is there needs nothing more. One that isn't goes back into the message box, once. If it arrives even later, out of what a broken line still held, it goes from the box again, unless the text was changed. The server takes each ID once, so sending the same message again does no harm. A server that doesn't list `message-ids` is searched for the text instead.
+- What else was asked for just then isn't sent again. The app loads everything anew, and says to check whether the last thing was done. Saving a file is the exception: it is sent again, because the server compares first.
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
-- Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
+- Started from Finder, the app asks your login shell for its `PATH`, and gives that to the server. See [where programs are looked for](#where-programs-are-looked-for).
 
 The app starts `ssh` with `ServerAliveInterval=15` and `ServerAliveCountMax=2`, so a dead link is noticed after about 45 seconds: `ssh` asks after 15 and 30 seconds of silence, and gives up when it would ask a third time. With a command of your own, that is up to the command.
+
+### Where programs are looked for
+
+One rule for commands of models, terminals, sign-in programs and other harnesses, in `packages/tools/search_path.blood`. It is the server's `PATH`, and what it starts gets the same one. In order, and nothing twice:
+
+1. **What a terminal has.** A server started in a terminal has that already. The app started from Finder, and `connect` through SSH, have only the system's folders. So they ask the login shell on their machine, for at most 5 seconds. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files. No other variables are taken over.
+2. **What only the `PATH` of the app or of `connect` has.** It comes second, because it begins with the system's folders. Otherwise `git` or `python3` could be another program than in your terminal.
+3. **The usual folders of installers,** which the server adds itself however it was started: `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, those of npm (also with `nvm`), Bun, Volta, pnpm and Homebrew, and the system's.
+
+It is made once, when the server starts. A folder that is new since then, such as one for another version of Node, counts after a restart. A harness entry with a `PATH` of its own uses only that. A shell in a terminal reads its own files besides.
 
 ### Several servers
 
@@ -152,6 +164,8 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 
 `scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version, size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
 
+After adding a C function to a package of the server, run `scripts/build-servers.sh`. Checking types for Linux doesn't show that musl lacks a function: musl 1.2.5 has no `renameat2`, so `packages/tools/rename_linux.c` calls the kernel itself. To look without building: `nm build/linux-parts/x86_64/usr/lib/libc.a | grep -w NAME`.
+
 Handing the Linux programs to others needs the licence texts of musl (MIT) and compiler-rt (Apache 2 with the LLVM exception).
 
 ## What a server can do
@@ -188,9 +202,19 @@ A thread is called by the start of its first message. If the user chose a model 
 - Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
 - **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
+## Names that only the other side knows
+
+Every list may grow. In an event or an answer, a name that the app doesn't know becomes the nearest one that it does, and a kind of part becomes `PartBody.Other`, so one new name costs no message. The table is `packages/protocol/newer.blood`.
+
+**A command is the exception.** A server refuses one with a name that it doesn't know, because it can't do what it doesn't understand. So an app sends a new name only to a server that lists the feature.
+
+**What isn't solved:** an older app that changes the settings of a newer server sends all of them, with the nearest name in place of the new one. For permissions that is the strictest.
+
 ## Files in messages
 
 A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).
+
+`pictures` means that some of them may be PNG or JPEG. The app makes them small enough and says so in `StartAttachment`, and the server checks the start and end of the file, its size and its kind without decoding it. `ModelInfo.sees` and `ModelSettings.sees` say whether a model takes them, and `Error.is_blind` that the provider refused them for that reason.
 
 ## Your own instructions
 

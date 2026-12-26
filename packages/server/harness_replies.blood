@@ -27,6 +27,8 @@ struct HarnessReply {
     kept: Map<str, u64> = Map.new()
     /// The user chose an effort or a mode while it was written.
     chosen: bool = false
+    /// What the project had as the user's answer about its files when the turn began, or got from this turn since.
+    files: Option<protocol.ProjectFiles> = .None
 }
 
 struct HarnessQuestion {
@@ -52,15 +54,15 @@ fn prepare_for_harness(from: protocol.Thread, start: Start) -> Prepared needs { 
     let replaces: Option<str> = .None
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: entry.id.clone(), model: thread.model.clone(), created_at: now }
     match start {
-        .Send { text, attachments } => {
+        .Send { text, attachments, id } => {
             check_attachments(thread, attachments)?
             if thread.title.is_empty() { thread.title = tidy(text, TITLE_CHARS) }
-            add_message(mut thread, text, [], now)?
+            add_message(mut thread, text, [], id, now)?
         }
         .Queued { queued_id } => {
             let next = thread.queue.messages.try_remove(find_queued(thread.queue, queued_id)?) ?? fail error(.Internal, "No message")
             thread.queue.paused = false
-            add_message(mut thread, next.text, [], now)?
+            add_message(mut thread, next.text, [], next.id, now)?
         }
         .Edit { .. } | .Again { .. } => fail error(.Invalid, "This harness can't go back to an earlier message. Send a new one")
         // The harness remembers the first try, and gets the message once more.
@@ -110,12 +112,14 @@ priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn nee
     let .Some(thread) = found else { fail error(.Busy, "The reply had ended") }
     let entry = usable_harness(thread.account_id)?
     let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].harness.files = project.harness_files.clone() } })
     let own = thread.harness ?? protocol.ThreadHarness {}
     let last = thread.messages.len() - 1
     // One that goes on after a pause has parts already.
     let text = if thread.messages[last].parts.is_empty() { text_of(thread.messages[last - 1]) } else { "Continue" }
     protocol.HarnessTurn {
-        start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), text, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone()
+        start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), text, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone(), spent: own.spent, project_files: project.harness_files.clone()
+        never_asks: protocol.mode_for(thread.permissions, project.permissions, core.settings().tools.permissions).0 == .NeverAsk
         instructions: instructions([core.settings().instructions, .Some(project.instructions.clone()), .Some(thread.instructions.clone())])
     }
 }
@@ -140,11 +144,12 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
     core.state.with({ mut s => s.tools_at_work += 1 })
     let tries = 0u64
     let result: Result<protocol.HarnessEnding, protocol.Error> = loop {
-    let is_checked = false
+    let checked: Option<u32> = .None
     let is_old = false
     let got = try protocol.OtherHarnesses.turn(turn, cancel.token(), { program =>
-        // The entry can have changed since it was read. From here on, a change ends the program after its turn.
-        if program is .Runs { .. } && !is_checked { is_checked = true; if !core.is_current(turn.start) { is_old = true; return false } }
+        // The entry can have changed since it was read, also while an earlier program of this turn ran or asked. Once
+        // one runs, a change ends it after its turn.
+        if program is .Runs { record } && checked != .Some(record.session) { checked = .Some(record.session); if !core.is_current(turn.start) { is_old = true; return false } }
         core.note_program(turn.thread_id, program)
     }, { event =>
         let now = std.sys.Clock.now()
@@ -213,6 +218,8 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
         .Plan { steps } => core.set_plan(reply_id, steps)
         .Session { id } => core.change_harness(reply_id, { mut h, _chosen => h.session_id = id.clone() })
         .Context { context } => core.change_harness(reply_id, { mut h, _chosen => h.context = .Some(context) })
+        .Spent { total } => core.change_harness(reply_id, { mut h, _chosen => h.spent = .Some(total) })
+        .ProjectFiles { files } => core.take_project_files(reply_id, files)
         .Offers { can, efforts, modes, commands, effort, mode } => core.change_harness(reply_id, { mut h, chosen =>
             h.can = can
             h.efforts = [e.clone() for e in efforts[0..std.num.min(efforts.len(), 50)]]
@@ -225,6 +232,14 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
         })
     }
     .None
+}
+
+/// An answer that the mode gave counts only as long as the mode does, so it isn't kept.
+priv fn Core.take_project_files(core: Core, reply_id: str, files: protocol.ProjectFiles) needs { protocol.Store } {
+    let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some((s.active[i].thread.permissions.clone(), s.active[i].thread.project_id.clone())), .None => Option.None } })
+    let .Some((rules, .Some(project_id))) = found else { return }
+    let .Ok(project) = try find_project(project_id) else { return }
+    if protocol.mode_for(rules, project.permissions, core.settings().tools.permissions).0 != .NeverAsk { core.keep_project_files(reply_id, project_id, files) }
 }
 
 priv fn Core.change_harness(core: Core, reply_id: str, change: |mut protocol.ThreadHarness, bool| -> ()) {

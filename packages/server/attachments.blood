@@ -6,10 +6,13 @@
 namespace server
 
 /// Half of a file for a message.
-struct Upload { id: str, name: str, writer: str, hash: str, bytes: u64, have: u64 = 0 }
+struct Upload { id: str, name: str, media_type: str, is_smaller: bool, writer: str, hash: str, bytes: u64, have: u64 = 0 }
 
 /// More at once are only those that nobody goes on with.
 priv const MAX_UPLOADS: u64 = 100u64
+/// Anthropic's limits for a request with many pictures.
+priv const MANY_PICTURES: u64 = 20u64
+priv const MOST_OF_MANY: u64 = 3000u64
 priv const DAY_MS: i64 = 86400000i64
 
 /// `1.5 MB`, and so on.
@@ -20,19 +23,23 @@ fn size_words(bytes: u64) -> str {
     if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
 }
 
-fn Core.start_attachment(core: Core, work: Work, path: str, bytes: u64, hash: str, writer: str) needs { std.sys.Random } fails { protocol.Error } {
+fn Core.start_attachment(core: Core, work: Work, path: str, media_type: str, is_smaller: bool, bytes: u64, hash: str, writer: str) needs { std.sys.Random } fails { protocol.Error } {
     let settings = core.settings()
     let most = settings.attaching().text_kb * 1024
     if bytes == 0 { fail error(.Invalid, "This file is empty") }
+    if media_type == protocol.PNG || media_type == protocol.JPEG {
+        most = bytes
+        if bytes > protocol.MOST_PICTURE { fail error(.Invalid, "This picture is too large: ${size_words(bytes)}. Providers take ${size_words(protocol.MOST_PICTURE)}") }
+    } else if media_type != protocol.PLAIN_TEXT { fail error(.Invalid, "Only text files and pictures can be sent yet") }
     if bytes > most { fail error(.Invalid, "This file is too large: ${size_words(bytes)}. A text file can have ${size_words(most)}, and you can change that in the settings") }
     if hash.is_empty() || hash.len() > 64 { fail error(.Invalid, "The file has no usable hash") }
     // As in [[Core.place]]: whoever never wants to be asked isn't asked here either.
     let is_secret = settings.tools.permissions.mode != Option.Some(protocol.Mode.NeverAsk) && tools.is_secret_path(path, settings.tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec())
     let name = protocol.attachment_name(path)
-    let new = Upload { id: new_id("f")?, name, writer: writer.clone(), hash: hash.clone(), bytes }
+    let new = Upload { id: new_id("f")?, name, media_type: media_type.clone(), is_smaller, writer: writer.clone(), hash: hash.clone(), bytes }
     core.state.with({ mut s =>
         // Only what the same window has begun. Otherwise anyone could find out which files the server has.
-        let old: Option<Upload> = if writer.is_empty() { .None } else { s.uploads.find({ u => u.writer == new.writer && u.hash == new.hash && u.bytes == new.bytes && u.name == new.name }) }
+        let old: Option<Upload> = if writer.is_empty() { .None } else { s.uploads.find({ u => u.writer == new.writer && u.hash == new.hash && u.bytes == new.bytes && u.name == new.name && u.media_type == new.media_type && u.is_smaller == new.is_smaller }) }
         if old.is_none() {
             // What is on the disk of the forgotten one goes after a day.
             if s.uploads.len() >= MAX_UPLOADS { let _ = s.uploads.try_remove(0) }
@@ -69,8 +76,16 @@ fn Core.end_attachment(core: Core, work: Work, id: str) needs { protocol.Store, 
     // Whatever is wrong with it, a second try begins anew.
     let done = try {
         if bytes.len() != u.bytes || protocol.attachment_hash(bytes) != u.hash { fail error(.Invalid, "The file was damaged on its way. Add it again") }
-        if !protocol.is_plain_text(bytes) { fail error(.Invalid, "This isn't a text file, and other files can't be sent yet") }
-        let a = protocol.Attachment { id: id.clone(), name: u.name.clone(), bytes: u.bytes, tokens: weight_of(file_words(u.name, std.text.from_utf8(bytes) ?? "")) }
+        let a = protocol.Attachment { id: id.clone(), name: u.name.clone(), media_type: u.media_type.clone(), bytes: u.bytes }
+        if a.is_picture() {
+            let (kind, w, h) = protocol.sent_kind(bytes) ?? (protocol.PLAIN_TEXT.clone(), 0, 0)
+            if kind != u.media_type { fail error(.Invalid, "This picture is damaged, or of another kind than its name says") }
+            if w > protocol.MOST_PICTURE_SIDE || h > protocol.MOST_PICTURE_SIDE { fail error(.Invalid, "This picture is too large: $w × $h. Providers take ${protocol.MOST_PICTURE_SIDE} points a side") }
+            a = protocol.Attachment { w, h, tokens: weight_of_picture(w, h), is_smaller: u.is_smaller, ..a }
+        } else {
+            if !protocol.is_plain_text(bytes) { fail error(.Invalid, "This isn't a text file, and other files can't be sent yet") }
+            a.tokens = weight_of(file_words(u.name, std.text.from_utf8(bytes) ?? ""))
+        }
         protocol.Store.finish_attachment(a)?
         a
     }
@@ -123,15 +138,60 @@ fn keep_attachments(thread_id: str, wanted: Vec<protocol.Attachment>, known: Vec
     for a in wanted { if !known.any({ k => k.id == a.id }) { protocol.Store.keep_attachment(thread_id, .None, a)? } }
 }
 
+/// Before a message waits in the queue. Its model may be another one by the time it is sent.
+fn check_queued_pictures(t: protocol.Thread, files: Vec<protocol.Attachment>) needs { protocol.Store } fails { protocol.Error } {
+    if !files.any({ a => a.is_picture() }) || t.account_id.is_empty() { return }
+    let account = protocol.Store.accounts()?.find({ a => a.id == t.account_id }) ?? return
+    let (settings, info) = model_facts(account, t.model)
+    check_pictures(protocol.ChatRequest { account, key: .None, model: t.model.clone(), info, settings, messages: [] }, protocol.Thread { messages: [protocol.Message { id: "", role: .User, attachments: files.clone() }], ..t.clone() }, true)?
+}
+
 fn check_attachments(t: protocol.Thread, ids: Vec<str>) fails { protocol.Error } {
     if t.harness.is_some() && !ids.is_empty() { fail error(.Invalid, "This harness can't be sent files yet") }
 }
 
+/// What the model can see, by the user's word or the provider's. Only a clear no counts.
+fn can_see(r: protocol.ChatRequest) -> bool {
+    let told: Option<bool> = if r.settings.sees.is_some() { r.settings.sees } else if r.info is .Some(i) { i.sees } else { .None }
+    told != Option.Some(false)
+}
+
+/// `is_new` when the last message is one that the user sends now.
+fn check_pictures(r: protocol.ChatRequest, t: protocol.Thread, is_new: bool) fails { protocol.Error } {
+    if !is_new || can_see(r) || t.messages.is_empty() { return }
+    if t.messages[t.messages.len() - 1].attachments.any({ a => a.is_picture() }) { fail protocol.Error { is_blind: true, ..error(.Invalid, "${r.model} can't see pictures. Choose another model, or take the pictures away. If it can, say so in the model's settings") } }
+}
+
+/// The most that a provider takes in one request, in bytes. A picture is a third longer there. 0 when it says
+/// nothing.
+priv fn most_sent(a: protocol.Account) -> u64 {
+    match a.api {
+        .Anthropic => match a.hosting { .Direct => 128000000, .Azure { .. } => 32000000, .GoogleCloud { .. } => 30000000 }
+        .Google => 100000000
+        _ => 0
+    }
+}
+
 /// Every request sends all of them again.
-fn check_request(t: protocol.Thread, s: protocol.Settings) fails { protocol.Error } {
+fn check_request(r: protocol.ChatRequest, t: protocol.Thread, s: protocol.Settings) fails { protocol.Error } {
     let most = s.attaching().request_mb * 1048576
-    let sum = 0u64
-    for m in history_of(t) { for a in m.attachments { sum += a.bytes } }
+    let (sum, sent, pictures, large) = (0u64, 0u64, 0u64, 0u64)
+    for m in history_of(t) { for a in m.attachments {
+        if a.is_picture() {
+            if !can_see(r) { continue }
+            pictures += 1
+            large = std.num.max(large, std.num.max(a.w, a.h))
+        }
+        sum += a.bytes
+        sent += if a.is_picture() { a.bytes / 3 * 4 + 4 } else { a.bytes }
+    } }
+    if most_sent(r.account) > 0 && sent > most_sent(r.account) / 100 * 95 { fail error(.Invalid, "The files of this conversation are too large together for this provider, which takes ${most_sent(r.account) / 1000000} MB at once. Compact it, or send fewer or smaller ones") }
+    if r.account.api is .Anthropic {
+        let limit = if r.info is .Some(i) && (i.context_tokens ?? 0) > 200000 { 600 } else { 100 }
+        if pictures > limit { fail error(.Invalid, "This conversation has $pictures pictures, and the provider takes $limit at once. Compact it first") }
+        // It counts pictures that large only while there are few.
+        if pictures > MANY_PICTURES && large > MOST_OF_MANY { fail error(.Invalid, "With more than $MANY_PICTURES pictures in a conversation, the provider takes none that has more than $MOST_OF_MANY points a side. Compact it first, or start a new thread") }
+    }
     if sum > most { fail error(.Invalid, "The files of this conversation are too large together: ${size_words(sum)}, and ${size_words(most)} is the most. Compact it, or send fewer. You can change the limit in the settings") }
 }
 
@@ -140,6 +200,11 @@ fn check_request(t: protocol.Thread, s: protocol.Settings) fails { protocol.Erro
 /// How a text file stands in a message. These words must never change for a thread that has them: see decision
 /// 0011.
 fn file_words(name: str, text: str) -> str { "[The user attached the file ${std.json.encode(name)}. Its content follows.]\n$text\n[End of the file ${std.json.encode(name)}]" }
+
+/// Stands in front of the picture itself.
+fn picture_words(a: protocol.Attachment) -> str { "[The user attached the picture ${std.json.encode(a.name)}, ${a.points()} points. It follows.]" }
+
+fn unseen_words(a: protocol.Attachment) -> str { "[The user attached the picture ${std.json.encode(a.name)}, ${a.points()} points, but you can't see pictures, so you only get its name.]" }
 
 fn missing_words(name: str) -> str { "[The user attached the file ${std.json.encode(name)}, but it can't be read any more.]" }
 
@@ -150,24 +215,64 @@ fn attached_text(thread_id: str, a: protocol.Attachment) -> Option<str> needs { 
     .Some(std.text.from_utf8(bytes) ?? return .None)
 }
 
-/// Puts the files' text into the messages that have them. This reads them all, so never while holding `state`.
+/// A picture as Base64, or `.None` if it can't be read any more.
+fn attached_picture(thread_id: str, a: protocol.Attachment) -> Option<str> needs { protocol.Store } {
+    if !a.is_picture() { return .None }
+    let bytes = protocol.Store.attachment_bytes(thread_id, a, 0, a.bytes) ?? return .None
+    // Something else would be refused by the provider, and with it the whole conversation.
+    if !(protocol.sent_kind(bytes) is .Some((kind, _, _)) && kind == a.media_type) { return .None }
+    .Some(std.enc.base64_str(bytes, .Standard))
+}
+
+/// Puts the files' text and the pictures into the messages that have them. This reads them all, so never while holding `state`.
 fn with_files(r: protocol.ChatRequest, thread_id: str) -> protocol.ChatRequest needs { protocol.Store } {
     if r.messages.all({ m => m.attachments.is_empty() }) { return r.clone() }
+    let sees = can_see(r)
     let messages: Vec<protocol.ChatMessage> = []
     for m in r.messages {
         if m.attachments.is_empty() { messages.push(m.clone()); continue }
         let parts: Vec<protocol.Part> = []
+        let pictures: Vec<protocol.SentPicture> = []
         for p in 0..m.parts.len() + 1 {
-            if p == std.num.min(m.files_at, m.parts.len()) { for a in m.attachments { parts.push(protocol.text_part(match attached_text(thread_id, a) { .Some(text) => file_words(a.name, text), .None => missing_words(a.name) })) } }
+            if p == std.num.min(m.files_at, m.parts.len()) { for a in m.attachments { add_file(mut parts, mut pictures, thread_id, a, sees) } }
             // Some providers refuse an empty text, and a message with files may have one.
             if p < m.parts.len() && !(m.parts[p].body is .Text { text } && text.trim().is_empty()) { parts.push(m.parts[p].clone()) }
         }
-        messages.push(protocol.ChatMessage { role: m.role, parts, setup: m.setup.clone(), compacted: m.compacted })
+        messages.push(protocol.ChatMessage { role: m.role, parts, pictures, setup: m.setup.clone(), compacted: m.compacted })
     }
     protocol.ChatRequest { messages, ..r.clone() }
 }
 
-fn weight_of_files(all: Vec<protocol.Attachment>) -> u64 { let sum = 0u64; for a in all { sum += FRAME + a.tokens }; sum }
+priv fn add_file(mut parts: Vec<protocol.Part>, mut pictures: Vec<protocol.SentPicture>, thread_id: str, a: protocol.Attachment, sees: bool) needs { protocol.Store } {
+    if a.is_picture() && !sees { parts.push(protocol.text_part(unseen_words(a))); return }
+    if a.is_picture() && attached_picture(thread_id, a) is .Some(data) {
+        parts.push(protocol.text_part(picture_words(a)))
+        pictures.push(protocol.SentPicture { before: parts.len(), media_type: a.media_type.clone(), data })
+        return
+    }
+    parts.push(protocol.text_part(match attached_text(thread_id, a) { .Some(text) => file_words(a.name, text), .None => missing_words(a.name) }))
+}
+
+/// Roughly what a picture takes, by what Anthropic and OpenAI say about theirs: squares of 28 or 32 points. They
+/// make larger ones smaller by themselves.
+fn weight_of_picture(w: u64, h: u64) -> u64 { std.num.min(std.num.max(((w + 27) / 28) * ((h + 27) / 28), ((w + 31) / 32) * ((h + 31) / 32) * 12 / 10), 12000) }
+
+/// The words around a picture, or instead of it.
+priv const PICTURE_WORDS: u64 = 40u64
+
+/// `sees` is whether the model gets the pictures too.
+fn weight_of_files(all: Vec<protocol.Attachment>, sees: bool) -> u64 {
+    let sum = 0u64
+    for a in all { sum += FRAME + if !a.is_picture() { a.tokens } else if sees { PICTURE_WORDS + a.tokens } else { PICTURE_WORDS } }
+    sum
+}
+
+/// The part of [[weight_of_request]] that is pictures.
+fn weight_of_pictures(r: protocol.ChatRequest) -> u64 {
+    let sum = 0u64
+    if can_see(r) { for m in r.messages { for a in m.attachments { if a.is_picture() { sum += a.tokens } } } }
+    sum
+}
 
 /// The names, for whoever gets to know no more.
 fn names_of(all: Vec<protocol.Attachment>) -> str { std.text.join([a.name.clone() for a in all], ", ") }

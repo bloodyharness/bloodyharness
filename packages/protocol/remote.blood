@@ -19,7 +19,9 @@ pub enum Reach {
     Here,
     /// `host` and each jump are what one would type after `ssh`: a name from the SSH config, or
     /// `user@host`. The first jump is the one closest to this computer.
-    Ssh { host: str, jumps: Vec<str> = [] },
+    /// `key` is a private key file on this computer that `host` takes, in full or below `~/`. Empty when the user
+    /// chose none: then `ssh` uses those of its config, and the agent. Only the path is ever saved.
+    Ssh { host: str, jumps: Vec<str> = [], key: str = "" },
     /// A program on this computer whose input and output lead to a server.
     Command { program: str, args: Vec<str> = [] },
 }
@@ -59,8 +61,12 @@ pub enum Problem {
     UnknownHost { machine: str },
     /// The machine's key isn't the one this computer knows.
     ChangedHost { machine: str },
-    /// It doesn't take our key, or wants something typed.
+    /// It doesn't take our key or password, or wants something typed that we can't ask for.
     LoginRefused { machine: str },
+    /// Logging in needs something that only the user knows. `late` when they took longer than the machine waits.
+    NeedsAnswer { machine: str, wants: Wanted, late: bool = false },
+    /// The key file that the user chose can't be used.
+    BadKey { path: str, why: KeyFault },
     NameNotFound { machine: str },
     /// Nothing listens there.
     ConnectionRefused { machine: str },
@@ -85,11 +91,69 @@ pub enum Problem {
     Other,
 }
 
+/// What `ssh` asks for.
+@derive(Eq, Show)
+pub enum Wanted {
+    /// Of the user on the machine.
+    Password,
+    /// Of the key file at `path`.
+    Passphrase { path: str },
+    /// A word that means yes. The machine isn't known yet.
+    Trust,
+    /// A touch on a security key. There is nothing to type.
+    Touch,
+    /// Something else, such as a code that works once.
+    Other,
+}
+
+/// What is wrong with a key file, as far as its first line and its permissions tell.
+@derive(Copy, Eq, Show)
+pub enum KeyFault {
+    Missing,
+    Unreadable,
+    /// Others can read it, so `ssh` refuses it.
+    Open,
+    /// From PuTTY, which has a format of its own.
+    Putty,
+    /// The other half, which belongs on the machine.
+    Public,
+    NoKey,
+}
+
+/// Something that `ssh` asks while it logs in.
+@derive(Eq, Show)
+pub struct ServerQuestion {
+    pub id: u64
+    /// The server that is being connected, or empty for one of the requests below.
+    pub server_id: str = ""
+    /// The test, plan or installation that needs it.
+    pub request: u64 = 0
+    pub wants: Wanted
+    /// Who asks, as `ssh` says it: `user@machine`, or empty when `ssh` asks for itself.
+    pub from: str = ""
+    /// The question. It may come from another machine, so it is plain text with a limit.
+    pub text: str = ""
+    /// What the machines said before it.
+    pub said: str = ""
+    /// The last answer to the same question was wrong.
+    pub is_again: bool = false
+}
+
+@derive(Eq, Show)
+pub enum LoginAnswer {
+    Text { text: Secret },
+    /// Goes on without this key.
+    Skip,
+    Trust,
+    /// Ends the attempt.
+    Cancel,
+}
+
 /// Whether trying again later can help without anyone doing something. Repeated logins that are refused may
 /// also get this computer locked out.
 pub fn Problem.may_pass(p: Problem) -> bool {
     match p {
-        .UnknownHost { .. } | .ChangedHost { .. } | .LoginRefused { .. } | .NoProgram { .. } | .NoProgramFor { .. } | .CantRun | .NotInstalled { .. } | .ServerIsOlder | .ServerIsNewer | .NoSuchCommand { .. } => false
+        .UnknownHost { .. } | .ChangedHost { .. } | .LoginRefused { .. } | .NeedsAnswer { .. } | .BadKey { .. } | .NoProgram { .. } | .NoProgramFor { .. } | .CantRun | .NotInstalled { .. } | .ServerIsOlder | .ServerIsNewer | .NoSuchCommand { .. } => false
         .NameNotFound { .. } | .ConnectionRefused { .. } | .NoAnswer { .. } | .Dropped | .Other => true
     }
 }
@@ -118,7 +182,7 @@ pub fn advice_for(problem: Problem, server: SavedServer) -> Advice {
     match problem {
         .UnknownHost { machine } => Advice {
             title: "Your computer doesn't know $machine yet"
-            text: "Run this in a terminal, check that the fingerprint is the right one, then try again."
+            text: "The app asks you whether this is the right machine. You can also run this in a terminal, check the fingerprint, and then try again."
             command: login_command(server.reach, machine)
         }
         .ChangedHost { machine } => Advice {
@@ -127,9 +191,14 @@ pub fn advice_for(problem: Problem, server: SavedServer) -> Advice {
         }
         .LoginRefused { machine } => Advice {
             title: "$machine didn't let you in"
-            text: "The app can't type passwords or codes. Set up an SSH key for this machine, and if the key has a passphrase, add it to your SSH agent. This command must work without asking anything."
+            text: refused_words(server.reach, machine)
             command: login_command(server.reach, machine)
         }
+        .NeedsAnswer { machine, wants, late } => Advice {
+            title: "$machine needs your ${wants.name()}"
+            text: if late { "The machine stopped waiting. Try again, and the app asks once more." } else { "Try again, and the app asks you for it." }
+        }
+        .BadKey { path, why } => key_advice(path, why)
         .NameNotFound { machine } => Advice { title: "$machine wasn't found", text: "Check the name for typing mistakes, and that you are on the right network." }
         .ConnectionRefused { machine } => Advice { title: "$machine doesn't take SSH connections", text: "The machine is there, but nothing answers. SSH may be turned off, or use another port." }
         .NoAnswer { machine } => Advice { title: "$machine doesn't answer", text: "It may be turned off, or you may not be on its network." }
@@ -148,9 +217,36 @@ pub fn advice_for(problem: Problem, server: SavedServer) -> Advice {
     }
 }
 
+pub fn Wanted.name(w: Wanted) -> str { match w { .Password => "password", .Passphrase { .. } => "key's passphrase", .Trust => "yes", .Touch => "security key", .Other => "answer" } }
+
+/// Names that images for cloud machines use.
+priv const USUAL_USERS: str = "ubuntu, ec2-user, debian, admin or root"
+
+priv fn refused_words(reach: Reach, machine: str) -> str {
+    let .Ssh { host, key, .. } = reach else { return "Check that this login works in a terminal without asking anything." }
+    let first = if machine == host && !key.is_empty() { "It takes neither this key for this user, nor another way to log in that we know." } else { "It took no key and no password of yours. Check the password. Some machines take only keys." }
+    let user = if machine.contains("@") { "Check the name before the @. Cloud machines often want $USUAL_USERS." } else { "Without a name before the @, ssh takes the one from your SSH config, or your own on this computer. Cloud machines often want another, such as $USUAL_USERS: write it as ubuntu@$machine." }
+    "$first $user"
+}
+
+/// What to do about a key file.
+fn key_advice(path: str, why: KeyFault) -> Advice {
+    let name = short_path(path)
+    match why {
+        .Missing => Advice { title: "The key file isn't there", text: "There is no file $name. Choose it again." }
+        .Unreadable => Advice { title: "The key file can't be read", text: "$name isn't a file that you can read. Choose another, or change its permissions." }
+        .Open => Advice { title: "Others can read this key", text: "ssh refuses a key that other users of this computer can read. New downloads are usually like that. The app can change $name so that only you can read it." }
+        .Putty => Advice { title: "This key is in PuTTY's format", text: "ssh can't read .ppk files. In PuTTYgen, open $name and choose Conversions, Export OpenSSH key. Then choose the new file here." }
+        .Public => Advice { title: "This is the public half of a key", text: "Choose the private one. It usually has the same name without .pub. The public half belongs on the machine." }
+        .NoKey => Advice { title: "This isn't a private key", text: "$name doesn't begin like one. Choose the file that you use after ssh -i, often one ending in .pem, or one in ~/.ssh." }
+    }
+}
+
+priv fn short_path(path: str) -> str { if path.len() <= 80 { path.clone() } else { "…${path[path.floor_char_boundary(path.len() - 77)..path.len()]}" } }
+
 /// What to type to log in to a machine on the way, passing those before it. `.None` for one that isn't on it.
 fn login_command(reach: Reach, machine: str) -> Option<str> {
-    let .Ssh { host, jumps } = reach else { return .None }
+    let .Ssh { host, jumps, .. } = reach else { return .None }
     let place = jumps.find_index({ j => j == machine }) ?? if machine == host { jumps.len() } else { return .None }
     let before = jumps[0..place].to_vec()
     let all = before.clone()
@@ -165,6 +261,7 @@ fn login_command(reach: Reach, machine: str) -> Option<str> {
 priv const MAX_SERVER_NAME: u64 = 200u64
 priv const MAX_MACHINE: u64 = 255u64
 priv const MAX_JUMPS: u64 = 16u64
+priv const MAX_KEY_PATH: u64 = 1024
 
 /// What is wrong with a server that the user wants to save or test, if anything. `client` checks the same
 /// again before it runs anything.
@@ -173,7 +270,8 @@ pub fn mistake_in(server: SavedServer) -> Option<str> {
     if server.name.len() > MAX_SERVER_NAME { return .Some("The name is too long") }
     match server.reach {
         .Here => .None
-        .Ssh { host, jumps } => {
+        .Ssh { host, jumps, key } => {
+            if !key.is_empty() && !is_key_path(key) { return .Some("The key file needs its whole path, such as ~/.ssh/my-key.pem") }
             if host.is_empty() { return .Some("Enter the machine to connect to") }
             if jumps.len() > MAX_JUMPS { return .Some("There can be at most $MAX_JUMPS machines in between") }
             for m in jumps { if !is_machine(m) { return .Some(bad_machine(m)) } }
@@ -184,6 +282,12 @@ pub fn mistake_in(server: SavedServer) -> Option<str> {
             if program.contains("\0") || args.any({ a => a.contains("\0") }) { .Some("The command has a character that can't be used") } else { .None }
         }
     }
+}
+
+/// Where a key file may be. `ssh` gives `%` and `$$` a meaning of their own there, so those can't be used.
+fn is_key_path(path: str) -> bool {
+    if !(path.starts_with("/") || path.starts_with("~/")) || path.len() > MAX_KEY_PATH { return false }
+    std.bytes.of_str(path).all({ b => b >= 32 && b != 127 && b != '%' && b != '"' && b != '$' })
 }
 
 priv fn bad_machine(m: str) -> str { if m.trim().is_empty() { "A machine in between has no name" } else { "This can't be the name of a machine. Use a name from your SSH config, or user@host. Letters, digits and . _ - @ : [ ] % + / are allowed" } }
@@ -233,7 +337,12 @@ pub struct InstallPlan {
     /// The version that the app has, and the one that is there.
     pub ours: str
     pub theirs: Option<str> = .None
+    /// The machine ends all programs of a user who logs out, so work there stops when the connection ends.
+    pub ends_at_logout: bool = false
 }
+
+/// What to run on a machine that [[InstallPlan.ends_at_logout]].
+pub const OUTLAST_COMMAND: str = "loginctl enable-linger"
 
 /// Where an installation or update is.
 @derive(Eq, Show)
@@ -273,11 +382,18 @@ pub enum ServerRequest {
     Install { server_id: str, stop_replies: bool = false },
     /// Ends a test or an installation. One that is in place already stays.
     Cancel { request: u64 },
-    /// Connects, and stays connected until `Disconnect`. The state is told through its [[Harness]].
-    Connect { server_id: str },
+    /// Connects, and stays connected until `Disconnect`. The state is told through its [[Harness]]. Only with
+    /// `asks` may the first attempt ask the user for something, because then they are waiting for it.
+    Connect { server_id: str, asks: bool = false },
     Disconnect { server_id: str },
-    /// Doesn't wait for the next attempt.
+    /// Doesn't wait for the next attempt, which may ask the user.
     TryNow { server_id: str },
+    /// To a [[ServerQuestion]]. One that is over is ignored.
+    AnswerLogin { question: u64, answer: LoginAnswer },
+    /// Whether `ssh` may ask in the app at all, until the app ends. It may, unless this says otherwise.
+    SetAsking { on: bool },
+    /// Makes a key file readable only for the user, as `ssh` wants it.
+    ProtectKey { path: str },
 }
 
 /// `request` is the number that [[Servers.ask]] gave.
@@ -286,7 +402,11 @@ pub enum ServerNews {
     /// The first news, and after every change.
     List { list: ServerList },
     Saved { request: u64, server_id: str },
-    /// `Remove`, `Use`, `Cancel`, `Connect`, `Disconnect` and `TryNow` are answered with this.
+    /// `ssh` waits for an answer from the user.
+    Asks { question: ServerQuestion },
+    /// Nobody waits for that answer any more.
+    AskedEnough { question: u64 },
+    /// All requests without an answer of their own are answered with this.
     Done { request: u64 },
     /// It couldn't be done at all. A sentence for the user.
     Refused { request: u64, message: str },
