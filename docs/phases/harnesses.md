@@ -221,7 +221,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: part 1 of the order below is written, 26 December 2026, and not yet compiled or tested. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
+Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Parts 2 to 4 aren't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -261,7 +261,7 @@ Status: part 1 of the order below is written, 26 December 2026, and not yet comp
 - **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
 - **Test** asks `/api/info` (version), `/api/provider`, `/api/integration` (what is logged in), `/api/model` and `/api/agent`. None of them asks a model. A request for a login is never sent: that stays with `opencode auth login`.
 - **What we never call:** saved permissions, integrations' keys, configuration, `shell`, terminals, and moving a session.
-- **Work in the background** can wake the session after its turn. That is treated as with the others: the thread shows as working, and what is said then isn't shown.
+- **Work in the background** can wake the session after its turn. The result of a subagent is waited for, and belongs to the same reply. For anything else the thread shows as working, and what is said then isn't shown.
 
 **Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works. Agreed by the coordinator, 26 December 2026.
 
@@ -278,7 +278,10 @@ Status: part 1 of the order below is written, 26 December 2026, and not yet comp
 7. **A subagent can go on after its call.** What came of it arrives as another message, which is answered again. We wait for that, so it belongs to the same reply.
 8. **The question tool asks twice:** first whether it may ask, then its question.
 9. **A write says what it changes only in its question.** Without one, the card has the new text as its input.
-10. **A conversation belongs to its folder.** If the project was moved, a thread from before is refused with the reason. Through ACP it goes on.
+10. **A conversation belongs to its folder.** If the project was moved, a thread from before is refused with the reason. What ACP does there wasn't tried.
+11. **Without a choice of the user, only the steps of a reply name the model.** So its efforts and the size of its context are known after the first reply.
+
+**Not tried:** a stream that stays open but silent for 45 seconds, a real login or plan, and Linux. What works on in the background after a reply isn't shown as it happens.
 
 **Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
 
@@ -424,7 +427,7 @@ Before this starts, these should be released: search and tidying, the user's own
 `packages/harnesses` speaks ACP version 1 over a program's input and output. `acp.blood` reads and writes the messages, `agent.blood` gives them their meaning, and `live.blood` keeps the programs. A harness gets no file or terminal services from us.
 
 - **One program for each thread.** It stays between turns, and ends after the idle time in Settings. The next message starts it again with the same session, if the harness can take one up. If it can't, the reply says so, and a new thread is needed.
-- **Everything it started ends with it,** also what left for a session of its own, as Node programs do with `detached`. That includes a server that it left running on purpose. A `tmux` server that a harness started ends too, with every window in it, also those that you opened there later. One that ran before is left alone, with all that the harness had started in it. After `kill -9` of our server, the next one does it from a note. What left its session in the last 5 seconds before a kill, between turns, can be missing there. On Linux, a process whose parent ended before we saw it can't be recognised.
+- **Everything it started ends with it,** also what left for a session of its own, as Node programs do with `detached`. That includes a server that it left running on purpose. A `tmux` server that a harness started ends too, with every window in it, also those that you opened there later. One that ran before is left alone, with all that the harness had started in it. After `kill -9` of our server, the next one does it from a note. What left its session in the last 5 seconds before a kill, between turns, can be missing there. On Linux, a process whose parent ended before we saw it can't be recognised. **It doesn't always work on macOS, as seen on 26 December 2026:** in the real test in `opencode_tests.blood`, `sleep 60 &` of a shell command that ended at once survived `kill -9` of our server in some runs, and not in others of the same version. The cause isn't proved. A likely one is that we look only once a second, and never saw the shell that started it.
 - **When our server ends,** it ends all harnesses side by side, and waits for them up to 5 seconds. What is left then is noted for the next server.
 - **A harness can end a turn by itself.** The reply is then stopped, and the app says that the harness did it, and whether that was after a no.
 - **Turned off or deleted, its programs end,** and with them the secrets that they were given. A reply may end first when the entry is turned off or changed. When it is deleted, the reply is stopped.
