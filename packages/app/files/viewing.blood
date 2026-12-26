@@ -25,6 +25,12 @@ pub struct FileLoad {
     /// How long the longest line is, in bytes.
     pub longest: u64 = 0
     pub next: Option<u64> = .None
+    /// Lines that ended the way of Windows. If only some did, the text gets that back once it is complete.
+    windows: Vec<u64> = []
+    pub is_mixed: bool = false
+    /// Rises when the text is changed here, and the first line that the last change touched.
+    pub rev: u64 = 0
+    pub changed_line: u64 = 0
 }
 
 /// What is selected: from `anchor` to `now`, which are stretches when words or lines are.
@@ -39,6 +45,7 @@ pub struct FileFind {
     needle: str = ""
     version: str = ""
     length: u64 = 0
+    rev: u64 = 0
     pub hits: Vec<(u64, u64)> = []
     pub at: u64 = 0
 }
@@ -65,6 +72,16 @@ pub struct FileView {
     /// Which of the model's changes is shown in place of the file.
     pub change: Option<u64> = .None
     pub change_at: PaneAt = PaneAt {}
+    /// Where typing goes, once the file can be changed. See typing.blood.
+    pub caret: u64 = 0
+    /// The caret's place across the line, for going up and down.
+    goal: Option<f32> = .None
+    /// The caret has to be in sight.
+    follow: bool = false
+    pub composing: str = ""
+    pub focused: bool = false
+    pub rect: ui.Rect = ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    pub edit: Option<FileEdit> = .None
 }
 
 /// `id` is none if it can't be shown, and `problem` says why.
@@ -88,6 +105,12 @@ pub enum ViewMsg {
     /// `.None` shows the file.
     Change { index: Option<u64> }
     LookChange { at: PaneAt }
+    /// `top` is the first byte on screen.
+    Type { what: Typing, rect: Option<ui.Rect>, top: Option<u64> }
+    Save
+    /// About a file that changed on disk.
+    Settle { mine: bool }
+    Discard
 }
 
 // ----------------------------------------------------------------- loading
@@ -101,20 +124,45 @@ fn FileLoad.add(mut l: FileLoad, move p: protocol.FilePiece) {
     // Each piece is Base64 by itself. What can't be read is missing, and so the picture is damaged.
     if !p.data.is_empty() && (try std.enc.base64_decode_vec(std.bytes.of_str(p.data), .Standard)) is .Ok(bytes) { l.data.append_move(move bytes) }
     if p.content == protocol.FileContent.Text {
-        let text = if p.text.contains("\r\n") { l.is_windows = true; p.text.replace("\r\n", "\n") } else { p.text }
-        // The two halves of a line's end came apart.
-        if l.text.ends_with("\r") && text.starts_with("\n") { l.is_windows = true; l.text = l.text[0..l.text.len() - 1].clone() }
-        let from = l.text.len()
-        for i in 0..text.len() {
-            if text.byte(i) != '\n' { continue }
-            let start = from + i + 1
-            l.longest = std.num.max(l.longest, start - l.lines[l.lines.len() - 1])
-            l.lines.push(start)
+        let raw = p.text
+        let from: u64 = 0
+        for i in 0..raw.len() {
+            if raw.byte(i) != '\n' { continue }
+            if i > from && raw.byte(i - 1) == '\r' { l.windows.push(l.lines.len() - 1); l.text.push(raw[from..i - 1]) }
+            // The two halves of a line's end came apart.
+            else if i == 0 && l.text.ends_with("\r") { l.windows.push(l.lines.len() - 1); l.text = l.text[0..l.text.len() - 1].clone() }
+            else { l.text.push(raw[from..i]) }
+            l.text.push("\n")
+            l.longest = std.num.max(l.longest, l.text.len() - l.lines[l.lines.len() - 1])
+            l.lines.push(l.text.len())
+            from = i + 1
         }
-        l.text.push(text)
+        l.text.push(raw[from..raw.len()])
         l.longest = std.num.max(l.longest, l.text.len() - l.lines[l.lines.len() - 1])
+        l.is_windows = !l.windows.is_empty()
+        if l.next.is_none() { l.finish() }
     }
     l.content = .Some(move p.content)
+}
+
+/// The text is complete. Line ends that differ stay in it, or a save would change lines that nobody touched.
+priv fn FileLoad.finish(mut l: FileLoad) {
+    let marked = std.mem.replace<Vec<u64>>(mut l.windows, [])
+    if marked.is_empty() || marked.len() == l.lines.len() - 1 { return }
+    let out = ""
+    let lines = Vec.with_capacity<u64>(l.lines.len())
+    let k: u64 = 0
+    for n in 0..l.lines.len() {
+        lines.push(out.len())
+        let (from, to) = l.line_at(n)
+        out.push(l.text[from..to])
+        if k < marked.len() && marked[k] == n { out.push("\r"); k += 1 }
+        if n + 1 < l.lines.len() { out.push("\n") }
+    }
+    l.text = move out
+    l.lines = move lines
+    l.is_windows = false
+    l.is_mixed = true
 }
 
 /// How many lines there are to see.
@@ -149,6 +197,7 @@ fn State.open_file(mut s: State, i: u64, path: str, line: Option<u64>) needs { p
 }
 
 fn State.close_file(mut s: State, i: u64) {
+    s.keep_text(i)
     let old = std.mem.take(mut s.files.places[i].file) ?? return
     if old.image is .Some(x) && !x.id.is_none() { s.wants.push(.DropImage { image: x.id }) }
     s.files.changed = true
@@ -166,8 +215,11 @@ fn State.read_file(mut s: State, i: u64) needs { protocol.Harness } {
             ask = .Some((0, ""))
         } else {
             let l = if f.coming is .Some(c) { c } else { f.shown }
+            // As far as it can be changed.
+            let can = s.settings.local.edit_bytes()
+            if l.size <= can && f.limit < can { f.limit = can }
             let pictured = l.content is .Some(c) && c is .Image { .. }
-            if l.next is .Some(from) && (pictured || from < f.limit) { ask = .Some((from, l.version.clone())) }
+            if l.next is .Some(from) && (pictured || from < f.limit || f.edit.is_some()) { ask = .Some((from, l.version.clone())) }
         }
         if ask is .Some((from, version)) { f.fetching = .Some(s.ask_files(s.files.places[i].project_id, .Read { path: f.path.clone(), from, version }, .Piece { path: f.path.clone() })) }
     }
@@ -183,7 +235,8 @@ fn State.piece_came(mut s: State, i: u64, id: u64, path: str, move piece: protoc
         c.add(move piece)
         // Until as much of it is here as is on screen.
         let pictured = c.content is .Some(x) && x is .Image { .. }
-        if c.next is .Some(n) && (pictured || n < f.limit) { f.coming = .Some(move c) }
+        if c.next is .Some(n) && (pictured || n < f.limit || f.edit.is_some()) { f.coming = .Some(move c) }
+        else if f.edit.is_some() { s.meet_disk(i, mut f, move c) }
         else {
             let line = f.shown.line_of(f.at.at)
             let same = c.version == f.shown.version && c.text == f.shown.text
@@ -192,7 +245,7 @@ fn State.piece_came(mut s: State, i: u64, id: u64, path: str, move piece: protoc
             if !same { f.at = PaneAt { at: f.shown.line_at(std.num.min(line, f.shown.lines.len() - 1)).0 } }
             done = true
         }
-    } else { f.shown.add(move piece); done = f.shown.next.is_none() }
+    } else { f.shown.add(move piece); done = f.shown.next.is_none(); s.take_up(i, mut f) }
     if f.shown.next.is_none() && f.fetching.is_none() { f.tries = 0 }
     f.arrive()
     f.search()
@@ -214,7 +267,8 @@ fn State.piece_refused(mut s: State, i: u64, id: u64, path: str, error: protocol
         if error.kind == .Busy && f.tries < TRIES_TO_READ {
             f.stale = true
             if f.shown.next.is_some() { f.shown = FileLoad {} }
-        } else { f.failed = printable(error_words(error)); f.tries = 0 }
+        } else if s.take_up_without(i, mut f, error) { f.tries = 0 }
+        else { f.failed = printable(error_words(error)); f.tries = 0 }
     }
     s.files.places[i].file = .Some(move f)
 }
@@ -246,6 +300,8 @@ fn FileView.arrive(mut f: FileView) {
     if f.shown.content.is_none() { return }
     f.goto = .None
     let line = std.num.min(n, f.shown.line_count().saturating_sub(1))
+    f.caret = f.shown.line_at(line).0
+    f.selection = .None
     f.spot = .Some(line)
     f.show_byte(f.shown.line_at(line).0)
 }
@@ -261,17 +317,31 @@ fn FileView.show_byte(mut f: FileView, at: u64) {
 // ---------------------------------------------------------------- the user
 
 fn State.update_view(mut s: State, i: u64, move msg: ViewMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match msg {
+        .Save => { s.leave_file_menu(mut cmds); s.save_file(i); return }
+        .Settle { mine } => { s.settle_disk(i, mine); cmds.focus(file_view_id()); return }
+        .Discard => { s.files.asking = .None; if s.files.places[i].file is .Some(f) { let path = f.path.clone(); s.discard(i, path) }; cmds.focus(file_view_id()); return }
+        _ => ()
+    }
+    let msg = move msg
+    if msg is .Type { .. } { if move msg is .Type { what, rect, top } { s.type_in_file(i, move what, rect, top, mut cmds) }; return }
     let f = std.mem.take(mut s.files.places[i].file) ?? return
     match move msg {
-        .Look { at } => { f.at = at }
+        .Look { at } => { f.at = at; f.follow = false }
         .Press { at, grain, extend } => {
             let here = f.shown.stretch(at, grain)
             let anchor = if extend && f.selection is .Some(x) { x.anchor } else { here }
+            // From the caret, where there is one.
+            if extend && f.selection is .None && s.can_edit(f) { anchor = (f.caret, f.caret) }
             f.selection = .Some(FileSelection { anchor, now: here, grain, dragging: true })
             f.spot = .None
+            f.caret = if here.0 < anchor.0 { here.0 } else { here.1 }
+            f.goal = .None
+            f.follow = false
+            if std.mem.take(mut f.edit) is .Some(e) { e.joins = false; f.edit = .Some(move e) }
         }
         .Drag { at, look } => {
-            if f.selection is .Some(x) && x.dragging { f.selection = .Some(FileSelection { now: f.shown.stretch(at, x.grain), ..x }) }
+            if f.selection is .Some(x) && x.dragging { let to = f.shown.stretch(at, x.grain); f.caret = if to.0 < x.anchor.0 { to.0 } else { to.1 }; f.selection = .Some(FileSelection { now: to, ..x }) }
             if look is .Some(to) { f.at = to }
         }
         .Slide { at } => { f.sliding = true; f.at = PaneAt { at: f.shown.line_at(f.shown.line_of(at)).0 } }
@@ -300,10 +370,13 @@ fn State.update_view(mut s: State, i: u64, move msg: ViewMsg, mut cmds: ui.Cmds<
                 if n > 0 { x.at = if down { (x.at + 1) % n } else { (x.at + n - 1) % n } }
                 f.find = .Some(move x)
                 f.show_hit()
+                // A click on the arrows took the keyboard from the field.
+                if !f.focused { cmds.focus(file_find_id()) }
             }
         }
         .Change { index } => { f.change = index; f.change_at = PaneAt {} }
         .LookChange { at } => { f.change_at = at }
+        .Type { .. } | .Save | .Settle { .. } | .Discard => ()
     }
     let (change, path) = (f.change, f.path.clone())
     s.files.places[i].file = .Some(move f)
@@ -390,12 +463,13 @@ priv fn hits_in(text: str, needle: str) -> Vec<(u64, u64)> {
 /// Looks again if the words or the text are new. True if they were.
 fn FileView.search(mut f: FileView) -> bool {
     let x = std.mem.take(mut f.find) ?? return false
-    let fresh = x.field.value != x.needle || x.version != f.shown.version || x.length != f.shown.text.len()
+    let fresh = x.field.value != x.needle || x.rev != f.shown.rev || x.version != f.shown.version || x.length != f.shown.text.len()
     if fresh {
         let typed = x.field.value != x.needle
         x.needle = x.field.value.clone()
         x.version = f.shown.version.clone()
         x.length = f.shown.text.len()
+        x.rev = f.shown.rev
         x.hits = hits_in(f.shown.text, x.needle)
         // The first one from where the user is.
         if typed { x.at = x.hits.find_index({ h => h.0 >= f.at.at }) ?? 0 }
