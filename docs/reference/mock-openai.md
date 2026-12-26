@@ -78,6 +78,7 @@ Choose a project for the thread first. Without tools these models only say that 
 | `mock-tool-steps` | Thinks, then lists the folder, looks for `mock-openai-demo.txt`, writes it and changes a line, one step at a time. If the file exists and isn't its own, it leaves it alone |
 | `mock-tool-broken` | Sends arguments that aren't JSON, then the same call done right |
 | `mock-tool-unknown` | Calls `launch_rocket`, which nobody offered |
+| `mock-tool-named` | Calls the tools that the message names, one in each line, such as `call shell {"command": "pwd"}`. For trying the tools of other programs. **It does what the message says**, so name nothing that does harm |
 | `mock-tool-cutoff` | Reaches the output limit in the middle of its second call, a `write`. Neither call may run |
 | `mock-tool-forever` | Calls `list` again after every result, and never stops |
 | `mock-limit-8000`, `mock-limit-64000` | Takes in only that many tokens, and refuses more as the real API does. Any other number from 1000 works when you add the name yourself. "30 steps" in a message makes it run a command 30 times, one step at a time. It writes a summary when asked for one |

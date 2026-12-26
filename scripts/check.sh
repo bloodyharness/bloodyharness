@@ -11,6 +11,10 @@ end_servers() { pkill -9 -f "$work/" 2>/dev/null; }
 trap 'end_servers; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
 
+# What is checked: the committed files and the compiler. Empty if something isn't committed.
+subject() { [ -z "$(git status --porcelain)" ] && echo "$(git rev-parse 'HEAD^{tree}') $(blood --version)"; }
+before=$(subject)
+
 failed=""
 # Prints one part's output, then notes whether it failed. $1: name, $2: exit status.
 report() {
@@ -25,29 +29,38 @@ blood check >"$work/check.log" 2>&1
 report check $?
 
 # These don't affect each other. The end-to-end tests need the build.
-blood test --skip-tag e2e >"$work/tests.log" 2>&1 &
+blood test --skip-tag e2e --skip-tag real >"$work/tests.log" 2>&1 &
 tests=$!
-scripts/build.sh >"$work/build.log" 2>&1
+{ scripts/build.sh && blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?
 
 report build $built
 if [ $built -eq 0 ]; then
-    cp build/bloodyharness-server "$work/"
+    cp build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
-    BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
         blood test --tag e2e --show-output --timeout 120 >"$work/e2e.log" 2>&1
     report e2e $?
+fi
+wait $tests; report tests $?
+if [ $built -eq 0 ]; then
+    # Programs of others, such as OpenCode, if they are installed. They need much of the computer to start, so they
+    # have it to themselves.
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \
+        blood test --tag real --show-output --timeout 300 >"$work/real.log" 2>&1
+    report real $?
     if left=$(pgrep -fl "$work/"); then
         echo "Still running after the tests:"
         echo "$left"
         failed="$failed leftovers"
     fi
 fi
-wait $tests; report tests $?
 
 echo
 if [ -n "$failed" ]; then
     echo "FAIL:$failed"
     exit 1
 fi
+# So that exactly the same needn't be checked again before it is published. See update-latest.sh.
+if [ -n "$before" ] && [ "$(subject)" = "$before" ]; then echo "$before" >"$(git rev-parse --git-common-dir)/bloodyharness-checked"; fi
 echo "PASS"

@@ -1,16 +1,16 @@
 /// Writing replies: one task each, from the user's message to the last save.
 namespace server
 
-priv const SAVE_EVERY_NS: u64 = 1000000000u64
+const SAVE_EVERY_NS: u64 = 1000000000u64
 /// Long threads take long to save. Between two saves of an unfinished reply we wait this many times as
 /// long as the last one took, so that saving never takes up more than a tenth of the time.
-priv const SAVE_REST: u64 = 10u64
+const SAVE_REST: u64 = 10u64
 /// The longest reply, as its parts appear in a message or a file, with what adapters keep in `extra`. Far
 /// more than any model writes at once.
-priv const MAX_REPLY_BYTES: u64 = 8388608u64
+const MAX_REPLY_BYTES: u64 = 8388608u64
 /// Stopped replies whose provider hasn't let go yet count towards this, active ones too.
 priv const MAX_STREAMS: u64 = 96u64
-priv const TITLE_CHARS: u64 = 60u64
+const TITLE_CHARS: u64 = 60u64
 
 /// How a reply begins.
 enum Start {
@@ -43,17 +43,17 @@ fn State.refusal(s: State, id: str, instead: bool = false) -> Option<str> {
     if compacts && !instead { return .Some("This thread is being compacted") }
     let has_room = if own is .Some(i) { s.active[i].stage != .Waiting } else { compacts }
     if s.busy() >= MAX_ACTIVE_REPLIES && !has_room { return .Some("Too many replies are active. Wait for one to finish") }
-    if s.active.len() >= MAX_OPEN_REPLIES && own.is_none() { return .Some("Too many replies are waiting for an answer. Answer or stop some first") }
-    if s.streams >= MAX_STREAMS { return .Some("Many stopped replies are still ending. Try again in a moment") }
+    if s.active.len() + s.starting.len() >= MAX_OPEN_REPLIES && own.is_none() { return .Some("Too many replies are waiting for an answer. Answer or stop some first") }
+    if s.streams + s.starting.len() >= MAX_STREAMS { return .Some("Many stopped replies are still ending. Try again in a moment") }
     .None
 }
 
 /// Starts a reply on a thread that has none. Answers with the ID of the reply.
-priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str needs { protocol.Store, protocol.Tools, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    if core.state.with({ mut s => s.refusal(id) }) is .Some(message) { fail error(.Busy, message) }
-    core.launch(.Some(work.clone()), core.prepare_reply(load_thread(id)?, start)?)?
+priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> str needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+    core.hold(id)
+    defer core.let_go(id)
+    core.take_place(id)?
+    try { core.launch(.Some(work.clone()), core.prepare_reply(load_thread(id)?, start)?)? } catch { e => { core.give_place_back(id); fail e } }
 }
 
 /// Everything that a new reply needs, checked.
@@ -71,10 +71,11 @@ struct Prepared {
     new_files: Vec<protocol.Attachment>
 }
 
-/// Changes nothing, so it can also be used to see whether a reply could start. The caller holds `editing`.
-fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.Tools, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+/// Changes nothing, so it can also be used to see whether a reply could start. The caller holds the thread.
+fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let thread = from.clone()
-    let (account, key) = usable_account(thread.account_id)?
+    if thread.harness.is_some() { return prepare_for_harness(thread, start)? }
+    let (account, key) = core.usable_account(thread.account_id)?
     if thread.model.is_empty() { fail error(.Invalid, "Choose a model") }
 
     let now = wall_ms()
@@ -85,7 +86,7 @@ fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepar
     match start {
         .Send { text, attachments } => {
             check_attachments(thread, attachments)?
-            new_files = find_attachments(attachments, protocol.attachments_of(thread))?
+            new_files = find_attachments(attachments, core.known_files(thread))?
             if thread.title.is_empty() { thread.title = tidy(if text.trim().is_empty() { names_of(new_files) } else { text.clone() }, TITLE_CHARS); thread.title_by = .Message }
             add_message(mut thread, text, new_files, now)?
         }
@@ -98,7 +99,7 @@ fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepar
         }
         .Edit { message_id, text, attachments } => {
             check_attachments(thread, attachments)?
-            new_files = find_attachments(attachments, protocol.attachments_of(thread))?
+            new_files = find_attachments(attachments, core.known_files(thread))?
             branch_off(mut thread, shown_message(thread, message_id, .User)?, new_id("b")?)
             add_message(mut thread, text, new_files, now)?
         }
@@ -137,8 +138,8 @@ fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepar
     Prepared { queue_changed: thread.queue != from.queue, new_files, thread, base, size, began, replaces, is_rewritten: start is .Edit { .. } | .Again { .. } }
 }
 
-/// Saves the thread with its new reply, marks it active and tells everyone. The caller holds `editing` and
-/// goes on with [[Core.work_on]]. Without `work`, nobody waits for an answer.
+/// Saves the thread with its new reply, marks it active and tells everyone. The caller holds the thread and has
+/// its place, which this uses up unless it fails, and goes on with [[Core.work_on]]. Without `work`, nobody waits for an answer.
 fn Core.launch(core: Core, work: Option<Work>, p: Prepared) -> str needs { protocol.Store } fails { protocol.Error } {
     for a in p.new_files { protocol.Store.keep_attachment(p.thread.id, .None, a)? }
     protocol.Store.save_thread(p.thread)?
@@ -147,6 +148,7 @@ fn Core.launch(core: Core, work: Option<Work>, p: Prepared) -> str needs { proto
     let question = thread.messages[thread.messages.len() - 2].clone()
     let reply = thread.messages[thread.messages.len() - 1].clone()
     core.state.with({ mut s =>
+        s.leave_place(id)
         s.active.push_linear(Active { thread: thread.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), base: p.base.clone(), size: p.size, clock: ReplyClock { began: p.began, before: reply.stats ?? protocol.Stats {}, usage: if reply.stats is .Some(old) { old.usage } else { .None }, context: if reply.stats is .Some(old) { old.context_tokens } else { .None }, cost: if reply.stats is .Some(old) { old.cost } else { .Some(0.0) } } })
         if work is .Some(w) { s.answer(w, .Started { message_id: question.id.clone(), reply_id: reply.id.clone() }) }
         if p.is_rewritten { s.emit(.ThreadRewritten { thread_id: id.clone() }) }
@@ -154,13 +156,14 @@ fn Core.launch(core: Core, work: Option<Work>, p: Prepared) -> str needs { proto
         if p.queue_changed { s.emit(.QueueChanged { thread_id: id.clone(), queue: thread.queue.clone() }) }
         s.emit(.ThreadChanged { thread: s.active[s.active.len() - 1].summary() })
         s.streams += 1
+        if thread.harness.is_some() { s.begin_harness(s.active.len() - 1, p.began) }
     })
     core.waker.wake()
     reply.id.clone()
 }
 
 /// Adds a message of the user's at the end, with what the model has to know besides.
-priv fn add_message(mut thread: protocol.Thread, text: str, attachments: Vec<protocol.Attachment>, now: i64) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+fn add_message(mut thread: protocol.Thread, text: str, attachments: Vec<protocol.Attachment>, now: i64) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
     if text.trim().is_empty() && attachments.is_empty() { fail error(.Invalid, "The message is empty") }
     let parts: Vec<protocol.Part> = [protocol.text_part(text)]
     let told = untold(thread)
@@ -274,7 +277,8 @@ fn Core.work_on(core: Core, reply_id: str) needs { Services } {
 priv fn Core.work_on_one(core: Core, reply_id: str) needs { Services } {
     let cancel = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].cancel.share()), .None => Option.None } })
     if move cancel is .Some(cancel) {
-        let going = true
+        let going = !core.is_for_harness(reply_id)
+        if !going { core.run_harness(reply_id, cancel) }
         while going {
             going = match core.next(reply_id) {
                 .Nothing => false
@@ -292,8 +296,8 @@ priv fn Core.work_on_one(core: Core, reply_id: str) needs { Services } {
 fn State.start_ready(mut s: State) {
     if s.stopping { return }
     for i in 0..s.active.len() {
-        if s.active[i].stage != .Ready { continue }
-        if s.streams >= MAX_STREAMS || s.active.count({ a => a.stage == .Working }) >= MAX_ACTIVE_REPLIES { return }
+        if s.active[i].stage != .Ready || s.active[i].halted { continue }
+        if s.streams + s.starting.len() >= MAX_STREAMS || s.active.count({ a => a.stage == .Working }) + s.starting.len() >= MAX_ACTIVE_REPLIES { return }
         s.active[i].stage = .Working
         s.streams += 1
         let reply_id = s.active[i].thread.messages[s.active[i].reply()].id.clone()
@@ -374,13 +378,13 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
     false
 }
 
-priv fn Core.is_on(core: Core, reply_id: str) -> bool { core.state.with({ mut s => s.find_reply(reply_id).is_some() }) }
+fn Core.is_on(core: Core, reply_id: str) -> bool { core.state.with({ mut s => s.find_reply(reply_id).is_some() }) }
 
 /// Keeps the thinking that a provider hands over after its reply was stopped. Usually clients saw all of
 /// it already. `from` is where its step begins in the message.
 priv fn Core.add_late_thinking(core: Core, thread_id: str, reply_id: str, from: u64, part: protocol.Part) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.hold(thread_id)
+    defer core.let_go(thread_id)
     let is_active = core.state.with({ mut s =>
         let .Some(i) = s.find(thread_id) else { return false }
         let place = put_late(mut s.active[i].thread, reply_id, from, part)
@@ -434,7 +438,7 @@ priv fn Core.has_open_call(core: Core, reply_id: str) -> bool {
 priv const PART_BYTES: u64 = 40u64
 
 /// Kept free for the result of each call, so that a reply can always be ended with one for every call.
-priv const RESULT_ROOM: u64 = 400u64
+const RESULT_ROOM: u64 = 400u64
 
 /// What a part counts towards the limit of a reply.
 fn part_size(p: protocol.Part) -> u64 { json_size(p) + PART_BYTES + (if p.body is .ToolCall { .. } { RESULT_ROOM } else { 0 }) }
@@ -449,7 +453,7 @@ priv fn piece_size(piece: protocol.Piece) -> u64 {
 
 /// Adds a piece from the provider. The connection loop sends text on in groups. Answers with the problem,
 /// adding nothing, when the reply would get too long.
-priv fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) -> Option<protocol.Error> needs { std.sys.Random } {
+fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) -> Option<protocol.Error> needs { std.sys.Random } {
     if given is .Text { text } && text.is_empty() { return .None }
     let piece = given.clone()
     if given is .Whole { part } {
@@ -525,22 +529,22 @@ priv fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u6
     if fits { .None } else { .Some(error(.Provider, "The reply was stopped because it got too long")) }
 }
 
-/// Saves the reply so far, if anything changed.
+/// Saves the reply so far, if anything changed, also while it is being stopped.
 fn Core.save_reply(core: Core, reply_id: str) needs { protocol.Store } fails { protocol.Error } {
-    let saving = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].saving.share()), .None => Option.None } })
+    let saving = core.state.with({ mut s => match s.find_unended(reply_id) { .Some(i) => Option.Some(s.active[i].saving.share()), .None => Option.None } })
     let .Some(saving) = move saving else { return }
     defer saving.release()
     saving.with({ w => w.acquire(1) })
     defer saving.with({ w => w.release(1) })
     let copy = core.state.with({ mut s =>
-        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let .Some(i) = s.find_unended(reply_id) else { return Option.None }
         if !s.active[i].unsaved { return Option.None }
         s.active[i].unsaved = false
         Option.Some(s.active[i].thread.clone())
     })
     let .Some(thread) = copy else { return }
     try { protocol.Store.save_thread(thread)? } catch { e => {
-        core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].unsaved = true } })
+        core.state.with({ mut s => if s.find_unended(reply_id) is .Some(i) { s.active[i].unsaved = true } })
         fail e
     } }
 }
@@ -556,30 +560,33 @@ fn Core.save_waiting(core: Core, thread_id: str) needs { protocol.Store } {
 
 /// Ends a reply from its own task, and starts the next one if the queue goes on. That happens only after a
 /// reply that ended well: after any other, the next message may not make sense any more.
-fn Core.finish_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>) needs { protocol.Store, protocol.Tools, std.sys.Clock, std.sys.Random } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+fn Core.finish_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>) needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } {
+    let .Some(id) = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].thread.id.clone()), .None => Option.None } }) else { return }
+    core.hold(id)
+    defer core.let_go(id)
     let ended_well = status == .Complete && finish == Option.Some(protocol.Finish.Complete)
     let next: Option<str> = if ended_well { core.next_queued(reply_id) } else { .None }
-    let ended = core.end_reply(reply_id, status, finish, problem, next.is_some())
-    if next is .Some(queued_id) && ended is .Some(thread) { core.start_next(reply_id, thread, queued_id) }
+    let ended = core.end_reply(reply_id, status, finish, problem, next.is_some(), true)
+    if next is .Some(queued_id) { if ended is .Some(thread) { core.start_next(reply_id, thread, queued_id) } else { core.give_place_back(id) } }
     core.after_end()
 }
 
 /// Ends a reply: saves it, tells clients and frees its thread. The first caller decides how it
 /// ended, so a provider or tool that notices a Stop late changes nothing. Calls without a result get one that
-/// says why. Answers with the thread, unless the reply had ended already. The caller holds `editing`, and
+/// says why. Answers with the thread, unless the reply had ended already. The caller holds the thread, and
 /// calls [[Core.after_end]] when it is done with the thread.
 ///
-/// `goes_on` when another reply follows at once. Otherwise the queue waits from here on.
-fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>, goes_on: bool) -> Option<protocol.Thread> needs { protocol.Store, std.sys.Clock } {
+/// `goes_on` when another reply follows at once. Otherwise the queue waits from here on. `by_itself` when its own
+/// task ends it: then one that is being stopped is left to whoever stops it.
+fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>, goes_on: bool, by_itself: bool = false) -> Option<protocol.Thread> needs { protocol.Store, std.sys.Clock } {
     let now = wall_ms()
     let ended_at = std.sys.Clock.now()
     let ending = core.state.with({ mut s =>
-        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let .Some(i) = s.find_unended(reply_id) else { return Option.None }
+        if by_itself && s.active[i].halted { return Option.None }
         s.send_text(i)
         s.set_compacting(i, false)
-        let why = if status != .Stopped { "the reply ended early" } else if s.stopping { "the server stopped" } else { "the user stopped the reply" }
+        let why = if status != .Stopped { "the reply ended early" } else if s.stopping { "the server stopped" } else if finish == Option.Some(protocol.Finish.Cancelled) { "the harness stopped the reply" } else { "the user stopped the reply" }
         s.close_calls(i, why)
         let last = s.active[i].reply()
         s.active[i].thread.messages[last].status = status
@@ -618,38 +625,60 @@ fn Core.end_reply(core: Core, reply_id: str, status: protocol.MessageStatus, fin
     .Some(thread)
 }
 
-/// Lets others use the room of a reply that ended. The caller holds `editing`.
+/// Lets others use the room of a reply that ended.
 fn Core.after_end(core: Core) {
     core.state.with({ mut s => s.start_ready() })
     core.waker.wake()
     core.stop_if_quiet()
 }
 
-/// Ends a thread's reply, if it has one, without waiting for the provider. The caller holds
-/// `editing`.
-fn Core.stop_held(core: Core, thread_id: str) needs { protocol.Store, std.sys.Clock } {
+/// Ends a thread's reply, if it has one, without waiting for the provider. False when there was nothing to end. The
+/// caller holds the thread.
+fn Core.stop_held(core: Core, thread_id: str) -> bool needs { protocol.Store, std.sys.Clock } {
     let reply_id = core.state.with({ mut s => match s.find(thread_id) { .Some(i) => Option.Some(s.active[i].thread.messages[s.active[i].reply()].id.clone()), .None => Option.None } })
-    if reply_id is .Some(id) { let _ = core.end_reply(id, .Stopped, .None, .None, false) }
+    let stopped = core.state.with({ mut s => s.find_idle(thread_id).is_some() })
+    if reply_id is .Some(id) && core.end_reply(id, .Stopped, .None, .None, false).is_some() { stopped = true }
     let _ = core.end_idle(thread_id, .None, false)
     core.after_end()
+    stopped
 }
 
-/// Stopping a thread that isn't working is not an error: the reply may just have ended.
+/// Stops whatever works on a thread, first without waiting for anything. False when nothing did.
+fn Core.stop_thread(core: Core, thread_id: str) -> bool needs { protocol.Store, std.sys.Clock } {
+    let stopped = core.halt(thread_id)
+    core.hold(thread_id)
+    defer core.let_go(thread_id)
+    core.stop_held(thread_id) || stopped
+}
+
+/// Stopping a thread that isn't working is not an error: the reply may just have ended. Clients hear at once that it
+/// stops. The answer comes when the reply is saved.
 fn Core.stop_reply(core: Core, work: Work, id: str) needs { protocol.Store, std.sys.Clock } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    core.stop_held(id)
+    let stopped = core.stop_thread(id)
     core.answer(work, .Done)
+    // A harness can go on after its reply, and not everything that it does shows. That is also so when the reply was
+    // just ending by itself.
+    if !stopped { core.state.with({ mut s => s.add_job(.CloseHarness { thread_id: id.clone() }) }); core.waker.wake() }
 }
 
-/// Saves and ends every reply after [[Core.stop]], and saves the drafts.
+/// Saves and ends every reply after [[Core.stop]], also those that were just starting, and saves the drafts.
+/// Nothing new starts after [[Core.stop]], so this comes to an end.
 pub fn Core.end_all(core: Core) needs { protocol.Store, std.sys.Clock } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    for id in core.state.with({ mut s => [a.thread.id.clone() for a in s.active] }) { core.stop_held(id) }
-    for id in core.state.with({ mut s => [i.thread_id.clone() for i in s.idle] }) { core.stop_held(id) }
-    core.state.with({ mut s => s.all_ended = true })
-    core.save_drafts_held(false)
+    loop {
+        let next = core.state.with({ mut s =>
+            if s.active.len() > 0 { return Option.Some(s.active[0].thread.id.clone()) }
+            if s.idle.len() > 0 { return Option.Some(s.idle[0].thread_id.clone()) }
+            if s.starting.len() > 0 { return Option.Some(s.starting[0].clone()) }
+            s.all_ended = true
+            Option.None
+        })
+        let .Some(id) = next else { break }
+        // Its place becomes a reply or goes before the lock is free.
+        core.hold(id)
+        let _ = core.stop_held(id)
+        core.let_go(id)
+    }
+    core.save_drafts(false)
 }
 
 pub fn Core.has_ended(core: Core) -> bool { core.state.with({ mut s => s.all_ended }) }

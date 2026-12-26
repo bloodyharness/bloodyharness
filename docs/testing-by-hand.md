@@ -218,6 +218,42 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
+## New: other coding harnesses
+
+`build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
+
+- [ ] In **Settings > Harnesses**, add an **ACP compatible** one with the full path of `build/latest/mock-harness`. **Test** shows five steps with a check mark.
+- [ ] Start a thread in a project and choose it in the list of models. Type `/`: it offers `review` and `init`.
+- [ ] Send `think`, `plan` and `tools`. Thinking, the plan and the cards look right.
+- [ ] Send `ask`. The question can only be allowed once you could read it. Send `twice`: two cards, and each has its own answer.
+- [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
+- [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
+- [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
+- [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
+
+## New: terminals
+
+You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.
+
+- [ ] ⌘J opens a terminal below the conversation, in the project's folder, with your own shell and prompt. ⌘J again goes back to the message box, and once more to the terminal. ⌘K finds "terminal" too.
+- [ ] Type fast, and use Tab, the arrows, Ctrl+R and Ctrl+C. Everything goes to the shell. ⌘K, ⌘N and ⌘, still do what they always do.
+- [ ] Run `vim` and `top`. Drag the edge above the tabs while they run: they fill the new size. A double click on the edge brings back the usual height.
+- [ ] Type Nepali, and é with the accent key. It appears once, where the cursor is.
+- [ ] Select with the pointer, also with a double and a triple click. ⌘C copies. Without a selection, ⌘C does nothing to the program.
+- [ ] Paste one line: it isn't run by itself. Paste several: a question comes first.
+- [ ] ⌘⇧T opens a second one. ⌥⌘→ and ⌥⌘← change between them.
+- [ ] With two open, end one with `exit` and go on typing. The other one is shown, a line above it says that keys go nowhere, and nothing arrives, also not in the message box. A click or ⌘J, and you type there.
+- [ ] Press ⌘⇧T and type `echo hello` at once. All of it arrives in the new one.
+- [ ] Run `sleep 300` and close that tab. The question names `sleep`. Close one that only waits at its prompt: no question.
+- [ ] Hide the terminals with ⌘⇧J while something runs, and show them again. It went on.
+- [ ] Quit the app while something runs, and start it again. The terminal is there with what it printed. The height is as you left it.
+- [ ] Stop the server in **Settings > General** while something runs. The question names it. After a restart the tab says why it ended.
+- [ ] Print a lot, such as `seq 20000`, then scroll up to the top.
+- [ ] `exit` and Ctrl+D close the tab. Run `sleep 5; exit 3` and wait: the tab stays and shows the code.
+- [ ] **Settings > General > Terminals**: another shell, fewer lines, and what happens to waiting ones. **Settings > Appearance**: the size of the text.
+- [ ] Look at it in light and dark.
+
 ## New: text files in messages
 
 - [ ] Copy a text file in Finder and paste it in the message box. A tile shows its name and size. The paperclip and ⌘U let you choose several.
@@ -241,6 +277,9 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## Not in this version
+
+Terminals can't search what was printed, open links, or put text into a message by themselves yet.
+
 
 The rest of the [small features](phases/small-features.md) is planned.
 

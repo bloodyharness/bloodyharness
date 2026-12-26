@@ -6,7 +6,12 @@ namespace store
 priv struct Stamp { size: u64, modified: i64, inode: u64 }
 
 @derive(std.Json)
-priv struct IndexEntry { stamp: Stamp, summary: protocol.ThreadSummary }
+priv struct IndexEntry {
+    stamp: Stamp
+    summary: protocol.ThreadSummary
+    /// Its good copy still has to be written.
+    copy_due: bool = false
+}
 
 /// Raise it when an index from another version would be misread. It has nothing from inside messages,
 /// so it needn't follow [[FILE_VERSION]]. Version 1 has no projects, and trusting one written after them
@@ -25,6 +30,8 @@ priv struct Known {
     summary: Option<protocol.ThreadSummary>
     /// Only files without problems go in the index, so that problems are found again next time.
     clean: bool
+    /// It was read for the list only, which leaves its good copy for later. See [[keep_copy]].
+    copy_due: bool = false
 }
 
 /// What we remember while running. Its lock is held only for moments, never during I/O.
@@ -34,6 +41,10 @@ priv struct State {
     /// Threads this process has saved. An unfinished reply in any other is from an earlier run.
     ours: Set<str> = Set.new()
     index_read: bool = false
+    /// Threads whose files are new or changed, with when that was. Read from the end, so the newest first.
+    unread: Vec<(i64, str)> = []
+    /// Those, and the ones being read now.
+    awaited: Set<str> = Set.new()
 }
 
 priv const LOCKS: u64 = 32
@@ -207,18 +218,18 @@ priv fn summary_of(t: protocol.Thread) -> protocol.ThreadSummary {
     }
 }
 
-/// Reads a thread and remembers its summary. The caller holds the file's lock.
-priv fn load_thread(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id: str) -> Option<protocol.Thread> needs { std.sys.Fs } {
+/// Reads a thread and remembers its summary. `keep_backup` is as for [[load]]. The caller holds the file's lock.
+priv fn load_thread(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>, id: str, keep_backup: bool) -> Option<protocol.Thread> needs { std.sys.Fs } {
     let path = file_of(threads_dir(s.places), id)
     let before = stamp_of(path)
-    let found = load(path, true, { n, mut bad => read_thread(n, id, mut bad) })
+    let found = load(path, keep_backup, { n, mut bad => read_thread(n, id, mut bad) })
     note(memory, path, found.problem)
     let clean = found.problem is .None
     let from_backup = is_from_backup(found)
     let ours = std.sync.Shared.with_mutex(memory, { mut st =>
         if before is .Some(stamp) {
-            st.threads.insert(id.clone(), Known { stamp, summary: if found.value is .Some(t) { .Some(summary_of(t)) } else { .None }, clean })
-        }
+            st.threads.insert(id.clone(), Known { stamp, summary: if found.value is .Some(t) { .Some(summary_of(t)) } else { .None }, clean, copy_due: clean && !keep_backup })
+        } else { let _ = st.threads.remove(id) }
         st.ours.contains(id)
     })
     let .Some(t) = found.value else { return .None }
@@ -279,6 +290,11 @@ priv fn load_new_drafts(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>
     with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_new_drafts(n, mut bad) }) }).value ?? []
 }
 
+priv fn load_terminals(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.TerminalRecord> needs { std.sys.Fs } {
+    let path = terminals_file(s.places)
+    with_file(s, path, { => load_noted(memory, path, { n, mut bad => read_terminals(n, mut bad) }) }).value ?? []
+}
+
 /// Copies of a damaged `secrets.json`, also from earlier runs. They may hold keys deleted since.
 priv fn old_key_copies(s: Shelf) -> Vec<protocol.FileProblem> needs { std.sys.Fs } {
     let base = s.places.base.clone()
@@ -303,55 +319,110 @@ priv fn read_index(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) nee
         st.index_read = true
         for e in entries {
             let id = e.summary.id.clone()
-            if !st.threads.contains(id) { st.threads.insert(id, Known { stamp: e.stamp, summary: .Some(e.summary.clone()), clean: true }) }
+            if !st.threads.contains(id) { st.threads.insert(id, Known { stamp: e.stamp, summary: .Some(e.summary.clone()), clean: true, copy_due: e.copy_due }) }
         }
     })
 }
 
-/// Compares every thread file with what we know, and reads only those that changed or had problems.
-priv fn list_threads(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.ThreadSummary> needs { std.sys.Fs } fails { protocol.Error } {
+/// Compares every thread file with what we know, without reading any. Those that are new, changed or had
+/// problems are then read one by one with [[read_one]].
+priv fn find_threads(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } fails { protocol.Error } {
     let folder = threads_dir(s.places)
     s.listing.acquire(1)
     defer s.listing.release(1)
     read_index(s, memory)
-    let entries: Vec<IndexEntry> = []
-    let out: Vec<protocol.ThreadSummary> = []
+    let there: Set<str> = Set.new()
     for id in ids_in(folder)? {
-        let path = file_of(folder, id)
-        let .Some(stamp) = stamp_of(path) else { continue }
-        let known = std.sync.Shared.with_mutex(memory, { mut st => if st.threads.get_view(id) is .Some(k) { k.clean && k.stamp == stamp } else { false } })
-        if !known { let _ = with_file(s, path, { => load_thread(s, memory, id) }) }
-        let now = std.sync.Shared.with_mutex(memory, { mut st => st.threads.lookup(id) })
-        if now is .Some(k) && k.summary is .Some(summary) {
-            if k.clean { entries.push(IndexEntry { stamp: k.stamp, summary: summary.clone() }) }
-            out.push(summary.clone())
-        }
+        let _ = there.insert(id.clone())
+        let .Some(stamp) = stamp_of(file_of(folder, id)) else { continue }
+        std.sync.Shared.with_mutex(memory, { mut st =>
+            let is_known = if st.threads.get_view(id) is .Some(k) { k.clean && k.stamp == stamp } else { false }
+            if !is_known && st.awaited.insert(id.clone()) { st.unread.push((stamp.modified, id.clone())) }
+        })
     }
-    write_index(s, entries)
-    out.sort_by({ a, b => std.Ord.cmp((b.updated_at, a.id.clone()), (a.updated_at, b.id.clone())) })
+    std.sync.Shared.with_mutex(memory, { mut st => st.unread.sort_by({ a, b => a.0.cmp(b.0) }) })
+    // One may have been saved since the folder was listed, so its file decides.
+    for id in std.sync.Shared.with_mutex(memory, { mut st => [id.clone() for id in st.threads.keys() if !there.contains(id)] }) {
+        let path = file_of(folder, id)
+        with_file(s, path, { => forget_if_gone(memory, path, id) })
+    }
+    if !is_reading(memory) { write_index(s, memory) }
+}
+
+/// The caller holds the file's lock.
+priv fn forget_if_gone(memory: std.sync.Shared<std.sync.Mutex<State>>, path: str, id: str) needs { std.sys.Fs } {
+    if stamp_of(path) is .None { std.sync.Shared.with_mutex(memory, { mut st => let _ = st.threads.remove(id) }) }
+}
+
+priv fn is_reading(memory: std.sync.Shared<std.sync.Mutex<State>>) -> bool { std.sync.Shared.with_mutex(memory, { mut st => !st.awaited.is_empty() }) }
+
+/// Reads the next thread that [[find_threads]] found. Several tasks can do this at once.
+priv fn read_one(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Option<protocol.ReadThread> needs { std.sys.Fs } {
+    let .Some((_, id)) = std.sync.Shared.with_mutex(memory, { mut st => Option.Some(st.unread.pop() ?? return Option.None) }) else { return .None }
+    let path = file_of(threads_dir(s.places), id)
+    let before = std.sync.Shared.with_mutex(memory, { mut st => st.problems.lookup(path) })
+    // One that had a problem is looked at in full, so that its problem doesn't come and go.
+    let _ = with_file(s, path, { => load_thread(s, memory, id, before.is_some()) })
+    let (has_new_problem, is_last) = std.sync.Shared.with_mutex(memory, { mut st =>
+        let _ = st.awaited.remove(id)
+        (st.problems.lookup(path) != before, st.awaited.is_empty())
+    })
+    if is_last { s.listing.acquire(1); defer s.listing.release(1); write_index(s, memory) }
+    .Some(protocol.ReadThread { id, has_new_problem })
+}
+
+/// Writes the good copy of one thread that was read only for the list. False when no more are due.
+priv fn keep_copy(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> bool needs { std.sys.Fs } {
+    let (next, count) = std.sync.Shared.with_mutex(memory, { mut st =>
+        let next: Option<str> = .None
+        let count = 0u64
+        for id in st.threads.keys() { if st.threads.get_view(id) is .Some(k) && k.copy_due { count += 1; if next.is_none() { next = .Some(id.clone()) } } }
+        (next, count)
+    })
+    let .Some(id) = next else { return false }
+    let _ = with_file(s, file_of(threads_dir(s.places), id), { => load_thread(s, memory, id, true) })
+    if count > 1 { return true }
+    s.listing.acquire(1)
+    defer s.listing.release(1)
+    write_index(s, memory)
+    false
+}
+
+/// What we know of all threads, without looking at the disk.
+priv fn known_threads(memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.ThreadSummary> {
+    let out: Vec<protocol.ThreadSummary> = []
+    std.sync.Shared.with_mutex(memory, { mut st => for id in st.threads.keys() { if st.threads.get_view(id) is .Some(k) && k.summary is .Some(summary) { out.push(summary.clone()) } } })
+    out.sort_by({ a, b => if a.updated_at == b.updated_at { a.id.cmp(b.id) } else { b.updated_at.cmp(a.updated_at) } })
     out
 }
 
 /// Only an aid for the next start, so failing to write it is no error.
-priv fn write_index(s: Shelf, entries: Vec<IndexEntry>) needs { std.sys.Fs } {
+/// The caller holds `listing`.
+priv fn write_index(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) needs { std.sys.Fs } {
+    let entries: Vec<IndexEntry> = []
+    std.sync.Shared.with_mutex(memory, { mut st =>
+        for id in st.threads.keys() { if st.threads.get_view(id) is .Some(k) && k.clean && k.summary is .Some(summary) { entries.push(IndexEntry { stamp: k.stamp, summary: summary.clone(), copy_due: k.copy_due }) } }
+    })
+    entries.sort_by({ a, b => a.summary.id.cmp(b.summary.id) })
     let path = index_file(s.places)
-    let text = std.json.encode(Index { version: INDEX_VERSION, threads: entries.clone() })
+    let text = std.json.encode(Index { version: INDEX_VERSION, threads: entries })
     let same = if read_content(path) is .Bytes { bytes } { bytes.view_of() == std.bytes.of_str(text).view_of() } else { false }
     if !same { let _ = try write_file(path, text, .None) }
 }
 
-/// Looks at every file again, so a file the user has fixed is no longer listed.
+/// Looks at every file again, so a file the user has fixed is no longer listed. Threads are too many for that:
+/// [[read_one]] does it for them.
 priv fn find_problems(s: Shelf, memory: std.sync.Shared<std.sync.Mutex<State>>) -> Vec<protocol.FileProblem> needs { std.sys.Fs } {
     let _ = load_settings(s, memory)
     let _ = with_file(s, secrets_file(s.places), { => load_keys(s, memory) })
     let _ = try load_accounts(s, memory)
     let _ = try load_projects(s, memory)
     let _ = load_new_drafts(s, memory)
+    let _ = load_terminals(s, memory)
     let _ = try load_prompts(s, memory)
     let _ = try load_harnesses(s, memory)
     for id in ids_in(abouts_dir(s.places)) ?? [] { let _ = load_about(s, memory, id) }
     for id in ids_in(models_dir(s.places)) ?? [] { let _ = load_models(s, memory, id) }
-    let _ = try list_threads(s, memory)
     let all = std.sync.Shared.with_mutex(memory, { mut st => st.problems.values() })
     let key_copy = "${secrets_file(s.places)}.broken-"
     let out = [p.clone() for p in all if !p.path.starts_with(key_copy) && (std.sys.Fs.exists(p.path) ?? true)]
@@ -432,11 +503,16 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
         let path = file_of(models_dir(shelf.places), account_id)
         with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(models), false, { n, mut bad => read_models(n, mut bad) })? })?
     }
-    fn thread_summaries() -> Vec<protocol.ThreadSummary> fails { protocol.Error } { list_threads(shelf, memory)? }
+    fn find_threads() fails { protocol.Error } { find_threads(shelf, memory)? }
+    fn read_next_thread() -> Option<protocol.ReadThread> { read_one(shelf, memory) }
+    fn is_reading_threads() -> bool { is_reading(memory) }
+    fn keep_next_copy() -> bool { keep_copy(shelf, memory) }
+    fn thread_summary(id: str) -> Option<protocol.ThreadSummary> { std.sync.Shared.with_mutex(memory, { mut st => if st.threads.lookup(id) is .Some(k) { k.summary.clone() } else { Option.None } }) }
+    fn thread_summaries() -> Vec<protocol.ThreadSummary> { known_threads(memory) }
     fn thread(id: str) -> protocol.Thread fails { protocol.Error } {
         check_id(id)?
         let path = file_of(threads_dir(shelf.places), id)
-        if with_file(shelf, path, { => load_thread(shelf, memory, id) }) is .Some(t) { return t }
+        if with_file(shelf, path, { => load_thread(shelf, memory, id, true) }) is .Some(t) { return t }
         if stamp_of(path) is .None { fail protocol.Error { kind: .NotFound, message: "No such thread" } }
         fail storage_error("$path is damaged and there is no good copy of it")
     }
@@ -508,6 +584,8 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
     fn harnesses() -> Vec<protocol.HarnessEntry> fails { protocol.Error } { load_harnesses(shelf, memory)? }
     fn save_harness(harness: protocol.HarnessEntry) fails { protocol.Error } {
         check_id(harness.id)?
+        // It would overwrite the kind that a later version wrote.
+        if harness.kind == .Unknown { fail protocol.Error { kind: .Invalid, message: "This version doesn't know this kind of harness, so it can't change it" } }
         let path = file_of(harnesses_dir(shelf.places), harness.id)
         with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(protocol.without_hidden(harness)), true, { n, mut bad => read_harness(n, harness.id, mut bad) })? })?
     }
@@ -542,6 +620,11 @@ pub layer Files(places: Places): protocol.Store needs { std.sys.Fs } fails { pro
     fn save_new_drafts(drafts: Vec<protocol.NewDraft>) fails { protocol.Error } {
         let path = drafts_file(shelf.places)
         with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(NewDrafts { drafts: drafts.clone() }), true, { n, mut bad => read_new_drafts(n, mut bad) })? })?
+    }
+    fn terminals() -> Vec<protocol.TerminalRecord> { load_terminals(shelf, memory) }
+    fn save_terminals(terminals: Vec<protocol.TerminalRecord>) fails { protocol.Error } {
+        let path = terminals_file(shelf.places)
+        with_file(shelf, path, { => let _ = save_noted(memory, path, versioned(TerminalRecords { terminals: terminals.clone() }), true, { n, mut bad => TerminalRecords { terminals: read_terminals(n, mut bad) } })? })?
     }
     fn write_attachment(id: str, at: u64, data: Vec<u8>) fails { protocol.Error } { check_id(id)?; write_piece(shelf.places, id, at, data)? }
     fn unfinished_attachment(id: str) -> Vec<u8> fails { protocol.Error } { check_id(id)?; read_unfinished(shelf.places, id)? }

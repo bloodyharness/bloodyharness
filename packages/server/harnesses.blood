@@ -1,0 +1,270 @@
+/// Commands on other harnesses: setting them up, testing them, and the notes of their programs.
+///
+/// Which program runs comes from [[Core.save_harness]] and from nowhere else.
+namespace server
+
+/// The largest entry with its hidden values, as JSON.
+priv const MAX_ENTRY_BYTES: u64 = 131072u64
+
+fn find_harness(id: str) -> protocol.HarnessEntry needs { protocol.Store } fails { protocol.Error } {
+    protocol.Store.harnesses()?.find({ h => h.id == id }) ?? fail error(.NotFound, "No such harness")
+}
+
+/// One that may be used.
+fn usable_harness(id: str) -> protocol.HarnessEntry needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+    let h = find_harness(id)?
+    if !protocol.OtherHarnesses.kinds().contains(h.kind) { fail error(.Invalid, "This server can't run ${h.name}, because it doesn't know this kind of harness") }
+    if !h.enabled { fail error(.Invalid, "${h.name} is turned off") }
+    h
+}
+
+/// What a new thread has of the harness with this ID, or `.None` when it is an account's.
+fn harness_for(id: str) -> Option<protocol.ThreadHarness> needs { protocol.Store } fails { protocol.Error } {
+    if !protocol.Store.harnesses()?.any({ h => h.id == id }) { return .None }
+    let about = protocol.Store.harness_about(id) ?? protocol.HarnessAbout {}
+    .Some(protocol.ThreadHarness { can: about.can, modes: about.modes.clone(), commands: about.commands.clone() })
+}
+
+priv fn view_harness(h: protocol.HarnessEntry) -> protocol.HarnessView needs { protocol.Store } {
+    let models = try { protocol.Store.models(h.id)? } catch { e => protocol.ModelList { error: .Some(e.message.clone()) } }
+    protocol.HarnessView { harness: protocol.without_hidden(h), models, about: protocol.Store.harness_about(h.id) ?? protocol.HarnessAbout {} }
+}
+
+fn harness_views() -> Vec<protocol.HarnessView> needs { protocol.Store } fails { protocol.Error } {
+    let all = protocol.Store.harnesses()?
+    [view_harness(h) for h in all]
+}
+
+/// The values of an entry's hidden variables, by name. They are stored together, as the entry's key.
+fn hidden_values(id: str) -> Map<str, str> needs { protocol.Store } {
+    let .Some(json) = protocol.Store.key(id) ?? .None else { return Map.new() }
+    try { std.json.decode<Map<str, str>>(json)? } catch { _ => Map.new() }
+}
+
+fn Core.save_harness(core: Core, work: Work, given: protocol.HarnessEntry) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
+    // Those that run have what the entry said before, also its secrets. A turn may still end.
+    if core.store_harness(work, given)? { core.close_programs_of(given.id) }
+}
+
+/// True when programs that already run no longer fit it.
+priv fn Core.store_harness(core: Core, work: Work, given: protocol.HarnessEntry) -> bool needs { protocol.Store, protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
+    let h = given.clone()
+    h.name = tidy(given.name, MAX_NAME_CHARS)
+    h.program = given.program.trim()
+    if h.name.is_empty() { fail error(.Invalid, "The harness needs a name") }
+    check_entry(h)?
+    core.accounts.acquire(1)
+    defer core.accounts.release(1)
+    let others = protocol.Store.harnesses()?
+    let before = others.find({ o => o.id == h.id })
+    if h.id.is_empty() {
+        h.id = new_id("h")?
+        if !protocol.OtherHarnesses.kinds().contains(h.kind) { fail error(.Invalid, "This server can't run this kind of harness") }
+    } else {
+        let .Some(old) = before else { fail error(.NotFound, "No such harness") }
+        if old.kind == .Unknown { fail error(.Invalid, "This server doesn't know this kind of harness, so it can't change it. A newer version made it, or its file is damaged") }
+        // Its program, sessions and models belong to that kind.
+        if old.kind != h.kind { fail error(.Invalid, "The kind of a harness can't be changed. Add another one") }
+    }
+    if others.any({ o => o.id != h.id && std.text.lower(o.name) == std.text.lower(h.name) }) { fail error(.Invalid, "Another harness is already called \"${h.name}\"") }
+    let known = hidden_values(h.id)
+    let values: Map<str, str> = Map.new()
+    for v in h.variables {
+        let .Hidden { text } = v.value else { continue }
+        let .Some(value) = (if text.is_some() { text } else { known.lookup(v.name) }) else { fail error(.Invalid, "Enter the value of ${v.name}") }
+        values.insert(v.name.clone(), value.clone())
+    }
+    if values.len() > 0 || known.len() > 0 { protocol.Store.set_key(h.id, if values.len() == 0 { .None } else { .Some(std.json.encode(values)) })? }
+    protocol.Store.save_harness(h)?
+    core.answer_and_emit(work, .Harness { harness: view_harness(h) }, .HarnessesChanged)
+    let .Some(old) = before else { return false }
+    !h.enabled || old.program != h.program || old.args != h.args || old.variables != h.variables || old.config_dir != h.config_dir || given.variables.any({ v => v.value is .Hidden { text: .Some(_) } })
+}
+
+/// What can't work, or could do something else than it shows.
+priv fn check_entry(h: protocol.HarnessEntry) fails { protocol.Error } {
+    if json_size(h) > MAX_ENTRY_BYTES { fail error(.Invalid, "These settings are too long") }
+    if h.idle_minutes == 0 || h.idle_minutes > 525600 { fail error(.Invalid, "The idle time must be between 1 and 525600 minutes") }
+    if h.kind == .AcpCompatible {
+        if h.program.is_empty() { fail error(.Invalid, "Enter the command that starts it") }
+        if !h.config_dir.is_empty() { fail error(.Invalid, "For this kind, use a variable that the program knows instead of a configuration folder") }
+    }
+    if h.program.contains("\0") || h.args.any({ a => a.contains("\0") }) { fail error(.Invalid, "The command has a zero character in it") }
+    let names: Set<str> = Set.new()
+    for v in h.variables {
+        if !is_variable_name(v.name) { fail error(.Invalid, "\"${tidy(v.name, 60)}\" can't be the name of a variable") }
+        if std.text.lower(v.name).starts_with("bloodyharness_") { fail error(.Invalid, "Names that begin with BLOODYHARNESS_ are ours") }
+        if !names.insert(v.name.clone()) { fail error(.Invalid, "${v.name} is there twice") }
+        let text = match v.value { .Plain { text } | .Hidden { text: .Some(text) } => text.clone(), _ => "" }
+        if text.contains("\0") { fail error(.Invalid, "The value of ${v.name} has a zero character in it") }
+    }
+}
+
+priv fn is_variable_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 200 || std.text.is_ascii_digit(name.byte(0)) { return false }
+    std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '_' })
+}
+
+/// Its threads stay. Replies that it writes are stopped, because it must not go on with what it was given.
+fn Core.delete_harness(core: Core, work: Work, id: str) needs { protocol.Store, protocol.OtherHarnesses, protocol.Tools, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    {
+        core.accounts.acquire(1)
+        defer core.accounts.release(1)
+        let h = find_harness(id)?
+        protocol.Store.delete_harness(h.id)?
+        core.answer_and_emit(work, .Done, .HarnessesChanged)
+    }
+    // A reply that starts now either finds the entry gone, or is here already.
+    for thread in core.state.with({ mut s => s.written_by(id) }) { let _ = core.halt(thread) }
+    for thread in core.state.with({ mut s => let all = s.written_by(id); for t in s.starting { all.push(t.clone()) }; all }) {
+        core.hold(thread)
+        defer core.let_go(thread)
+        if core.state.with({ mut s => s.written_by(id).contains(thread) }) { let _ = core.stop_held(thread) }
+    }
+    core.close_programs_of(id)
+}
+
+/// The threads whose reply this harness writes.
+priv fn State.written_by(s: State, harness_id: str) -> Vec<str> { [a.thread.id.clone() for a in s.active if a.by_harness && a.thread.account_id == harness_id] }
+
+priv fn Core.close_programs_of(core: Core, id: str) needs { protocol.Store, protocol.OtherHarnesses } { protocol.OtherHarnesses.close_entry(id, { thread, left => core.program_gone(thread, left) }) }
+
+/// The program of a thread isn't there any more, apart from what is `left`.
+fn Core.program_gone(core: Core, thread_id: str, left: Option<protocol.CommandRecord>) needs { protocol.Store } {
+    core.state.with({ mut s => let _ = s.families.remove(thread_id) })
+    if left is .Some(record) { core.leave_program(thread_id, record) } else { core.forget_program(thread_id) }
+    core.set_loose(thread_id, false)
+}
+
+/// Whether the harness of a thread works without being asked. Then the thread shows as working, and can be stopped.
+fn Core.set_loose(core: Core, thread_id: str, on: bool) needs { protocol.Store } {
+    core.state.with({ mut s =>
+        // What the store knows in this moment, because the thread may just have been deleted.
+        let known = protocol.Store.thread_summary(thread_id)
+        let has_changed = if on && known.is_some() { s.loose.insert(thread_id.clone()) } else { s.loose.remove(thread_id) }
+        if has_changed && known is .Some(t) { let now = s.current(t); s.emit(.ThreadChanged { thread: now }) }
+    })
+    core.waker.wake()
+}
+
+/// Everything that an adapter needs to start it in `folder`.
+fn Core.harness_start(core: Core, h: protocol.HarnessEntry, folder: str) -> protocol.HarnessStart needs { protocol.Store } fails { protocol.Error } {
+    let entry = h.clone()
+    let values = hidden_values(h.id)
+    for v in mut entry.variables {
+        if v.value is .Hidden { .. } { v.value = .Hidden { text: .Some(values.lookup(v.name) ?? fail error(.Invalid, "The value of ${v.name} is missing. Enter it again in the settings of ${h.name}")) } }
+    }
+    let start = protocol.HarnessStart { entry, folder: folder.clone() }
+    if core.settings().tools.secret_variables is .Some(own) { start.secret_variables = own.clone() }
+    for a in protocol.Store.accounts()? { if a.sign_in is .Env { name } { start.secret_variables.push(name.clone()) } }
+    start
+}
+
+/// Whether a program started like this still is what its entry says.
+fn Core.is_current(core: Core, start: protocol.HarnessStart) -> bool needs { protocol.Store, protocol.OtherHarnesses } {
+    let now = try { core.harness_start(usable_harness(start.entry.id)?, start.folder)? } catch { _ => return false }
+    let a = now.entry
+    a.program == start.entry.program && a.args == start.entry.args && a.variables == start.entry.variables && a.config_dir == start.entry.config_dir && now.secret_variables == start.secret_variables
+}
+
+/// Tests an entry, and keeps what it says about itself. For a sync, a failed step is a failure.
+fn Core.check_harness(core: Core, work: Work, id: str, is_sync: bool) needs { Services } fails { protocol.Error } {
+    let used = find_harness(id)?
+    if !protocol.OtherHarnesses.kinds().contains(used.kind) { fail error(.Invalid, "This server can't run this kind of harness") }
+    let key = new_id("k")?
+    let found = protocol.OtherHarnesses.check(core.harness_start(used, "")?, core.slow_cancel.token(), { program => core.note_program(key, program) })
+    if core.is_stopping() { fail error(.Busy, "The server is stopping") }
+    core.accounts.acquire(1)
+    defer core.accounts.release(1)
+    let now = find_harness(id)?
+    if now.program != used.program || now.args != used.args || now.variables != used.variables || now.config_dir != used.config_dir { fail error(.Busy, "${now.name} was changed in the meantime, so the result was dropped. Try again") }
+    let about = protocol.Store.harness_about(id) ?? protocol.HarnessAbout {}
+    let commands = found.about.commands.clone()
+    while json_size(commands) > MAX_OFFERED { commands.truncate(commands.len() / 2) }
+    // One that didn't get that far says nothing about what it can do.
+    if found.checks.any({ c => c.step == .Models && c.state != .Failed && c.state != .Skipped }) { about = protocol.HarnessAbout { commands, ..found.about.clone() } } else if found.about.login != .Unknown { about.login = found.about.login }
+    about.checked_at = .Some(wall_ms())
+    protocol.Store.save_harness_about(id, about)?
+    let failed = found.checks.find({ c => c.state == .Failed })
+    let old = protocol.Store.models(id) ?? protocol.ModelList {}
+    let list = if failed is .Some(c) { protocol.ModelList { error: .Some(c.text.clone()), ..old } } else {
+        let (models, _) = merge_models(old.models, found.models ?? [])
+        protocol.ModelList { models, synced_at: .Some(wall_ms()) }
+    }
+    protocol.Store.save_models(id, list)?
+    core.state.with({ mut s => s.emit(.HarnessesChanged) })
+    core.waker.wake()
+    if is_sync && failed is .Some(c) { fail error(.Unreachable, if c.fix.is_empty() { c.text.clone() } else { "${c.text}. To put it right: ${c.fix}" }) }
+    let harness = view_harness(now)
+    core.answer(work, if is_sync { .Harness { harness } } else { .HarnessTested { checks: found.checks.clone(), harness } })
+}
+
+/// What the thread's harness uses from its next reply on.
+fn Core.set_harness_options(core: Core, work: Work, id: str, effort: Option<str>, mode: Option<str>) needs { protocol.Store } fails { protocol.Error } {
+    // What it says about itself in the reply under way doesn't count any more.
+    core.state.with({ mut s => if s.find(id) is .Some(i) { s.active[i].harness.chosen = true } })
+    core.edit_thread(work, id, .None, { mut t => set_options(mut t, effort, mode) })?
+    if core.current_thread(id)?.harness is .Some(h) { core.state.with({ mut s => s.emit(.ThreadHarnessChanged { thread_id: id.clone(), harness: h.clone() }) }); core.waker.wake() }
+}
+
+priv fn set_options(mut t: protocol.Thread, effort: Option<str>, mode: Option<str>) -> Option<protocol.Error> {
+    let .Some(h) = t.harness.clone() else { return .Some(error(.Invalid, "This thread has no harness")) }
+    if mode is .Some(m) && !h.modes.any({ x => x.id == m }) { return .Some(error(.Invalid, "The harness has no such mode")) }
+    if effort is .Some(e) && !h.efforts.contains(e) { return .Some(error(.Invalid, "The harness has no such effort")) }
+    t.harness = .Some(protocol.ThreadHarness { effort: effort.clone(), mode: mode.clone(), ..h.clone() })
+    .None
+}
+
+// --------------------------------------------------------------- their programs
+
+/// Stores that a program is about to run for `owner`, which is a thread or a test, or that it is gone. False
+/// when it must not run.
+fn Core.note_program(core: Core, owner: str, program: protocol.HarnessProgram) -> bool needs { protocol.Store, std.sys.Random } {
+    let p = match program { .Runs { record } => record.clone(), .Gone => { core.program_gone(owner, .None); return true }, .Left { record } => { core.program_gone(owner, .Some(record.clone())); return true } }
+    try {
+        // An owner has one program at a time, so this is the same one, with more to know it by.
+        let known = core.state.with({ mut s => s.programs.get_cloned(owner) })
+        let id = if known is .Some(k) { k.clone() } else { new_id("p")? }
+        protocol.Store.note_harness_program(id, .Some(p.clone()))?
+        core.state.with({ mut s => s.programs.insert(owner.clone(), id.clone()); s.families.insert(owner.clone(), p.clone()) })
+        true
+    } catch { _ => false }
+}
+
+/// Everything that runs because a model or a harness decided so.
+fn Core.families(core: Core) -> Vec<protocol.CommandRecord> { core.state.with({ mut s => s.families.values() }) }
+
+/// `owner` is the thread of a harness, or a call of ours.
+fn Core.know_family(core: Core, owner: str, record: protocol.CommandRecord) { core.state.with({ mut s => s.families.insert(owner.clone(), record.clone()) }) }
+
+/// Whether a harness runs, or is being ended.
+fn Core.has_programs(core: Core) -> bool { core.state.with({ mut s => !s.programs.is_empty() }) }
+
+fn Core.forget_program(core: Core, owner: str) needs { protocol.Store } {
+    if core.state.with({ mut s => s.programs.remove(owner) }) is .Some(id) { let _ = try protocol.Store.note_harness_program(id, .None) }
+}
+
+/// Keeps the note of what couldn't be ended for the next start, which tries again. The thread can have another
+/// program meanwhile.
+priv fn Core.leave_program(core: Core, owner: str, record: protocol.CommandRecord) needs { protocol.Store } {
+    if core.state.with({ mut s => s.programs.remove(owner) }) is .Some(id) { let _ = try protocol.Store.note_harness_program(id, .Some(record.clone())) }
+}
+
+/// Looks after the programs without a turn, ends those that nobody has used for a while, and says when to look
+/// again.
+fn Core.look_after_programs(core: Core) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } {
+    let next = protocol.OtherHarnesses.look_after(std.sys.Clock.now(), { thread, program => let _ = core.note_program(thread, program) }, { thread, on => core.set_loose(thread, on) })
+    core.state.with({ mut s => s.close_at = next })
+    core.waker.wake()
+}
+
+/// Ends what a harness goes on with after its reply. Its next message starts it again.
+fn Core.close_program(core: Core, thread_id: str) needs { protocol.Store, protocol.OtherHarnesses } { protocol.OtherHarnesses.close(thread_id, { id, left => core.program_gone(id, left) }) }
+
+/// Ends what a killed server left running. The note of one that can't be ended stays for the next start.
+fn Core.end_programs(core: Core, programs: Vec<(str, protocol.CommandRecord)>) needs { protocol.Store, protocol.Tools } {
+    for (id, program) in programs {
+        if protocol.Tools.end_leftover(program) is .Gone | .Ended { let _ = try protocol.Store.note_harness_program(id, .None) }
+    }
+    core.waker.wake()
+}

@@ -1,0 +1,456 @@
+/// Several clients at one thread while the disk is slow: nothing is lost, and nobody waits for more than they must.
+namespace server
+
+/// A store whose steps can be held up by name. `shut` holds the names that wait, and `came` who has come that far:
+/// `start` is the save of a thread whose reply begins, `end` any other save of a thread, `record` that of a tool
+/// call, `load` is after a thread was read, `projects` before they are, `project` is the save of one, and
+/// `forget` is before one is deleted. With a name in `first`, only whoever comes next waits, before `NAME first`.
+struct Gates { shut: Vec<str> = [], came: Vec<str> = [], first: Vec<str> = [] }
+
+layer Gated(gates: std.sync.Shared<std.sync.Mutex<Gates>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        let is_start = thread.messages.len() > 0 && thread.messages[thread.messages.len() - 1].status == .Streaming
+        pass(gates, if is_start { "start" } else { "end" })
+        protocol.Store.save_thread(thread)?
+    }
+    fn save_tool_record(thread_id: str, call_id: str, record: protocol.ToolRecord) fails { protocol.Error } {
+        pass(gates, "record")
+        protocol.Store.save_tool_record(thread_id, call_id, record)?
+    }
+    fn delete_project(id: str) fails { protocol.Error } { pass(gates, "forget"); protocol.Store.delete_project(id)? }
+    fn projects() -> Vec<protocol.Project> fails { protocol.Error } { pass(gates, "projects"); protocol.Store.projects()? }
+    fn save_project(project: protocol.Project) fails { protocol.Error } { pass(gates, "project"); protocol.Store.save_project(project)? }
+    fn thread(id: str) -> protocol.Thread fails { protocol.Error } {
+        let t = protocol.Store.thread(id)?
+        pass(gates, "load")
+        t
+    }
+    // Every file is old enough to go. First come those whose thread isn't saved.
+    fn old_attachments(_before: i64) -> Vec<str> fails { protocol.Error } {
+        let all = protocol.Store.old_attachments(testkit.LATER)?
+        let known = [t.id.clone() for t in protocol.Store.thread_summaries()]
+        let first = [id.clone() for id in all if !known.contains(id)]
+        first.append_move([id.clone() for id in all if known.contains(id)])
+        first
+    }
+    fn clean_attachments(thread_id: str, in_use: Vec<str>, _before: i64) fails { protocol.Error } { protocol.Store.clean_attachments(thread_id, in_use, testkit.LATER)? }
+    ..
+}
+
+priv fn pass(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) needs { std.tasks.Tasks } {
+    let mine = gates.with_mutex { mut g =>
+        let mine = name.clone()
+        if g.first.contains(name) { g.first.retain({ n => n != name }); mine = "$name first"; g.shut.push(mine.clone()) }
+        g.came.push(mine.clone())
+        mine
+    }
+    while gates.with_mutex({ mut g => g.shut.contains(mine) }) { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+}
+
+priv fn shut(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) { gates.with_mutex { mut g => g.shut.push(name.clone()); g.came.clear() } }
+priv fn open_gate(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) { gates.with_mutex { mut g => g.shut.retain({ n => n != name }) } }
+
+/// Waits until somebody stands before a gate.
+priv fn has_come(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..5000 { if gates.with_mutex({ mut g => g.came.contains(name) }) { return true }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    false
+}
+
+priv fn answered(o: Outgoing, id: u64) -> bool { match o { .Reply { id: i, .. } => i == id, .Failed { id: i, .. } => i == .Some(id), .Event { .. } => false } }
+
+test "Stop takes effect while the disk is stuck, and other threads don't notice" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "slow")
+            let other = t.thread(b, account, "slow")
+            assert is_started(t.say(b, id, "one"))
+            shut(gates, "end")
+            let stop = t.send(b, .StopReply { thread_id: id.clone() })
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ReplyStopping { thread_id: x } && x == id })
+            assert has_come(gates, "end")
+            // Nothing is added any more, and the answer waits for the save.
+            let text = said(t.last_active(b, id))
+            let u = b.join(2)
+            assert is_started(u.say(b, other, "two"))
+            assert u.open(b, id).0.messages.len() == 2
+            assert said(t.last_active(b, id)) == text && !t.log.any({ o => answered(o, stop) })
+            open_gate(gates, "end")
+            assert t.wait(b, { o => answered(o, stop) })
+            assert protocol.Store.thread(id)?.messages[1].status == .Stopped && said(protocol.Store.thread(id)?.messages[1]) == text
+            assert is_done(u.ask(b, .StopReply { thread_id: other.clone() }))
+            assert b.is_free()
+        }?
+    }
+}
+
+fn Tester.last_active(_t: Tester, b: Bench, id: str) -> protocol.Message { b.core.state.with({ mut s => if s.find(id) is .Some(i) { s.active[i].thread.messages[s.active[i].reply()].clone() } else { protocol.Message { id: "none", role: .User } } }) }
+
+/// Whether no lock and no place is left behind.
+fn Bench.is_free(b: Bench) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..3000 { if b.core.state.with({ mut s => s.locks.len() == 0 && s.starting.is_empty() }) { return true }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    false
+}
+
+test "replies of different threads start at the same time" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            let ids = [t.thread(b, account, "quick") for _ in 0..6]
+            shut(gates, "start")
+            for i in 0..ids.len() { let u = b.join(i + 10); let _ = u.send(b, .SendMessage { thread_id: ids[i].clone(), text: "go" }) }
+            // All of them stand before the disk together. One after another, the second would never come.
+            let until = std.sys.Clock.now() + PATIENCE
+            while gates.with_mutex({ mut g => g.came.count({ n => n == "start" }) }) < ids.len() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert gates.with_mutex({ mut g => g.came.count({ n => n == "start" }) }) == 6
+            // They count already, although none is active.
+            assert t.ask(b, .Status) is .Reply { reply: .Status { active_replies, .. }, .. } && active_replies == 6
+            // A second message to one of them waits for its start, and then is refused.
+            let u = b.join(20)
+            let again = u.send(b, .SendMessage { thread_id: ids[0].clone(), text: "twice" })
+            open_gate(gates, "start")
+            assert u.wait(b, { o => o is .Failed { id: x, error } && x == .Some(again) && error.kind == .Busy } )
+            for id in ids { assert written(t.wait_quiet(b, id)) == ["go"] }
+            assert b.is_free()
+        }?
+    }
+}
+
+test "a quiet stop waits for a reply that is only about to start" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        let id = ""
+        with_client { b, mut t, account =>
+            id = t.thread(b, account, "quick")
+            shut(gates, "start")
+            let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go" })
+            assert has_come(gates, "start")
+            let u = b.join(2)
+            assert is_done(u.ask(b, .Shutdown { when: .WhenQuiet }))
+            assert !b.core.is_stopping()
+            open_gate(gates, "start")
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .ServerStopping { .. } })
+        }?
+        let t = protocol.Store.thread(id)?
+        assert t.messages.len() == 2 && t.messages[1].status == .Complete
+    }
+}
+
+test "the server's end saves a reply that was only about to start" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        let id = ""
+        with_client { b, mut t, account =>
+            id = t.thread(b, account, "slow")
+            shut(gates, "start")
+            let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go" })
+            assert has_come(gates, "start")
+            b.core.stop(.Asked)
+            std.tasks.sleep(std.time.millis(30)) catch { _ => () }
+            assert !b.core.has_ended()
+            open_gate(gates, "start")
+            let until = std.sys.Clock.now() + PATIENCE
+            while !b.core.has_ended() && std.sys.Clock.now() < until { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert b.core.has_ended()
+        }?
+        assert protocol.Store.thread(id)?.messages[1].status == .Stopped
+    }
+}
+
+test "a harness that is deleted or turned off while a reply starts doesn't write it" {
+    for turn_off in [false, true] {
+        let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+        defer std.sync.Shared.release_mutex(move gates)
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer std.sync.Shared.release_mutex(move seen)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+            let d = std.r#test.TempDir.with_prefix("harness")?
+            defer std.r#test.TempDir.close(move d)?
+            with_client { b, mut t, _account =>
+                let project = t.project(b, d.path())
+                let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+                let entry = harness.harness.clone()
+                let id = t.project_thread(b, entry.id, project, "")
+                // It has read the entry, and stands before its save.
+                shut(gates, "start")
+                let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go" })
+                assert has_come(gates, "start")
+                let u = b.join(2)
+                if turn_off { assert u.ask(b, .SaveHarness { harness: protocol.HarnessEntry { enabled: false, ..entry.clone() } }) is .Reply { .. } } else { assert is_done(u.ask(b, .DeleteHarness { harness_id: entry.id.clone() })) }
+                open_gate(gates, "start")
+                assert t.wait_finished(b, id) && t.last(b, id).status != .Complete
+                // Nothing was asked of it, and the next reply doesn't even start.
+                assert !seen.with_mutex({ mut s => s.any({ x => x.starts_with("turn ") }) })
+                assert refused_with(t.say(b, id, "again")).is_some() && b.is_free()
+            }?
+        }
+    }
+}
+
+test "an account that is deleted or turned off is refused from then on, and a reply that has it goes on" {
+    for turn_off in [false, true] {
+        let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+        defer std.sync.Shared.release_mutex(move gates)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+            with_client { b, mut t, account =>
+                let id = t.thread(b, account, "quick")
+                shut(gates, "start")
+                let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go" })
+                assert has_come(gates, "start")
+                let u = b.join(2)
+                // It doesn't wait for the thread.
+                if turn_off { assert u.ask(b, .SaveAccount { account: protocol.Account { enabled: false, ..find_account(account)? } }) is .Reply { .. } } else { assert is_done(u.ask(b, .DeleteAccount { account_id: account.clone() })) }
+                open_gate(gates, "start")
+                assert t.wait_finished(b, id) && t.last(b, id).status == .Complete
+                assert refused_with(t.say(b, id, "again")).is_some() && b.is_free()
+            }?
+        }
+    }
+}
+
+test "permissions that change while a question is saved are looked at again before it is shown" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "ls")
+            shut(gates, "record")
+            assert is_started(t.say(b, id, "go"))
+            assert has_come(gates, "record")
+            let u = b.join(2)
+            // This doesn't wait for the question's save.
+            assert u.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            open_gate(gates, "record")
+            assert t.wait_finished(b, id) && t.last(b, id).status == .Complete
+            assert !t.log.any({ o => o is .Event { notice } && notice.event is .ThreadChanged { thread } && thread.state == .Waiting })
+        }?
+    }
+}
+
+test "an answer that a Stop overtakes is refused, and nothing runs" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "ls")
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            assert !call.is_empty() && is_let_go(b)
+            shut(gates, "projects")
+            let answer = t.send(b, .AnswerTool { thread_id: id.clone(), call_id: call.clone(), answer: .AllowInThread })
+            assert has_come(gates, "projects")
+            let u = b.join(2)
+            let stop = u.send(b, .StopReply { thread_id: id.clone() })
+            assert u.wait(b, { o => o is .Event { notice } && notice.event is .ReplyStopping { .. } })
+            open_gate(gates, "projects")
+            assert t.wait(b, { o => o is .Failed { id: x, error } && x == .Some(answer) && error.kind == .NotFound })
+            assert u.wait(b, { o => answered(o, stop) })
+            assert t.last(b, id).status == .Stopped && !log.with_mutex({ mut l => l.any({ x => x.starts_with("run") }) }) && is_let_go(b) && b.is_free()
+        }?
+    }
+}
+
+test "a Stop that comes while a harness's reply is ending also ends what the harness goes on with" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        let d = std.r#test.TempDir.with_prefix("harness")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            shut(gates, "end")
+            let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go" })
+            assert has_come(gates, "end")
+            // Its turn is over, and only the save is missing.
+            let u = b.join(2)
+            let stop = u.send(b, .StopReply { thread_id: id.clone() })
+            std.tasks.sleep(std.time.millis(30)) catch { _ => () }
+            open_gate(gates, "end")
+            assert u.wait(b, { o => answered(o, stop) }) && t.wait_finished(b, id) && t.last(b, id).status == .Complete
+            for _ in 0..500 { if seen.with_mutex({ mut s => s.contains("close") }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert seen.with_mutex({ mut s => s.contains("close") })
+        }?
+    }
+}
+
+/// Begins to work by itself when it is looked after.
+layer Restless: protocol.OtherHarnesses {
+    fn kinds() -> Vec<protocol.HarnessKind> { [] }
+    fn check(_start: protocol.HarnessStart, _cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound { protocol.HarnessFound { checks: [] } }
+    fn turn(_turn: protocol.HarnessTurn, _cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool, _on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } { fail error(.Internal, "never") }
+    fn answer(_thread_id: str, _question_id: str, _choice: Option<str>) {}
+    fn close(_thread_id: str, _gone: |str, Option<protocol.CommandRecord>| -> ()) {}
+    fn look_after(_now: u64, _note: |str, protocol.HarnessProgram| -> (), works: |str, bool| -> ()) -> Option<u64> { works("loose", true); .None }
+    fn close_entry(_harness_id: str, _gone: |str, Option<protocol.CommandRecord>| -> ()) {}
+    fn close_all(_gone: |str, Option<protocol.CommandRecord>| -> ()) {}
+}
+
+test "a harness that works by itself doesn't bring back a thread that was just deleted" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, Restless, testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_client { b, mut t, account =>
+            let id = "loose"
+            protocol.Store.save_thread(protocol.Thread { id: id.clone(), account_id: account.clone(), title: "Mine" })?
+            shut(gates, "load")
+            b.core.state.with({ mut s => s.add_job(.LookAfter) })
+            let _ = has_come_soon(gates, "load")
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() }))
+            open_gate(gates, "load")
+            std.tasks.sleep(std.time.millis(50)) catch { _ => () }
+            let _ = t.ask(b, .Status)
+            assert last_word(t.log, id) == "gone"
+        }?
+    }
+}
+
+priv fn has_come_soon(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..50 { if gates.with_mutex({ mut g => g.came.contains(name) }) { return true }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    false
+}
+
+/// What a client believes of a thread after all events: its title, or `gone`.
+priv fn last_word(log: Vec<Outgoing>, id: str) -> str {
+    let word = ""
+    for o in log {
+        let .Event { notice } = o else { continue }
+        match notice.event { .ThreadChanged { thread } => if thread.id == id { word = thread.title.clone() }, .ThreadDeleted { thread_id } => if thread_id == id { word = "gone" }, _ => () }
+    }
+    word
+}
+
+test "no terminal opens in a project that is being removed" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Gated(gates) } {
+        let d = std.r#test.TempDir.with_prefix("terminal")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            shut(gates, "forget")
+            let forget = t.send(b, .ForgetProject { project_id: project.clone() })
+            assert has_come(gates, "forget")
+            let u = b.join(2)
+            let open = u.send(b, .OpenTerminal { project_id: project.clone(), rows: 24, cols: 80 })
+            std.tasks.sleep(std.time.millis(30)) catch { _ => () }
+            open_gate(gates, "forget")
+            assert t.wait(b, { o => answered(o, forget) })
+            assert u.wait(b, { o => o is .Failed { id: x, error } && x == .Some(open) && error.kind == .NotFound })
+            assert u.ask(b, .ListTerminals) is .Reply { reply: .Terminals { terminals }, .. } && terminals.is_empty()
+            // The other way round, a new one keeps its project.
+            let second = t.project(b, d.path())
+            assert t.ask(b, .OpenTerminal { project_id: second.clone(), rows: 24, cols: 80 }) is .Reply { .. }
+            assert t.ask(b, .ForgetProject { project_id: second.clone() }) is .Failed { error, .. } && error.kind == .Busy
+        }?
+    }
+}
+
+test "an answer that another one for the whole project overtakes is refused, and its call runs once" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_tools { b, mut t, account, project =>
+            let one = t.project_thread(b, account, project, "ls")
+            let two = t.project_thread(b, account, project, "ls")
+            for id in [one.clone(), two.clone()] { assert is_started(t.say(b, id, "go")) }
+            let calls = [t.question(b, one), t.question(b, two)]
+            assert calls[0] != "" && calls[1] != "" && is_let_go(b)
+            // The first has saved the project's rules and let go of `projects`, but not yet told its own call.
+            shut(gates, "project")
+            let slow = t.send(b, .AnswerTool { thread_id: one.clone(), call_id: calls[0].clone(), answer: .AllowInProject })
+            assert has_come(gates, "project")
+            gates.with_mutex { mut g => g.first.push("projects") }
+            open_gate(gates, "project")
+            assert has_come(gates, "projects first")
+            // The second lets both go on.
+            let u = b.join(2)
+            assert is_done(u.ask(b, .AnswerTool { thread_id: two.clone(), call_id: calls[1].clone(), answer: .AllowInProject }))
+            assert t.wait_finished(b, two)
+            for _ in 0..3000 { if log.with_mutex({ mut l => l.count({ x => x.starts_with("run ") }) }) == 2 { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            open_gate(gates, "projects first")
+            assert t.wait(b, { o => o is .Failed { id: x, error } && x == .Some(slow) && error.kind == .NotFound })
+            for id in [one.clone(), two.clone()] { let _ = t.wait_quiet(b, id); assert t.last(b, id).status == .Complete }
+            assert log.with_mutex({ mut l => l.count({ x => x.starts_with("run ") }) }) == 2 && b.is_free()
+        }?
+    }
+}
+
+/// Cleans up while somebody stands before a gate, which opens a little later.
+priv fn clean_while_shut(b: Bench, gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) needs { protocol.Store, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let cleaning = fork { b.core.clean_files() }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => () }
+        open_gate(gates, name)
+        std.tasks.Task.join_ok(move cleaning)
+    }
+}
+
+test "files stay while the thread that will name them is being saved" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "quick")
+            // Sending.
+            let one = t.attach(b, "one.txt", "first")
+            shut(gates, "start")
+            let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go", attachments: [one.id.clone()] })
+            assert has_come(gates, "start")
+            clean_while_shut(b, gates, "start")
+            assert t.wait_finished(b, id) && t.content(b, id, one.id) == "first"
+            // A copy, whose files are there before it is.
+            let message = t.open(b, id).0.messages[1].id.clone()
+            shut(gates, "end")
+            let fork_ = t.send(b, .ForkThread { thread_id: id.clone(), message_id: message })
+            assert has_come(gates, "end")
+            clean_while_shut(b, gates, "end")
+            assert t.wait(b, { o => answered(o, fork_) })
+            let copy = [x.id.clone() for x in protocol.Store.thread_summaries() if x.id != id][0].clone()
+            assert t.content(b, copy, one.id) == "first"
+            // A thread that goes takes only its own.
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() }))
+            b.core.clean_files()
+            assert t.content(b, copy, one.id) == "first" && b.is_free()
+        }?
+    }
+}
+
+priv fn draft_with(is_new: bool, id: str, files: Vec<str>) -> protocol.Command { if is_new { .SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some(files.clone()) } } else { .SetDraft { thread_id: id.clone(), text: "", writer: "w", attachments: .Some(files.clone()) } } }
+
+test "the files of a draft stay until its message is sent, also those of a new thread" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            for is_new in [true, false] {
+                let id = t.thread(b, account, "quick")
+                let one = t.attach(b, "one.txt", "first")
+                assert is_done(t.ask(b, draft_with(is_new, id, [one.id.clone()])))
+                b.core.clean_files()
+                b.core.clean_files()
+                // The app empties the draft and sends the message, and just then it is cleaned up.
+                assert is_done(t.ask(b, draft_with(is_new, id, [])))
+                b.core.clean_files()
+                assert is_started(t.ask(b, .SendMessage { thread_id: id.clone(), text: "go", attachments: [one.id.clone()] })) && t.wait_finished(b, id)
+                assert t.content(b, id, one.id) == "first"
+                // The next time, what is left of it goes.
+                b.core.clean_files()
+                assert t.content(b, id, one.id) == "first" && t.content(b, "", one.id) == "No such file"
+            }
+        }?
+    }
+}

@@ -10,6 +10,8 @@ enum Win { Main }
 /// How often to collect news from the server. Slower when nothing is expected, to save power.
 const BUSY_POLL_MS: i64 = 33
 const IDLE_POLL_MS: i64 = 100
+/// While the user types in a terminal, whose program answers each key.
+const TYPING_POLL_MS: i64 = 8
 
 fn declare(d: app.servers.State, at: app.settings.WindowPlace, mut sh: ui.app.Shell<Win, app.Msg>) {
     let s = d.rooms[d.at].app
@@ -18,15 +20,16 @@ fn declare(d: app.servers.State, at: app.settings.WindowPlace, mut sh: ui.app.Sh
         theme: s.shown_theme()
     }
     sh.window_with(.Main, "bloodyharness", spec)
-    sh.every("poll", std.time.millis(if d.is_active() { BUSY_POLL_MS } else { IDLE_POLL_MS }), .Tick)
+    sh.every("poll", std.time.millis(if d.is_typing_in_terminal() { TYPING_POLL_MS } else if d.is_active() { BUSY_POLL_MS } else { IDLE_POLL_MS }), .Tick)
 }
 
 /// Does what `app` asked of the platform, and tells the system where text is being typed.
-fn serve_window(mut d: app.servers.State, mut photos: Photos, pictures: Pictures, mut r: ui.app.Runner<Win, app.Msg>, tells: bool) needs { ui.WindowHost, ui.desktop.Host, system.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, protocol.Servers } {
+fn serve_window(mut d: app.servers.State, mut album: Album, mut photos: Photos, pictures: Pictures, mut r: ui.app.Runner<Win, app.Msg>, tells: bool) needs { ui.WindowHost, ui.desktop.Host, system.Desktop, std.sys.Fs, std.sys.Env, std.sys.Process, protocol.Servers } {
     let fonts: Option<Vec<app.settings.FontFamily>> = .None
     let pasted: Option<(str, str, Vec<str>)> = .None
     let chosen: Option<str> = .None
     let news: Vec<(str, app.AttachMsg)> = []
+    let pasted_into: Option<(str, str, str)> = .None
     let not_opened: Option<(str, str)> = .None
     let files: Vec<(str, str, Vec<u8>, app.FileOf)> = []
     let wants = photos.take_wants(pictures, d.take_wants())
@@ -46,16 +49,20 @@ fn serve_window(mut d: app.servers.State, mut photos: Photos, pictures: Pictures
                 .ChooseFiles => { chosen = .Some(id.clone()) }
                 .ReadFile { at, path, most, pictures: with } => news.push((id.clone(), read_file(at, path, most, with)))
                 .FindFile { all } => { if find_file(all) is .Some(file) { news.push((id.clone(), .Found { file })) } }
+                .PasteInto { terminal_id } => { if sh.clipboard_read() is .Some(text) { pasted_into = .Some((id.clone(), terminal_id.clone(), text)) } }
                 .WriteClipboard { text } => { let _ = sh.clipboard_write(text) }
                 .ListFonts => { fonts = .Some([app.settings.FontFamily { name: f.name.clone(), fixed: f.fixed } for f in system.families()]) }
                 .SaveFile { name, text, of } => files.push((id.clone(), name.clone(), std.bytes.of_str(text).clone(), of))
                 .SavePicture { name, data } => files.push((id.clone(), name.clone(), data.clone(), .Attachment))
                 .CopyPicture { png } => { ui.desktop.clipboard_write_png(png) catch { _ => { d.rooms[d.at].app.notice = .Some("The picture couldn't be copied.") } } }
-                .DropImage { image } => sh.release_image(image)
                 .MakeReady { .. } | .ShowPicture { .. } => ()
                 .Alert { .. } | .ClearAlert { .. } => show_alert(want)
                 .ShowFolder { path } => { if show_folder(path) is .Some(why) { d.rooms[d.at].app.notice = .Some(why.clone()) } }
                 .ShowFile { root, path, edit } => shown.push((id.clone(), root.clone(), path.clone(), edit))
+                .ShowImage { project_id, path, version, data } => {
+                    album.show(pictures, id, project_id, path, version, data)
+                }
+                .DropImage { image } => sh.release_image(image)
                 .OpenLink { address } => { ui.desktop.open_url(address) catch { _ => { not_opened = .Some((id.clone(), address.clone())) } } }
             }
         }
@@ -71,7 +78,9 @@ fn serve_window(mut d: app.servers.State, mut photos: Photos, pictures: Pictures
         if id != protocol.HERE_ID { continue }
         if show_file(root, path, edit, d.rooms[d.at].app.settings.local.editor) is .Some(why) { d.rooms[d.at].app.notice = .Some(why.clone()) }
     }
-    for p in pictures.take() { if photos.finish(p, mut r) is .Some((id, msg)) { news.push((id, move msg)) } }
+    let others: Vec<FinishedPicture> = []
+    for (id, msg) in album.take(pictures, mut others, mut r) { give(mut d, mut r, id, .Files { msg: move msg }) }
+    for p in others { if photos.finish(p, mut r) is .Some((id, msg)) { news.push((id, move msg)) } }
     for (id, msg) in move news { give(mut d, mut r, id, .Attach { msg: move msg }) }
     // These questions take as long as the user does.
     if chosen is .Some(id) {
@@ -82,6 +91,7 @@ fn serve_window(mut d: app.servers.State, mut photos: Photos, pictures: Pictures
     if fonts is .Some(all) { tell(mut d, mut r, .Fonts { all }) }
     if not_opened is .Some((id, text)) { give(mut d, mut r, id, .CopyText { text }) }
     if pasted is .Some((id, text, files)) { give(mut d, mut r, id, .Pasted { text, files }) }
+    if pasted_into is .Some((id, to, text)) { give(mut d, mut r, id, .Terminals { msg: .Pasted { id: to, text } }) }
 }
 
 /// Asks where to put a file and writes it. `ui.desktop` can't ask on Linux, so there it goes to the
@@ -189,10 +199,12 @@ priv fn run_with(pictures: Pictures, quit_after: Option<std.time.Duration>, base
     d.begin()
     let r = ui.app.Runner.open<Win, app.Msg>()
     let own = Own.open(base, mut d)
+    let album = Album {}
     let photos = Photos {}
     let cache = app.Cache.new()
     let fonts: Option<Fonts> = .None
     let shown = d.shown()
+    let pointer: ui.PointerCursor = .Default
     let begun = std.sys.Clock.now()
     while r.next(
         mut d
@@ -217,7 +229,9 @@ priv fn run_with(pictures: Pictures, quit_after: Option<std.time.Duration>, base
         let looks = d.rooms[d.at].app.appearance()
         let wanted = Fonts { font: looks.font.clone(), code_font: looks.code_font.clone() }
         if fonts != .Some(wanted.clone()) { load_fonts(mut d, mut r, wanted); cache = app.Cache.new(); fonts = .Some(move wanted) }
-        serve_window(mut d, mut photos, pictures, mut r, base is .Some(_))
+        serve_window(mut d, mut album, mut photos, pictures, mut r, base is .Some(_))
+        // What `ui` sets for its own fields and buttons stays, unless we want something else.
+        if cache.pointer != pointer { pointer = cache.pointer; let _ = r.with_window(.Main, |mut sh| { let _ = sh.set_cursor(pointer) }) }
         for follows in move cache.take_msgs() { let _ = r.send(mut d, .Main, move follows, { mut d, move m, mut cmds => app.servers.update(mut d, move m, mut cmds) }) }
         if quit_after is .Some(limit) && std.sys.Clock.now() - begun > limit.ns.to_u64() { r.request_quit() }
     }

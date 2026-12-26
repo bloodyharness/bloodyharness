@@ -52,6 +52,9 @@ pub struct Output {
 
 priv fn Output.new(limit: u64) -> Output { Output { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new(), half: limit / 2, cut: 0 } }
 
+/// Keeps nothing.
+fn no_output() -> Output { Output.new(0) }
+
 priv fn Output.add(mut o: Output, bytes: [u8]) {
     let room = std.num.min(o.half - o.head.len(), bytes.len())
     o.head.push_bytes(bytes[0..room])
@@ -88,7 +91,8 @@ priv const GATE: str = "read -r BLOODYHARNESS_GO && exec \"$$0\" -c -- \"$$1\" <
 /// Runs `command` with `/bin/sh` in `folder` and waits until it and everything it started has ended.
 /// It gets no input. Cancelling `cancel`, or the scope this runs in, stops it. `environment` holds
 /// `NAME=value`, see [[passed_on]]. `started` is called with the process that will run the command. The
-/// command begins only once that has returned true, so whoever stores the record can always find it.
+/// command begins only once that has returned true, so whoever stores the record can always find it. It is
+/// called again with the others in its session now and then, when none of those that it knows runs any more.
 pub fn run_command(command: str, folder: str, environment: Vec<str>, limits: CommandLimits, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> Finished
     needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let program = std.sys.Command { program: "/bin/sh", args: ["-c", GATE, "/bin/sh", command.clone()], cwd: folder.clone(), env: .Some(environment.clone()), stdout: .Capture, stderr: .MergeStdout, timeout_ns: 0 }
@@ -97,11 +101,13 @@ pub fn run_command(command: str, folder: str, environment: Vec<str>, limits: Com
     let child = std.sys.spawn_io(program, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
     let id = child.pid().to_i32()
     let output = Output.new(limits.output)
-    let recorded = started(record_of(id))
+    let record = record_of(id)
+    let recorded = started(record)
     // If this fails, the scope was cancelled or someone killed the shell. `watch` notices both.
     if recorded { child.write_all(b"go\n") ?? () }
     child.close_stdin()
-    let outcome = if recorded { watch(mut child, id, begun, limits, cancel, mut output) } else { Outcome.Stopped }
+    let look_at = begun + OTHERS_FIRST_NS
+    let outcome = if recorded { watch(mut child, id, begun, limits, cancel, mut output, { now => if now >= look_at { look_at = now + OTHERS_NS; if name_others(mut record) { let _ = started(record) } } }) } else { Outcome.Stopped }
     // Also after an ordinary end, because the command may have left something running.
     let ending = provide { System } { try end_session(id, .None, limits.grace_ns, limits.kill_ns, { ns => read_for(mut child, mut output, ns) }) }
     let ended = match move ending {
@@ -124,6 +130,29 @@ pub fn run_command(command: str, folder: str, environment: Vec<str>, limits: Com
     }
     Finished { outcome, output, ended, id, recorded }
 }
+
+/// When to look for the other processes of a command: only of one that takes a moment, and then this often.
+priv const OTHERS_FIRST_NS: u64 = 1000000000
+priv const OTHERS_NS: u64 = 2000000000
+
+/// Has the record name others in the session. When a killed server's command loses its shell too, they are all that
+/// shows whose session it is. One that runs is enough for that, so this seldom changes anything.
+priv fn name_others(mut record: protocol.CommandRecord) -> bool needs { SystemCalls, std.sys.Fs } {
+    let leader = record.session.to_i32()
+    provide { System } {
+        if record.others.any({ o => Processes.about(o.id.to_i32()) is .Some(a) && a.started == o.started }) { return false }
+        let gone: Set<i32> = Set.new()
+        let seen = try look(leader, mut gone)
+        let .Ok(found) = seen else { return false }
+        let others = [protocol.KnownProcess { id: id.to_u32(), started: a.started.clone() } for (id, a) in abouts_of(found.alive, leader) if id != leader]
+        if others.is_empty() { return false }
+        others.truncate(MOST_OTHERS)
+        record.others = others
+        true
+    }
+}
+
+priv const MOST_OTHERS: u64 = 100
 
 /// What finds process `id`, a child of ours, again after we are gone.
 priv fn record_of(id: i32) -> protocol.CommandRecord needs { SystemCalls, std.sys.Fs } {
@@ -161,7 +190,7 @@ priv fn exit_of(id: i32) -> Option<std.sys.Exit> needs { SystemCalls } {
 priv fn has_ended(id: i32) -> bool needs { SystemCalls } { exit_of(id).is_some() }
 
 /// Collects output until the command ends, or has to be ended.
-priv fn watch(mut child: std.sys.IoChild, id: i32, begun: u64, limits: CommandLimits, cancel: std.tasks.CancelToken, mut output: Output) -> Outcome
+priv fn watch(mut child: std.sys.IoChild, id: i32, begun: u64, limits: CommandLimits, cancel: std.tasks.CancelToken, mut output: Output, each: |u64| -> ()) -> Outcome
     needs { SystemCalls, std.sys.Clock, std.tasks.Tasks } {
     let chunk = std.bytes.Bytes.new()
     let open = true
@@ -178,6 +207,7 @@ priv fn watch(mut child: std.sys.IoChild, id: i32, begun: u64, limits: CommandLi
         }
         let past = std.sys.Clock.now() - begun
         if past >= limits.time_ns { break .TimedOut }
+        each(begun + past)
         let wait = std.num.min(pause, limits.time_ns - past)
         pause = std.num.min(pause * 2, LOOK_NS)
         if !open {
