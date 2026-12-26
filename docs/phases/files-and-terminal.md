@@ -225,6 +225,10 @@ Built on 2026-12-26 in `packages/app/terminals`.
 - **Nothing that a server sends is carried out.** The app only draws. Text goes to the clipboard, and keys to the program, only after the user's own action. The app itself starts no program for this and opens no connection.
 - **The panel** never makes the message box disappear. Its height is remembered, and so is whether it is open. An app that starts shows what is there and opens nothing new.
 - **Expanded,** see below, the terminals have the whole height.
+- **Search,** ⌘F (Ctrl+Shift+F on Linux), looks through all that the server kept, in capital and small letters alike. The newest place comes first. No key of the search reaches the program. While a program prints, the place you are at stays.
+- **Links** open only with ⌘ and a click (Ctrl on Linux), or from the right-click menu, and only `http` and `https`. The whole address is shown first, with the site it leads to, and a note if that name has letters of other alphabets or means this computer instead of the server's. An address over 1,000 bytes, or one that goes on below the screen, doesn't open. A program can print any address, so there is no setting that leaves out the question.
+- **The right-click menu** has Copy, Put into the message, Paste, Find, and the link that was clicked. A program that uses the mouse gets the click itself, unless Shift is held.
+- **Put into the message** writes the selection as a block into the message box, and sends nothing. It asks first if the text may hold a key or a password: beginnings of well-known keys, names such as `token=`, private keys, and long words of mixed letters and digits. That is a guess. It can miss one, so look before you send. More than 100,000 bytes are refused.
 - **What it costs.** The app grows from 8.20 to 9.79 MB. In five starts each on this Mac, the time to start and end stayed near a tenth of a second (108 ms before, 133 ms after, within the noise), and memory with the example data was 116 MB both times.
 - **Colours** are those of our two themes. Two greys of `ui.terminal` were too close to our backgrounds and are changed.
 
@@ -242,7 +246,7 @@ Built on 2026-12-26 in `packages/app/dividers.blood`, for files and terminals. A
 ### What isn't solved
 
 - **`ui.terminal` brings more than we need:** `http`, `pty`, C code, and permission in the manifest for network, files and processes. We use only its drawing and input.
-- **Links that a program hides behind other text** aren't passed on. Neither are pictures, a line above text, and colours that a program redefines.
+- **Links that a program hides behind other text** aren't passed on, so ⌘-click does nothing there. Neither are pictures, a line above text, and colours that a program redefines.
 - **Copying a long line** that goes over several rows can give a line break in between, since the app's copy doesn't always know that they belong together.
 - **Nepali is drawn right but with gaps**, because each cell has a fixed width. While you type, `zsh` itself shows vowel signs as `<0947>`.
 - **Option as Alt** on a Mac isn't offered. Option types the characters of your keyboard, as in Terminal.
