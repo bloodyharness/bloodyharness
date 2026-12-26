@@ -85,8 +85,9 @@ One look runs at a time on a server, in a second process that ends after at most
 
 - It applies only to the version that you see. If the file has changed since, it does nothing, says so and shows the new difference.
 - A copy of the present version goes into the Trash first. If that can't be done, nothing happens, and a second question says that nothing brings it back. The Trash doesn't know where the file was, so "Put Back" in the Finder doesn't lead there. Drag it out instead.
-- A new file goes into the Trash. A deleted file comes back, with its folders.
-- The text of the commit replaces the file in one step, as when a file is saved. The right to run it is set as Git has it. A file with CR LF keeps those where Git converts them.
+- A new file goes into the Trash. A deleted file comes back, with its folders. Without a Trash, a new file first gets a name of ours and is deleted only if it is still the one you saw, so that nothing goes that another program put there in the last moment. If the server ends in between, the file is still there as `NAME.other-1`.
+- A file without the right to write is refused, and then no copy goes into the Trash.
+- The text of the commit replaces the file in one step, as when a file is saved. Where the file has other names (hard links), those keep their text, as with Git. If it can't be replaced alone, nothing happens. The right to run it is set as Git has it. A file with CR LF keeps those where Git converts them.
 - It isn't offered for links, conflicts, repositories, files that are too large to compare, and those that Git LFS or another program makes. Only Git can put these back.
 - What is staged stays staged, since we don't write into `.git`.
 - A file with unsaved text in the app is refused until you save or discard that.
