@@ -15,7 +15,7 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 - Install the server program on the remote machine and update it, from the app.
 - Clear status, and reconnecting after sleep or a network change.
 - Remote machines with Linux on x86-64 and 64-bit ARM, and Macs.
-- Passwords, passphrases and codes that `ssh` asks for. [Planned](#when-ssh-needs-an-answer), not built yet.
+- Passwords, passphrases and codes that `ssh` asks for. [Built](#when-ssh-needs-an-answer), except for keeping them in the keychain.
 
 **Out**
 
@@ -75,6 +75,8 @@ ssh -T -a -x -e none
 `ssh` must start in a new session, without a terminal, and with `SSH_ASKPASS_REQUIRE=never` unless the app can ask. These options don't apply to jumps, so a jump could otherwise ask a question in the terminal that the app was started from.
 
 The start script runs through `/bin/sh -c`, because the login shell may be another one. It starts `~/.bloodyharness/bin/bloodyharness-server connect`, or prints a marker with the system and processor type if the program isn't there. The full path matters, since SSH commands often get a short `PATH`.
+
+For the same reason, `connect` asks your login shell there for the full `PATH` when it starts the server, as the [app does on this computer](../architecture/client-server.md#what-the-client-promises-the-app). Without that, the server wouldn't find `claude`, `node` or anything else that you installed for yourself.
 
 Some machines print a greeting first. The client ignores up to 64 KB of lines before our start script runs, even if they look like our messages.
 
@@ -257,6 +259,7 @@ On a Mac, our builds aren't signed yet. So macOS will probably ask again after e
 | With | What |
 |---|---|
 | Real `ssh` and `sshd` on this computer | A key with a passphrase, at the last machine and at a jump: right, wrong, skipped, cancelled. A new host key: yes and no, with a `known_hosts` file of the test |
+| A pretend `ssh` in front of a real one | The whole first connection in the app's screens: an address, the fingerprint, a wrong and a right password, installing, a folder there, a reply, a harness that only the login shell finds. Then a restart with **Log in…** |
 | A pretend `ssh` that starts the real asking program | Passwords, codes, three wrong ones, a jump that pretends to be another machine, long and strange texts, a time limit, an old version |
 | A pretend keychain | Keeping, forgetting, a no from the system. `secret-tool` as a pretend program |
 | All of them | The password is in no file, argument, variable, log or error |
@@ -338,7 +341,7 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 | Risk | Plan |
 |---|---|
-| Some Linux systems end all of a user's programs at logout, including our server | Test on common systems. If it happens, explain `loginctl enable-linger`. Starting at login solves it properly |
+| Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
 | The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
 | Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |

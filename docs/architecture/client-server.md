@@ -114,9 +114,19 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
-- Started from Finder, the app gets only the system's folders in its `PATH`. So it asks your login shell for the full one, for at most 5 seconds, and gives that to the server. No other variables are taken over. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files.
+- Started from Finder, the app asks your login shell for its `PATH`, and gives that to the server. See [where programs are looked for](#where-programs-are-looked-for).
 
 The app starts `ssh` with `ServerAliveInterval=15` and `ServerAliveCountMax=2`, so a dead link is noticed after about 45 seconds: `ssh` asks after 15 and 30 seconds of silence, and gives up when it would ask a third time. With a command of your own, that is up to the command.
+
+### Where programs are looked for
+
+One rule for commands of models, terminals, sign-in programs and other harnesses, in `packages/tools/search_path.blood`. It is the server's `PATH`, and what it starts gets the same one. In order, and nothing twice:
+
+1. **What a terminal has.** A server started in a terminal has that already. The app started from Finder, and `connect` through SSH, have only the system's folders. So they ask the login shell on their machine, for at most 5 seconds. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files. No other variables are taken over.
+2. **What only the `PATH` of the app or of `connect` has.** It comes second, because it begins with the system's folders. Otherwise `git` or `python3` could be another program than in your terminal.
+3. **The usual folders of installers,** which the server adds itself however it was started: `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, those of npm (also with `nvm`), Bun, Volta, pnpm and Homebrew, and the system's.
+
+It is made once, when the server starts. A folder that is new since then, such as one for another version of Node, counts after a restart. A harness entry with a `PATH` of its own uses only that. A shell in a terminal reads its own files besides.
 
 ### Several servers
 
