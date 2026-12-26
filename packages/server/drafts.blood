@@ -11,9 +11,11 @@ priv const DRAFT_RETRY_NS: u64 = 30000000000u64
 
 priv fn Core.check_draft(core: Core, d: protocol.Draft) fails { protocol.Error } {
     if json_size(d.text) + json_size(d.places) > MAX_DRAFT_BYTES { fail error(.Invalid, "This text is too long to be kept as a draft") }
-    // Whatever comes later than the last save would be lost.
-    if core.has_ended() { fail error(.Busy, "The server is stopping") }
+    if core.has_ended() { fail too_late() }
 }
+
+/// Whatever comes later than the last save would be lost. So it is refused in the same step that would keep it.
+priv fn too_late() -> protocol.Error { error(.Busy, "The server is stopping") }
 
 /// Has the drafts saved soon, but not later because more come.
 fn State.drafts_due(mut s: State, now: u64, after: u64 = DRAFT_SAVE_NS) { if s.drafts_at.is_none() { s.drafts_at = .Some(now + after) } }
@@ -24,13 +26,15 @@ fn Core.set_draft(core: Core, work: Work, id: str, typed: protocol.Draft, files:
     if !is_id(id) { fail error(.NotFound, "No such thread") }
     core.check_draft(typed)?
     let now = std.sys.Clock.now()
+    let kept = true
     let done = core.state.with({ mut s =>
         let have = s.files_of_draft(id)
         // `.None` comes only from an app that doesn't know of them.
         let same = match files { .Some(ids) => ids.is_empty() || (have is .Some(all) && [a.id.clone() for a in all] == ids), .None => have.is_some() }
-        if same { s.put_draft(work, id, protocol.Draft { attachments: if files is .Some(ids) && ids.is_empty() { [] } else { have ?? [] }, ..typed.clone() }, writer, now) }
+        if same { kept = s.put_draft(work, id, protocol.Draft { attachments: if files is .Some(ids) && ids.is_empty() { [] } else { have ?? [] }, ..typed.clone() }, writer, now) }
         same
     })
+    if !kept { fail too_late() }
     if done { core.waker.wake(); return }
     // From here until the draft names them, or they could be cleaned up in between.
     core.hold(id)
@@ -44,10 +48,11 @@ fn Core.set_draft(core: Core, work: Work, id: str, typed: protocol.Draft, files:
         found = find_attachments(ids, known)?
         keep_attachments(id, found, known)?
     } else if thread is .Ok(t) { found = t.draft_attachments.clone() }
-    core.state.with({ mut s =>
+    kept = core.state.with({ mut s =>
         let all = if files.is_none() { s.files_of_draft(id) ?? found.clone() } else { found.clone() }
         s.put_draft(work, id, protocol.Draft { attachments: all, ..typed.clone() }, writer, now)
     })
+    if !kept { fail too_late() }
     core.waker.wake()
 }
 
@@ -56,12 +61,15 @@ priv fn State.files_of_draft(s: State, id: str) -> Option<Vec<protocol.Attachmen
     if s.drafts.lookup(id) is .Some(d) { .Some(d.attachments) } else if s.find(id) is .Some(i) { .Some(s.active[i].thread.draft_attachments.clone()) } else { .None }
 }
 
-priv fn State.put_draft(mut s: State, work: Work, id: str, draft: protocol.Draft, writer: str, now: u64) {
+/// False when it comes too late.
+priv fn State.put_draft(mut s: State, work: Work, id: str, draft: protocol.Draft, writer: str, now: u64) -> bool {
+    if s.all_ended { return false }
     s.spare(id, s.files_of_draft(id) ?? [], draft.attachments)
     s.drafts.insert(id.clone(), draft.clone())
     s.drafts_due(now)
     s.answer(work, .Done)
     s.emit(.DraftChanged { thread_id: id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() })
+    true
 }
 
 /// A file that a draft had, and its thread, or nothing for a new one.
@@ -98,7 +106,8 @@ fn Core.set_new_draft(core: Core, work: Work, project_id: Option<str>, typed: pr
     let had = core.state.with({ mut s => if s.new_drafts.find({ d => d.project_id == project_id }) is .Some(d) { d.attachments } else { [] } })
     let draft = protocol.Draft { attachments: if files is .Some(ids) { find_attachments(ids, had)? } else { had }, ..typed.clone() }
     let now = std.sys.Clock.now()
-    core.state.with({ mut s =>
+    let kept = core.state.with({ mut s =>
+        if s.all_ended { return false }
         s.spare("", had, draft.attachments)
         s.new_drafts.retain({ d => d.project_id != project_id })
         if !draft.text.is_empty() || !draft.attachments.is_empty() { s.new_drafts.push(protocol.NewDraft { project_id: project_id.clone(), text: draft.text.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() }) }
@@ -106,7 +115,9 @@ fn Core.set_new_draft(core: Core, work: Work, project_id: Option<str>, typed: pr
         s.drafts_due(now)
         s.answer(work, .Done)
         s.emit(.NewDraftChanged { project_id: project_id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() })
+        true
     })
+    if !kept { fail too_late() }
     core.waker.wake()
 }
 
@@ -121,14 +132,19 @@ fn State.shown(s: State, t: protocol.Thread) -> protocol.Thread {
 
 /// Writes what changed. With `again`, whatever couldn't be written is tried again later.
 fn Core.save_drafts(core: Core, again: bool) needs { protocol.Store, std.sys.Clock } {
+    let ids = core.state.with({ mut s => s.draft_saves += 1; [id.clone() for id in s.drafts.keys()] })
+    defer core.state.with({ mut s => s.draft_saves -= 1 })
     let late = false
-    for id in core.state.with({ mut s => [id.clone() for id in s.drafts.keys()] }) { late = !core.save_draft(id) || late }
+    for id in ids { late = !core.save_draft(id) || late }
     late = !core.save_new_drafts() || late
     if !again || !late { return }
     let now = std.sys.Clock.now()
     core.state.with({ mut s => s.drafts_due(now, DRAFT_RETRY_NS) })
     core.waker.wake()
 }
+
+/// The server waits for this before it ends, or the last drafts could be lost.
+fn Core.is_saving_drafts(core: Core) -> bool { core.state.with({ mut s => s.draft_saves > 0 }) }
 
 /// False when that failed.
 priv fn Core.save_new_drafts(core: Core) -> bool needs { protocol.Store } {
