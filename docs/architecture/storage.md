@@ -43,6 +43,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
     prices.json          the synced price list, safe to delete
     drafts.json          what you typed under New thread, by project
+    terminals.json       which terminals there were and how they ended, nothing of what was in them
 ```
 
 Keys sit outside `data/`, so you can put that folder in a backup or synced drive without sharing them. See [decision 0003](../decisions/0003-api-keys-in-a-file.md).

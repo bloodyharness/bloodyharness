@@ -51,6 +51,8 @@ struct Idle {
     cancel: std.tasks.CancelSource
     /// Its queue began while this worked, and goes on after it.
     queue_goes_on: bool = false
+    /// As for [[Active]].
+    halted: bool = false
 }
 
 fn Idle.close(move i: Idle) { let Idle { cancel, .. } = move i; cancel.close() }
@@ -434,12 +436,16 @@ fn Core.compact_now(core: Core, work: Work, id: str, hint: str) needs { Services
 priv struct IdleJob { id: str, thread: protocol.Thread, base: protocol.ChatRequest, measure: Measure, needed: u64, cut: Cut, settings: protocol.CompactSettings }
 
 priv fn Core.begin_idle(core: Core, work: Work, id: str) -> IdleJob needs { protocol.Store, protocol.Tools, std.sys.Random } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    if core.state.with({ mut s => s.refusal(id) }) is .Some(message) { fail error(.Busy, message) }
+    core.hold(id)
+    defer core.let_go(id)
+    core.take_place(id)?
+    try { core.begin_idle_held(work, id)? } catch { e => { core.give_place_back(id); fail e } }
+}
+
+priv fn Core.begin_idle_held(core: Core, work: Work, id: str) -> IdleJob needs { protocol.Store, protocol.Tools, std.sys.Random } fails { protocol.Error } {
     let thread = load_thread(id)?
     if thread.harness.is_some() { fail error(.Invalid, "The program that writes the replies of this thread compacts it by itself") }
-    let (account, key) = usable_account(thread.account_id)?
+    let (account, key) = core.usable_account(thread.account_id)?
     if thread.model.is_empty() { fail error(.Invalid, "Choose a model") }
     let settings = core.settings().compacting()
     let base = base_request(account, key, thread, project_of(thread), core.settings())
@@ -450,6 +456,7 @@ priv fn Core.begin_idle(core: Core, work: Work, id: str) -> IdleJob needs { prot
     let job = IdleJob { id: new_id("k")?, thread, base, measure: m, needed, cut, settings }
     core.state.with({ mut s =>
         s.idle.push_linear(Idle { id: job.id.clone(), thread_id: id.clone(), cancel: std.tasks.CancelSource.new() })
+        s.leave_place(id)
         s.streams += 1
         s.answer(work, .Done)
         s.emit(.Compacting { thread_id: id.clone(), on: true, error: .None })
@@ -466,10 +473,10 @@ priv fn Core.compact_idle(core: Core, job: IdleJob, hint: str) -> Option<str> ne
     let made = try core.summarise(job.thread, job.base, job.measure, job.settings, job.cut, 0, hint, cancel)
     cancel.close()
 
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.hold(job.thread.id)
+    defer core.let_go(job.thread.id)
     let saved: Result<protocol.Thread, protocol.Error> = try {
-        if !core.state.with({ mut s => s.idle.any({ i => i.id == job.id }) }) { return .None }
+        if !core.state.with({ mut s => s.idle.any({ i => i.id == job.id && !i.halted }) }) { return .None }
         let mark = finished_mark(job.thread, job.base, job.measure, job.cut, match made { .Ok(m) => m.clone(), .Err(e) => fail e.clone() }, job.needed)
         mark.asked = true
         // It may have been renamed or rated meanwhile. Its messages are the same, because nothing that changes
@@ -483,24 +490,30 @@ priv fn Core.compact_idle(core: Core, job: IdleJob, hint: str) -> Option<str> ne
         thread
     }
     let goes_on = core.end_idle(job.thread.id, if saved is .Err(e) { .Some(e.clone()) } else { .None }, saved.is_ok())
-    if goes_on && saved is .Ok(thread) && !thread.queue.messages.is_empty() {
-        let next = try { core.launch(.None, core.prepare_reply(thread, .Queued { queued_id: thread.queue.messages[0].id.clone() })?)? }
-        if next is .Ok(reply_id) { core.after_end(); return .Some(reply_id) }
-        core.tell_waiting(thread)
+    if goes_on {
+        if saved is .Ok(thread) && !thread.queue.messages.is_empty() {
+            let next = try { core.launch(.None, core.prepare_reply(thread, .Queued { queued_id: thread.queue.messages[0].id.clone() })?)? }
+            if next is .Ok(reply_id) { core.after_end(); return .Some(reply_id) }
+            core.tell_waiting(thread)
+        }
+        core.give_place_back(job.thread.id)
     }
     core.after_end()
     .None
 }
 
 /// Ends what `CompactNow` began, if there is something. Its task then changes nothing any more. Answers
-/// whether the queue should go on, and otherwise tells clients that it waits. The caller holds `editing`.
+/// whether the queue should go on, which then has its place, and otherwise tells clients that it waits. The
+/// caller holds the thread.
 fn Core.end_idle(core: Core, thread_id: str, problem: Option<protocol.Error>, ended_well: bool) -> bool needs { protocol.Store } {
     let goes_on = core.state.with({ mut s =>
         let .Some(i) = s.find_idle(thread_id) else { return Option.None }
         let goes_on = s.idle[i].queue_goes_on
         if s.idle.try_remove(i) is .Some(gone) { gone.cancel.cancel(); gone.close() }
         s.emit(.Compacting { thread_id: thread_id.clone(), on: false, error: problem.clone() })
-        Option.Some(goes_on && !s.stopping && !s.quiet)
+        let goes_on = goes_on && !s.stopping && !s.quiet
+        if goes_on && ended_well { s.starting.push(thread_id.clone()) }
+        Option.Some(goes_on)
     })
     let .Some(goes_on) = goes_on else { return false }
     let thread = try load_thread(thread_id)
