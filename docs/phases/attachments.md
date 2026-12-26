@@ -125,7 +125,7 @@ The estimate can't know a picture's size from its text, so it needs a number tha
 
 ## What a harness gets
 
-**Built.** Every harness gets the files of a message once, with that message, because it remembers the conversation itself. The limits are those for our own models, and the one for all files counts only those of the message.
+**Built.** Every harness gets the files of a message once, with that message, because it remembers the conversation itself. If a message has to begin a new conversation, as after a restart in the very first reply, its files go once more. In the thread they stay as they are, once. A file that is gone by then is named to the harness, as one that can't be read any more. The limits are those for our own models, and the one for all files counts only those of the message.
 
 The text of the message comes first, so that a command such as `/review` stays at the start. After it come the files in their order.
 
