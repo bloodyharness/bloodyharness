@@ -71,6 +71,7 @@ Before, one lock, `editing`, covered all of this. It stays only for parts that h
 | `families`: what runs for a model, whose programs may not use the server | a new connection sees the whole list or none of it | `state`, in one step each |
 | the terminals themselves | what they show and who looks at them | none of these: only a terminal's own task touches it |
 | what the user sees of files (`show_files`, `find_names`, watching) | nothing: it is only read | none |
+| `take_text`: saving what the user wrote into a file | each text in pieces has one owner; nobody changes the file between comparing and replacing | `state`, in one step each, for the pieces under way. Then the file tools' own lock of that file, which the model's tools take too. None of the others is held meanwhile |
 | `restore_file` | nothing saves the file meanwhile | the store's lock of that file |
 | `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
 | `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together. Terminals are told to end in the step that sets `stopping`, and each does so in its own task, so they need about 1 s side by side with the saves |

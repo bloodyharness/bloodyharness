@@ -1,34 +1,261 @@
-/// Gets pictures of a project ready to draw. `image` is all Blood, so a damaged one can only be refused.
+/// Decodes pictures in a task of its own, one at a time, so that the window never waits and two large ones
+/// don't take their memory together.
+///
+/// It knows nothing of who asks: a `key` is the caller's own text. `image` is all Blood, so a damaged
+/// picture can only be refused.
 namespace desktop
 
-/// Most photos have fewer. 50 million take 200 MB while they are made smaller.
-const MOST_PIXELS: u64 = 50000000
-/// No side of what is kept for drawing is longer.
-const LONGEST_SIDE: u32 = 2400
+/// The most points of a picture. While it is decoded, each takes 4 bytes.
+pub const MOST_POINTS: u64 = 32000000
+/// The most memory for decoding anything but a JPEG: 4 bytes for each point, and the file twice.
+priv const MOST_MEMORY: u64 = 125000000
+/// A PNG larger than this is written anew as JPEG.
+priv const LARGE_PNG: u64 = 3500000
+/// A JPEG with more points is decoded smaller where it can be. That takes five times as long, but half the memory.
+priv const MANY_POINTS: u64 = 16000000
+priv const JPEG_QUALITY: u32 = 85
+
+pub struct PictureJob {
+    pub key: str
+    /// The whole file.
+    pub data: Vec<u8>
+    /// No side of what comes back is longer. 0 keeps the size.
+    pub most: u32 = 0
+    /// More are refused before anything is decoded.
+    pub most_points: u64 = MOST_POINTS
+    /// Also write it as a new file, without anything that the old one says about place and camera.
+    pub anew: bool = false
+}
+
+pub struct FinishedPicture {
+    pub key: str
+    /// For the user. The rest is empty then.
+    pub problem: str = ""
+    /// 4 bytes for each point: red, green, blue and how solid it is.
+    pub pixels: Vec<u8> = []
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Of the file itself, once it is turned the right way.
+    pub real_w: u64 = 0
+    pub real_h: u64 = 0
+    pub is_smaller: bool = false
+    /// With `anew`: PNG if it was one, otherwise JPEG. A large PNG becomes JPEG, on white.
+    pub file: Vec<u8> = []
+    pub media_type: str = ""
+}
 
 /// `why` is for the user.
 struct Unusable { why: str }
 
-struct Picture { id: ui.ImageId = ui.ImageId.none(), w: u64 = 0, h: u64 = 0, problem: str = "" }
+// ----------------------------------------------------------------- the task
 
-/// The picture small enough to draw, with its real width and height. Fails with words for the user.
-fn read_picture(data: Vec<u8>) -> (image.Image, u64, u64) fails { Unusable } {
-    let picture = image.decode(data, image.Caps { max_pixels: MOST_PIXELS }) catch {
-        image.Error.PixelLimit { w, h } => fail Unusable { why: "This picture is too large to show here: $w × $h." }
-        _ => fail Unusable { why: "This picture is damaged, or of a kind that can't be shown here." }
-    }
-    let (w, h) = (picture.w, picture.h)
-    let most = std.num.max(w, h)
-    if most > LONGEST_SIDE {
-        let part = LONGEST_SIDE.to_f32() / most.to_f32()
-        picture = image.resize(picture, std.num.max((w.to_f32() * part).to_u32(), 1), std.num.max((h.to_f32() * part).to_u32(), 1)) catch { _ => fail Unusable { why: "This picture can't be shown here." } }
-    }
-    (move picture, w.to_u64(), h.to_u64())
+priv struct PictureWork {
+    waiting: Vec<PictureJob> = []
+    /// The key at work, unless it was forgotten.
+    now: Option<str> = .None
+    finished: Vec<FinishedPicture> = []
+    is_closed: bool = false
 }
 
-fn upload_picture(mut sh: ui.Window, data: Vec<u8>) -> Picture needs { ui.WindowHost } {
-    let (picture, w, h) = read_picture(data) catch { e => return Picture { problem: e.why } }
-    let id = sh.upload_image(picture.pixels, picture.w.to_u64(), picture.h.to_u64())
-    if id.is_none() { return Picture { problem: "This picture can't be shown here." } }
-    Picture { id, w, h }
+pub struct Pictures { priv work: std.sync.Mutex<PictureWork>, priv news: std.sync.Semaphore }
+
+pub fn Pictures.new() -> Pictures { Pictures { work: std.sync.Mutex.new(PictureWork {}), news: std.sync.Semaphore.new(0) } }
+
+/// Queues a picture. One that has the same key and still waits is replaced.
+pub fn Pictures.begin(p: Pictures, move job: PictureJob) {
+    p.work.with({ mut w => w.forget(job.key); w.waiting.push(move job) })
+    p.news.release(1)
+}
+
+/// What is done, in the order it was asked for. Nothing more is decoded until it is taken.
+pub fn Pictures.take(p: Pictures) -> Vec<FinishedPicture> {
+    let done = p.work.with({ mut w => std.mem.replace<Vec<FinishedPicture>>(mut w.finished, []) })
+    if !done.is_empty() { p.news.release(1) }
+    done
+}
+
+/// Nobody wants it any more.
+pub fn Pictures.forget(p: Pictures, key: str) {
+    p.work.with({ mut w => w.forget(key) })
+    p.news.release(1)
+}
+
+pub fn Pictures.is_busy(p: Pictures) -> bool { p.work.with({ mut w => w.now.is_some() || !w.waiting.is_empty() || !w.finished.is_empty() }) }
+
+/// Ends [[Pictures.run]] after the picture that is at work.
+pub fn Pictures.stop(p: Pictures) {
+    p.work.with({ mut w => w.is_closed = true; w.waiting.clear() })
+    p.news.release(1)
+}
+
+pub fn Pictures.close(move p: Pictures) {
+    let Pictures { work, news: _ } = move p
+    let _ = std.sync.Mutex.into_inner(move work)
+}
+
+priv fn PictureWork.forget(mut w: PictureWork, key: str) {
+    w.waiting.retain({ x => x.key != key })
+    w.finished.retain({ x => x.key != key })
+    if w.now == Option.Some(key.clone()) { w.now = .None }
+}
+
+/// Works until [[Pictures.stop]]. Runs in a task.
+pub fn Pictures.run(p: Pictures) {
+    loop {
+        p.news.acquire(1)
+        loop {
+            let next = p.work.with({ mut w =>
+                let job: Option<PictureJob> = if w.finished.is_empty() { w.waiting.try_remove(0) } else { .None }
+                if job is .Some(j) { w.now = .Some(j.key.clone()) }
+                job
+            })
+            let .Some(job) = move next else { break }
+            let key = job.key.clone()
+            let done = finish_picture(move job)
+            p.work.with({ mut w =>
+                if w.now == Option.Some(key.clone()) { w.finished.push(move done) }
+                w.now = .None
+            })
+        }
+        if p.work.with({ mut w => w.is_closed }) { return }
+    }
+}
+
+fn finish_picture(move job: PictureJob) -> FinishedPicture {
+    let key = job.key.clone()
+    read_picture(move job) catch { e => FinishedPicture { key: key.clone(), problem: e.why } }
+}
+
+// ------------------------------------------------------------- one picture
+
+fn read_picture(move job: PictureJob) -> FinishedPicture fails { Unusable } {
+    let caps = image.Caps { max_pixels: std.num.min(job.most_points, MOST_POINTS) }
+    let head = image.inspect(job.data, caps) catch { e => fail unusable(e) }
+    let is_jpeg = head.format == image.Format.Jpeg
+    if !is_jpeg && head.w.to_u64() * head.h.to_u64() * 4 + job.data.len() * 2 > MOST_MEMORY { fail unusable(.PixelLimit { w: head.w, h: head.h }) }
+    let turn = if is_jpeg { turn_of(job.data) } else { 1 }
+    let longest = std.num.max(head.w, head.h)
+    let picture = try {
+        // In eighths.
+        let scale: u32 = 8
+        while is_jpeg && head.w.to_u64() * head.h.to_u64() > MANY_POINTS && job.most > 0 && scale > 1 && longest / 8 * (scale / 2) >= job.most { scale /= 2 }
+        if is_jpeg { image.jpeg_decode_with(job.data, caps, image.JpegOptions { scale })? } else { image.decode(job.data, caps)? }
+    } catch { e => fail unusable(e) }
+    let shrinks = job.most > 0 && longest > job.most
+    // Packing a large one as PNG takes as much memory again, only to find that it is too large.
+    let as_png = head.format == image.Format.Png && (shrinks || job.data.len() <= LARGE_PNG)
+    job.data = []
+    if shrinks {
+        let part = job.most.to_f32() / longest.to_f32()
+        picture = image.resize(picture, side(head.w, part, job.most), side(head.h, part, job.most)) catch { e => fail unusable(e) }
+    }
+    turn_picture(mut picture, turn)
+    let out = FinishedPicture { key: job.key.clone(), w: picture.w.to_u64(), h: picture.h.to_u64(), real_w: head.w.to_u64(), real_h: head.h.to_u64(), is_smaller: picture.w.to_u64() * picture.h.to_u64() < head.w.to_u64() * head.h.to_u64() }
+    if turn >= 5 { out.real_w = head.h.to_u64(); out.real_h = head.w.to_u64() }
+    if job.anew {
+        let (file, kind) = write_anew(picture, as_png) catch { e => fail unusable(e) }
+        out.file = move file
+        out.media_type = kind
+    }
+    out.pixels = move picture.pixels
+    move out
+}
+
+priv fn side(n: u32, part: f32, most: u32) -> u32 { std.num.clamp((n.to_f32() * part).to_u32(), 1, most) }
+
+priv fn unusable(e: image.Error) -> Unusable {
+    Unusable { why: match e {
+        .PixelLimit { w, h } => "This picture is too large to show here: $w × $h."
+        _ => "This picture is damaged, or of a kind that can't be shown here."
+    } }
+}
+
+priv fn write_anew(picture: image.Image, as_png: bool) -> (Vec<u8>, str) fails { image.Error } {
+    if as_png {
+        let file = image.png_encode(picture)?
+        if file.len() <= LARGE_PNG { return (move file, "image/png") }
+    }
+    // JPEG has nothing see-through. This keeps the picture that is shown as it is.
+    if is_solid(picture.pixels) { return (image.jpeg_encode_420(picture, JPEG_QUALITY)?, "image/jpeg") }
+    (image.jpeg_encode_420(image.flatten_rgba(picture, 0xffffffu32)?, JPEG_QUALITY)?, "image/jpeg")
+}
+
+priv fn is_solid(pixels: [u8]) -> bool {
+    let at: u64 = 3
+    while at < pixels.len() { if pixels[at] != 255 { return false }; at += 4 }
+    true
+}
+
+// ------------------------------------------------------ which way is up
+
+/// What a photo says about how the camera was held: 1 to 8, as EXIF counts. 1 when it says nothing usable.
+fn turn_of(data: [u8]) -> u64 {
+    let at: u64 = 2
+    // Each part of a JPEG says how long it is, up to the picture itself.
+    while at + 4 <= data.len() && data[at] == 0xFF && data[at + 1] != 0xDA {
+        let long = data[at + 2].to_u64() * 256 + data[at + 3].to_u64()
+        if long < 2 { return 1 }
+        let end = std.num.min(at + 2 + long, data.len())
+        if data[at + 1] == 0xE1 && end >= at + 10 && std.bytes.eq(data[at + 4..at + 10], b"Exif\0\0") { return turn_in(data[at + 10..end]) }
+        at += 2 + long
+    }
+    1
+}
+
+/// The number in the two bytes at `at`, or 0 beyond the end.
+priv fn two(t: [u8], at: u64, little: bool) -> u64 {
+    if at + 2 > t.len() { return 0 }
+    let (a, b) = (t[at].to_u64(), t[at + 1].to_u64())
+    if little { a + b * 256 } else { a * 256 + b }
+}
+
+priv fn turn_in(t: [u8]) -> u64 {
+    if t.len() < 8 { return 1 }
+    let little = t[0] == 'I'
+    let start = if little { two(t, 4, little) + two(t, 6, little) * 65536 } else { two(t, 4, little) * 65536 + two(t, 6, little) }
+    let count = two(t, start, little)
+    for i in 0..count {
+        let entry = start + 2 + i * 12
+        if entry + 12 > t.len() { return 1 }
+        if two(t, entry, little) == 0x0112 { let turn = two(t, entry + 8, little); return if turn >= 1 && turn <= 8 { turn } else { 1 } }
+    }
+    1
+}
+
+/// Where the point that belongs at `at` was in a picture of `w` by `h`.
+@inline
+priv fn source_of(at: u64, turn: u64, w: u64, h: u64, new_w: u64) -> u64 {
+    let (x, y) = (at % new_w, at / new_w)
+    match turn {
+        2 => y * w + (w - 1 - x)
+        3 => (h - 1 - y) * w + (w - 1 - x)
+        4 => (h - 1 - y) * w + x
+        5 => x * w + y
+        6 => (h - 1 - x) * w + y
+        7 => (h - 1 - x) * w + (w - 1 - y)
+        _ => x * w + (w - 1 - y)
+    }
+}
+
+/// Turns or mirrors it in place, since a second copy of a large one takes too much memory.
+fn turn_picture(mut p: image.Image, turn: u64) {
+    if turn < 2 || turn > 8 { return }
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let new_w = if turn >= 5 { h } else { w }
+    let n = w * h
+    let done: Vec<u64> = Vec.filled(n / 64 + 1, 0u64)
+    for first in 0..n {
+        if done[first / 64] >> (first % 64) & 1 == 1 { continue }
+        let kept = [p.pixels[first * 4], p.pixels[first * 4 + 1], p.pixels[first * 4 + 2], p.pixels[first * 4 + 3]]
+        let at = first
+        loop {
+            done[at / 64] |= 1u64 << (at % 64)
+            let from = source_of(at, turn, w, h, new_w)
+            if from == first { for k in 0..4 { p.pixels[at * 4 + k] = kept[k] }; break }
+            for k in 0..4 { p.pixels[at * 4 + k] = p.pixels[from * 4 + k] }
+            at = from
+        }
+    }
+    p.w = new_w.to_u32()
+    p.h = (n / new_w).to_u32()
 }
