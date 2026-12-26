@@ -16,7 +16,7 @@ Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwor
 
 **Who can get a password anyway.** A command that a model runs has the user's rights, so this matters. Asking at the app's socket isn't enough: the caller must know the secret of a login that is under way, and must have been started by that `ssh`. What remains:
 
-- **Programs in the user's SSH config.** `ssh` starts them itself: `ProxyCommand`, `LocalCommand` and `Match exec`. They have the secret and descend from that `ssh`, so one of them could ask for the kept password in its place, once for each login. Then `ssh` asks a second time, and the user sees that. A command that can change `~/.ssh/config` can put such a program there.
+- **Programs in the user's SSH config.** `ssh` starts them itself: `ProxyCommand`, `LocalCommand` and `Match exec`. They have the secret and descend from that `ssh`, so one of them can ask in its place. It gets a kept password once for each login. If `ssh` then wants it too, the user sees a second question. A kept passphrase it gets unnoticed, because several `ssh` of one login may need the same key. It can also bring up a question of its own while the user waits for a connection. An end-to-end test does all of this with a real `ProxyCommand`. A command that can change `~/.ssh/config` can put such a program there.
 - **Another `ssh` or server program.** Whoever can replace the programs that we start can read what goes through them.
 - **Our memory and the keyboard.** The system may let a program of the same user read them. That holds for every app that takes a password.
 

@@ -236,7 +236,7 @@ On a Mac, our builds aren't signed yet. So macOS will probably ask again after e
 
 - The answer goes from the app through the socket to `ssh`, and nowhere else. The type that holds it can't be printed, so it can't get into a log or an error by accident. Only the path of the socket is in a variable.
 - There is one socket for as long as the app runs, in a folder in `/tmp` that only you can open. It answers only while a login is under way. Whoever asks must know the secret of that login, which is new for each `ssh` and ends with it. The system must also say that it was started by that same `ssh`. A program that only claims so is refused, also when a process number was used again.
-- A kept password is given once for each login, and only for a question with exactly the same words.
+- A kept password is given once for each login, and only for a question with exactly the same words. A passphrase is given once to each `ssh` of the login, since several may need the same key.
 - What this can't stop is in [decision 0012](../decisions/0012-system-ssh.md).
 - The password isn't overwritten in memory after use. Copies may stay there until the app closes.
 
