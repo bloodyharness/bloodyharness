@@ -15,7 +15,7 @@ cd "$(dirname "$0")/.."
 # Blood builds for processors from about 2013 on. Rented machines often have less, or don't show what they have.
 export BLOOD_CPU=generic
 systems=${*:-macos-arm64 macos-x86_64 linux-x86_64 linux-arm64}
-out=build/servers
+out=$PWD/build/servers
 parts=$PWD/build/linux-parts
 from=https://dl-cdn.alpinelinux.org/alpine/v3.20/main
 
@@ -70,6 +70,10 @@ case " $systems " in *" $own "*) ;; *) give_up "$own must be one of them, to ask
 
 rm -rf "$out.new"
 mkdir -p "$out.new"
+# All of them get the number of this build, if everything in it is committed.
+root=$PWD
+source=$(scripts/server-build.sh folder)
+cd "$source"
 entries=""
 for system in $systems; do
     file=bloodyharness-server-$system
@@ -104,4 +108,5 @@ printf '{"version": "%s", "programs": [%s\n]}\n' "$version" "$entries" >"$out.ne
 
 rm -rf "$out"
 mv "$out.new" "$out"
+cd "$root"
 echo "build/servers/ has $version for: $systems"

@@ -36,9 +36,9 @@ built=$?
 
 report build $built
 if [ $built -eq 0 ]; then
-    cp build/bloodyharness-server build/mock-harness "$work/"
+    cp build/bloodyharness build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
-    BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
+    BLOODYHARNESS_APP="$work/bloodyharness" BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
         blood test --tag e2e --show-output --timeout 120 >"$work/e2e.log" 2>&1
     report e2e $?
 fi

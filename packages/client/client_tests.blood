@@ -108,7 +108,7 @@ fn Log.failure(l: Log, wanted: u64) -> protocol.Error {
 }
 
 /// With what [[welcome]] listed.
-priv fn is_connected(i: protocol.Incoming) -> bool { i is .Connection { state: .Connected { features } } && features == ["versions", "something new"] }
+priv fn is_connected(i: protocol.Incoming) -> bool { i is .Connection { state: .Connected { features, .. } } && features == ["versions", "something new"] }
 priv fn is_lost(i: protocol.Incoming) -> bool { i is .Connection { state: .Lost { .. } } }
 priv fn answers(i: protocol.Incoming, wanted: u64) -> bool { match i { .Reply { id, .. } => id == wanted, .Failed { id, .. } => id == wanted, _ => false } }
 
@@ -464,6 +464,52 @@ test "a server of another version can be asked to stop, and gets nothing else" {
                 assert log.wait({ i => is_connected(i) })
                 p.close()
                 assert log.wait({ i => is_lost(i) }) && log.other_version() is .None
+            }
+        }
+    }
+}
+
+test "an update never ends a server that is as new as ours" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { dir.close() ?? () }
+        let path = dir.join("s")?
+        let listener = listen(path)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let link = Link { target: at(path), inbox: std.sync.Shared.new_mutex(Inbox { spares_from: 412 }) }
+        defer link.close()
+        scope {
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { Connected(link) } {
+                for (build, is_ended) in [(411u64, true), (412, false), (413, false)] {
+                    let log = Log {}
+                    // Sent before anybody knows who answers, as an update does.
+                    let stop = protocol.Harness.send(.Shutdown { when: .WhenQuiet })
+                    let p = Peer.accept(listener)?
+                    assert p.next().is_some()
+                    p.say(protocol.encode_reply(0, .Welcome { version: protocol.VERSION, server: "scripted 1.0", features: ["versions", "something new"], build }))
+                    assert log.wait({ i => is_connected(i) })
+                    let now = protocol.Harness.send(.Shutdown { when: .Now })
+                    let hi = protocol.Harness.send(say_hi())
+                    let expected: Vec<u64> = if is_ended { [stop, now, hi] } else { [hi] }
+                    for wanted in expected { assert p.next() is .Some(r) && r.id == wanted; p.say(done(wanted)) }
+                    assert log.wait({ i => answers(i, hi) })
+                    p.close()
+                    assert log.wait({ i => is_lost(i) })
+                }
+                // One of a later version, too. An older one is told to end.
+                for (version, is_ended) in [(protocol.VERSION + 1, false), (protocol.VERSION - 1, true)] {
+                    let log = Log {}
+                    let stop = protocol.Harness.send(.Shutdown { when: .Now })
+                    let p = Peer.accept(listener)?
+                    assert p.next().is_some()
+                    p.say(welcome(version))
+                    assert if is_ended { p.next() is .Some(r) && r.id == stop } else { p.next() is .None }
+                    if is_ended { p.say(done(stop)) }
+                    assert log.wait({ i => is_lost(i) })
+                    p.close()
+                }
             }
         }
     }
@@ -848,10 +894,11 @@ test "a quiet program doesn't wake us, but its output, its end and the app do" {
         if move dialled is .Ok(x) { wires.push_linear(move x) }
         assert wires.len() == 1 && wires[0].output is .Some(_)
         let into = std.bytes.Bytes.new()
-        // One turn lasts as long as it may.
+        // It looks ever less often.
         let begun = std.sys.Clock.now()
-        assert wires[0].read(mut into, mut w, .Some(begun + SECOND / 2), false, false) == .Nothing
-        assert std.sys.Clock.now() - begun >= SECOND / 2
+        let turns = 0u64
+        while std.sys.Clock.now() - begun < SECOND { assert wires[0].read(mut into, mut w, .Some(begun + SECOND), false, false) == .Nothing; turns += 1 }
+        assert turns <= 8
         // But it isn't deaf.
         let begun = std.sys.Clock.now()
         waker.wake()
@@ -863,7 +910,11 @@ test "a quiet program doesn't wake us, but its output, its end and the app do" {
         let output = std.bytes.Bytes.new()
         output.push_str("end\n")
         assert wires[0].write(mut output) == .Some
-        assert wires[0].read(mut into, mut w, .None, false, false) == .Closed
+        // The end comes soon after the last words. macOS says nothing about it.
+        let begun = std.sys.Clock.now()
+        let got: Moved = .Nothing
+        while got == .Nothing { got = wires[0].read(mut into, mut w, .None, false, false) }
+        assert got == .Closed && std.sys.Clock.now() - begun < SECOND
         for wire in move wires { let _ = Wire.close(move wire, ending_with("", .Other), []) }
         waker.release()
         w.let_server_go()

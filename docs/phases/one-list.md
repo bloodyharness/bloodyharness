@@ -1,6 +1,6 @@
 # One list for all machines
 
-Status: agreed, 2026-12-26. Steps 1 and 2 are built. Updating our server by itself (step 3) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. Steps 1 to 4 are built. The rest of the table (step 5) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
 
 ## What became different while building
 
@@ -11,6 +11,12 @@ Status: agreed, 2026-12-26. Steps 1 and 2 are built. Updating our server by itse
 - **The first connection** is not one dialog with three steps. The questions that already existed come in turn, with "Connecting to…" between them.
 - **Cancel** before a new machine was reached once removes it again. An installation that has begun goes on.
 - **Choosing several threads** stays on one machine.
+- **"Nothing runs there"** means no reply and no program in a terminal. The app looks once a minute, and each look is a login.
+- **An old server tells how busy it is** only to an app of its own version. So the app greets it a second time with that version, and sends nothing but `server.status`, which never changes. One that doesn't answer is left alone.
+- **When the way there breaks** or a login needs you, that isn't a failed update. It begins again with the next connection, at most three times in a row. A failure is noted in `computer.json` with the version, so it isn't tried again after a restart either.
+- **Update now…** in the list first says what it stops.
+- **The switches** "Updates our server there by itself" and "Connects when the app starts" are in **Machines**. "Remember the lists of other machines" is in Settings, **On this computer**.
+- **The known lists** are written when a list has changed, at most every 30 seconds, on **Disconnect** and when the window closes. After a crash, the last half minute may be missing.
 - **A harness that is found there** opens its filled-in form in that machine's Settings, with one click to save.
 
 ## Goal
@@ -167,8 +173,12 @@ The New thread page of a machine without provider accounts shows what is there:
 
 The user allows the app to copy and update our own program without a question. So a machine whose server is too old for this app is updated by itself.
 
-- **Only when nothing runs there.** The app asks the old server for its status first. While something runs, it waits and looks again, and the list says "Will be updated when its work is done", with **Update now**. Then the server is asked to stop `WhenQuiet`, so a reply that begins just then still ends well.
+- **Only when nothing runs there.** The app asks the old server for its status first. While something runs, it waits and looks again, and the list says "Updates after its work", with **Update now** (the Machines page has room for "Will be updated when its work is done"). Then the server is asked to stop `WhenQuiet`, so a reply that begins just then still ends well.
 - **It says so:** "Updating the server on build-box…" in the list, and afterwards one line that can be closed, with the version.
+- **A server that has our number or a later one is never ended** by an update, even if the file on its disk is older, for example because another computer was faster. The app looks at the greeting before it sends `shutdown`, not after.
+- **Each build has a number,** such as `0.1.0 (build 412)`. It is how many commits have changed what goes into the server, so it stays the same when only the app has changed, and nothing is updated for nothing. `scripts/server-build.sh` counts them, and puts the number into a copy of the source while building. The app knows the number of the servers that it has from `programs.json`, and a server says its own in the greeting. One that says none is older. Machines, Updates and Reports show it.
+- **An older build that works with the app stays in use** until nothing runs there, and the list on the left says nothing about it. An open terminal counts as work there, also at its prompt. If an update fails, the old one goes on.
+- **A development build has no number** and updates nothing by itself: one with changes that aren't committed.
 - **Only to a newer version, never back.** The program is checked before it replaces the old one, as [today](phase-2.md). If it fails, the old one stays, the list says why, and the app doesn't try again by itself with the same version.
 - **Only our own program in `~/.bloodyharness/bin`,** and only where the login works without asking. The first installation on a machine always asks. A server reached by a command of your own is never replaced.
 - **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**.
@@ -239,7 +249,6 @@ Steps 1 and 2 are what the user asked for, so they stay small and come soon afte
 ## Left out
 
 - Copying keys, by the user's decision above.
-- Updating a server that is older but still understands this app. The app only learns that it is another build.
 - Moving or copying a project or thread between machines.
 - Suggestions from your SSH config. Good for the address field later.
 - Marking what happened while the app was closed as unread. The known list would make that possible.
