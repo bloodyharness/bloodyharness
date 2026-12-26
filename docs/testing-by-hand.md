@@ -229,6 +229,11 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 - [ ] Send `endless` and press Stop. Then send `about`: it goes on in the same session.
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
+- [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
+- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered.
+- [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
+- [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
+- [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 
