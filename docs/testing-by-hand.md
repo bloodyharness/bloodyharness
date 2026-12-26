@@ -413,6 +413,22 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn a machine off. Its threads stay in the list, and one row says what is wrong. Nothing opens by itself.
 - [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
 - [ ] Filter, archive and ⌘K find threads of all machines.
+- [ ] Turn a machine off and restart the app. Its projects and threads are in the list at once, and nothing jumps when the others connect. A click on one of its threads says what is going on. Rename, pin and delete are grey.
+- [ ] Turn it on again. A click on one of its threads connects it, and the thread opens.
+- [ ] Settings, **On this computer**: switch off "Remember the lists of other machines". The folder `app/known` in `~/.bloodyharness` is empty then.
+- [ ] After a release that changes the server: a machine with the older one is updated without a question, and a line says so. **Machines** shows both numbers before and the new one after. A release that only changes the app updates no machine. While a reply or a program in a terminal runs there, the list says "Updates after its work".
+
+## New: updates
+
+`build/latest/bloodyharness --demo` shows all of it with pretend harnesses. In the real app, **Update** really runs the command that it shows.
+
+- [ ] **Settings > Updates** lists every machine with our server and the program of each harness, with the installed and the newest version.
+- [ ] **Update…** shows the exact command first. **Cancel** and Escape change nothing.
+- [ ] After an update, the row says from which version to which, and **Show its output** what the command printed. A thread of that harness goes on.
+- [ ] While a harness writes a reply, it can't be updated.
+- [ ] **Update all…** asks once for all machines, and says what it leaves out and why.
+- [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
+- [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
 
 ## Not in this version
 

@@ -3,5 +3,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p build
-blood build packages/server --release -o build/bloodyharness-server
+root=$PWD
+# With the number of this build, if everything in it is committed.
+source=$(scripts/server-build.sh folder)
+(cd "$source" && blood build packages/server --release -o "$root/build/bloodyharness-server")
 blood build packages/desktop --release -o build/bloodyharness
