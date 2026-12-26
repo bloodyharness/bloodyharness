@@ -1,0 +1,166 @@
+/// What has changed since Git's last commit, and noticing when that is something else.
+///
+/// A second process of ours reads the repository, one at a time, because that can take seconds and tens of
+/// megabytes. While a client shows the changes, we look at the times of three files of Git each second, and read
+/// the repository again only after what is likely to have changed something, or after a while.
+namespace server
+
+/// How often [[Core.look_at_changes]] sees whether it is time to look.
+priv const CHECK_NS: u64 = 1000000000
+/// A look gets this long. It gives up by itself before that.
+priv const APART_NS: u64 = 10000000000
+/// An answer this old will do for someone else who asks.
+priv const KEPT_NS: u64 = 2000000000
+/// The shortest breaks between looks: after something that likely changed files, and otherwise. In a large
+/// project they are so many times as long as the look took.
+priv const SHORT_BREAK_NS: u64 = 2000000000
+priv const SHORT_BREAK_LOOKS: u64 = 5
+priv const LONG_BREAK_NS: u64 = 10000000000
+priv const LONG_BREAK_LOOKS: u64 = 50
+/// More unchanged lines than this are never shown around a change.
+priv const MAX_AROUND: u64 = 1000
+
+/// The last look.
+struct KeptChanges { project_id: str, new_files: bool, at: u64, look: ChangesLook }
+
+struct ChangesLook {
+    answer: protocol.FilesAnswer
+    /// Tells answers apart.
+    hash: str
+    /// Git's files that change with it, and their times from before the look.
+    marks: Vec<(str, str)>
+    ended: u64
+    took: u64
+}
+
+/// A client that shows the changes of a project.
+struct ChangesWatch {
+    client: u64
+    project_id: str
+    what: protocol.WatchChanges
+    /// What it knows. `.None` until it has asked for the first time.
+    seen: Option<str> = .None
+    marks: Vec<(str, str)> = []
+    ended: u64 = 0
+    took: u64 = 0
+    /// Something of ours may have changed files since.
+    touched: bool = false
+}
+
+fn repository_of(place: files.Place) -> changes.Project { changes.Project { root: place.root.clone(), secret_patterns: place.secret_patterns.clone(), own: place.own.clone() } }
+
+/// Asks our other process. An answer that isn't one means that it couldn't read the repository.
+fn Core.look_apart(core: Core, p: changes.Project, path: Option<str>) -> changes.Answer needs { protocol.Tools } {
+    let token = core.slow_cancel.token()
+    let said = protocol.Tools.apart("changes", std.json.encode(changes.Request { project: p.clone(), path: path.clone() }), APART_NS, token) ?? return .Nothing { why: .TooSlow }
+    try { std.json.decode<changes.Answer>(said)? } catch { _ => .Nothing { why: .Damaged } }
+}
+
+priv fn git_mark(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(st) { tools.version_of(st) } else { "" } }
+priv fn git_marks(paths: Vec<str>) -> Vec<(str, str)> needs { std.sys.Fs } { [(p.clone(), git_mark(p)) for p in paths] }
+
+/// The list of a project. One at a time: whoever comes meanwhile mostly gets the same answer.
+fn Core.changes_of(core: Core, project_id: str, place: files.Place, new_files: bool, again: bool) -> ChangesLook needs { protocol.Tools, std.sys.Fs, std.sys.Clock } {
+    let asked = std.sys.Clock.now()
+    let out: Option<ChangesLook> = .None
+    core.changes.with({ mut kept =>
+        if kept is .Some(k) && k.project_id == project_id && k.new_files == new_files && (k.at >= asked || (!again && asked < k.look.ended.saturating_add(KEPT_NS))) { out = .Some(k.look.clone()); return }
+        // Changed while we look, they are looked at again.
+        let before = if kept is .Some(k) && k.project_id == project_id { git_marks([m.0.clone() for m in k.look.marks]) } else { [] }
+        kept = .None
+        let at = std.sys.Clock.now()
+        let none: Vec<str> = []
+        let (answer, paths) = match core.look_apart(changes.Project { new_files, ..repository_of(place) }, .None) {
+            .List { list, marks } => (protocol.FilesAnswer.Changes { list }, marks)
+            .Nothing { why } => (protocol.FilesAnswer.NoChanges { why }, none)
+            _ => (protocol.FilesAnswer.NoChanges { why: .Damaged }, none)
+        }
+        let ended = std.sys.Clock.now()
+        let marks = if before.len() == paths.len() && !before.is_empty() { before } else { git_marks(paths) }
+        let look = ChangesLook { hash: hash_of_answer(answer), answer, marks, ended, took: ended - at }
+        kept = .Some(KeptChanges { project_id: project_id.clone(), new_files, at, look: look.clone() })
+        out = .Some(look)
+    })
+    core.state.with({ mut s => s.check_changes_soon(asked) })
+    out ?? ChangesLook { answer: .NoChanges { why: .TooSlow }, hash: "", marks: [], ended: asked, took: 0 }
+}
+
+/// Answers `Changes`, and remembers what the client knows by now.
+fn Core.show_changes(core: Core, client: u64, project_id: str, place: files.Place, new_files: bool, again: bool) -> protocol.FilesAnswer needs { protocol.Tools, std.sys.Fs, std.sys.Clock } {
+    let look = core.changes_of(project_id, place, new_files, again)
+    core.state.with({ mut s => for w in mut s.panels.changes { if w.client == client && w.project_id == project_id && w.what.new_files == new_files { w.note(look) } } })
+    look.answer
+}
+
+fn Core.show_change(core: Core, place: files.Place, path: str, around: u64) -> protocol.FilesAnswer needs { protocol.Tools } {
+    core.comparing.acquire(1)
+    defer core.comparing.release(1)
+    match core.look_apart(changes.Project { around: std.num.min(around, MAX_AROUND), ..repository_of(place) }, .Some(path.clone())) {
+        .One { change } => .Change { change: .Some(change) }
+        .Same => .Change { change: .None }
+        .Nothing { why } => .NoChanges { why }
+        .List { .. } => .NoChanges { why: .Damaged }
+    }
+}
+
+fn ChangesWatch.note(mut w: ChangesWatch, look: ChangesLook) {
+    w.seen = .Some(look.hash.clone())
+    w.marks = look.marks.clone()
+    w.ended = look.ended
+    w.took = look.took
+}
+
+/// Whether to look now. `moved` says that Git's own files have changed.
+fn ChangesWatch.is_due(w: ChangesWatch, now: u64, moved: bool) -> bool {
+    if w.seen.is_none() { return false }
+    let rest = now.saturating_sub(w.ended)
+    if rest < std.num.max(SHORT_BREAK_NS, w.took * SHORT_BREAK_LOOKS) { return false }
+    w.touched || (!w.what.after_steps && (moved || rest >= std.num.max(LONG_BREAK_NS, w.took * LONG_BREAK_LOOKS)))
+}
+
+/// What `client` shows of the project from now on.
+fn State.watch_changes(mut s: State, client: u64, project_id: str, what: Option<protocol.WatchChanges>, now: u64) {
+    let old = s.panels.changes.find_index({ w => w.client == client && w.project_id == project_id })
+    let is_same = if old is .Some(i) && what is .Some(x) { x == s.panels.changes[i].what } else { false }
+    if is_same { return }
+    if old is .Some(i) { let _ = s.panels.changes.try_remove(i) }
+    if what is .Some(x) && s.outbox(client).is_some() { s.panels.changes.push(ChangesWatch { client, project_id: project_id.clone(), what: x.clone() }) }
+    s.check_changes_soon(now)
+}
+
+/// An agent or a user has done something that may have changed files of the project.
+fn State.touch_project(mut s: State, project_id: Option<str>) { if project_id is .Some(id) { for w in mut s.panels.changes { if w.project_id == id { w.touched = true } } } }
+
+fn State.check_changes_soon(mut s: State, now: u64) { if !s.panels.is_checking && s.panels.check_at.is_none() { s.panels.check_at = .Some(now + CHECK_NS) } }
+
+/// Looks again where it is time, and tells the clients if something is different.
+fn Core.look_at_changes(core: Core) needs { protocol.Store, protocol.Tools, std.sys.Fs, std.sys.Clock } {
+    let shown = core.state.with({ mut s =>
+        let open = [b.client for b in s.outboxes]
+        s.panels.changes.retain({ w => open.contains(w.client) })
+        s.panels.changes.clone()
+    })
+    for w in shown {
+        let moved = w.marks.any({ m => git_mark(m.0) != m.1 })
+        if !w.is_due(std.sys.Clock.now(), moved) { continue }
+        let .Ok(place) = try core.files_of(w.project_id) else { continue }
+        // What comes from here on counts for the next look.
+        core.state.with({ mut s => for x in mut s.panels.changes { if x.client == w.client && x.project_id == w.project_id { x.touched = false } } })
+        // Another client's look will do if it isn't older than this.
+        let look = core.changes_of(w.project_id, place, w.what.new_files, true)
+        core.state.with({ mut s =>
+            let differs = false
+            for x in mut s.panels.changes { if x.client == w.client && x.project_id == w.project_id && x.what == w.what { differs = x.seen != .Some(look.hash.clone()); x.note(look) } }
+            if differs { s.emit(.FilesChanged { project_id: w.project_id.clone(), folders: [], files: [], changes: true }) }
+        })
+        core.waker.wake()
+    }
+    let now = std.sys.Clock.now()
+    let is_kept = core.changes.with({ mut kept => if kept is .Some(k) && now >= k.look.ended.saturating_add(KEPT_NS) { kept = .None }; kept.is_some() })
+    core.state.with({ mut s =>
+        s.panels.is_checking = false
+        if is_kept || !s.panels.changes.is_empty() { s.check_changes_soon(now) }
+    })
+}
+
+priv fn hash_of_answer(answer: protocol.FilesAnswer) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(answer)))) }

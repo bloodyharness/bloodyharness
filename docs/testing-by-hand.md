@@ -238,8 +238,11 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set.
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
-- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. For OpenCode the program is `opencode` and the argument `acp`. We tried it with pretend models only, never with an account. It takes about 300 to 460 MB of memory for each open thread, until the idle time in **Settings > Harnesses** is over.
+- [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
+- [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
+- [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
+- [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
 
 ## New: the project's files
 
@@ -269,6 +272,21 @@ Try this in a folder that you can lose.
 - [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
 - [ ] Lines that you didn't touch stay as they were. `git diff` shows only what you typed.
+
+## New: what has changed
+
+You need a thread in a project with Git. On Linux the key is Ctrl+Shift+D.
+
+- [ ] ⇧⌘D opens the files panel at **Changes**, and once more closes it. **All** lists the same files as `git status` in a terminal, with the lines that came and went. A dot marks files that are staged.
+- [ ] Click a file: its difference shows. "Show the file" leads to its text, and "‹ Changes" back to the list. The arrow keys, Enter and Escape do the same.
+- [ ] Let an agent work, with our own tools and with Claude Code, Codex or OpenCode. The list follows a few seconds later, also after a command that it ran.
+- [ ] Commit in the terminal: the list is empty a moment later.
+- [ ] **This thread** has only what this thread changed, and says how many commands ran. "Undo" there takes back a change of our own tools.
+- [ ] Click a file name in the line of a card that changed it. The change opens. A click beside the name still opens the card.
+- [ ] A picture, a deleted file and a file kept by Git LFS say what they are instead of showing lines.
+- [ ] A project without Git has only "This thread", and a line says why.
+- [ ] A project on another machine works the same once its server is updated.
+- [ ] Settings > General > On this computer > What has changed: try each.
 
 ## New: managing files
 

@@ -1,0 +1,90 @@
+/// What has changed since the last commit, asked for and watched.
+namespace server
+
+/// The other process, here. Counts how often it is asked, in `log`.
+layer ApartHere(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.Tools needs { protocol.Tools, std.sys.Fs, std.sys.Clock } {
+    fn apart(work: str, input: str, _limit_ns: u64, _cancel: std.tasks.CancelToken) -> Option<str> {
+        std.sync.Shared.with_mutex(log, { mut all => all.push("apart $work") })
+        .Some(changes.answer_to(std.bytes.of_str(input), "", ""))
+    }
+    ..
+}
+
+priv fn git_in(folder: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let c = std.sys.command("/bin/sh")
+    c.args = ["-c", "set -e; export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_AUTHOR_NAME=a GIT_AUTHOR_EMAIL=a@b GIT_COMMITTER_NAME=a GIT_COMMITTER_EMAIL=a@b; $script"]
+    c.cwd = folder.clone()
+    let _ = std.sys.Process.run(c)?
+}
+
+priv fn paths_in(o: Outgoing) -> Vec<str> { if o is .Reply { reply: .Files { answer: .Changes { list } }, .. } { [f.path.clone() for f in list.files] } else { ["no list"] } }
+priv fn looks(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> u64 { testkit.lines_of(log).count({ l => l == "apart changes" }) }
+/// Waits for the look to end.
+priv fn is_quiet(b: Bench) -> bool needs { std.sys.Clock } {
+    for _ in 0..500u64 { if b.core.state.with({ mut s => !s.panels.is_checking }) { return true }; std.time.sleep(std.time.millis(10)) }
+    false
+}
+priv fn says_changes(o: Outgoing) -> bool { o is .Event { notice } && notice.event is .FilesChanged { changes: true, .. } }
+
+test "changes are listed, compared and watched, and a client hears only of something different" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), testkit.NoHarnesses, ApartHere(log) } {
+        with_tools { b, mut t, _, project =>
+            let root = find_project(project)?.path
+            assert t.ask(b, asking(project, .Changes {})) is .Reply { reply: .Files { answer: .NoChanges { why: .NoGit } }, .. }
+            git_in(root, "git init -q; printf 'one\\ntwo\\n' > a; echo x > b; git add .; git commit -qm one; echo three >> a")?
+            // Asked with patience, the answer from just before will do.
+            assert t.ask(b, asking(project, .Changes {})) is .Reply { reply: .Files { answer: .NoChanges { .. } }, .. } && looks(log) == 1
+            assert paths_in(t.ask(b, asking(project, .Changes { again: true }))) == ["a"] && looks(log) == 2
+            assert t.ask(b, asking(project, .Change { path: "a" })) is .Reply { reply: .Files { answer: .Change { change: .Some(c) } }, .. } && c.diff.contains("+three") && c.diff.contains(" one")
+            assert t.ask(b, asking(project, .Change { path: "a", around: 0 })) is .Reply { reply: .Files { answer: .Change { change: .Some(c) } }, .. } && !c.diff.contains(" one")
+            assert t.ask(b, asking(project, .Change { path: "b" })) is .Reply { reply: .Files { answer: .Change { change: .None } }, .. }
+
+            assert t.ask(b, asking(project, .Watch { folders: [], files: [], changes: .Some(protocol.WatchChanges {}) })) is .Reply { .. }
+            assert paths_in(t.ask(b, asking(project, .Changes { again: true }))) == ["a"]
+            // After something of ours that changed nothing, it looks and keeps quiet.
+            let before = looks(log)
+            assert t.ask(b, asking(project, .Make { path: "nothing" })) is .Reply { .. }
+            for _ in 0..500u64 { if looks(log) > before { break }; std.time.sleep(std.time.millis(20)) }
+            // Whatever it had to say has come once the next answer is here.
+            assert looks(log) > before && is_quiet(b) && t.ask(b, .Status) is .Reply { .. } && !t.log.any({ o => says_changes(o) })
+            std.sys.Fs.write("$root/new", std.bytes.of_str("x"))?
+            assert t.ask(b, asking(project, .Make { path: "nothing" })) is .Reply { .. }
+            assert t.wait(b, { o => says_changes(o) })
+            assert paths_in(t.ask(b, asking(project, .Changes {}))) == ["a", "new"]
+            // Git's own files tell of a commit from elsewhere.
+            t.log.clear()
+            git_in(root, "git add .; git commit -qm two")?
+            assert t.wait(b, { o => says_changes(o) })
+            assert paths_in(t.ask(b, asking(project, .Changes {}))) == []
+
+            // Nobody shows them any more: then nothing looks, and nothing is kept.
+            assert t.ask(b, asking(project, .Watch { folders: [], files: [] })) is .Reply { .. }
+            let quiet = false
+            for _ in 0..500u64 { if b.core.state.with({ mut s => s.panels.changes.is_empty() && s.panels.check_at.is_none() && !s.panels.is_checking }) && b.core.changes.with({ mut k => k.is_none() }) { quiet = true; break }; std.time.sleep(std.time.millis(20)) }
+            assert quiet
+        }?
+    }
+}
+
+test "the breaks between two looks grow with how long one takes" {
+    let second = 1000000000u64
+    let w = ChangesWatch { client: 1, project_id: "p", what: protocol.WatchChanges {}, ended: 100 * second, took: second / 100 }
+    // Nobody has asked yet.
+    assert !w.is_due(1000 * second, true)
+    w.seen = .Some("x")
+    assert !w.is_due(109 * second, false) && w.is_due(110 * second, false) && !w.is_due(101 * second, true) && w.is_due(102 * second, true)
+    w.touched = true
+    assert !w.is_due(101 * second, false) && w.is_due(102 * second, false)
+    // A look at 100,000 files, for example.
+    w.took = 2 * second
+    assert !w.is_due(109 * second, true) && w.is_due(110 * second, true)
+    w.touched = false
+    assert !w.is_due(199 * second, false) && w.is_due(200 * second, false)
+    // Only after steps of the agent.
+    w.what.after_steps = true
+    assert !w.is_due(900 * second, true)
+    w.touched = true
+    assert w.is_due(110 * second, false)
+}
