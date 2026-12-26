@@ -331,6 +331,11 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
 - [ ] Right-click a file and add its name to the message. The conversation is back.
 
+## New: a connection that breaks while you send
+
+- [ ] With a server on another computer, turn off the network, send a message at once, and turn it on again after a minute. The message is there once, or back in the message box, never both.
+- [ ] Do the same with a message for the queue, and with one that you changed.
+
 ## New: a tidy thread list
 
 - [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
