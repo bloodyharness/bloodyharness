@@ -255,3 +255,17 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
     fc.pattern_destroy(want);
     return len;
 }
+
+// Not built yet for Linux.
+int64_t bloodyharness_system_pdf_sizes(const uint8_t *data, size_t len, uint8_t *out, size_t cap) { (void)data; (void)len; (void)out; (void)cap; return -PDF_NOBODY; }
+int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h, uint8_t *out, size_t cap) {
+    (void)data; (void)len; (void)number; (void)w; (void)h; (void)out; (void)cap;
+    return -PDF_NOBODY;
+}
+int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
+                                     uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap) {
+    (void)program; (void)program_len; (void)data; (void)len; (void)number; (void)w; (void)h; (void)most_ms; (void)most_mb; (void)job; (void)out; (void)cap;
+    return -PDF_NOBODY;
+}
+void bloodyharness_system_pdf_cancel(uint32_t job) { (void)job; }
+int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) { (void)number; (void)w; (void)h; return PDF_NOBODY; }

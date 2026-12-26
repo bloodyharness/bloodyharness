@@ -1,0 +1,181 @@
+/// Draws the pages of the PDFs in the files panels, in a task of its own and one at a time. Each page is drawn
+/// by a process that can do nothing else. See [[system.pdf_page]].
+///
+/// Only what was asked for last is drawn: scrolling on drops the pages that are no longer in sight.
+namespace desktop
+
+pub struct PageAsk { pub page: u64, pub w: u64, pub h: u64 }
+
+/// Of one PDF: how large its pages are, or one page. `why` is for when there is nothing.
+pub struct FinishedPage {
+    pub key: str
+    pub version: str
+    pub sizes: Vec<(u32, u32)> = []
+    /// 0 for the sizes.
+    pub page: u64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub pixels: Vec<u8> = []
+    pub why: Option<system.PdfProblem> = .None
+}
+
+priv struct OpenPdf { key: str, version: str, data: Vec<u8>, asks: Vec<PageAsk> = [], needs_sizes: bool = true }
+
+priv struct PagesWork {
+    open: Vec<OpenPdf> = []
+    /// What is at work: the PDF, its version and its page, with the number to cancel it by.
+    now: Option<(str, str, u64)> = .None
+    job: u32 = 0
+    finished: Vec<FinishedPage> = []
+    is_closed: bool = false
+}
+
+pub struct Pages { priv work: std.sync.Mutex<PagesWork>, priv news: std.sync.Semaphore, priv program: str }
+
+/// `program` is the app itself, which can be started as the helper.
+pub fn Pages.new(program: str) -> Pages { Pages { work: std.sync.Mutex.new(PagesWork {}), news: std.sync.Semaphore.new(0), program: program.clone() } }
+
+/// Takes in a PDF, in place of an older one with the same key, and finds out about its pages.
+pub fn Pages.open(p: Pages, key: str, version: str, data: Vec<u8>) needs { system.Pdf } {
+    let new = OpenPdf { key: key.clone(), version: version.clone(), data: data.clone() }
+    p.work.with({ mut w => w.forget(key); w.open.push(move new) })
+    p.news.release(1)
+}
+
+/// These pages are wanted now, the first one first, and no others of this PDF.
+pub fn Pages.want(p: Pages, key: str, version: str, asks: Vec<PageAsk>) needs { system.Pdf } {
+    p.work.with({ mut w =>
+        let .Some(i) = w.open.find_index({ x => x.key == key && x.version == version }) else { return }
+        // The one at work is finished, unless nobody wants it.
+        let is_done = if w.now is .Some((k, v, page)) && k == key && v == version && page > 0 {
+            if asks.any({ a => a.page == page }) { page } else { system.Pdf.cancel(w.job); 0 }
+        } else { 0 }
+        w.open[i].asks = [PageAsk { page: a.page, w: a.w, h: a.h } for a in asks if a.page != is_done]
+    })
+    p.news.release(1)
+}
+
+/// It was closed.
+pub fn Pages.forget(p: Pages, key: str) needs { system.Pdf } {
+    p.work.with({ mut w => w.forget(key) })
+    p.news.release(1)
+}
+
+pub fn Pages.take(p: Pages) -> Vec<FinishedPage> {
+    let done = p.work.with({ mut w => std.mem.replace<Vec<FinishedPage>>(mut w.finished, []) })
+    if !done.is_empty() { p.news.release(1) }
+    done
+}
+
+/// Ends [[Pages.run]], and the process that is at work, at once.
+pub fn Pages.stop(p: Pages) needs { system.Pdf } {
+    p.work.with({ mut w => w.is_closed = true; w.open.clear(); if w.now.is_some() { system.Pdf.cancel(w.job) } })
+    p.news.release(1)
+}
+
+pub fn Pages.close(move p: Pages) {
+    let Pages { work, news: _, program: _ } = move p
+    let _ = std.sync.Mutex.into_inner(move work)
+}
+
+priv fn PagesWork.forget(mut w: PagesWork, key: str) needs { system.Pdf } {
+    w.open.retain({ x => x.key != key })
+    w.finished.retain({ x => x.key != key })
+    if w.now is .Some((k, _, _)) && k == key { system.Pdf.cancel(w.job) }
+}
+
+priv struct PageJob { key: str, version: str, data: Vec<u8>, page: u64, w: u64, h: u64, job: u32 }
+
+/// The next thing to do, with the PDF itself, which is given back afterwards. Nothing more is drawn until what
+/// is done was taken, since each page is some megabytes.
+priv fn PagesWork.next(mut w: PagesWork) -> Option<PageJob> {
+    if w.is_closed || !w.finished.is_empty() { return .None }
+    let .Some(i) = w.open.find_index({ x => x.needs_sizes || !x.asks.is_empty() }) else { return .None }
+    let ask = PageAsk { page: 0, w: 0, h: 0 }
+    if w.open[i].needs_sizes { w.open[i].needs_sizes = false } else { ask = w.open[i].asks.remove(0) }
+    w.job += 1
+    w.now = .Some((w.open[i].key.clone(), w.open[i].version.clone(), ask.page))
+    .Some(PageJob { key: w.open[i].key.clone(), version: w.open[i].version.clone(), data: std.mem.replace<Vec<u8>>(mut w.open[i].data, []), page: ask.page, w: ask.w, h: ask.h, job: w.job })
+}
+
+/// Works until [[Pages.stop]]. Runs in a task.
+pub fn Pages.run(p: Pages) needs { system.Pdf } {
+    loop {
+        p.news.acquire(1)
+        loop {
+            let next = p.work.with({ mut w => w.next() })
+            let .Some(job) = move next else { break }
+            let done = draw_job(p.program, job)
+            p.work.with({ mut w =>
+                w.now = .None
+                let PageJob { key, version, data, .. } = move job
+                // It may have been closed or replaced meanwhile.
+                if w.open.find_index({ x => x.key == key && x.version == version }) is .Some(i) {
+                    w.open[i].data = move data
+                    if done.why != .Some(.Stopped) { w.finished.push(move done) }
+                }
+            })
+        }
+        if p.work.with({ mut w => w.is_closed }) { return }
+    }
+}
+
+priv fn draw_job(program: str, job: PageJob) -> FinishedPage needs { system.Pdf } {
+    let out = FinishedPage { key: job.key.clone(), version: job.version.clone(), page: job.page, w: job.w, h: job.h }
+    try {
+        if job.page == 0 { out.sizes = system.pdf_sizes(program, job.data, job.job, system.PdfLimits {})? }
+        else { out.pixels = system.pdf_page(program, job.data, job.page, job.w, job.h, job.job, system.PdfLimits {})? }
+    } catch { e => out.why = .Some(e) }
+    out
+}
+
+/// For the user. The panel adds how to go on.
+fn page_words(why: system.PdfProblem) -> str {
+    match why {
+        .Damaged => "It is damaged, or uses something that can't be shown here."
+        .Password => "It needs a password."
+        .TooLarge => "It is too large to show here."
+        .Memory => "It needs too much memory to show here."
+        .Time => "It takes too long to show here."
+        // There is nothing that the user could do about these.
+        .NoLock | .Failed | .Stopped => "It couldn't be opened safely here."
+        .Nobody => "PDFs can't be shown on this system yet."
+    }
+}
+
+// ---------------------------------------------------------- into the window
+
+priv struct Binder { asked: Vec<(str, str, str, str)> = [] }
+
+priv fn binder_key(server: str, project_id: str) -> str { "$server $project_id" }
+
+/// The panel shows one file of a project at a time, so an older PDF of that project makes room.
+fn Binder.open(mut b: Binder, pages: Pages, server: str, project_id: str, path: str, version: str, data: Vec<u8>) needs { system.Pdf } {
+    let key = binder_key(server, project_id)
+    b.asked.retain({ x => binder_key(x.0, x.1) != key })
+    b.asked.push((server.clone(), project_id.clone(), path.clone(), version.clone()))
+    pages.open(key, version, data)
+}
+
+fn Binder.forget(mut b: Binder, pages: Pages, server: str, project_id: str) needs { system.Pdf } {
+    let key = binder_key(server, project_id)
+    b.asked.retain({ x => binder_key(x.0, x.1) != key })
+    pages.forget(key)
+}
+
+/// Uploads what is ready, and answers what to tell the app of which server.
+fn Binder.take(b: Binder, pages: Pages, mut r: ui.app.Runner<Win, app.Msg>) -> Vec<(str, app.FilesMsg)> needs { ui.WindowHost } {
+    let out: Vec<(str, app.FilesMsg)> = []
+    for p in move pages.take() {
+        let .Some((server, project_id, path, version)) = b.asked.find({ x => binder_key(x.0, x.1) == p.key && x.3 == p.version }) else { continue }
+        let problem = if p.why is .Some(why) { page_words(why) } else { "" }
+        if p.page == 0 { out.push((server.clone(), .PdfReady { project_id: project_id.clone(), path: path.clone(), version: version.clone(), pages: p.sizes.clone(), problem })); continue }
+        let image = ui.ImageId.none()
+        if problem.is_empty() {
+            let _ = r.with_window(.Main, |mut sh| { image = sh.upload_image(p.pixels, p.w, p.h) })
+            if image.is_none() { problem = page_words(.Failed) }
+        }
+        out.push((server.clone(), .PageReady { project_id: project_id.clone(), path: path.clone(), version: version.clone(), page: p.page, w: p.w, image, problem }))
+    }
+    out
+}
