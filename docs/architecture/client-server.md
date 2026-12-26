@@ -108,7 +108,9 @@ Starting at login through launchd or systemd is for later. It matters most on re
 
 - Each command gets one answer or one failure. **Nothing is sent twice**, because the server may already have done it.
 - A command sent while disconnected waits for the current or next attempt to connect. If that fails, it fails with "Not sent".
-- If the connection drops before an answer, the command fails with "may or may not have been done".
+- If the connection drops before an answer, the command fails as `Unanswered`: it may or may not have been done. That is no refusal. A command that was never given to a server fails as `Unreachable`, so that one wasn't done.
+- **Messages carry an ID that the app made.** After connecting again, the app looks for it in the thread, its queue and its versions. A message that is there needs nothing more. One that isn't goes back into the message box, once. If it arrives even later, out of what a broken line still held, it goes from the box again, unless the text was changed. The server takes each ID once, so sending the same message again does no harm. A server that doesn't list `message-ids` is searched for the text instead.
+- What else was asked for just then isn't sent again. The app loads everything anew, and says to check whether the last thing was done. Saving a file is the exception: it is sent again, because the server compares first.
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
@@ -190,9 +192,19 @@ A thread is called by the start of its first message. If the user chose a model 
 - Requests beside a conversation all go through `packages/server/beside.blood`, which also writes their usage records.
 - **A new purpose of a request never goes into `Purpose`.** Its name goes into `newer`, beside `Reply`, so that an app from before shows it with the replies. An app reads a purpose or kind of provider that it doesn't know as `Other` or `Custom`, instead of showing no report.
 
+## Names that only the other side knows
+
+Every list may grow. In an event or an answer, a name that the app doesn't know becomes the nearest one that it does, and a kind of part becomes `PartBody.Other`, so one new name costs no message. The table is `packages/protocol/newer.blood`.
+
+**A command is the exception.** A server refuses one with a name that it doesn't know, because it can't do what it doesn't understand. So an app sends a new name only to a server that lists the feature.
+
+**What isn't solved:** an older app that changes the settings of a newer server sends all of them, with the nearest name in place of the new one. For permissions that is the strictest.
+
 ## Files in messages
 
 A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).
+
+`pictures` means that some of them may be PNG or JPEG. The app makes them small enough and says so in `StartAttachment`, and the server checks the start and end of the file, its size and its kind without decoding it. `ModelInfo.sees` and `ModelSettings.sees` say whether a model takes them, and `Error.is_blind` that the provider refused them for that reason.
 
 ## Your own instructions
 

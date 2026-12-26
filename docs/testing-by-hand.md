@@ -306,10 +306,21 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Send it with a question. The tile stands above your message, and a click on it copies or saves the text.
 - [ ] Edit the message, take the file away and send. The version before still has it.
 - [ ] Add a file called `.env`. The tile asks first.
-- [ ] Add a picture. The tile says that only text files work for now.
 - [ ] Add a file, quit without sending and start again. It is still there.
 - [ ] Settings > General > Files in messages has the two limits.
 - [ ] **With a real model:** ask about something that is only in the file.
+
+## New: pictures in messages
+
+- [ ] Paste a part of the screen (⌃⇧⌘4, then ⌘V). A tile shows it small, with its size.
+- [ ] Add a photo with the paperclip. The tile says "made smaller", and a photo taken upright stands upright.
+- [ ] Send it. It stands above your message. A click shows it large, and Esc or a click beside it closes it. Save it.
+- [ ] Add an iPhone photo (HEIC). The tile says to save it as JPEG first.
+- [ ] Drag a picture from the files panel onto the conversation, or choose "Add to message" in its menu. It is a tile then. A folder only gives its name.
+- [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
+- [ ] Settings > General > Files in messages: another size, and "Keep the original size".
+- [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
+- [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## New: a panel over the whole window
 
@@ -319,6 +330,11 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Send a message that needs a permission, and expand at once. The line at the top says that it waits. Answer it, expand again, and wait for the end.
 - [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
 - [ ] Right-click a file and add its name to the message. The conversation is back.
+
+## New: a connection that breaks while you send
+
+- [ ] With a server on another computer, turn off the network, send a message at once, and turn it on again after a minute. The message is there once, or back in the message box, never both.
+- [ ] Do the same with a message for the queue, and with one that you changed.
 
 ## New: a tidy thread list
 

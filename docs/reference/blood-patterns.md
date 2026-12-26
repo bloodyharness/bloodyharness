@@ -16,6 +16,9 @@ Lessons from the prototypes, for anyone writing code here. Tested on macOS with 
 - `view.clone()` is still a view. Use `.to_owned()`.
 - `impl std.Show for T` by hand hides secrets from logs, and works beside a derived `std.Json`. See `Secret` in `packages/protocol/types.blood`.
 - Every package needs at least one `.blood` source file.
+- A list comprehension takes one `for`. For two, write a loop.
+- A list that mixes `'a'` and `0u8` needs a written type, and its first element decides: `[73u8, 69]`.
+- A new dependency from Blood's own packages needs its entry in `package.lock`. `blood check` doesn't miss it, but `blood test` refuses to run.
 
 ## JSON
 
@@ -114,3 +117,5 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - Never wait for a real width before doing something: many code fonts are exactly as wide as the stand-in, and `ui` then draws no second time. Use the first width and correct it when it changes.
 - `text_box` ignores a background colour. Wrap it in a stack.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.
+- `Win.tick` in our app tests handles the turn with a draw that has a cache of its own. If nothing changed after that, the window's cache learns nothing, and messages that follow from drawing (`Cache.take_msgs`) never come. Call `w.pass(mut a, 0)` after it.
+- Colours mix as light does. A dark cover with 0.94 still lets a white page show clearly, and 0.985 hides it.

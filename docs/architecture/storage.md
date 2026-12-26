@@ -109,6 +109,19 @@ A misspelled field name counts as an unknown field and isn't reported.
 - **Records in `calls/` have no `.bak`.** The conversation doesn't need them, and they can be 20 MB. A damaged one costs only its details and undo.
 - **Deleting a thread** removes its file first, then its records. If that is interrupted, the next start finishes it. Records stay as long as the thread's file exists, even unreadable, and also when there are no thread files at all, since the folder was more likely moved.
 
+## Files of a newer version
+
+Someone can open the folder with an older version, such as the last release after a test of the next one. Lists such as the kinds of errors, parts and permissions may have grown in between. A name that begins with a capital letter and that this version doesn't have counts as **newer**, not as damage:
+
+- **It is read as the nearest thing we know**, from the table in `packages/protocol/newer.blood`. A kind of part becomes `PartBody.Other` with its JSON, and the app says that something there needs a newer version. Permissions, accounts and harnesses follow the rules above: every rule asks, and the account or harness is off.
+- **Saving leaves the name in the file.** `save` compares three things: the file, what we would have written without a change, and what we write now. Where the last two are the same, the file keeps what it has. Only what was really changed is written. A message is found by its ID, so choosing another version of a message is fine, too.
+- **It is no problem to tell the user about**, except in `config.json` and the other files that people write themselves: there it may be a slip.
+- **A file with a higher `version`** is read as well as we can and never written. The save fails with words that say so.
+- **Files of its messages aren't cleaned up**, since what we can't read might name them.
+- **Who adds a name to one of these lists** adds it to the table's test as well. The test reads the sources, and fails for a list that isn't in the table.
+
+Versions before 2026-12-26 don't do this. They count a new name as damage: they keep the old file as `.broken-1` and write their default.
+
 ## Old files
 
 Version 1 kept a message's words in `text`, and an error as a plain text. Both still open: the words become one text part, and the error one of the kind "provider". The next save writes `parts` and drops `text`, while all other unknown fields stay. An old file isn't changed until something in it is saved.
