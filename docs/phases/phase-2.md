@@ -15,10 +15,10 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 - Install the server program on the remote machine and update it, from the app.
 - Clear status, and reconnecting after sleep or a network change.
 - Remote machines with Linux on x86-64 and 64-bit ARM, and Macs.
+- Passwords, passphrases and codes that `ssh` asks for. [Planned](#when-ssh-needs-an-answer), not built yet.
 
 **Out**
 
-- Asking for SSH passwords, passphrases or codes inside the app.
 - Any network port of our own.
 - Windows machines, 32-bit devices and starting at login.
 - Copying threads or keys between servers, and one list with the threads of all servers.
@@ -150,6 +150,97 @@ An idle server still exits after 10 minutes. The next connection starts it again
 
 The app recognises these by exit status and by the text from `ssh`, which it always shows as well. It runs `ssh` with `LC_ALL=C` so that the text doesn't depend on your language.
 
+### When ssh needs an answer
+
+**Planned on 2026-12-26, not built yet.** Until then, the table above holds: the app says how to set up a key. What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes, not tried.
+
+**How it works.** `ssh` can start another program to ask for it (`SSH_ASKPASS`, with `SSH_ASKPASS_REQUIRE=force`). That is our server program on this computer. It passes the question to the app through a socket and prints the answer for `ssh`. Each `ssh` on the way inherits this, so it works with any number of jumps.
+
+- We leave out `BatchMode=yes`. Keys and agents are still tried first.
+- **It needs OpenSSH 8.5 or newer on this computer.** From that version on, `ssh` puts `(user@machine)` before each question that comes from another machine. Without that, a jump could ask for another machine's password and get it. With an older `ssh`, everything stays as it is today.
+- The time to connect doesn't run while a question is open. The other machine has its own limit, often 2 minutes. When that is over, the app says so, and you try again.
+
+**What you see**
+
+```
+┌──────────────────────────────────────────────┐
+│ build-box needs your password                │
+│                                              │
+│ SSH asks: me@build-box's password:           │
+│ [••••••••••••                         ] Show │
+│ [ ] Remember on this computer                │
+│                       [Cancel]  [Continue]   │
+└──────────────────────────────────────────────┘
+```
+
+This stands on the page of that server, or in the form while you test. It never opens over something else.
+
+| `ssh` asks for | What the app offers |
+|---|---|
+| A password | The field, and "Remember on this computer" |
+| The passphrase of a key | The same, and **Skip this key**, because `ssh` then tries the next one |
+| Anything else, such as a code | The field only. A code works once, so it is never kept |
+| Whether to trust a new machine | `ssh`'s own text with the fingerprint, and **Don't connect** or **Trust this machine**. Enter means no |
+| Touching a security key | A note without a field. It goes away when `ssh` has what it needs |
+
+A question from another machine is shown as plain text, with at most 1,000 characters, and with the machine's name from `ssh`. What the machines said before, such as "Enter the code from your app", stands below it.
+
+After you trust a machine, `ssh` itself notes that in your `known_hosts` file, as in a terminal. A changed key is still refused.
+
+**When it asks**
+
+- Only in an attempt that you started: Connect, Try now, Test or Install. Opening the app doesn't count.
+- When the connection is lost, the app connects again with the answers it has in memory. If something is missing, it ends that attempt, shows "Needs your password" on that server, and doesn't try again by itself.
+- A kept answer is given once in each attempt. If it was wrong, the app forgets it and asks you.
+- `ssh` asks for a password three times. Then the attempt is over, and only you can start another. So the app can't lock an account by itself.
+- **Cancel ends `ssh`.** Closing only the question isn't enough: `ssh` would send an empty password, which counts as a failed login.
+
+**Where answers are kept**
+
+- **In memory,** until the app closes. They belong to the address with its jumps and to the exact question. So Test, Install and Connect ask once, and another address never gets them. Only passwords and passphrases are kept. For questions from another machine, that means only those that just say "Password:".
+- **In the keychain,** if you choose it, and only after the login worked. Removing the server, changing its address, or **Forget password** in its form deletes it.
+
+| System | How |
+|---|---|
+| macOS | The system's own functions for the keychain. Not the `security` command: it can take a password through its input, but then every program of yours could read it back without a question. That includes commands that a model runs |
+| Linux | `secret-tool`, which reads the password from its input. Without it, or without a keychain service, the choice isn't shown. There, your other programs can read an open keychain |
+
+On a Mac, our builds aren't signed yet. So macOS will probably ask again after each new version whether BloodyHarness may use the entry.
+
+**A setting for this computer:** "When SSH needs an answer", with "Ask in the app" (the default) and "Never", which is how it works today.
+
+**Safety**
+
+- The answer goes from the app through the socket to `ssh`, and nowhere else. The type that holds it can't be printed, so it can't get into a log or an error by accident. Only the path of the socket is in a variable.
+- Each attempt has its own socket, in a folder that only you can open. It is gone when the login is over. It only answers programs that were started by our `ssh`, as with [the questions of harnesses](harnesses.md).
+- That is a hurdle and not a boundary. A program with your rights can also watch your keys or replace `ssh`.
+- We overwrite the password in memory where we can. Copies in the text field and in the system's own code may stay until the app closes.
+
+**What needs changes**
+
+| Where | What |
+|---|---|
+| `protocol` | A question and its answer in `Servers`, "Needs your answer" as a problem, forgetting an answer, the setting |
+| `client` | The socket, who may ask, reading what `ssh` asks, memory, attempts with and without you |
+| `server` | Its program as `SSH_ASKPASS`, recognised by the variable. It starts nothing else then |
+| `system` | The keychain |
+| `app` | The question on the server's page and in the form, the state in the menu, Forget password |
+
+**Steps:** first the way from `ssh` to the app and back, with memory. That already covers what the user asked. Then the new machine's fingerprint. Then the keychain, Mac first.
+
+**Tests**
+
+| With | What |
+|---|---|
+| Real `ssh` and `sshd` on this computer | A key with a passphrase, at the last machine and at a jump: right, wrong, skipped, cancelled. A new host key: yes and no, with a `known_hosts` file of the test |
+| A pretend `ssh` that starts the real asking program | Passwords, codes, three wrong ones, a jump that pretends to be another machine, long and strange texts, a time limit, an old version |
+| A pretend keychain | Keeping, forgetting, a no from the system. `secret-tool` as a pretend program |
+| All of them | The password is in no file, argument, variable, log or error |
+
+`sshd` can only check a password as administrator, so these are for you to try: a real password login, a real one-time code, the Mac's keychain with its question after an update, a Linux keychain, and a security key.
+
+**Left out for now:** one shared connection for Test, Install and Connect. Without it, a machine that wants a code asks for one each time, about three or four times until the first thread. OpenSSH can share a connection (`ControlMaster`), but then we must look after that process. Worth it if you have such machines.
+
 ### Accounts and keys
 
 Each server has its own accounts, models and keys, in its own files. Settings always names the server they belong to.
@@ -231,5 +322,5 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 ## Questions for you
 
-1. **Is it fine that you must trust a new machine once in a terminal,** rather than in the app? Recommended: yes. It keeps that decision with `ssh`.
-2. **Which small devices matter to you?** Recommended: 64-bit only.
+1. **Which small devices matter to you?** Recommended: 64-bit only.
+2. **Do you have machines that ask for one-time codes?** If so, we should add the shared connection early.
