@@ -182,7 +182,7 @@ The user allows the app to copy and update our own program without a question. S
 - **Only to a newer version, never back.** The program is checked before it replaces the old one, as [today](phase-2.md). If it fails, the old one stays, the list says why, and the app doesn't try again by itself with the same version.
 - **Only our own program in `~/.bloodyharness/bin`,** and only where the login works without asking. The first installation on a machine always asks. A server reached by a command of your own is never replaced.
 - **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**. This computer has it too.
-- **If two computers use one machine,** the app on the other connects to the new server by itself: the old one says that it ends for another version, not for good. That app may be too old afterwards. It then says that the server is newer and that this app needs an update.
+- **If two computers use one machine,** the app on the other connects to the new server by itself: the old one says that it ends for another version, not for good. Servers up to build 339 don't say that yet, so when one of those is replaced, the other app stays disconnected until someone uses that machine in it. That app may be too old afterwards. It then says that the server is newer and that this app needs an update.
 
 **This computer's own server follows the same rules.** An app that was updated may find the older server still running, because threads and terminals outlive the app. Nothing has to be sent, so the app only asks it to end once nothing runs in it, and starts its own.
 
