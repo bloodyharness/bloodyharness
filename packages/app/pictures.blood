@@ -1,0 +1,305 @@
+/// The pictures of messages: fetching what is in view, small copies for the tiles and a large one to look at.
+///
+/// The platform decodes them and keeps what is drawn. Here is only which it has, and their files as long as there
+/// is room, so that nothing is fetched twice.
+namespace app
+
+/// The longest sides of the copies for a tile and for the large view.
+pub const SMALL_POINTS: u64 = 480
+pub const LARGE_POINTS: u64 = 2400
+/// So many small copies stay. Each takes up to 0.9 MB.
+priv const MOST_SMALL: u64 = 40
+/// The files that stay, all together.
+priv const MOST_KEPT: u64 = 33554432
+
+/// So long the settings may take to remember that a model can't see.
+priv const REMEMBER_MS: i64 = 10000
+/// The largest file of a picture that is read, before it is made smaller.
+pub const MOST_RAW_PICTURE: u64 = 20971520
+
+/// A picture that was in view.
+struct Pictured {
+    file: protocol.Attachment
+    /// Empty for one that no thread has yet.
+    thread_id: str
+    /// All of its file, or nothing.
+    content: Vec<u8> = []
+    /// What came of it so far, for the request `ask`.
+    coming: Vec<u8> = []
+    ask: Option<u64> = .None
+    /// The platform is making the small copy.
+    waits: bool = false
+    small: Option<ui.ImageId> = .None
+    problem: str = ""
+}
+
+/// The one shown large.
+struct LargePicture { id: str, waits: bool = false, image: Option<ui.ImageId> = .None, problem: str = "" }
+
+pub struct Gallery {
+    /// The last ones in view are last.
+    all: Vec<Pictured> = []
+    /// The IDs of those that are drawn in the conversation.
+    in_view: Vec<str> = []
+    large: Option<LargePicture> = .None
+    /// The thread whose last message goes again once its model counts as blind.
+    again: Option<(str, i64)> = .None
+}
+
+pub enum PictureMsg {
+    /// These are drawn now.
+    InView { ids: Vec<str> }
+    /// The answer to `Want.ShowPicture`. `image` is none with a `problem`.
+    Ready { id: str, large: bool, image: ui.ImageId, problem: str }
+    Open { id: str }
+    Close
+    Copy { id: str }
+    Save { id: str }
+    /// The model can't see: remember that, and answer the last message without its pictures.
+    Without
+}
+
+/// Whether the model that gets the next message sees pictures. `.None` when nobody knows.
+pub fn State.sees(s: State) -> Option<bool> {
+    let m = s.current_model()
+    let a = s.accounts.find({ a => a.account.id == m.account_id }) ?? return .None
+    let own = settings.settings_of(a.account, m.model).sees
+    if own.is_some() { return own }
+    let info = a.models.models.find({ x => x.id == m.model }) ?? return .None
+    info.sees
+}
+
+/// How many pictures of the open conversation its model doesn't get.
+pub fn State.unseen_pictures(s: State) -> u64 {
+    let .Some(t) = s.thread else { return 0 }
+    if t.harness.is_some() || s.sees() != Option.Some(false) { return 0 }
+    let n = 0u64
+    for m in t.messages { n += m.attachments.count({ f => f.is_picture() }) }
+    n
+}
+
+/// Files whose tiles are drawn whether or not they are in view.
+priv fn State.written_pictures(s: State) -> Vec<protocol.Attachment> {
+    let all = [f.clone() for f in s.composer.files if f.is_picture()]
+    for e in s.edits { for f in e.editor.files { if f.is_picture() { all.push(f.clone()) } } }
+    all
+}
+
+/// What the message box says about [[State.unseen_pictures]], or nothing.
+pub fn State.unseen_words(s: State) -> str {
+    let n = s.unseen_pictures()
+    if n == 0 { "" } else if n == 1 { "The model gets only the name of the picture above." } else { "The model gets only the names of the $n pictures above." }
+}
+
+/// The last reply failed because the model can't see, and it can be told so.
+pub fn State.is_blind(s: State) -> bool {
+    let .Some(t) = s.thread else { return false }
+    s.can(protocol.CAN_PICTURES) && !t.messages.is_empty() && t.messages[t.messages.len() - 1].error is .Some(e) && e.is_blind && s.sees() != Option.Some(false)
+}
+
+priv fn State.find_picture(s: State, id: str) -> Option<protocol.Attachment> {
+    if s.written_pictures().find({ f => f.id == id }) is .Some(f) { return .Some(f.clone()) }
+    let .Some(t) = s.thread else { return .None }
+    for m in t.messages { if m.attachments.find({ f => f.id == id && f.is_picture() }) is .Some(f) { return .Some(f.clone()) } }
+    .None
+}
+
+/// One that was just sent to the server, so that it needn't come back.
+fn State.keep_picture(mut s: State, file: protocol.Attachment, move content: Vec<u8>) {
+    if !file.is_picture() || s.gallery.all.any({ p => p.file.id == file.id }) { return }
+    let thread_id = s.open.clone() ?? ""
+    s.gallery.all.push(Pictured { file: file.clone(), thread_id, content: move content })
+}
+
+pub fn State.small_picture(s: State, id: str) -> Option<ui.ImageId> { if s.gallery.all.find({ p => p.file.id == id }) is .Some(p) { p.small } else { .None } }
+fn State.picture_problem(s: State, id: str) -> str { if s.gallery.all.find({ p => p.file.id == id }) is .Some(p) { p.problem.clone() } else { "" } }
+
+fn Gallery.is_busy(g: Gallery) -> bool { g.again.is_some() || (g.large is .Some(l) && l.waits) || g.all.any({ p => p.ask.is_some() || p.waits }) }
+
+fn State.update_pictures(mut s: State, move msg: PictureMsg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move msg {
+        .InView { ids } => { s.gallery.in_view = move ids }
+        .Ready { id, large, image, problem } => {
+            if large {
+                if std.mem.take(mut s.gallery.large) is .Some(l) {
+                    if l.id == id && l.waits { s.gallery.large = .Some(LargePicture { id, image: if image.is_none() { .None } else { .Some(image) }, problem }); return }
+                    s.gallery.large = .Some(move l)
+                }
+            } else if s.gallery.all.find_index({ p => p.file.id == id && p.waits }) is .Some(i) {
+                s.gallery.all[i].waits = false
+                s.gallery.all[i].small = if image.is_none() { .None } else { .Some(image) }
+                s.gallery.all[i].problem = problem
+                return
+            }
+            // Nobody waits for it any more.
+            if !image.is_none() { s.wants.push(.DropImage { image }) }
+        }
+        .Open { id } => { s.close_picture(); s.gallery.large = .Some(LargePicture { id }) }
+        .Close => { s.close_picture(); if s.focused_edit().is_none() { cmds.focus(composer_id()) } }
+        .Copy { id } => { if s.gallery.all.find({ p => p.file.id == id }) is .Some(p) && !p.content.is_empty() { s.wants.push(.CopyPicture { png: p.content.clone() }); s.saved = .Some("Copied the picture") } }
+        .Save { id } => { if s.gallery.all.find({ p => p.file.id == id }) is .Some(p) && !p.content.is_empty() { s.wants.push(.SavePicture { name: picture_file(p.file), data: p.content.clone() }) } }
+        .Without => {
+            let .Some(t) = s.thread else { return }
+            let m = s.current_model()
+            if s.accounts.find({ a => a.account.id == m.account_id }) is .None { return }
+            s.gallery.again = .Some((t.id.clone(), s.now_ms + REMEMBER_MS))
+            cmds.send(.Settings { msg: .RememberBlind { account_id: m.account_id.clone(), model: m.model.clone() } })
+            cmds.focus(composer_id())
+        }
+    }
+}
+
+priv fn State.close_picture(mut s: State) { if std.mem.take(mut s.gallery.large) is .Some(l) && l.image is .Some(image) { s.wants.push(.DropImage { image }) } }
+
+/// Its name, with the ending of what it is now: a large PNG is sent as JPEG.
+priv fn picture_file(f: protocol.Attachment) -> str {
+    let name = name_of_file(f.name)
+    let small = std.text.lower(name)
+    let fits = if f.media_type == protocol.PNG { small.ends_with(".png") } else { small.ends_with(".jpg") || small.ends_with(".jpeg") }
+    if fits { return name }
+    let dot = name.rfind(".") ?? name.len()
+    "${name[0..if dot == 0 { name.len() } else { dot }]}${if f.media_type == protocol.PNG { ".png" } else { ".jpg" }}"
+}
+
+/// Fetches and decodes what is needed now, and lets go of what isn't.
+fn State.follow_pictures(mut s: State) needs { protocol.Harness } {
+    if s.gallery.again is .Some((id, until)) {
+        if s.open != Option.Some(id.clone()) || s.now_ms > until { s.gallery.again = .None }
+        else if s.sees() == Option.Some(false) { s.gallery.again = .None; s.retry() }
+    }
+    let shows = s.page == Page.Chat && s.expanded().is_none()
+    // It belongs to the conversation, and goes with it.
+    if !shows { s.close_picture() }
+    let wanted = [f.id.clone() for f in s.written_pictures()]
+    if shows { wanted.append_cloned(s.gallery.in_view) }
+    if s.gallery.large is .Some(l) { if s.find_picture(l.id).is_none() { s.close_picture() } else { wanted.push(l.id.clone()) } }
+    for id in wanted {
+        if s.gallery.all.any({ p => p.file.id == id }) { continue }
+        let file = s.find_picture(id) ?? continue
+        let thread_id = s.open.clone() ?? ""
+        s.gallery.all.push(Pictured { file, thread_id })
+    }
+    if wanted.is_empty() && s.gallery.all.is_empty() { return }
+    // Of a large one the small copy is shown until it is there.
+    let large = if s.gallery.large is .Some(l) && l.image.is_none() && l.problem.is_empty() { l.id.clone() } else { "" }
+    for i in 0..s.gallery.all.len() {
+        let p = s.gallery.all[i]
+        if p.content.is_empty() || p.waits || p.small.is_some() || !p.problem.is_empty() || !wanted.contains(p.file.id) { continue }
+        let want = Want.ShowPicture { id: p.file.id.clone(), data: p.content.clone(), large: false }
+        s.wants.push(move want)
+        s.gallery.all[i].waits = true
+    }
+    if !large.is_empty() && s.gallery.all.find({ p => p.file.id == large }) is .Some(p) {
+        let (problem, content) = (p.problem.clone(), if p.content.is_empty() || !(s.gallery.large is .Some(l) && !l.waits) { [] } else { p.content.clone() })
+        if !problem.is_empty() { s.gallery.large = .Some(LargePicture { id: large.clone(), problem }) }
+        else if !content.is_empty() { s.gallery.large = .Some(LargePicture { id: large.clone(), waits: true }); s.wants.push(.ShowPicture { id: large.clone(), data: content, large: true }) }
+    }
+    if s.connection is .Connected && s.can(protocol.CAN_ATTACHMENTS) && !s.gallery.all.any({ p => p.ask.is_some() }) {
+        let next = s.gallery.all.find_index({ p => p.content.is_empty() && p.problem.is_empty() && (p.file.id == large || (p.small.is_none() && wanted.contains(p.file.id))) })
+        if next is .Some(i) { s.fetch_picture(i, 0) }
+    }
+    s.tidy_pictures(wanted)
+}
+
+priv fn State.fetch_picture(mut s: State, i: u64, from: u64) needs { protocol.Harness } {
+    let (id, thread_id) = (s.gallery.all[i].file.id.clone(), s.gallery.all[i].thread_id.clone())
+    let ask = s.ask(.GetAttachment { thread_id, attachment_id: id, from }, .PicturePiece)
+    s.gallery.all[i].ask = .Some(ask)
+}
+
+priv fn State.tidy_pictures(mut s: State, wanted: Vec<str>) {
+    // Those in view go to the end.
+    let (away, near): (Vec<Pictured>, Vec<Pictured>) = ([], [])
+    for p in move std.mem.take(mut s.gallery.all) { if wanted.contains(p.file.id) { near.push(move p) } else { away.push(move p) } }
+    let (bytes, count) = (0u64, near.len())
+    for p in near { bytes += p.content.len() }
+    // From the newest to the oldest.
+    let stays: Vec<Pictured> = []
+    away.reverse()
+    for p in move away {
+        count += 1
+        if count > MOST_SMALL && p.ask.is_none() && !p.waits { if p.small is .Some(image) { s.wants.push(.DropImage { image }) }; continue }
+        bytes += p.content.len()
+        if bytes > MOST_KEPT { bytes -= p.content.len(); p.content = [] }
+        stays.push(move p)
+    }
+    stays.reverse()
+    stays.append_move(move near)
+    s.gallery.all = move stays
+}
+
+fn State.picture_came(mut s: State, id: u64, move reply: protocol.Reply) needs { protocol.Harness } {
+    let i = s.gallery.all.find_index({ p => p.ask == Option.Some(id) }) ?? return
+    s.gallery.all[i].ask = .None
+    let bad = "This picture couldn't be read"
+    let .AttachmentData { data, next } = move reply else { s.gallery.all[i].problem = bad; return }
+    s.gallery.all[i].coming.append_move(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard) ?? { s.gallery.all[i].problem = bad; return })
+    let have = s.gallery.all[i].coming.len()
+    if next is .Some(from) {
+        // A server that never ends must not fill our memory.
+        if from != have || from >= s.gallery.all[i].file.bytes { s.gallery.all[i].problem = bad; s.gallery.all[i].coming = []; return }
+        s.fetch_picture(i, from)
+        return
+    }
+    let all = std.mem.take(mut s.gallery.all[i].coming)
+    if all.is_empty() { s.gallery.all[i].problem = bad } else { s.gallery.all[i].content = move all }
+}
+
+fn State.picture_refused(mut s: State, id: u64, error: protocol.Error) {
+    let i = s.gallery.all.find_index({ p => p.ask == Option.Some(id) }) ?? return
+    s.gallery.all[i].ask = .None
+    s.gallery.all[i].coming = []
+    // One that was just added belongs to no thread before the draft is saved.
+    if error.kind == .NotFound && !s.gallery.all[i].thread_id.is_empty() { s.gallery.all[i].thread_id = ""; return }
+    s.gallery.all[i].problem = "This picture is gone"
+}
+
+/// What was on its way is asked for again.
+fn State.pictures_lost(mut s: State) { for p in mut s.gallery.all { p.ask = .None; p.coming = [] } }
+
+// ------------------------------------------------------------------ the large view
+
+/// A picture over the whole window. A click beside it closes it.
+fn draw_large_picture(s: State, look: Look, mut v: ui.View<Msg>) {
+    let .Some(l) = s.gallery.large else { return }
+    let .Some(f) = s.find_picture(l.id) else { return }
+    let (width, height) = (v.width(), v.height())
+    // The same in both themes, as photos are looked at best. Colours mix as light does, so little of a light page
+    // shows through as much.
+    let ink = ui.Color.srgb(235, 235, 235, 1.0)
+    let quiet = ui.Color.srgb(170, 170, 170, 1.0)
+    v.stack("picture", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(12, 12, 12, 0.985)) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Attach { msg: .Picture { msg: .Close } })
+        v.rect("outside", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Attach { msg: .Picture { msg: .Close } })
+        let foot = look.room(52.0)
+        let top = s.strip_height() + 12.0
+        // Never larger than it is.
+        let (w, h) = (std.num.max(f.w, 1).to_f32(), std.num.max(f.h, 1).to_f32())
+        let fit = std.num.min(std.num.min((width - 48.0) / w, (height - top - foot) / h), 1.0)
+        v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.row("place", ui.Box { h: .Fixed { pt: height - top - foot }, align: .Center, justify: .Center }) { mut v =>
+                let image: Option<ui.ImageId> = if l.image.is_some() { l.image } else { s.small_picture(f.id) }
+                if !l.problem.is_empty() { v.text("problem", l.problem, v.style(ui.Style { font: look.text(0.0, ui.FACE_REGULAR), color: .Some(ink) })) }
+                else if image is .Some(id) { v.image("image", ui.Size { w: w * fit, h: h * fit }, id); v.describe(0, "Picture ${told(f.name, 200)}") }
+                else { v.text("loading", "Loading…", v.style(ui.Style { font: look.text(0.0, ui.FACE_REGULAR), color: .Some(quiet) })) }
+            }
+            v.row("foot", ui.Box { h: .Fixed { pt: foot }, gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { blocks_input: true, bg: .Some(ui.Color.srgb(24, 24, 24, 1.0)) }) }) { mut v =>
+                let room = std.num.max(width - 32.0 - look.room(260.0), 60.0)
+                v.col("words", ui.Box { w: .Fixed { pt: room }, h: .Hug }) { mut v =>
+                    line(mut v, "name", straight(look.small.fit(told(f.name, 200), room)), look.small.font, ink, look.small.line_h)
+                    line(mut v, "detail", look.small.fit("${picture_detail(f)}, ${size_words(f.bytes)}", room), look.text(-2.0, ui.FACE_REGULAR), quiet, look.small.line_h)
+                }
+                v.spacer("between", .Fill, .Fixed { pt: 1.0 })
+                let is_here = s.gallery.all.any({ p => p.file.id == f.id && !p.content.is_empty() })
+                // The clipboard takes only PNG.
+                if is_here && f.media_type == protocol.PNG { plain_button(mut v, "copy", "Copy", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, look, .Attach { msg: .Picture { msg: .Copy { id: f.id.clone() } } }) }
+                if is_here { plain_button(mut v, "save", "Save as…", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, look, .Attach { msg: .Picture { msg: .Save { id: f.id.clone() } } }) }
+                plain_button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, look, .Attach { msg: .Picture { msg: .Close } })
+            }
+        }
+    }
+}
+
+/// Such as `1200 × 800, made smaller`.
+pub fn picture_detail(f: protocol.Attachment) -> str { "${f.points()}${if f.is_smaller { ", made smaller" } else { "" }}" }

@@ -1,6 +1,6 @@
 # Images and files in messages
 
-Status: designed 2026-12-26. Step 1, text files, is built, and [this is how](#text-files-as-built). The rest is a plan. For the [questions](#questions) we go by defaults until you answer.
+Status: designed 2026-12-26. Steps 1 and 2 are built: [text files](#text-files-as-built) and [pictures](#pictures-as-built). The rest is a plan. For the [questions](#questions) we go by defaults until you answer.
 
 ## What it does
 
@@ -12,7 +12,7 @@ For a file of the project, naming it with `@` will be better: the model reads it
 
 `data/files/<thread>/<id>.<ending>`, beside the thread and never inside it. The thread only has an entry in `Message.attachments`:
 
-`Attachment { id, name, media_type, bytes, tokens }`. Pictures and PDFs will add their size and pages.
+`Attachment { id, name, media_type, bytes, tokens }`, and for a picture `w`, `h` and `is_smaller`. PDFs will add their pages.
 
 - **A new field of the message, not a new kind of part.** An app or server from before can't read an unknown kind of part and would lose the thread. It skips an unknown field.
 - **A file never changes once it is sent.** What was sent stays as it was ([0011](../decisions/0011-history-only-grows.md)), so each picture is made ready once, before it is first sent, and that version is the one kept.
@@ -38,7 +38,8 @@ Tried with Blood's `image` package on this busy Mac: a picture of 5000 × 3000 t
 | What | Default | Setting |
 |---|---|---|
 | Longest side of a picture | 2,000 | 512 to 8,000 |
-| A picture before it is made smaller | 50 MB and 32 million points | No |
+| A picture before it is made smaller | 20 MB and 30 million points | No |
+| A picture as it is sent | 7 MB and 8,000 points a side | No |
 | A PDF | 20 MB | 1 to 50 MB |
 | A text file | 256 KB | 16 KB to 1 MB |
 | Files in one message | 20 | No |
@@ -160,7 +161,7 @@ Read in version 0.0.22. Only reading and writing pictures was tried, on macOS:
 Each can be released by itself.
 
 1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export. **Built.**
-2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary.
+2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary. **Built.**
 3. **PDF.**
 4. **Harnesses**, once the first real one runs.
 5. **Dropping**, once Blood has it.
@@ -181,6 +182,34 @@ Before 2, someone with keys should send one small picture to each provider that 
 - **Harnesses** refuse files until step 4, and the app shows no way to add them there.
 - **A queued message** keeps its files. Its text can be changed, its files can't.
 - **An export** names files. One with the files in a folder isn't built.
+
+## Pictures as built
+
+**On the way in**
+
+- PNG, JPEG, GIF and WebP are read, and PNG or JPEG is sent. Of a moving GIF it is the first picture. HEIC says "Save it as JPEG first".
+- The desktop program decodes, turns, makes smaller and writes anew in a task of its own, one picture at a time, with the same helper that shows pictures in the files panel (`packages/desktop/pictures.blood`). The `app` package only says which side is allowed.
+- **"Keep the original size"** still has the providers' limits. A picture above 7 MB or 8,000 points is made smaller in steps to 70% until it fits, and the tile says "made smaller".
+- A copied picture without a file, such as a part of the screen, is pasted as "Pasted picture.png". If the clipboard has text too, the text is pasted.
+- A file of the files panel goes with the message when it is dragged onto the conversation or by "Add to message" in its menu. The app reads it from this computer, so with a server on another machine, with a harness, and for a folder, only its name goes into the text. A file that was copied with ⌘C in the panel isn't on the clipboard of the computer, so it can only be pasted in the panel.
+
+- **Memory**, measured in a release build with the largest that is allowed (a JPEG of 6,720 × 4,480 points and 20 MB, turned): 75 MB at 2,000 points, and 147 MB with "Keep the original size". A usual photo of 12 million points takes 55 to 83 MB. macOS takes some of it back only later, so several of the largest in a row at their own size reach 180 to 200 MB, and that doesn't grow further. It takes 0.1 to 1 second, and up to 3 when a large one is turned at its own size.
+- When a large JPEG and its smaller copy don't fit in memory together, half the size is taken, even if that is less than asked for. A PNG like that is refused as too large.
+
+**What a model gets**
+
+- Pictures first, then the words. The server reads them from the disk for each request, so a thread's file stays small.
+- **Whether a model sees** comes from your setting for the model, then from the provider's list, then from the price list, which can only say yes. "No" refuses new pictures, and earlier ones become a line with their name. "Unknown" sends them. If the provider refuses, the reply offers **Try without the pictures**, which sets the model to "No".
+- **Limits of a provider** are checked before sending: 128 MB for Anthropic, 30 MB for Claude at Google Cloud, 32 MB at Azure, 100 MB for Google, 100 or 600 pictures, and no side over 3,000 points with more than 20. The limit for all files of a conversation is lower by default and comes first.
+- **The estimate** counts 28-point squares, and learns its correction only from requests that are mostly text.
+- **The summary** gets the pictures only with the setting for it, only if its model sees, and at most 20 pictures or 12 MB in one request. If the provider refuses them, it is asked again without.
+
+**In the window**
+
+- A picture has its place before it is there, so nothing moves. Only those in view are fetched, one at a time.
+- The app keeps up to 40 small copies and 32 MB of files. The rest is fetched again.
+- A click shows it large, with **Save as…**, and **Copy** for a PNG. The clipboard of `ui.desktop` takes only PNG.
+- On Linux only a written path adds a picture, since `ui.desktop` can't choose or paste files there.
 
 ## Questions
 
