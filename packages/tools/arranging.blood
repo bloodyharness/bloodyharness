@@ -1,0 +1,261 @@
+/// What the user does with whole files and folders: new ones, other names and places, copies, and deleting.
+///
+/// Nothing is ever replaced: the system refuses a name that exists in the same step in which it gives it. A
+/// link is moved, copied and deleted as the link that it is, whatever it leads to.
+namespace tools
+
+/// More than this is a job for a program of its own.
+priv const MOST_ARRANGED: u64 = 200000
+
+/// Something that may be a link, or nothing yet. Only the folder around it has been followed.
+priv struct Spot {
+    path: str
+    /// For messages, relative to the project.
+    shown: str
+    /// The folder around it.
+    around: str
+}
+
+priv fn find_spot(place: protocol.ToolPlace, own: Vec<str>, path: str) -> Spot needs { std.sys.Fs } fails { protocol.Error } {
+    let name = std.path.file_name(path) ?? ""
+    if path.starts_with("/") || path.ends_with("/") || name.is_empty() || name == "." || name == ".." || name.contains("\0") { fail wrong("This can't be a name here") }
+    let folder = std.path.parent(path) ?? ""
+    let target = try { find_target(protocol.ToolPlace { outside: false, ..place.clone() }, if folder.is_empty() { "." } else { folder })? } catch {
+        // Its words are meant for a model.
+        e => fail if e.message.contains("is outside the project") { protocol.Error { kind: .NotFound, message: "The folder of ${visible_name(path)} isn't in the project, or can't be found" } } else { e }
+    }
+    let st = try { std.sys.Fs.stat(target.path)? } catch { e => fail problem("Can't open", target.shown, e.kind) }
+    if !(st.kind is .Dir) { fail wrong("${visible_name(target.shown)} isn't a folder") }
+    let full = std.path.join(target.path, name)
+    // Neither in there, nor a folder with that in it.
+    if is_in_one_of(own, full) || own.any({ o => is_inside(full, std.sys.Fs.resolve(o) ?? o) }) { fail wrong("BloodyHarness keeps its own data and keys there, so this can't be done here") }
+    Spot { path: full, shown: if target.shown == "." { name.clone() } else { "${target.shown}/$name" }, around: target.path.clone() }
+}
+
+priv fn Spot.is_unmoved(p: Spot) -> bool needs { std.sys.Fs } { is_unmoved(p.around) }
+
+priv fn arrange_files(locks: FileLocks, place: protocol.ToolPlace, own: Vec<str>, ask: protocol.FilesAsk) -> protocol.FilesAnswer needs { Renames, Trash, std.sys.Fs } fails { protocol.Error } {
+    match ask {
+        .Make { path, folder } => make_spot(find_spot(place, own, path)?, folder)?
+        // The model's tools hold the same lock while they change a file.
+        .Move { from, to } => { let (old, new) = (find_spot(place, own, from)?, find_spot(place, own, to)?); with_lock(locks, old.path, { => move_spot(old, new)? })? }
+        .Copy { from, to } => { let (old, new) = (find_spot(place, own, from)?, find_spot(place, own, to)?); with_lock(locks, old.path, { => copy_spot(old, new)? })? }
+        .Delete { path, for_good } => { let at = find_spot(place, own, path)?; with_lock(locks, at.path, { => delete_spot(at, for_good)? })? }
+        .Count { path } => count_spot(find_spot(place, own, path)?)?
+        _ => fail wrong("This isn't about whole files")
+    }
+}
+
+priv fn make_spot(at: Spot, folder: bool) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    if !take_name(at, folder)? { return .NotDone { why: .Exists } }
+    sync_folder(at.path)
+    .Done
+}
+
+/// Makes something empty with this name. False if there is something already.
+priv fn take_name(at: Spot, folder: bool) -> bool needs { std.sys.Fs } fails { protocol.Error } {
+    if !at.is_unmoved() { fail is_replaced(at) }
+    try {
+        if folder { std.sys.Fs.create_dir_mode(at.path, 0o777)? } else { std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(at.path), .CreateNew, 0o666)?) }
+        true
+    } catch { e => if e.kind is .Exists { false } else { fail problem("Can't make", at.shown, e.kind) } }
+}
+
+priv fn is_replaced(at: Spot) -> protocol.Error { protocol.Error { kind: .Busy, message: "The folder of ${visible_name(at.shown)} was replaced just now. Try again" } }
+
+priv fn spot_info(at: Spot) -> std.sys.Stat needs { std.sys.Fs } fails { protocol.Error } { try { std.sys.Fs.stat(at.path)? } catch { e => fail problem("Can't find", at.shown, e.kind) } }
+
+priv fn move_spot(old: Spot, new: Spot) -> protocol.FilesAnswer needs { Renames, std.sys.Fs } fails { protocol.Error } {
+    let st = spot_info(old)?
+    let is_dir = st.kind is .Dir
+    if is_dir && is_inside(old.path, new.around) { fail wrong("A folder can't go into itself") }
+    if !old.is_unmoved() { fail is_replaced(old) }
+    if !new.is_unmoved() { fail is_replaced(new) }
+    if old.path == new.path { return .Done }
+    // On most Macs `a.txt` and `A.txt` are the same file, and that may get its other capitals.
+    let same = old.around == new.around && std.text.lower(old.path) == std.text.lower(new.path) && (try std.sys.Fs.stat(new.path)) is .Ok(s) && s.file_id() == st.file_id()
+    let done = if same { try std.sys.Fs.rename(old.path, new.path) } else { try Renames.to_new(old.path, new.path, is_dir) }
+    if done is .Err(e) {
+        if e.kind is .Exists { return .NotDone { why: .Exists } }
+        // EXDEV has the same number on macOS and Linux.
+        if e.kind == (std.sys.IoKind.Other { code: 18 }) { fail wrong("${visible_name(new.shown)} is on another disk. Copy it there, then delete the old one") }
+        fail problem("Can't move", old.shown, e.kind)
+    }
+    sync_folder(new.path)
+    if old.around != new.around { sync_folder(old.path) }
+    .Done
+}
+
+/// What Blood's `Fs` can't do.
+priv service Renames {
+    /// Fails with `Exists` instead of replacing something.
+    fn to_new(from: str, to: str, is_dir: bool) fails { std.sys.IoError }
+}
+
+priv layer SystemRenames: Renames needs { SystemCalls, std.sys.Fs } { fn to_new(from: str, to: str, is_dir: bool) fails { std.sys.IoError } { rename_new(from, to, is_dir)? } }
+
+priv const RENAME_EXCL: u32 = 4
+priv const RENAME_NOREPLACE: u32 = 1
+
+priv fn rename_new(from: str, to: str, is_dir: bool) needs { SystemCalls, std.sys.Fs } fails { std.sys.IoError } {
+    let (a, b) = (std.bytes.of_str("$from\0"), std.bytes.of_str("$to\0"))
+    let done = try { if std.os.target() is .MacOs { SystemCalls.renamex_np(a, b, RENAME_EXCL)? } else { SystemCalls.renameat2(-100, a, -100, b, RENAME_NOREPLACE)? } }
+    let .Err(e) = done else { return }
+    let error = std.sys.io_of(e.code, to)
+    // ENOTSUP or EINVAL and ENOSYS: some disks can't.
+    let can = if std.os.target() is .MacOs { e.code != 45 && e.code != 22 } else { e.code != 22 && e.code != 38 && e.code != 95 }
+    if can { fail error }
+    rename_onto_empty(from, to, is_dir)?
+}
+
+/// Takes the name with something empty of the same kind first, which the system refuses if there is something.
+/// Our empty one is then replaced.
+priv fn rename_onto_empty(from: str, to: str, is_dir: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if is_dir { std.sys.Fs.create_dir(to)? } else { std.sys.Fs.close_quiet(std.sys.Fs.open(to, .CreateNew)?) }
+    if (try std.sys.Fs.rename(from, to)) is .Err(e) {
+        // Only what is empty, and so ours.
+        if is_dir { remove_empty(to) } else if (try std.sys.Fs.stat(to)) is .Ok(s) && s.len == 0 { std.sys.Fs.remove(to) ?? () }
+        fail e
+    }
+}
+
+/// Removes a folder only if there is nothing in it.
+priv fn remove_empty(path: str) needs { std.sys.Fs } { if (std.sys.Fs.list(path) ?? []).is_empty() { std.sys.Fs.remove(path) ?? () } }
+
+// ------------------------------------------------------------------ copying
+
+priv struct Content { files: u64 = 0, folders: u64 = 0, bytes: u64 = 0, partial: bool = false }
+
+/// Counts what is in it, and it. Follows no link.
+priv fn Content.add(mut c: Content, path: str, st: std.sys.Stat) needs { std.sys.Fs } {
+    if c.files + c.folders >= MOST_ARRANGED { c.partial = true; return }
+    if !(st.kind is .Dir) { c.files += 1; c.bytes += st.len; return }
+    c.folders += 1
+    let listed = try std.sys.Fs.list(path)
+    if listed is .Err(_) { c.partial = true }
+    for e in (move listed).ok() ?? [] {
+        if c.partial && c.files + c.folders >= MOST_ARRANGED { return }
+        let inner = std.path.join(path, e.name)
+        if (try std.sys.Fs.stat(inner)) is .Ok(s) { c.add(inner, s) }
+    }
+}
+
+priv fn count_spot(at: Spot) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    let c = Content {}
+    c.add(at.path, spot_info(at)?)
+    .Counted { files: c.files, folders: c.folders, bytes: c.bytes, partial: c.partial }
+}
+
+priv fn copy_spot(old: Spot, new: Spot) -> protocol.FilesAnswer needs { std.sys.Fs } fails { protocol.Error } {
+    let st = spot_info(old)?
+    if st.kind is .Dir && is_inside(old.path, new.around) { fail wrong("A folder can't be copied into itself") }
+    let c = Content {}
+    c.add(old.path, st)
+    if c.partial && c.files + c.folders >= MOST_ARRANGED { fail wrong("There are more than $MOST_ARRANGED files in ${visible_name(old.shown)}. Copy it with another program") }
+    if !old.is_unmoved() { fail is_replaced(old) }
+    if !new.is_unmoved() { fail is_replaced(new) }
+    let made: Vec<(str, bool)> = []
+    let done = try copy_tree(old.path, st, new.path, mut made)
+    if done is .Err(e) {
+        // Takes back what it made, and nothing that somebody else put there meanwhile.
+        while (try made.pop()) is .Ok((path, is_dir)) { if is_dir { remove_empty(path) } else { std.sys.Fs.remove(path) ?? () } }
+        if e.kind is .Exists { return .NotDone { why: .Exists } }
+        if e.kind is .WouldBlock { fail is_replaced(old) }
+        fail problem("Can't copy", old.shown, e.kind)
+    }
+    sync_folder(new.path)
+    .Done
+}
+
+priv fn copy_tree(from: str, st: std.sys.Stat, to: str, mut made: Vec<(str, bool)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match st.kind {
+        .Dir => {
+            std.sys.Fs.create_dir_mode(to, st.mode.to_u32() & 0o777 | 0o700)?
+            made.push((to.clone(), true))
+            // A folder that became a link meanwhile would bring in something from elsewhere.
+            let all = std.sys.Fs.list(from)?
+            if !is_unmoved(from) { fail std.sys.io(.WouldBlock, from) }
+            for e in all { let inner = std.path.join(from, e.name); copy_tree(inner, std.sys.Fs.stat(inner)?, std.path.join(to, e.name), mut made)? }
+            if !is_unmoved(from) { fail std.sys.io(.WouldBlock, from) }
+        }
+        .Symlink => { std.sys.Fs.symlink(std.sys.Fs.read_link(from)?, to)?; made.push((to.clone(), false)) }
+        .File => { let _ = std.sys.Fs.copy_file_with(from, to, std.sys.CopyOptions { overwrite: .FailIfExists })?; made.push((to.clone(), false)) }
+        // A socket or a pipe has nothing to copy.
+        _ => ()
+    }
+}
+
+// ----------------------------------------------------------------- deleting
+
+priv fn delete_spot(at: Spot, for_good: bool) -> protocol.FilesAnswer needs { Trash, std.sys.Fs } fails { protocol.Error } {
+    let st = spot_info(at)?
+    if !at.is_unmoved() { fail is_replaced(at) }
+    if !for_good { return if Trash.put(at.path) { .Done } else { .NotDone { why: .NoTrash } } }
+    try { if st.kind is .Dir { std.sys.Fs.remove_tree(at.path)? } else { std.sys.Fs.remove(at.path)? } } catch { e => fail problem("Can't delete all of", at.shown, e.kind) }
+    sync_folder(at.path)
+    .Done
+}
+
+/// The user's Trash on the server's machine. A test has one of its own.
+priv service Trash {
+    /// False if there is none for this path. Then nothing has happened.
+    fn put(path: str) -> bool
+}
+
+priv layer SystemTrash(variables: Vec<std.sys.EnvEntryBytes>): Trash needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn put(path: str) -> bool { if std.os.target() is .MacOs { mac_trash(path) } else { linux_trash(path, variables) } }
+}
+
+/// The system's own program, which macOS has from 15 on. It keeps what "Put Back" in the Finder needs.
+priv fn mac_trash(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Process.run_status(std.sys.Command { args: ["-s", path.clone()], timeout_ns: 60000000000, ..std.sys.command("/usr/bin/trash") })
+    // Whatever it says, this is what counts.
+    (try std.sys.Fs.stat(path)) is .Err(e) && e.kind is .NotFound
+}
+
+priv fn value_of(variables: Vec<std.sys.EnvEntryBytes>, key: str) -> str { for v in variables { if (v.key.to_str() ?? "") == key { return v.value.to_str() ?? "" } }; "" }
+
+/// The Trash of the desktops on Linux, as freedesktop.org describes it. Only the one in the user's home.
+priv fn linux_trash(path: str, variables: Vec<std.sys.EnvEntryBytes>) -> bool needs { SystemCalls, std.sys.Fs, std.sys.Clock } {
+    let home = value_of(variables, "HOME")
+    let data = value_of(variables, "XDG_DATA_HOME")
+    if !data.starts_with("/") { if !home.starts_with("/") { return false }; data = "$home/.local/share" }
+    // Without a desktop nobody empties it, so it has to be there already.
+    let trash = "$data/Trash"
+    let there = (try std.sys.Fs.stat("$trash/files")) is .Ok(f) && f.kind is .Dir && (try std.sys.Fs.stat("$trash/info")) is .Ok(i) && i.kind is .Dir
+    if !there || is_inside(path, trash) { return false }
+    let name = std.path.file_name(path) ?? return false
+    let is_dir = (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .Dir
+    for n in 0..1000u64 {
+        let mine = if n == 0 { name.clone() } else { "$name.$n" }
+        let info = "$trash/info/$mine.trashinfo"
+        let made = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(info), .CreateNew, 0o600)
+        let file = match move made { .Ok(f) => f, .Err(e) => { if e.kind is .Exists { continue }; return false } }
+        let written = try std.sys.Fs.write_all(file, std.bytes.of_str("[Trash Info]\nPath=${address_of(path)}\nDeletionDate=${local_time()}\n"))
+        std.sys.Fs.close_quiet(move file)
+        // Never over something that lies there without a note.
+        let done = if written.is_ok() { try rename_new(path, "$trash/files/$mine", is_dir) } else { written }
+        if done.is_ok() { return true }
+        std.sys.Fs.remove(info) ?? ()
+        if !(done is .Err(e) && e.kind is .Exists) { return false }
+    }
+    false
+}
+
+/// Such as `2026-01-31T12:30:00`.
+priv fn local_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: now.ns + (std.sys.Clock.zone_offset(now) ?? 0) * 1000000000 })
+    text[0..std.num.min(text.len(), 19)].clone()
+}
+
+/// Bytes other than plain ones as `%C3`, as in a web address.
+priv fn address_of(path: str) -> str {
+    let out = ""
+    let digits = "0123456789ABCDEF"
+    for b in std.bytes.of_str(path) {
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_' || b == '~'
+        if plain { out.push_char(std.text.Char(b.to_u32())) } else { let (hi, lo) = ((b / 16).to_u64(), (b % 16).to_u64()); out.push("%${digits[hi..hi + 1]}${digits[lo..lo + 1]}") }
+    }
+    out
+}
