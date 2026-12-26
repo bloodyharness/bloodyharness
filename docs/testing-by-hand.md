@@ -421,6 +421,7 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Turn it on again. A click on one of its threads connects it, and the thread opens.
 - [ ] Settings, **On this computer**: switch off "Remember the lists of other machines". The folder `app/known` in `~/.bloodyharness` is empty then.
 - [ ] After a release that changes the server: a machine with the older one is updated without a question, and a line says so. **Machines** shows both numbers before and the new one after. A release that only changes the app updates no machine. While a reply or a program in a terminal runs there, the list says "Updates after its work".
+- [ ] Leave a reply or a terminal running, close the app, install the next release and open it. The older server on this computer goes on, and **Machines** shows "Update now…". Once nothing runs, a line says that it was updated, and nothing else is seen of it.
 
 ## New: updates
 
