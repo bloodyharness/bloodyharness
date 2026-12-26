@@ -20,12 +20,12 @@ priv linear struct Idle {
 }
 
 /// A program of any kind.
-priv linear enum Kept { Acp { agent: Agent }, Claude { run: Claude }, Codex { talk: Codex } }
+priv linear enum Kept { Acp { agent: Agent }, Claude { run: Claude }, Codex { talk: Codex }, OpenCode { serve: OpenCode } }
 
-priv fn Kept.start(k: Kept) -> protocol.HarnessStart { match k { .Acp { agent } => agent.start.clone(), .Claude { run } => run.start.clone(), .Codex { talk } => talk.start.clone() } }
+priv fn Kept.start(k: Kept) -> protocol.HarnessStart { match k { .Acp { agent } => agent.start.clone(), .Claude { run } => run.start.clone(), .Codex { talk } => talk.start.clone(), .OpenCode { serve } => serve.start.clone() } }
 
 /// Answers what is left of it, if the system didn't let us end all.
-priv fn Kept.end(move k: Kept, grace_ns: u64) -> Option<protocol.CommandRecord> needs { LiveNeeds } { match move k { .Acp { agent } => agent.end(grace_ns), .Claude { run } => run.end(grace_ns), .Codex { talk } => talk.end(grace_ns) } }
+priv fn Kept.end(move k: Kept, grace_ns: u64) -> Option<protocol.CommandRecord> needs { LiveNeeds } { match move k { .Acp { agent } => agent.end(grace_ns), .Claude { run } => run.end(grace_ns), .Codex { talk } => talk.end(grace_ns), .OpenCode { serve } => serve.end(grace_ns) } }
 
 /// Takes in what it says, and answers whether it works, and whether that keeps it from being idle. What Claude Code
 /// has in the background may run for ever, so only what it says counts there. With `notes`, what it started is noted.
@@ -46,6 +46,11 @@ priv fn Kept.tend(move k: Kept, notes: bool, note: |protocol.HarnessProgram| -> 
             let got: Result<(bool, bool), Trouble> = try { let works = c.tend()?; if notes { c.note_others(note) }; (works, works) }
             (.Codex { talk: move c }, got)
         }
+        .OpenCode { serve } => {
+            let c = move serve
+            let got: Result<(bool, bool), Trouble> = try { let works = c.tend()?; if notes { c.note_others(note) }; (works, works) }
+            (.OpenCode { serve: move c }, got)
+        }
     }
 }
 
@@ -65,7 +70,7 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses n
     /// See [[check_least]].
     let checked: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
 
-    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible, .ClaudeCode, .Codex] }
+    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible, .ClaudeCode, .Codex, .OpenCode] }
     fn known() -> Vec<protocol.KnownHarness> { known_harnesses(variables) }
     fn updates(starts: Vec<protocol.HarnessStart>, look: bool, cancel: std.tasks.CancelToken) -> Vec<protocol.HarnessUpdate> { programs_to_update(variables, starts, look, cancel) }
     fn update(start: protocol.HarnessStart, command: str, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.UpdateEnd fails { protocol.Error } { update_program(variables, start, command, cancel, note)? }
@@ -330,6 +335,7 @@ priv fn run_taken(pool: std.sync.Mutex<Pool>, checked: std.sync.Mutex<Vec<str>>,
     needs { LiveNeeds } fails { protocol.Error } {
     if turn.start.entry.kind == .ClaudeCode { return run_claude(pool, checked, variables, turn, cancel, note, on_event)? }
     if turn.start.entry.kind == .Codex { return run_codex(pool, variables, turn, cancel, note, on_event)? }
+    if turn.start.entry.kind == .OpenCode { return run_opencode(pool, variables, turn, cancel, note, on_event)? }
     let kept = take_kept(pool, turn.thread_id)
     if move kept is .Some(k) {
         match move k {
@@ -339,7 +345,7 @@ priv fn run_taken(pool: std.sync.Mutex<Pool>, checked: std.sync.Mutex<Vec<str>>,
                 if is_fit { return use_agent(pool, move agent, turn, cancel, note, on_event)? }
                 let _ = note(program_after(agent.end(END_NS)))
             }
-            // A thread keeps its harness, so it never is another one.
+            // Its entry was connected in another way until now.
             other => { let _ = note(program_after(other.end(END_NS))) }
         }
     }
@@ -397,6 +403,41 @@ priv fn use_codex(pool: std.sync.Mutex<Pool>, move talk: Codex, turn: protocol.H
     match result {
         .Ok(ending) => ending
         .Err(t) => { if cancel.is_cancelled() || t is .Stopped { return protocol.HarnessEnding { finish: .Cancelled } }; fail told(turn.start.entry.name, secrets, t, codex_login(turn.start.entry)) }
+    }
+}
+
+/// The same for OpenCode through its own server.
+priv fn run_opencode(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
+    needs { LiveNeeds } fails { protocol.Error } {
+    let taken = take_kept(pool, turn.thread_id)
+    if move taken is .Some(k) {
+        match move k {
+            .OpenCode { serve } => {
+                if is_same_start(serve.start, turn.start) && serve.is_fit_for(turn) && serve.program.outcome().is_none() { return use_opencode(pool, move serve, turn, cancel, note, on_event)? }
+                let _ = note(program_after(serve.end(END_NS)))
+            }
+            other => { let _ = note(program_after(other.end(END_NS))) }
+        }
+    }
+    let serve = start_opencode(variables, turn.start, note)?
+    use_opencode(pool, move serve, turn, cancel, note, on_event)?
+}
+
+priv fn use_opencode(pool: std.sync.Mutex<Pool>, move serve: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
+    needs { LiveNeeds } fails { protocol.Error } {
+    let c = move serve
+    // How long it may stay idle can have changed.
+    c.start = turn.start.clone()
+    let result = try c.turn(turn, cancel, { _now => take_answers(pool, turn.thread_id) }, note, on_event)
+    let secrets = c.secrets.clone()
+    let is_fit = match result { .Ok(_) => true, .Err(.Refused { .. }) | .Err(.Stopped) => !c.session.is_empty(), .Err(_) => false }
+    if is_fit {
+        let idle = Idle { thread_id: turn.thread_id.clone(), agent: .OpenCode { serve: move c }, since: std.sys.Clock.now() }
+        pool.with({ mut p => p.idle.push_linear(move idle) })
+    } else { let _ = note(program_after(c.end(if is_stopped_by(result) { 0 } else { END_NS }))) }
+    match result {
+        .Ok(ending) => ending
+        .Err(t) => { if cancel.is_cancelled() || t is .Stopped { return protocol.HarnessEnding { finish: .Cancelled } }; fail told(turn.start.entry.name, secrets, t, opencode_login(turn.start.entry)) }
     }
 }
 
@@ -531,6 +572,14 @@ priv fn check_harness(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Har
     if start.entry.kind == .ClaudeCode { check_claude(variables, there, cancel, note, mut found); return found.whole() }
     if start.entry.kind == .Codex {
         let started = try start_codex(variables, there, note)
+        match move started {
+            .Err(e) => add_failed(mut found, .Answers, e.message, "")
+            .Ok(c) => { c.check(cancel, mut found); let _ = note(program_after(c.end(END_NS))) }
+        }
+        return found.whole()
+    }
+    if start.entry.kind == .OpenCode {
+        let started = try start_opencode(variables, there, note)
         match move started {
             .Err(e) => add_failed(mut found, .Answers, e.message, "")
             .Ok(c) => { c.check(cancel, mut found); let _ = note(program_after(c.end(END_NS))) }

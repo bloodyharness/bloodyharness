@@ -28,14 +28,14 @@ const BOX: str = r#"(version 1)
 priv const BOXED: str = r#"#!/bin/sh
 W=$(cd "$(dirname "$0")" && pwd -P)
 cd "$W/p" || exit 1
-case "$1" in acp|--version) set -- "$W/oc/bin/opencode" "$@" ;; esac
+case "$1" in acp|serve|--version) set -- "$W/oc/bin/opencode" "$@" ;; esac
 exec /usr/bin/sandbox-exec -D "W=$W" -f "$W/oc/box.sb" /usr/bin/env -i HOME="$W/oc" PATH=/usr/bin:/bin TMPDIR="$W/oc/tmp" LANG=en_US.UTF-8 \
   XDG_CONFIG_HOME="$W/oc/config" XDG_DATA_HOME="$W/oc/data" XDG_CACHE_HOME="$W/oc/cache" XDG_STATE_HOME="$W/oc/state" XDG_RUNTIME_DIR="$W/oc/run" OPENCODE_PTY_SOCKET_DIR="$W/oc/run" \
-  OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_DISABLE_FILEWATCHER=1 "$@"
+  OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_DISABLE_FILEWATCHER=1 ${OPENCODE_PASSWORD:+OPENCODE_PASSWORD=$OPENCODE_PASSWORD} "$@"
 "#
 
 priv fn opencode_config(url: str) -> str {
-    let models = std.text.join(["\"$m\":{\"name\":\"The $m\",\"limit\":{\"context\":64000,\"output\":4000}}" for m in ["mock-fast", "mock-tool-named", "mock-thinking", "mock-long"]], ",")
+    let models = std.text.join(["\"$m\":{\"name\":\"The $m\",\"limit\":{\"context\":64000,\"output\":4000}}" for m in ["mock-fast", "mock-echo", "mock-tool-named", "mock-thinking", "mock-long"]], ",")
     "{\"update\":\"disable\",\"share\":\"disabled\",\"automations\":false,\"snapshots\":false,\"lsp\":false,\"formatter\":false,\"websearch\":false,\"plugins\":[],\"warming\":false,\"enabled_providers\":[\"mock\"],\"model\":\"mock/mock-tool-named\",\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"ask\"}],\"providers\":{\"mock\":{\"name\":\"Mock\",\"package\":\"@opencode/ai/providers/openai-compatible\",\"settings\":{\"baseURL\":\"$url\",\"apiKey\":\"${mock_openai.KEY_PREFIX}ok\"},\"models\":{$models}}}}"
 }
 
@@ -236,5 +236,216 @@ priv fn drive_opencode(home: Home, target: client.Target, program: str) needs { 
             assert std.sys.Fs.exists("${home.path}/p/made")?
             assert w.tell("Hi again", 8)?.status == .Complete && w.s.notice.is_none()
         }
+    }
+}
+
+/// Goes on with the session `$1` through OpenCode's own server, as `docs/phases/harnesses.md` describes it, and says
+/// `$2` there. Without a session it begins one. Writes `session`, `seen` (its messages before), `after` and `said`
+/// (what the program printed) into `oc`.
+priv const THROUGH_SERVER: str = r#"
+session=$1
+OPENCODE_PASSWORD=$(/usr/bin/od -An -N32 -tx1 /dev/urandom | tr -d ' \n'); export OPENCODE_PASSWORD
+rm -f oc/hold oc/said; mkfifo oc/hold || exit 11
+exec 3<>oc/hold
+# Its input is a pipe, as it gets from us, and stays open as long as we hold the other file.
+{ read -r _ <oc/hold; } 3>&- | ./opencode serve --stdio --port 0 >oc/said 2>oc/errors 3>&- &
+pid=$!
+n=0; until [ -s oc/said ]; do n=$((n+1)); [ $n -gt 1000 ] && exit 12; sleep 0.1; done
+url=$(sed -n '1s/^{"url":"\(http:\/\/127\.0\.0\.1:[0-9]*\)"}$/\1/p' oc/said)
+[ -n "$url" ] || exit 13
+[ "$(curl -s -o /dev/null -w '%{http_code}' -u opencode:wrong "$url/api/session")" = 401 ] || exit 14
+ask() { curl -sS --fail -m 60 -u "opencode:$OPENCODE_PASSWORD" "$@"; }
+if [ -z "$session" ]; then
+  ask -H 'Content-Type: application/json' -d "{\"location\":{\"directory\":\"$(pwd -P)/p\"},\"model\":{\"providerID\":\"mock\",\"id\":\"mock-echo\"}}" "$url/api/session" >oc/made || exit 20
+  session=$(sed -n 's/.*"id":"\(ses_[A-Za-z0-9]*\)".*/\1/p' oc/made | head -1); [ -n "$session" ] || exit 21
+fi
+printf %s "$session" >oc/session
+ask "$url/api/session/$session/message?limit=100&order=asc" >oc/seen || exit 15
+ask -H 'Content-Type: application/json' -d "{\"text\":\"$2\"}" "$url/api/session/$session/prompt" >oc/taken || exit 16
+n=0; until ask "$url/api/session/$session/message?limit=100&order=asc" >oc/after && grep -q "You said: $2" oc/after; do n=$((n+1)); [ $n -gt 300 ] && exit 17; sleep 0.2; done
+n=0; while ask "$url/api/session/active" | grep -q "$session"; do n=$((n+1)); [ $n -gt 300 ] && exit 18; sleep 0.2; done
+# It ends by itself once nobody holds its input.
+exec 3>&-
+n=0; while kill -0 $pid 2>/dev/null; do n=$((n+1)); [ $n -gt 300 ] && { kill $pid; exit 19; }; sleep 0.1; done
+echo "It ended after about $n tenths of a second" >>oc/errors
+"#
+
+/// Takes up the session `$1` through ACP, as our server does, and says `$2` there. Writes `acp` into `oc`.
+priv const THROUGH_ACP: str = r#"
+folder="$(pwd -P)/p"
+rm -f oc/acp; : >oc/acp
+heard() { n=0; until grep -q "$1" oc/acp; do n=$((n+1)); [ $n -gt 900 ] && return 1; sleep 0.1; done; }
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+  heard '"id":1[,}]' && echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"$1\",\"cwd\":\"$folder\",\"mcpServers\":[]}}"
+  heard '"id":2[,}]' && echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"$1\",\"prompt\":[{\"type\":\"text\",\"text\":\"$2\"}]}}"
+  heard '"id":3[,}]'
+} | ./opencode acp >>oc/acp 2>oc/errors
+grep -q '"stopReason":"end_turn"' oc/acp
+"#
+
+/// How many messages the model got, as `mock-echo` says it.
+priv fn received(text: str) -> u64 {
+    let at = text.rfind("Messages received: ") ?? return 0
+    let rest = text[at + 19..text.len()].clone()
+    std.num.parse_u64(rest[0..rest.find(" ") ?? 0]) ?? 0
+}
+
+@tag("real")
+test "a conversation with the real OpenCode goes on through its own server, and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.opencode(mock.base_url())? else { return }
+            let server = home.serve_with("TMPDIR='${home.path}/oc/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let (id, session, before) = begin_conversation(home, program)?
+            signal(server, std.os.SIGTERM)
+            let _ = ending(mut server)
+            for _ in 0..200 { if home.opencode_family().is_empty() { break }; std.tasks.sleep(std.time.millis(50))? }
+            assert home.opencode_family().is_empty() && before > 2
+
+            let went = std.sys.Process.run_status(std.sys.Command { timeout_ns: 5 * START, args: ["-c", THROUGH_SERVER, "through", session.clone(), "third"], ..home.shell("") })?
+            assert ok(went.status is .Code { code: 0 }, "${went.status} ${went.stderr} ${home.says("cat oc/said oc/errors")}")
+            let seen = std.sys.Fs.read_text("${home.path}/oc/seen")?
+            assert ok(seen.contains("You said: first") && seen.contains("You said: second") && !seen.contains("third"), seen)
+            std.sys.Stdio.eprintln(home.says("cat oc/errors"))
+            // Its model got everything that was said through ACP.
+            let through = received(std.sys.Fs.read_text("${home.path}/oc/after")?)
+            assert ok(through == before + 2, "$before, then $through")
+            assert home.opencode_family().is_empty()
+
+            let next = home.serve_with("TMPDIR='${home.path}/oc/tmp'")?
+            defer std.sys.IoChild.abort(move next)
+            let c = home.join()?
+            defer c.close()
+            c.patience = START
+            let last = c.chat(id, "fourth")?
+            assert ok(last.status == .Complete && said(last).contains("You said: fourth") && received(said(last)) == through + 2, "$through, then ${said(last)}")
+            assert c.open_thread(id)?.harness is .Some(h) && h.session_id == session
+        })?
+    }
+}
+
+/// Two messages through ACP. Answers the thread, OpenCode's session, and how many messages the model got last.
+priv fn begin_conversation(home: Home, program: str) -> (str, str, u64) needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    let c = home.join()?
+    defer c.close()
+    c.patience = START
+    let entry = c.save_harness(protocol.HarnessEntry { name: "OpenCode", program: program.clone(), args: ["acp"] })?
+    let _ = c.ask(.SyncHarness { harness_id: entry.id.clone() })?
+    let project = c.add_project("${home.path}/p", .None)?
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "mock/mock-echo", project_id: .Some(project) })? else { fail told("Not a thread") }
+    let id = thread.id.clone()
+    let _ = c.chat(id, "first")?
+    let second = c.chat(id, "second")?
+    let session = if c.open_thread(id)?.harness is .Some(h) { h.session_id.clone() } else { "" }
+    (id, session, received(said(second)))
+}
+
+@tag("real")
+test "a conversation that the real OpenCode's own server began goes on through ACP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(_) = home.opencode(mock.base_url())? else { return }
+            let went = std.sys.Process.run_status(std.sys.Command { timeout_ns: 5 * START, args: ["-c", THROUGH_SERVER, "through", "", "first"], ..home.shell("") })?
+            assert ok(went.status is .Code { code: 0 }, "${went.status} ${went.stderr} ${home.says("cat oc/said oc/errors oc/made")}")
+            let session = home.says("cat oc/session")
+            let before = received(std.sys.Fs.read_text("${home.path}/oc/after")?)
+            let then = std.sys.Process.run_status(std.sys.Command { timeout_ns: 5 * START, args: ["-c", THROUGH_ACP, "through", session.clone(), "second"], ..home.shell("") })?
+            let heard = std.sys.Fs.read_text("${home.path}/oc/acp")?
+            assert ok(then.status is .Code { code: 0 }, "${then.status} $heard ${home.says("cat oc/errors")}")
+            // It keeps the model, and that one gets what was said through the server.
+            assert ok(before > 0 && received(heard) == before + 2, "$before, then $heard")
+            assert home.opencode_family().is_empty()
+        })?
+    }
+}
+
+@tag("real")
+test "the real OpenCode through its own server, in a box and without an account" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.opencode(mock.base_url())? else { return }
+            let server = home.serve_with("TMPDIR='${home.path}/oc/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.patience = START
+            let entry = c.save_harness(protocol.HarnessEntry { name: "OpenCode", kind: .OpenCode, program })?
+            let .HarnessTested { checks, .. } = c.ask(.TestHarness { harness_id: entry.id.clone() })? else { assert false; return }
+            assert ok([k.state for k in checks].all({ s => s == .Passed || s == .Unknown }), "$checks")
+            let _ = c.ask(.SyncHarness { harness_id: entry.id.clone() })?
+            assert c.harness_view()?.models.models.any({ m => m.id == "mock/mock-long" })
+            let project = c.add_project("${home.path}/p", .None)?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project) })? else { assert false; return }
+            let id = thread.id.clone()
+            assert c.chat(id, "Hi")?.status == .Complete
+            std.sys.Stdio.eprintln("OpenCode's programs, with KB of memory:\n${home.opencode_family()}")
+
+            c.say(id, "call write {\"path\":\"new.txt\",\"content\":\"one\\ntwo\\n\"}")?
+            let made = c.question(id)?
+            let asked = c.detail(id, made)?
+            assert ok(asked.diff.contains("+two") && !asked.cut && [x.id.clone() for x in asked.choices] == ["once", "always", "reject"], "$asked")
+            c.answer_tool(id, made, .Allow)?
+            c.wait_finished(id)?
+            let written = last_message(c.open_thread(id)?)
+            assert ok(written.status == .Complete && outcomes_of(written) == [.Done] && home.says("cat p/new.txt") == "one\ntwo", "$written")
+            assert written.stats is .Some(st) && st.usage is .Some(u) && u.input_tokens > 0 && u.output_tokens > 0
+
+            c.say(id, "call shell {\"command\":\"rm new.txt\"}")?
+            let x = c.question(id)?
+            c.answer_tool(id, x, .Refuse { note: "" })?
+            c.wait_finished(id)?
+            let refused = last_message(c.open_thread(id)?)
+            assert ok(refused.status == .Stopped && refused.finish == .Some(.Cancelled) && outcomes_of(refused) == [.Refused] && std.sys.Fs.exists("${home.path}/p/new.txt")?, "$refused")
+
+            // Its own question to the user: first whether it may ask, and then what it asks.
+            c.say(id, "call question {\"questions\":[{\"question\":\"Which?\",\"header\":\"H\",\"options\":[{\"label\":\"A\",\"description\":\"a\"},{\"label\":\"B\",\"description\":\"b\"}]}]}")?
+            let may = c.question(id)?
+            c.answer_tool(id, may, .Allow)?
+            let which = c.question(id)?
+            assert ok([a.name.clone() for a in c.detail(id, which)?.choices] == ["A", "B", "Don't answer"], "${c.detail(id, which)?}")
+            c.answer_tool(id, which, .Choose { id: "1" })?
+            c.wait_finished(id)?
+            assert ok(said(last_message(c.open_thread(id)?)).contains("B"), "${last_message(c.open_thread(id)?)}")
+
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-thinking" })?
+            let _ = c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("high"), mode: .Some("plan") })?
+            let thought = c.chat(id, "Hello")?
+            assert ok(thought.parts.any({ p => p.body is .Reasoning { text, .. } && !text.is_empty() }), "$thought")
+            assert c.open_thread(id)?.harness is .Some(h) && h.effort == .Some("high") && h.mode == .Some("plan")
+
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-long" })?
+            let _ = c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("default"), mode: .Some("build") })?
+            c.say(id, "Hello")?
+            c.wait_text(id, 40)?
+            let from = std.sys.Clock.now()
+            let _ = c.ask(.StopReply { thread_id: id.clone() })?
+            c.wait_ended(id)?
+            assert std.sys.Clock.now() - from < 2 * SECOND && last_message(c.open_thread(id)?).status == .Stopped
+            let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: entry.id.clone(), model: "mock/mock-tool-named" })?
+            let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+            // One that works on after its call, and is heard of again.
+            let sub = c.chat(id, "call subagent {\"agent\":\"general\",\"description\":\"Do it\",\"prompt\":\"call shell {\\\"command\\\":\\\"echo child\\\"}\"}")?
+            assert ok(sub.status == .Complete && harness_calls(sub).any({ k => k.title.contains("echo child") }), "$sub")
+
+            // The same conversation through ACP, and back.
+            let session = if c.open_thread(id)?.harness is .Some(h) { h.session_id.clone() } else { "" }
+            let ways: Vec<(protocol.HarnessKind, Vec<str>)> = [(.AcpCompatible, ["acp"]), (.OpenCode, [])]
+            for (kind, args) in ways {
+                let _ = c.save_harness(protocol.HarnessEntry { kind, args: args.clone(), ..entry.clone() })?
+                assert c.chat(id, "call shell {\"command\":\"echo back\"}")?.status == .Complete
+                assert c.open_thread(id)?.harness is .Some(h) && h.session_id == session
+            }
+            let _ = c.ask(.DeleteThread { thread_id: id.clone() })?
+            for _ in 0..100 { if home.opencode_family().is_empty() { break }; std.tasks.sleep(std.time.millis(50))? }
+            assert home.opencode_family().is_empty()
+        })?
     }
 }

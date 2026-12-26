@@ -1,0 +1,295 @@
+/// Threads that OpenCode answers through its own server, with the real server of ours and `mock-harness opencode`, which
+/// was made after what the real one sent. The real program is in `opencode_tests.blood`.
+namespace e2e
+
+fn Home.opencode_served(h: Home, how: str) -> Option<Workshop> needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    let program = mock_program()
+    if program.is_empty() { return .None }
+    let server = h.serve_with("OPENAI_API_KEY=sk-server-key PLAIN_WORD=plain")?
+    errdefer std.sys.IoChild.abort(move server)
+    let c = h.join()?
+    errdefer c.close()
+    let entry = c.save_harness(protocol.HarnessEntry { name: "OpenCode", kind: .OpenCode, program, args: started_as(how) })?
+    let project = c.add_project(h.make_folder()?, .None)?
+    let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { fail told("Not a thread") }
+    let first = thread.id.clone()
+    .Some(Workshop { server: move server, c: move c, entry, project, first })
+}
+
+priv fn started_as(how: str) -> Vec<str> { if how.is_empty() { ["opencode"] } else { ["opencode", "--start", how.clone()] } }
+
+@tag("e2e")
+test "OpenCode's own server answers in one conversation, with calls and what it used" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        assert said(w.tell(id, "Hello, you!")?) == "You said: Hello, you!"
+        let first = w.tell(id, "about")?
+        let again = w.tell(id, "about")?
+        assert ok(what_of(again, "message") == "3" && what_of(first, "process") == what_of(again, "process") && said(again).contains("new, model , variant , agent build"), said(again))
+        assert ok(again.stats is .Some(s) && s.usage == .Some(protocol.Usage { input_tokens: 100, output_tokens: 20, cached_tokens: 30, cache_write_tokens: 10, reasoning_tokens: 5 }), "${again.stats}")
+        assert said(w.tell(id, "whole")?) == "All at once."
+        let thought = w.tell(id, "think")?
+        assert said(thought) == "I have thought." && thought.parts.count({ p => p.body is .Reasoning { text, .. } && text == "Let me think." }) == 1
+        let tools = w.tell(id, "tools")?
+        assert ok([c.kind for c in harness_calls(tools)] == [.Read, .Run, .Edit, .Other, .Fetch, .Search, .Think, .Run] && outcomes_of(tools).all({ o => o == .Done }), "$tools")
+        assert ok(results_of(tools)[0] == "one\n" && results_of(tools)[1] == "line 1\nline 2\n" && said(tools).ends_with("All done."), "$tools")
+        assert ok(harness_calls(tools)[1].title == "ls" && harness_calls(tools)[2].title == "a.txt" && harness_calls(tools)[7].title == "Subagent \"Look\": ls", "$tools")
+        // Two steps of its own, and one of the subagent.
+        assert ok(tools.stats is .Some(s) && s.usage is .Some(u) && u.input_tokens == 210 && u.output_tokens == 41, "${tools.stats}")
+        let diff = w.c.detail(id, calls_of(tools)[2])?.diff
+        assert ok(diff.contains("-one\n+two") && !diff.contains("====="), diff)
+        assert outcomes_of(w.tell(id, "fails")?) == [.Failed]
+        for word in ["nonsense", "retry", "shorten"] { assert ok(said(w.tell(id, word)?) == "Still here.", word) }
+        assert said(w.tell(id, "background")?).contains("It is done.")
+        for (name, value) in [("OPENAI_API_KEY", "nothing"), ("PLAIN_WORD", "plain")] { assert ok(said(w.tell(id, "env $name")?) == "$name=$value", name) }
+        assert said(w.tell(id, "/review all of it")?) == "You said: command review all of it"
+        let .Some(h) = w.c.open_thread(id)?.harness else { assert false; return }
+        assert ok(h.session_id.starts_with("ses_") && [m.id.clone() for m in h.modes] == ["build", "plan"] && h.mode == .Some("build") && h.context == .Some(protocol.ContextUse { used: 120, size: 1000 }) && h.can.resume && h.can.instructions && h.commands.len() == 1, "$h")
+        assert w.c.is_unbroken()
+    }
+}
+
+@tag("e2e")
+test "questions of OpenCode's server get exactly the answer that was given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for (word, answer, words) in [
+            ("ask", protocol.Answer.Allow, "once"), ("ask", .Choose { id: "always" }, "always"), ("write", .Allow, "once"), ("child", .Allow, "once"), ("lostanswer", .Allow, "once"), ("cutask", .Allow, "once")
+        ] {
+            let (reply, questions) = w.c.work(id, word, answer)?
+            assert ok(questions == 1 && said(reply) == "You answered: $words." && outcomes_of(reply) == [.Done], "$word $reply")
+        }
+        // A no ends its turn, as it does in a terminal.
+        for word in ["ask", "write", "child"] {
+            let (reply, questions) = w.c.work(id, word, .Refuse { note: "" })?
+            assert ok(questions == 1 && said(reply).is_empty() && reply.status == .Stopped && reply.finish == .Some(.Cancelled) && outcomes_of(reply) == [.Refused], "$word $reply")
+        }
+        let (both, two) = w.c.work(id, "both", .Allow)?
+        assert ok(two == 2 && said(both) == "You answered: once, once.", "$both")
+        // What the user sees before the answer.
+        w.c.say(id, "write")?
+        let call = w.c.question(id)?
+        let shown = w.c.detail(id, call)?
+        assert ok(shown.diff.contains("+two") && !shown.cut && "$shown".contains("also covers: rm *") && [c.id.clone() for c in shown.choices] == ["once", "always", "reject"], "$shown")
+        w.c.answer_tool(id, call, .Allow)?
+        w.c.wait_finished(id)?
+        assert said(w.tell(id, "settled")?) == "Never mind. 0 answers."
+        // Its questions to the user, one after the other, and one that can't be shown.
+        w.c.say(id, "form")?
+        let colour = w.c.question(id)?
+        let asked = w.c.detail(id, colour)?
+        assert ok("$asked".contains("Which colour?") && "$asked".contains("Red: Like fire") && [c.name.clone() for c in asked.choices] == ["Red", "Blue", "Don't answer"], "$asked")
+        w.c.answer_tool(id, colour, .Choose { id: "1" })?
+        let size = w.c.question(id)?
+        assert size != colour
+        w.c.answer_tool(id, size, .Choose { id: "0" })?
+        w.c.wait_finished(id)?
+        assert ok(said(last_message(w.c.open_thread(id)?)) == "You answered: {\"q0\":\"b\",\"q1\":[\"s\"]}", "${last_message(w.c.open_thread(id)?)}")
+        let odd = w.tell(id, "oddform")?
+        assert ok(harness_calls(odd)[0].title.contains("can't show yet") && odd.finish == .Some(.Cancelled), "$odd")
+
+        let _ = w.c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } })?
+        let (free, questions) = w.c.work(id, "ask", .Refuse { note: "" })?
+        assert questions == 0 && said(free) == "You answered: once."
+        // Nobody chose a colour, so it is told so.
+        let (form, none) = w.c.work(id, "form", .Refuse { note: "" })?
+        assert ok(none == 0 && said(form).contains("Nobody answers questions now"), "$form")
+    }
+}
+
+@tag("e2e")
+test "a lost connection to OpenCode's server loses nothing and repeats nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        for word in ["cut", "cutmid"] {
+            let m = w.tell(id, word)?
+            assert ok(m.status == .Complete && said(m) == "Before the break, and after it.", "$word $m")
+            // What the missed message had used counts too, and only once.
+            assert ok(m.stats is .Some(s) && s.usage is .Some(u) && u.input_tokens == 100, "$word ${m.stats}")
+        }
+        let sent = w.tell(id, "lostsend")?
+        assert ok(sent.status == .Complete && said(sent) == "You said: lostsend", "$sent")
+        assert said(w.tell(id, "unheard")?) == "You said: unheard"
+        let after = w.tell(id, "about")?
+        assert ok(what_of(after, "process") == program && what_of(after, "message") == "6", said(after))
+    }
+}
+
+@tag("e2e")
+test "Stop ends a turn of OpenCode's server, and the conversation goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for (text, is_ended) in [("endless", false), ("ask", false), ("form", false), ("background", false), ("deaf", true), ("silence", true)] {
+            let before = w.tell(id, "about")?
+            let program = what_of(before, "process")
+            w.c.say(id, text)?
+            std.tasks.sleep(std.time.millis(200))?
+            let from = std.sys.Clock.now()
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            w.c.wait_ended(id)?
+            assert ok(std.sys.Clock.now() - from < (if is_ended { 8 } else { 2 }) * SECOND && last_message(w.c.open_thread(id)?).status == .Stopped, text)
+            let next = w.tell(id, "about")?
+            assert ok(next.status == .Complete && what_of(next, "session") == what_of(before, "session"), "$text $next")
+            assert ok((what_of(next, "process") != program) == is_ended, text)
+            if is_ended { assert said(next).contains("resumed") && wait_gone(home, program) }
+        }
+        assert home.notes() == 1
+    }
+}
+
+@tag("e2e")
+test "model, effort, mode and instructions reach OpenCode's server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let _ = w.c.ask(.SyncHarness { harness_id: w.entry.id.clone() })?
+        let models = w.c.harness_view()?.models.models
+        assert ok([m.id.clone() for m in models] == ["mock/small", "mock/deep", "other/small"] && models[0].name == "Small (mock)" && models[1].name == "Deep" && models[1].efforts == ["default", "low", "high"], "$models")
+        let id = w.thread()?
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "mock/deep" })?
+        let _ = w.c.ask(.SetThreadInstructions { thread_id: id.clone(), instructions: "Speak softly" })?
+        // Which efforts there are is known once it has answered with that model.
+        let deep = w.tell(id, "about")?
+        assert ok(said(deep).contains("model mock/deep, variant , agent build") && said(deep).contains("instructions: Speak softly"), said(deep))
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("high"), mode: .Some("plan") })?
+        assert said(w.tell(id, "about")?).contains("model mock/deep, variant high, agent plan")
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("default"), mode: .Some("build") })?
+        let back = w.tell(id, "about")?
+        assert ok(said(back).contains("model mock/deep, variant , agent build") && w.c.open_thread(id)?.harness is .Some(h) && h.context == .Some(protocol.ContextUse { used: 120, size: 1000 }), said(back))
+        // Another model without efforts leaves the old one's behind.
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("low"), mode: .Some("build") })?
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "other/small" })?
+        let small = w.tell(id, "about")?
+        assert ok(said(small).contains("model other/small, variant ,"), said(small))
+        // A model that it doesn't have is never sent, because only the reply would fail.
+        let _ = w.c.ask(.SetThreadModel { thread_id: id.clone(), account_id: w.entry.id.clone(), model: "other/gone" })?
+        let gone = w.tell(id, "about")?
+        assert ok(gone.status == .Failed && gone.error is .Some(e) && e.message.contains("no model \"other/gone\""), "$gone")
+    }
+}
+
+@tag("e2e")
+test "a test of OpenCode's server asks no model, and its failures say what to do" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let cases: Vec<(str, Vec<protocol.StepState>, str)> = [
+            ("", [.Passed, .Passed, .Passed, .Passed, .Passed], "3 models"), ("free", [.Passed, .Passed, .Passed, .Unknown, .Passed], "3 models")
+            ("logged-out", [.Passed, .Passed, .Passed, .Failed, .Skipped], "auth login"), ("far", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "127.0.0.1")
+            ("old", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "Connect through"), ("locked", [.Passed, .Skipped, .Failed, .Skipped, .Skipped], "password")
+        ]
+        for (how, states, words) in cases {
+            let entry = w.c.save_harness(protocol.HarnessEntry { args: started_as(how), ..w.entry.clone() })?
+            w.c.patience = START
+            let .HarnessTested { checks, .. } = w.c.ask(.TestHarness { harness_id: entry.id.clone() })? else { assert false; return }
+            assert ok([c.state for c in checks] == states && "$checks".contains(words), "$how $checks")
+        }
+        let _ = w.c.save_harness(w.entry)?
+        let id = w.thread()?
+        for (word, words) in [("limit", "The model says no"), ("login", "auth login"), ("long", "too long for this model"), ("unwanted", "not now"), ("crash", "It fell over")] {
+            let m = w.tell(id, word)?
+            assert ok(m.status == .Failed && m.error is .Some(e) && e.message.contains(words), "$word $m")
+        }
+        assert said(w.tell(id, "about")?).contains("resumed")
+        for (how, words) in [("moved", "belongs to the folder /elsewhere")] {
+            let _ = w.c.save_harness(protocol.HarnessEntry { args: started_as(how), ..w.entry.clone() })?
+            let m = w.tell(id, "about")?
+            assert ok(m.status == .Failed && m.error is .Some(e) && e.message.contains(words), "$how $m")
+        }
+        // The password that lets us in is nowhere, and it isn't told to anybody.
+        assert home.status("grep -rqi 'OPENCODE_PASSWORD\\|Basic ' .bloodyharness")? != 0
+    }
+}
+
+@tag("e2e")
+test "after kill -9 the next server ends OpenCode, and the thread goes on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        let Workshop { server, c, first: id, .. } = move w
+        let first = {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let first = c.chat(id, "about")?
+            signal(server, std.sys.SIGKILL)
+            assert ending(mut server) == .Some(.Signal { number: 9 })
+            first
+        }
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        let d = home.join()?
+        defer d.close()
+        assert wait_gone(home, what_of(first, "process"))
+        let reply = d.chat(id, "about")?
+        assert ok(said(reply).contains("resumed") && what_of(reply, "process") != what_of(first, "process") && what_of(reply, "session") == what_of(first, "session"), "$reply")
+    }
+}
+
+@tag("e2e")
+test "an OpenCode that goes on after its reply shows as working, and Stop ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("restless")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        let from = std.sys.Clock.now()
+        while w.c.state_of(id)? != .Working { assert std.sys.Clock.now() - from < PATIENCE; std.tasks.sleep(std.time.millis(50))? }
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        assert wait_gone(home, program) && said(w.tell(id, "about")?).contains("resumed")
+    }
+}
+
+@tag("e2e")
+test "an OpenCode entry changes how it is connected, only while it writes nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        // The server knows OpenCode by the name of its program.
+        assert home.status("ln -s '${mock_program()}' opencode")? == 0
+        let named = protocol.HarnessEntry { program: "${home.path}/opencode", ..w.entry.clone() }
+        let _ = w.c.save_harness(named)?
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        w.c.say(id, "endless")?
+        std.tasks.sleep(std.time.millis(200))?
+        let acp = protocol.HarnessEntry { kind: .AcpCompatible, args: [], ..named.clone() }
+        assert (try w.c.save_harness(acp)) is .Err(e) && e.kind == .Busy
+        let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+        w.c.wait_ended(id)?
+        assert w.c.save_harness(acp)?.kind == .AcpCompatible && wait_gone(home, program)
+        // The same conversation, now through the other protocol.
+        let session = if w.c.open_thread(id)?.harness is .Some(h) { h.session_id.clone() } else { "" }
+        let through = w.tell(id, "about")?
+        assert ok(through.status == .Complete && w.c.open_thread(id)?.harness is .Some(h) && h.session_id == session, "$session $through")
+        assert w.c.save_harness(named)?.kind == .OpenCode
+        assert said(w.tell(id, "about")?).contains("resumed")
+        for kind in [protocol.HarnessKind.Codex, .ClaudeCode] { assert (try w.c.save_harness(protocol.HarnessEntry { kind, ..named.clone() })) is .Err(e) && e.kind == .Invalid }
+        assert (try w.c.save_harness(protocol.HarnessEntry { program: "goose", ..acp.clone() })) is .Err(e) && e.kind == .Invalid
+    }
+}
