@@ -265,7 +265,7 @@ Status: proposed, 26 December 2026. Nothing is built. Read in the [source of 2.6
 
 **Entries that exist already.** A session has the same ID through ACP and through the server, so a conversation can go on either way. Entries and threads therefore don't have to be made anew. An entry gets the choice **Connect through**: "OpenCode's own server" or "ACP". New ones start with the first, and existing ones stay with ACP until the user changes it. That needs one exception to the rule that the kind of an entry never changes: between these two, only for a program that is OpenCode, and only while none of its threads works. Agreed by the coordinator, 26 December 2026.
 
-**Shown** on 26 December 2026 with the real OpenCode and pretend models (`packages/e2e/opencode_tests.blood`, tag `real`): two messages through ACP, one through the server, one through ACP again, in one session, and the model got all earlier messages each time. So existing threads can change too. Not tried: a session that the server began and ACP only then takes up.
+**Shown** on 26 December 2026 with the real OpenCode and pretend models (`packages/e2e/opencode_tests.blood`, tag `real`): two messages through ACP, one through the server, one through ACP again, in one session, and the model got all earlier messages each time. So existing threads can change too. A session that the server began goes on through ACP as well, with its messages and its model.
 
 **Tests,** with a pretend one, `mock-harness opencode`, which serves the same routes on a free port:
 

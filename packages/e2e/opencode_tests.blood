@@ -240,8 +240,10 @@ priv fn drive_opencode(home: Home, target: client.Target, program: str) needs { 
 }
 
 /// Goes on with the session `$1` through OpenCode's own server, as `docs/phases/harnesses.md` describes it, and says
-/// `$2` there. Writes `seen` (the session's messages before), `after` and `said` (what it printed) into `oc`.
+/// `$2` there. Without a session it begins one. Writes `session`, `seen` (its messages before), `after` and `said`
+/// (what the program printed) into `oc`.
 priv const THROUGH_SERVER: str = r#"
+session=$1
 OPENCODE_PASSWORD=$(/usr/bin/od -An -N32 -tx1 /dev/urandom | tr -d ' \n'); export OPENCODE_PASSWORD
 rm -f oc/hold oc/said; mkfifo oc/hold || exit 11
 exec 3<>oc/hold
@@ -251,16 +253,35 @@ pid=$!
 n=0; until [ -s oc/said ]; do n=$((n+1)); [ $n -gt 1000 ] && exit 12; sleep 0.1; done
 url=$(sed -n '1s/^{"url":"\(http:\/\/127\.0\.0\.1:[0-9]*\)"}$/\1/p' oc/said)
 [ -n "$url" ] || exit 13
-[ "$(curl -s -o /dev/null -w '%{http_code}' -u opencode:wrong "$url/api/session/$1")" = 401 ] || exit 14
+[ "$(curl -s -o /dev/null -w '%{http_code}' -u opencode:wrong "$url/api/session")" = 401 ] || exit 14
 ask() { curl -sS --fail -m 60 -u "opencode:$OPENCODE_PASSWORD" "$@"; }
-ask "$url/api/session/$1/message?limit=100&order=asc" >oc/seen || exit 15
-ask -H 'Content-Type: application/json' -d "{\"text\":\"$2\"}" "$url/api/session/$1/prompt" >oc/taken || exit 16
-n=0; until ask "$url/api/session/$1/message?limit=100&order=asc" >oc/after && grep -q "You said: $2" oc/after; do n=$((n+1)); [ $n -gt 300 ] && exit 17; sleep 0.2; done
-n=0; while ask "$url/api/session/active" | grep -q "$1"; do n=$((n+1)); [ $n -gt 300 ] && exit 18; sleep 0.2; done
+if [ -z "$session" ]; then
+  ask -H 'Content-Type: application/json' -d "{\"location\":{\"directory\":\"$(pwd -P)/p\"},\"model\":{\"providerID\":\"mock\",\"id\":\"mock-echo\"}}" "$url/api/session" >oc/made || exit 20
+  session=$(sed -n 's/.*"id":"\(ses_[A-Za-z0-9]*\)".*/\1/p' oc/made | head -1); [ -n "$session" ] || exit 21
+fi
+printf %s "$session" >oc/session
+ask "$url/api/session/$session/message?limit=100&order=asc" >oc/seen || exit 15
+ask -H 'Content-Type: application/json' -d "{\"text\":\"$2\"}" "$url/api/session/$session/prompt" >oc/taken || exit 16
+n=0; until ask "$url/api/session/$session/message?limit=100&order=asc" >oc/after && grep -q "You said: $2" oc/after; do n=$((n+1)); [ $n -gt 300 ] && exit 17; sleep 0.2; done
+n=0; while ask "$url/api/session/active" | grep -q "$session"; do n=$((n+1)); [ $n -gt 300 ] && exit 18; sleep 0.2; done
 # It ends by itself once nobody holds its input.
 exec 3>&-
 n=0; while kill -0 $pid 2>/dev/null; do n=$((n+1)); [ $n -gt 300 ] && { kill $pid; exit 19; }; sleep 0.1; done
 echo "It ended after about $n tenths of a second" >>oc/errors
+"#
+
+/// Takes up the session `$1` through ACP, as our server does, and says `$2` there. Writes `acp` into `oc`.
+priv const THROUGH_ACP: str = r#"
+folder="$(pwd -P)/p"
+rm -f oc/acp; : >oc/acp
+heard() { n=0; until grep -q "$1" oc/acp; do n=$((n+1)); [ $n -gt 900 ] && return 1; sleep 0.1; done; }
+{
+  echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}'
+  heard '"id":1[,}]' && echo "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/resume\",\"params\":{\"sessionId\":\"$1\",\"cwd\":\"$folder\",\"mcpServers\":[]}}"
+  heard '"id":2[,}]' && echo "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"$1\",\"prompt\":[{\"type\":\"text\",\"text\":\"$2\"}]}}"
+  heard '"id":3[,}]'
+} | ./opencode acp >>oc/acp 2>oc/errors
+grep -q '"stopReason":"end_turn"' oc/acp
 "#
 
 /// How many messages the model got, as `mock-echo` says it.
@@ -321,4 +342,25 @@ priv fn begin_conversation(home: Home, program: str) -> (str, str, u64) needs { 
     let second = c.chat(id, "second")?
     let session = if c.open_thread(id)?.harness is .Some(h) { h.session_id.clone() } else { "" }
     (id, session, received(said(second)))
+}
+
+@tag("real")
+test "a conversation that the real OpenCode's own server began goes on through ACP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(_) = home.opencode(mock.base_url())? else { return }
+            let went = std.sys.Process.run_status(std.sys.Command { timeout_ns: 5 * START, args: ["-c", THROUGH_SERVER, "through", "", "first"], ..home.shell("") })?
+            assert ok(went.status is .Code { code: 0 }, "${went.status} ${went.stderr} ${home.says("cat oc/said oc/errors oc/made")}")
+            let session = home.says("cat oc/session")
+            let before = received(std.sys.Fs.read_text("${home.path}/oc/after")?)
+            let then = std.sys.Process.run_status(std.sys.Command { timeout_ns: 5 * START, args: ["-c", THROUGH_ACP, "through", session.clone(), "second"], ..home.shell("") })?
+            let heard = std.sys.Fs.read_text("${home.path}/oc/acp")?
+            assert ok(then.status is .Code { code: 0 }, "${then.status} $heard ${home.says("cat oc/errors")}")
+            // It keeps the model, and that one gets what was said through the server.
+            assert ok(before > 0 && received(heard) == before + 2, "$before, then $heard")
+            assert home.opencode_family().is_empty()
+        })?
+    }
 }
