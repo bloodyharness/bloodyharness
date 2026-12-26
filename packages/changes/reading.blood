@@ -1,0 +1,547 @@
+/// What has changed in a project since Git's last commit, read from the repository's own files.
+///
+/// `git` is never started. A project can name programs that even `git status` runs, and for `filter` there is no
+/// way to turn that off. All this happens in a short-lived process of our own, because a repository can be large
+/// or damaged. It writes nothing.
+namespace changes
+
+/// The most files in a list.
+pub const MAX_FILES: u64 = 2000
+/// The most new files that are looked for.
+priv const MAX_NEW: u64 = 100000
+/// Larger files aren't read whole.
+priv const MAX_FILE: u64 = 67108864
+/// Lines of larger files aren't counted.
+priv const MAX_COUNTED: u64 = 1048576
+/// The most that we load of a repository, as there is no way to read a part of it.
+priv const MAX_INDEX: u64 = 67108864
+priv const MAX_PACK_INDEXES: u64 = 134217728
+/// Larger files are only named, and more of a difference isn't shown.
+priv const MAX_COMPARED_FILE: u64 = 10485760
+priv const MAX_DIFF: u64 = 1048576
+priv const MAX_AROUND: u64 = 1000
+/// Bytes of all paths in a list.
+priv const MAX_PATHS: u64 = 1048576
+priv const MAX_REQUEST: u64 = 1048576
+priv const MAX_FOLDERS: u64 = 128
+/// All ends without an answer after this, and counting lines after its own time.
+priv const LIMIT_NS: u64 = 8000000000
+priv const COUNT_NS: u64 = 2000000000
+
+priv const LINK_MODE: u32 = 0xA000
+priv const RUN_MODE: u32 = 0x81ED
+priv const FILE_MODE: u32 = 0x81A4
+priv const REPOSITORY_MODE: u32 = 0xE000
+
+/// Whose changes to look for.
+@derive(std.Json, Eq, Show)
+pub struct Project {
+    /// Its real path.
+    pub root: str
+    pub secret_patterns: Vec<str> = []
+    /// Our own data, which is never listed.
+    pub own: Vec<str> = []
+    pub new_files: bool = true
+    /// Files whose size or time isn't the one that Git knows are read for this long at most.
+    pub compare_ms: u64 = 4000
+    /// Unchanged lines around each change.
+    pub around: u64 = 3
+    /// `HOME` and `XDG_CONFIG_HOME`, below which the user's own settings of Git are.
+    pub home: str = ""
+    pub settings_home: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub enum Answer {
+    /// When one of the files in `marks` changes, so may the list. They are Git's own.
+    List { list: protocol.ChangeList, marks: Vec<str> = [] },
+    One { change: protocol.ChangeText },
+    /// That file hasn't changed, or Git ignores it.
+    Same,
+    Nothing { why: protocol.NoChanges },
+}
+
+/// What our other process reads from its standard input.
+@derive(std.Json, Eq, Show)
+pub struct Request {
+    pub project: Project
+    /// `.None` for the list.
+    pub path: Option<str> = .None
+}
+
+struct Problem { why: protocol.NoChanges }
+
+/// An open repository.
+struct Reader {
+    repo: git.Repo
+    store: git.object.Store
+    attributes: Attributes
+    index_ns: i64
+    until: u64
+    compare_until: u64
+    steps: u64
+    unchecked: u64
+    /// The only file to look at, from the repository's folder. Empty for all.
+    only: str
+}
+
+/// A row, and what is needed to count its lines.
+struct Row {
+    file: protocol.ChangedFile
+    /// From the repository's folder.
+    path: str
+    /// What the last commit has.
+    old: Option<git.Oid>
+}
+
+enum Same { Yes, No { note: Option<protocol.ChangeNote> }, Unsure { note: protocol.ChangeNote } }
+
+/// What is at a path now.
+enum Now {
+    /// As it is in the index.
+    AsStaged,
+    Gone,
+    There { st: std.sys.Stat },
+    Unreadable,
+}
+
+/// All that the other process does.
+pub fn help() needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let asked = std.sys.Stdio.read_all_bytes(MAX_REQUEST) ?? std.bytes.Bytes.new()
+    std.sys.Stdio.write_out(std.bytes.of_str(answer_to(asked, std.sys.Env.var("HOME") ?? "", std.sys.Env.var("XDG_CONFIG_HOME") ?? ""))) ?? ()
+}
+
+/// What [[help]] says to `request`, a [[Request]] as JSON.
+pub fn answer_to(request: [u8], home: str, settings_home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let .Ok(r) = try std.json.decode_bytes<Request>(request) else { return std.json.encode(Answer.Nothing { why: .Damaged }) }
+    std.json.encode(look(Project { home: home.clone(), settings_home: settings_home.clone(), ..r.project }, r.path))
+}
+
+/// For the list, or for the difference of the file `path`, which is from the project's folder.
+pub fn look(p: Project, path: Option<str>) -> Answer needs { std.sys.Fs, std.sys.Clock } {
+    try { if path is .Some(one) { read_one(p, one)? } else { read_list(p)? } } catch {
+        Problem { why } => .Nothing { why }
+        git.Error.NotARepo => .Nothing { why: .NoGit }
+        git.Error.UnsupportedFormat => .Nothing { why: .Unknown }
+        git.Error.ObjectTooLarge { .. } => .Nothing { why: .TooLarge }
+        _ => .Nothing { why: .Damaged }
+    }
+}
+
+/// The repository, its index, what is staged, and whether there is a commit.
+fn open(p: Project, only: str) -> (Reader, git.index.Index, Map<str, git.diff.FileDiff>, bool) needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
+    let until = std.sys.Clock.now() + LIMIT_NS
+    let repo = git.discover(p.root)?
+    if repo.bare { fail Problem { why: .NoGit } }
+    let index_size = size_of(repo.index_path())
+    if index_size > MAX_INDEX || pack_indexes(repo) > MAX_PACK_INDEXES { fail Problem { why: .TooLarge } }
+    let store = git.object.Store.open(repo)?
+    let index_ns = if (try std.sys.Fs.stat(repo.index_path())) is .Ok(st) { st.modified.ns } else { 0 }
+    // A new repository has no index yet.
+    let index = if index_size == 0 { git.index.Index.empty() } else { index_of(repo)? }
+    if !index.is_sorted() { fail Problem { why: .Damaged } }
+    let head = git.refs.resolve_head_fmt(repo, store.format)?
+    let tree: Option<git.Oid> = if head is .Some(id) { .Some(store.peel_to_tree(id)?) } else { .None }
+    let settings = settings_of(repo, p.home, p.settings_home)
+    let one = if only.is_empty() { "" } else { "${repo.prefix}$only" }
+    let r = Reader { repo: repo.clone(), store: move store, attributes: Attributes.new(repo, settings), index_ns, until, compare_until: until - LIMIT_NS + p.compare_ms * 1000000, steps: 0, unchecked: 0, only: one.clone() }
+    let staged: Map<str, git.diff.FileDiff> = Map.new()
+    for d in git.diff.diff_tree_to_index(mut r.store, tree, index, git.diff.TreeDiffOptions { prefix: if one.is_empty() { repo.prefix.clone() } else { one } })? { staged.insert(d.path.clone(), d.clone()) }
+    (move r, move index, move staged, head.is_some())
+}
+
+fn read_list(p: Project) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
+    let (r, index, staged, has_commit) = open(p, "")?
+    let rows: Map<str, Row> = Map.new()
+    r.compare_tracked(p, index, staged, mut rows)?
+    r.compare_unstaged_gone(p, staged, mut rows)?
+    let unused: Vec<str> = []
+    if p.new_files { r.find_new(p, index, mut rows, mut unused)? }
+    let paths = rows.keys()
+    paths.sort()
+    let list = protocol.ChangeList { branch: (git.refs.head_branch(r.repo) ?? Option<str>.None) ?? "", has_commit, unchecked: r.unchecked }
+    let count_until = std.sys.Clock.now() + COUNT_NS
+    let size = 0u64
+    for i in 0..std.num.min(paths.len(), MAX_FILES) {
+        let .Some(row) = rows.remove(paths[i]) else { continue }
+        size += paths[i].len()
+        if size > MAX_PATHS { break }
+        if std.sys.Clock.now() < count_until { r.count(index, mut row) }
+        list.files.push(row.file.clone())
+    }
+    list.more = paths.len() - list.files.len()
+    for u in r.attributes.unused { unused.push(u.clone()) }
+    for u in unused { if list.unused.len() < 20 { list.unused.push(u.clone()) } }
+    .List { list, marks: [r.repo.index_path(), "${r.repo.git_dir}/HEAD", "${r.repo.git_dir}/logs/HEAD"] }
+}
+
+fn read_one(p: Project, path: str) -> Answer needs { std.sys.Fs, std.sys.Clock } fails { Problem, git.Error, std.sys.IoError } {
+    let names = std.text.split(path, "/")
+    if names.any({ n => n.is_empty() || n == "." || n == ".." || std.text.lower(n) == ".git" }) { return .Same }
+    let (r, index, staged, _) = open(p, path)?
+    let rows: Map<str, Row> = Map.new()
+    r.compare_tracked(p, index, staged, mut rows)?
+    r.compare_unstaged_gone(p, staged, mut rows)?
+    let unused: Vec<str> = []
+    if rows.is_empty() { r.find_new(p, index, mut rows, mut unused)? }
+    let .Some(row) = rows.remove(r.only) else { return .Same }
+    r.count(index, mut row)
+    let full = "${r.repo.root}/${row.path}"
+    let now = if (try std.sys.Fs.lstat(full)) is .Ok(st) { tools.version_of(st) } else { "gone" }
+    let change = protocol.ChangeText { file: row.file.clone(), version: "$now ${if row.old is .Some(id) { id.to_hex() } else { "new" }}" }
+    let has_text = row.file.note is .None || row.file.note == .Some(.LineEnds) || row.file.note == .Some(.RightToRun) || row.file.note == .Some(.Large)
+    if has_text && (row.file.kind == .New || row.file.kind == .Changed || row.file.kind == .Deleted) {
+        match r.texts(index, row, MAX_COMPARED_FILE) {
+            .Err(note) => { change.file.note = .Some(note) }
+            .Ok(both) => {
+                let (text, cut) = tools.diff_texts(std.text.from_utf8_lossy(both.0), std.text.from_utf8_lossy(both.1), row.file.kind == .New, tools.visible_name(row.file.path), std.num.min(p.around, MAX_AROUND), MAX_DIFF)
+                // It was too large to count in the list only.
+                if change.file.note == .Some(.Large) { change.file.note = .None }
+                change.diff = text
+                change.cut = cut
+            }
+        }
+    }
+    // A folder in the path may have become a link meanwhile, and what was read may be from elsewhere.
+    let parents = Parents {}
+    if row.file.kind != .Deleted && !parents.are_real(r.repo.root, row.path) { return .Same }
+    .One { change }
+}
+
+fn index_of(repo: git.Repo) -> git.index.Index needs { std.sys.Fs } fails { Problem } {
+    try { git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())? } catch {
+        git.index.Error.UnsupportedExtension { .. } => fail Problem { why: .Unknown }
+        git.index.Error.UnsupportedVersion { .. } => fail Problem { why: .Unknown }
+        _ => fail Problem { why: .Damaged }
+    }
+}
+
+fn size_of(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len } else { 0 } }
+
+/// The package loads them whole.
+fn pack_indexes(repo: git.Repo) -> u64 needs { std.sys.Fs } {
+    let folders: Vec<str> = [repo.objects_dir()]
+    if (try std.sys.Fs.read_regular_bounded("${repo.objects_dir()}/info/alternates", 65536)) is .Ok(bytes) {
+        for l in std.text.split(std.text.from_utf8_lossy(bytes), "\n") { if !l.trim().is_empty() { folders.push(if l.starts_with("/") { l.trim() } else { "${repo.objects_dir()}/${l.trim()}" }) } }
+    }
+    let all = 0u64
+    for f in folders { for e in std.sys.Fs.list("$f/pack") ?? [] { if e.name.ends_with(".idx") { all += size_of("$f/pack/${e.name}") } } }
+    all
+}
+
+/// Called for each file, so that a huge project ends.
+fn Reader.step(mut r: Reader) needs { std.sys.Clock } fails { Problem } {
+    r.steps += 1
+    if r.steps % 64 == 0 && std.sys.Clock.now() > r.until { fail Problem { why: .TooSlow } }
+}
+
+/// `.None` for what is never shown.
+fn Reader.row(r: Reader, p: Project, path: str, kind: protocol.ChangeKind, note: Option<protocol.ChangeNote>, old: Option<git.Oid>, staged: bool) -> Option<Row> {
+    let full = "${r.repo.root}/$path"
+    for o in p.own { if full == o || full.starts_with("$o/") { return .None } }
+    let shown = path[std.num.min(r.repo.prefix.len(), path.len())..path.len()].clone()
+    .Some(Row { file: protocol.ChangedFile { path: shown.clone(), kind, note, staged, secret: tools.is_secret_name(std.text.split(shown, "/"), p.secret_patterns) }, path: path.clone(), old })
+}
+
+/// What Git keeps an eye on: its index against the disk, and against the last commit.
+fn Reader.compare_tracked(mut r: Reader, p: Project, index: git.index.Index, staged: Map<str, git.diff.FileDiff>, mut rows: Map<str, Row>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let parents = Parents {}
+    for i in 0..index.len() {
+        let .Some(e) = index.entry(i) else { continue }
+        let path = std.text.from_utf8_lossy(e.path(index))
+        if !path.starts_with(r.repo.prefix) || !(r.only.is_empty() || r.only == path) { continue }
+        r.step()?
+        let change = staged.lookup(path)
+        let old: Option<git.Oid> = if change is .Some(c) { c.old_oid } else { index.entry_oid(i) }
+        let is_staged = change.is_some()
+        if !e.stage0() {
+            if !rows.contains(path) && r.row(p, path, .Conflict, .None, .None, false) is .Some(row) { rows.insert(path.clone(), row) }
+            continue
+        }
+        // What the staged file is, compared with the commit.
+        let kind: protocol.ChangeKind = if change is .Some(c) { if c.kind is .Added { .New } else { .Changed } } else { .Changed }
+        let found: Option<(protocol.ChangeKind, Option<protocol.ChangeNote>)> = if e.mode == REPOSITORY_MODE {
+            if is_staged { .Some((kind, .Some(.Repository))) } else { .None }
+        } else if !std.bytes.eq(std.bytes.of_str(path), e.path(index)) {
+            .Some((.Unsure, .Some(.Unreadable)))
+        } else if e.skip_worktree() || (e.flags & 0x8000) != 0 {
+            // The user told Git not to look at the file itself.
+            if is_staged { .Some((kind, .None)) } else { .None }
+        } else {
+            match r.now(mut parents, path, e, index.entry_mtime_ns(i)) {
+                .AsStaged => if is_staged { .Some((kind, if change is .Some(c) { note_of(c.old_mode, c.new_mode, c.old_oid == c.new_oid) } else { .None })) } else { .None }
+                .Unreadable => .Some((.Unsure, .Some(.Unreadable)))
+                // Added and gone again: the commit never had it.
+                .Gone => .Some((if kind == .New { .Staged } else { .Deleted }, .None))
+                .There { st } => if r.only.is_empty() && std.sys.Clock.now() >= r.compare_until {
+                    r.unchecked += 1
+                    // What is staged is known all the same.
+                    if is_staged { .Some((kind, .None)) } else { .None }
+                } else {
+                    let mode = r.mode_of(st, e.mode)
+                    let as_staged = if index.entry_oid(i) is .Some(id) { r.is_same(index, path, st, id, e.mode) } else { Same.No { note: .None } }
+                    let against = match as_staged {
+                        .Yes => if mode == e.mode && !is_staged { .None } else if is_staged && change is .Some(c) {
+                            .Some((if kind == .New { .New } else if old == index.entry_oid(i) && c.old_mode == mode { .Staged } else { .Changed }, note_of(c.old_mode, mode, c.old_oid == c.new_oid)))
+                        } else { .Some((.Changed, .Some(.RightToRun))) }
+                        .Unsure { note } => .Some((.Unsure, .Some(note)))
+                        .No { note } => if kind == .New { .Some((.New, .None)) } else if is_staged && old is .Some(id) && change is .Some(c) {
+                            match r.is_same(index, path, st, id, c.old_mode) {
+                                .Yes => .Some((if mode == c.old_mode { .Staged } else { .Changed }, .None))
+                                .No { note } => .Some((.Changed, note))
+                                .Unsure { note } => .Some((.Unsure, .Some(note)))
+                            }
+                        } else { .Some((.Changed, note)) }
+                    }
+                    against
+                }
+            }
+        }
+        if found is .Some(f) && r.row(p, path, f.0, f.1, if f.0 == .New { .None } else { old }, is_staged) is .Some(row) { rows.insert(path.clone(), row) }
+    }
+}
+
+/// `is_text_same`: only the modes tell the two apart.
+fn note_of(old: u32, new: u32, is_text_same: bool) -> Option<protocol.ChangeNote> {
+    if (old == LINK_MODE) != (new == LINK_MODE) && old != 0 && new != 0 { .Some(.Link) } else if is_text_same && old != new { .Some(.RightToRun) } else { .None }
+}
+
+/// What the commit has and the index no longer. The file may still be there.
+fn Reader.compare_unstaged_gone(mut r: Reader, p: Project, staged: Map<str, git.diff.FileDiff>, mut rows: Map<str, Row>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let parents = Parents {}
+    for (path, c) in staged.entries() {
+        if !(c.kind is .Deleted) || rows.contains(path) || !path.starts_with(r.repo.prefix) { continue }
+        r.step()?
+        let .Some(id) = c.old_oid else { continue }
+        let kind: (protocol.ChangeKind, Option<protocol.ChangeNote>) = if c.old_mode == REPOSITORY_MODE { (.Deleted, .Some(.Repository)) } else if !parents.are_real(r.repo.root, path) { (.Deleted, .None) } else {
+            match try std.sys.Fs.lstat("${r.repo.root}/$path") {
+                .Err(_) => (.Deleted, .None)
+                .Ok(st) => if st.kind is .Dir { (.Deleted, .None) } else {
+                    match r.is_same(git.index.Index.empty(), path, st, id, c.old_mode) {
+                        .Yes => (.Staged, .None)
+                        .No { note } => (.Changed, note)
+                        .Unsure { note } => (.Unsure, .Some(note))
+                    }
+                }
+            }
+        }
+        if r.row(p, path, kind.0, kind.1, .Some(id), true) is .Some(row) { rows.insert(path.clone(), row) }
+    }
+}
+
+/// Which folder was looked at last, as files that follow each other are mostly in the same one.
+struct Parents { folder: Option<str> = .None, real: bool = true }
+
+/// Whether no folder of `path` is a link now. Otherwise the files in it aren't those that Git knows.
+fn Parents.are_real(mut s: Parents, root: str, path: str) -> bool needs { std.sys.Fs } {
+    let folder = std.path.parent(path) ?? ""
+    if s.folder is .Some(f) && f == folder { return s.real }
+    s.folder = .Some(folder.clone())
+    s.real = true
+    let at = root.clone()
+    for name in std.text.split(folder, "/") {
+        if name.is_empty() || name == "." { continue }
+        at = "$at/$name"
+        if name == ".." || !((try std.sys.Fs.lstat(at)) is .Ok(st) && st.kind is .Dir) { s.real = false; break }
+    }
+    s.real
+}
+
+fn Reader.now(r: Reader, mut parents: Parents, path: str, e: git.index.Entry, ns: Option<u32>) -> Now needs { std.sys.Fs } {
+    if !parents.are_real(r.repo.root, path) { return .Gone }
+    let st = match try std.sys.Fs.lstat("${r.repo.root}/$path") {
+        .Ok(st) => st
+        .Err(e) => return if e.kind is .NotFound || e.kind is .NotDir { .Gone } else { .Unreadable }
+    }
+    if st.kind is .Dir { return .Gone }
+    // Staged by name only.
+    if e.intent_to_add() { return .There { st } }
+    let time = e.mtime_s.to_i64() * 1000000000 + (ns ?? 0).to_i64()
+    // A file changed right after the index was written can have the same time. What tells is the time of its last
+    // change of any kind, which nobody can set.
+    let is_untouched = st.len % 0x100000000 == e.size.to_u64() && st.modified.ns == time && time < r.index_ns && st.changed.ns < r.index_ns && r.mode_of(st, e.mode) == e.mode
+    if is_untouched { .AsStaged } else { .There { st } }
+}
+
+/// The mode that Git would store.
+fn Reader.mode_of(r: Reader, st: std.sys.Stat, known: u32) -> u32 {
+    if st.kind is .Symlink { return LINK_MODE }
+    if !r.attributes.settings.file_mode && known != LINK_MODE { return known }
+    if (st.mode & 0x40) != 0 { RUN_MODE } else { FILE_MODE }
+}
+
+/// Whether Git would store the file at `path` as `id`. `mode` is what it stored then.
+fn Reader.is_same(mut r: Reader, index: git.index.Index, path: str, st: std.sys.Stat, id: git.Oid, mode: u32) -> Same needs { std.sys.Fs } {
+    let full = "${r.repo.root}/$path"
+    if (st.kind is .Symlink) != (mode == LINK_MODE) { return .No { note: .Some(.Link) } }
+    if st.kind is .Symlink {
+        let .Ok(target) = try std.sys.Fs.read_link(full) else { return .Unsure { note: .Unreadable } }
+        return if git.Oid.hash_object(r.store.format, .Blob, std.bytes.of_str(target)) == id { .Yes } else { .No { note: .None } }
+    }
+    if !(st.kind is .File) { return .Unsure { note: .Unreadable } }
+    let bytes = std.bytes.Bytes.new()
+    if st.len <= MAX_FILE {
+        let .Ok(read) = try std.sys.Fs.read_regular_bounded_nofollow(full, MAX_FILE) else { return .Unsure { note: .Unreadable } }
+        // Nothing that Git does could make a difference then that anyone would call a change.
+        if git.Oid.hash_object(r.store.format, .Blob, read) == id { return .Yes }
+        bytes = move read
+    }
+    r.attributes.load_around(r.repo, index, mut r.store, path)
+    let how = r.attributes.treatment(path)
+    if how.special == .Some(.Lfs) { return r.is_same_in_lfs(full, st, id) }
+    if st.len > MAX_FILE { return .Unsure { note: .Large } }
+    if how.special is .Some(note) { return .Unsure { note } }
+    if std.bytes.find_byte(bytes, 0, bytes.len(), 13) < bytes.len() && git.Oid.hash_object(r.store.format, .Blob, unix_ends(bytes)) == id {
+        return match how.ends {
+            .Turned => .Yes
+            .TurnedInText => if looks_like_text(bytes) { .Yes } else { .No { note: .Some(.LineEnds) } }
+            .Kept => .No { note: .Some(.LineEnds) }
+            .Unknown => .Unsure { note: .LineEnds }
+        }
+    }
+    .No { note: .None }
+}
+
+/// The commit has the SHA-256 and size of the file, so this is exact, however large the file is.
+fn Reader.is_same_in_lfs(mut r: Reader, full: str, st: std.sys.Stat, id: git.Oid) -> Same needs { std.sys.Fs } {
+    let size = (r.store.read_header(id) ?? git.object.Header { kind: .Blob, size: 0 }).size
+    let pointer: Option<(str, u64)> = if size == 0 || size > 1024 { .None } else { pointer_in(std.text.from_utf8_lossy(r.store.read_blob(id) ?? [])) }
+    // Stored before the rule existed, for example.
+    let .Some(p) = pointer else { return .Unsure { note: .Lfs } }
+    // Not fetched yet, so that the pointer itself is there.
+    if st.len == size && git.Oid.hash_object(r.store.format, .Blob, std.sys.Fs.read_regular_bounded_nofollow(full, 1024) ?? std.bytes.Bytes.new()) == id { return .Yes }
+    if st.len != p.1 { return .No { note: .Some(.Lfs) } }
+    let .Some(hash) = sha256_of(full) else { return .Unsure { note: .Unreadable } }
+    if hash == p.0 { .Yes } else { .No { note: .Some(.Lfs) } }
+}
+
+/// In hex. Reads piece by piece.
+fn sha256_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .ReadNonBlockNoFollow) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let at = 0u64
+    let piece = std.bytes.Bytes.with_capacity(1048576)
+    loop {
+        piece.clear()
+        let .Ok(n) = try std.sys.Fs.read_at(fd, at, 1048576, mut piece) else { return .None }
+        if n == 0 { break }
+        h.update(piece)
+        at += n
+    }
+    .Some(std.enc.hex_32(h.finish()))
+}
+
+// ---------------------------------------------------------------- new files
+
+struct Search {
+    ignore: walk.Ignore
+    /// With small letters, when capitals don't matter here.
+    known: Set<str>
+    found: u64
+}
+
+/// Files that Git neither knows nor ignores.
+fn Reader.find_new(mut r: Reader, p: Project, index: git.index.Index, mut rows: Map<str, Row>, mut unused: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let s = Search { ignore: walk.Ignore.empty(), known: Set.new(), found: 0 }
+    let folds = r.attributes.settings.ignores_case
+    if folds {
+        s.ignore.set_fold(.Insensitive)
+        for i in 0..index.len() { if index.entry(i) is .Some(e) { let _ = s.known.insert(std.text.lower(std.text.from_utf8_lossy(e.path(index)))) } }
+    }
+    if r.attributes.settings.ignore_file is .Some(path) { s.load(path, true, "", .Global, mut unused) }
+    s.load("${r.repo.common_dir}/info/exclude", true, "", .Exclude, mut unused)
+    // The rules of the folders around the project count too.
+    let folder = ""
+    for name in std.text.split(r.repo.prefix, "/") {
+        if name.is_empty() { continue }
+        s.load(if folder.is_empty() { "${r.repo.root}/.gitignore" } else { "${r.repo.root}/$folder/.gitignore" }, false, folder, .Gitignore, mut unused)
+        folder = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+        if s.ignore.ignored(folder, .Dir) { return }
+    }
+    r.search(p, index, mut s, folder, 0, mut rows, mut unused)?
+}
+
+fn Search.load(mut s: Search, path: str, follows: bool, folder: str, tier: walk.Tier, mut unused: Vec<str>) needs { std.sys.Fs } {
+    match text_at(path, follows) {
+        .Text { text } => {
+            // One very long line can take seconds.
+            for l in std.text.split(text, "\n") { if l.len() > MAX_LINE { unused.push(path.clone()); return } }
+            s.ignore.add_bytes_tiered(folder, .UnderRoot, std.bytes.of_str(text), tier)
+        }
+        .Nothing => ()
+        .Unusable => unused.push(path.clone())
+    }
+}
+
+/// `folder` is relative to the repository.
+fn Reader.search(mut r: Reader, p: Project, index: git.index.Index, mut s: Search, folder: str, depth: u64, mut rows: Map<str, Row>, mut unused: Vec<str>) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    if depth > MAX_FOLDERS { return }
+    let here = if folder.is_empty() { r.repo.root.clone() } else { "${r.repo.root}/$folder" }
+    // Another program may have put a link in its place.
+    if !((try std.sys.Fs.lstat(here)) is .Ok(st) && st.kind is .Dir) { return }
+    let entries = std.sys.Fs.list(here) ?? []
+    let mark = s.ignore.mark()
+    for e in entries { if e.name == ".gitignore" { s.load("$here/.gitignore", false, folder, .Gitignore, mut unused) } }
+    for e in entries {
+        if std.text.lower(e.name) == ".git" { continue }
+        r.step()?
+        let path = if folder.is_empty() { e.name.clone() } else { "$folder/${e.name}" }
+        if !(r.only.is_empty() || r.only == path || r.only.starts_with("$path/")) { continue }
+        if index.find(std.bytes.of_str(path)).is_some() || rows.contains(path) { continue }
+        if !s.known.is_empty() && s.known.contains(std.text.lower(path)) { continue }
+        if s.ignore.ignored(path, if e.kind is .Dir { .Dir } else { .File }) { continue }
+        if e.kind is .Dir {
+            let is_known = index.has_dir_prefix(std.bytes.of_str("$path/"))
+            if !is_known && (try std.sys.Fs.lstat("$here/${e.name}/.git")) is .Ok(_) {
+                if r.row(p, path, .New, .Some(.Repository), .None, false) is .Some(row) { rows.insert(path.clone(), row) }
+                continue
+            }
+            r.search(p, index, mut s, path, depth + 1, mut rows, mut unused)?
+        } else if (e.kind is .File || e.kind is .Symlink) && s.found < MAX_NEW {
+            if r.row(p, path, .New, .None, .None, false) is .Some(row) { rows.insert(path.clone(), row); s.found += 1 }
+        }
+    }
+    s.ignore.rewind(mark)
+}
+
+// ---------------------------------------------------------------- lines
+
+/// The text of the last commit, and the one on disk with line ends as Git would store them.
+fn Reader.texts(mut r: Reader, index: git.index.Index, row: Row, limit: u64) -> Result<(std.bytes.Bytes, std.bytes.Bytes), protocol.ChangeNote> needs { std.sys.Fs } {
+    let old = std.bytes.Bytes.new()
+    if row.old is .Some(id) {
+        if (r.store.read_header(id) ?? git.object.Header { kind: .Blob, size: limit + 1 }).size > limit { return .Err(.Large) }
+        let read: Option<Vec<u8>> = try r.store.read_blob(id)
+        let .Some(blob) = read else { return .Err(.Unreadable) }
+        old.push_bytes(blob)
+    }
+    let new = std.bytes.Bytes.new()
+    if row.file.kind != .Deleted {
+        let full = "${r.repo.root}/${row.path}"
+        let .Ok(st) = try std.sys.Fs.lstat(full) else { return .Err(.Unreadable) }
+        if st.len > limit { return .Err(.Large) }
+        if st.kind is .Symlink { new.push_str(std.sys.Fs.read_link(full) ?? "") } else {
+            let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full, limit) else { return .Err(.Unreadable) }
+            r.attributes.load_around(r.repo, index, mut r.store, row.path)
+            let ends = r.attributes.treatment(row.path).ends
+            if row.old.is_some() && (ends == .Turned || (ends == .TurnedInText && looks_like_text(bytes))) { new = unix_ends(bytes) } else { new = move bytes }
+        }
+    }
+    if std.bytes.find_byte(old, 0, old.len(), 0) < old.len() || std.bytes.find_byte(new, 0, new.len(), 0) < new.len() { return .Err(.Binary) }
+    .Ok((move old, move new))
+}
+
+fn Reader.count(mut r: Reader, index: git.index.Index, mut row: Row) needs { std.sys.Fs } {
+    if !(row.file.kind == .New || row.file.kind == .Changed || row.file.kind == .Deleted) { return }
+    if row.file.note is .Some(n) && n != .LineEnds && n != .RightToRun { return }
+    match r.texts(index, row, MAX_COUNTED) {
+        .Err(note) => { if row.file.note.is_none() { row.file.note = .Some(note) } }
+        .Ok(both) => {
+            if row.file.note.is_none() && row.file.kind == .Changed && std.bytes.eq(unix_ends(both.0), unix_ends(both.1)) { row.file.note = .Some(.LineEnds) }
+            let (added, removed) = tools.count_changes(both.0, both.1)
+            row.file.added = .Some(added)
+            row.file.removed = .Some(removed)
+        }
+    }
+}

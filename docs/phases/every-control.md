@@ -14,6 +14,8 @@ control once, by the shortest way there. On every screen it checks:
 
 `Win.click` in the tests moves the pointer onto the button first, as a mouse does, and then checks the names too. Before that, tests clicked those buttons without noticing anything.
 
+With the text of an open file drawn over its buttons again, as in the version that the user tested, the short walk names those buttons: "Folders", the changes, "▾" and "✕".
+
 A short walk is part of `scripts/check.sh`. The long one is for changes to many screens:
 
 ```sh

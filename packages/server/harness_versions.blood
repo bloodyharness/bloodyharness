@@ -1,0 +1,97 @@
+/// Versions of a conversation that a harness remembers. It has its own memory, so for each version it needs a
+/// conversation of its own: going back makes a copy there, up to that message, and the first one stays as it is.
+/// Each reply knows where it is ([[protocol.HarnessPlace]]).
+///
+/// The copy is made when the next message is sent. Until then the thread only knows what to copy.
+namespace server
+
+/// What a harness knows of the first messages of a thread.
+priv enum Memory {
+    Nothing,
+    /// The last reply that it has, and where.
+    Until { at: u64, place: protocol.HarnessPlace },
+    /// It may know more, but not where. Such replies came through ACP.
+    Unclear,
+}
+
+priv fn memory_of(messages: Vec<protocol.Message>, count: u64) -> Memory {
+    let i = count
+    while i > 0 {
+        i -= 1
+        if messages[i].role != .Assistant { continue }
+        if messages[i].place is .Some(p) { return .Until { at: i, place: p.clone() } }
+        // One that never began isn't there either.
+        if !messages[i].parts.is_empty() { return .Unclear }
+    }
+    .Nothing
+}
+
+const CANT_GO_BACK: str = "This harness can't go back to an earlier message. Send a new one"
+priv const PLACE_UNKNOWN: str = "OpenCode didn't say where it has this message, so it can't go back to it. Only messages that were sent through its own server work"
+
+/// Whether it can copy a conversation up to a message.
+fn can_go_back(h: protocol.HarnessEntry) -> bool { h.kind == .OpenCode }
+
+/// Prepares a thread for going on in place of the user's message at `at`. All that is shown must still be there.
+fn go_back(mut t: protocol.Thread, at: u64) fails { protocol.Error } {
+    let own = t.harness ?? protocol.ThreadHarness {}
+    // What is left behind has to find its conversation again.
+    if !own.session_id.is_empty() && memory_of(t.messages, t.messages.len()) is .Unclear {
+        let i = t.messages.len()
+        while i > 0 { i -= 1; if t.messages[i].role == .Assistant && !t.messages[i].parts.is_empty() { t.messages[i].place = .Some(protocol.HarnessPlace { session_id: own.session_id.clone() }); break } }
+    }
+    let memory = memory_of(t.messages, at)
+    let from: Option<protocol.HarnessFrom> = .None
+    if !(memory is .Nothing) {
+        let replaced = if at + 1 < t.messages.len() { t.messages[at + 1].place.clone() } else { Option<protocol.HarnessPlace>.None }
+        if replaced is .Some(p) && !p.first.is_empty() { from = .Some(protocol.HarnessFrom { session_id: p.session_id.clone(), until: .Before { message_id: p.first.clone() } }) } else { from = .Some(through(memory) ?? fail error(.Invalid, PLACE_UNKNOWN)) }
+    }
+    t.harness = .Some(protocol.ThreadHarness { session_id: "", from, context: .None, spent: .None, ..own.clone() })
+}
+
+priv fn through(m: Memory) -> Option<protocol.HarnessFrom> {
+    let .Until { place, .. } = m else { return .None }
+    if place.last.is_empty() { .None } else { .Some(protocol.HarnessFrom { session_id: place.session_id.clone(), until: .Through { message_id: place.last.clone() } }) }
+}
+
+/// Finds the conversation of the version that is shown now.
+fn find_memory(mut t: protocol.Thread) {
+    let Option.Some(own) = t.harness.clone() else { return }
+    let new = protocol.ThreadHarness { session_id: "", from: .None, context: .None, spent: .None, ..own.clone() }
+    let memory = memory_of(t.messages, t.messages.len())
+    if memory is .Until { at, place } {
+        // It may have gone on there in another version.
+        let since = t.messages[at].created_at
+        let went_on = t.messages.any({ m => is_later(m, place.session_id, since) }) || t.branches.any({ b => b.messages.any({ m => is_later(m, place.session_id, since) }) })
+        if place.shared || went_on { new.from = through(memory) } else { new.session_id = place.session_id.clone() }
+    }
+    t.harness = .Some(new)
+}
+
+priv fn is_later(m: protocol.Message, session: str, since: i64) -> bool { m.created_at > since && m.place is .Some(p) && p.session_id == session }
+
+/// Prepares the copy of a thread, which never writes to the conversations of the first one.
+fn copy_memory(mut t: protocol.Thread) needs { protocol.Store } fails { protocol.Error } {
+    let Option.Some(own) = t.harness.clone() else { return }
+    if !can_go_back(find_harness(t.account_id)?) { fail error(.Invalid, "This harness can't copy a conversation") }
+    // It would never hear of a message that nobody answered.
+    if t.messages.is_empty() || t.messages[t.messages.len() - 1].role != .Assistant { fail error(.Invalid, "With a harness, a copy has to end with a reply") }
+    let memory = memory_of(t.messages, t.messages.len())
+    let from = through(memory)
+    if from.is_none() && !(memory is .Nothing) { fail error(.Invalid, PLACE_UNKNOWN) }
+    for m in mut t.messages { if m.place is .Some(p) { m.place = .Some(protocol.HarnessPlace { shared: true, ..p.clone() }) } }
+    t.harness = .Some(protocol.ThreadHarness { session_id: "", from, context: .None, spent: .None, ..own.clone() })
+}
+
+/// Notes where the harness has the message that a reply answers. One that is tried again keeps where it began.
+fn Core.place_reply(core: Core, reply_id: str, message_id: str) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        let session = if s.active[i].thread.harness is .Some(h) { h.session_id.clone() } else { "" }
+        if session.is_empty() || message_id.is_empty() { return }
+        let last = s.active[i].reply()
+        let first = if s.active[i].thread.messages[last].place is .Some(p) && p.session_id == session && !p.first.is_empty() { p.first.clone() } else { message_id.clone() }
+        s.active[i].thread.messages[last].place = .Some(protocol.HarnessPlace { session_id: session, first, last: message_id.clone() })
+        s.active[i].unsaved = true
+    })
+}
