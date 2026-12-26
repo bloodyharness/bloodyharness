@@ -21,7 +21,7 @@ priv const MAX_COMPARED_FILE: u64 = 10485760
 priv const MAX_DIFF: u64 = 1048576
 priv const MAX_REQUEST: u64 = 1048576
 priv const MAX_FOLDERS: u64 = 128
-/// Reading ends after this, and counting lines after its own time.
+/// All ends without an answer after this, and counting lines after its own time.
 priv const LIMIT_NS: u64 = 8000000000
 priv const COUNT_NS: u64 = 2000000000
 
@@ -39,6 +39,8 @@ pub struct Project {
     /// Our own data, which is never listed.
     pub own: Vec<str> = []
     pub new_files: bool = true
+    /// Files whose size or time isn't the one that Git knows are read for this long at most.
+    pub compare_ms: u64 = 4000
     /// `HOME` and `XDG_CONFIG_HOME`, below which the user's own settings of Git are.
     pub home: str = ""
     pub settings_home: str = ""
@@ -70,7 +72,9 @@ struct Reader {
     attributes: Attributes
     index_ns: i64
     until: u64
+    compare_until: u64
     steps: u64
+    unchecked: u64
     /// The only file to look at, from the repository's folder. Empty for all.
     only: str
 }
@@ -133,7 +137,7 @@ fn open(p: Project, only: str) -> (Reader, git.index.Index, Map<str, git.diff.Fi
     let tree: Option<git.Oid> = if head is .Some(id) { .Some(store.peel_to_tree(id)?) } else { .None }
     let settings = settings_of(repo, p.home, p.settings_home)
     let one = if only.is_empty() { "" } else { "${repo.prefix}$only" }
-    let r = Reader { repo: repo.clone(), store: move store, attributes: Attributes.new(repo, settings), index_ns, until, steps: 0, only: one.clone() }
+    let r = Reader { repo: repo.clone(), store: move store, attributes: Attributes.new(repo, settings), index_ns, until, compare_until: until - LIMIT_NS + p.compare_ms * 1000000, steps: 0, unchecked: 0, only: one.clone() }
     let staged: Map<str, git.diff.FileDiff> = Map.new()
     for d in git.diff.diff_tree_to_index(mut r.store, tree, index, git.diff.TreeDiffOptions { prefix: if one.is_empty() { repo.prefix.clone() } else { one } })? { staged.insert(d.path.clone(), d.clone()) }
     (move r, move index, move staged, head.is_some())
@@ -148,7 +152,7 @@ fn read_list(p: Project) -> protocol.ChangeList needs { std.sys.Fs, std.sys.Cloc
     if p.new_files { r.find_new(p, index, mut rows, mut unused)? }
     let paths = rows.keys()
     paths.sort()
-    let list = protocol.ChangeList { branch: (git.refs.head_branch(r.repo) ?? Option<str>.None) ?? "", has_commit, more: paths.len() - std.num.min(paths.len(), MAX_FILES) }
+    let list = protocol.ChangeList { branch: (git.refs.head_branch(r.repo) ?? Option<str>.None) ?? "", has_commit, unchecked: r.unchecked, more: paths.len() - std.num.min(paths.len(), MAX_FILES) }
     let count_until = std.sys.Clock.now() + COUNT_NS
     for i in 0..std.num.min(paths.len(), MAX_FILES) {
         let .Some(row) = rows.remove(paths[i]) else { continue }
@@ -258,7 +262,11 @@ fn Reader.compare_tracked(mut r: Reader, p: Project, index: git.index.Index, sta
                 .Unreadable => .Some((.Unsure, .Some(.Unreadable)))
                 // Added and gone again: the commit never had it.
                 .Gone => .Some((if kind == .New { .Staged } else { .Deleted }, .None))
-                .There { st } => {
+                .There { st } => if r.only.is_empty() && std.sys.Clock.now() >= r.compare_until {
+                    r.unchecked += 1
+                    // What is staged is known all the same.
+                    if is_staged { .Some((kind, .None)) } else { .None }
+                } else {
                     let mode = r.mode_of(st, e.mode)
                     let as_staged = if index.entry_oid(i) is .Some(id) { r.is_same(index, path, st, id, e.mode) } else { Same.No { note: .None } }
                     let against = match as_staged {
@@ -360,13 +368,17 @@ fn Reader.is_same(mut r: Reader, index: git.index.Index, path: str, st: std.sys.
         return if git.Oid.hash_object(r.store.format, .Blob, std.bytes.of_str(target)) == id { .Yes } else { .No { note: .None } }
     }
     if !(st.kind is .File) { return .Unsure { note: .Unreadable } }
+    let bytes = std.bytes.Bytes.new()
+    if st.len <= MAX_FILE {
+        let .Ok(read) = try std.sys.Fs.read_regular_bounded_nofollow(full, MAX_FILE) else { return .Unsure { note: .Unreadable } }
+        // Nothing that Git does could make a difference then that anyone would call a change.
+        if git.Oid.hash_object(r.store.format, .Blob, read) == id { return .Yes }
+        bytes = move read
+    }
     r.attributes.load_around(r.repo, index, mut r.store, path)
     let how = r.attributes.treatment(path)
     if how.special == .Some(.Lfs) { return r.is_same_in_lfs(full, st, id) }
     if st.len > MAX_FILE { return .Unsure { note: .Large } }
-    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(full, MAX_FILE) else { return .Unsure { note: .Unreadable } }
-    // Nothing that Git does could make a difference then that anyone would call a change.
-    if git.Oid.hash_object(r.store.format, .Blob, bytes) == id { return .Yes }
     if how.special is .Some(note) { return .Unsure { note } }
     if std.bytes.find_byte(bytes, 0, bytes.len(), 13) < bytes.len() && git.Oid.hash_object(r.store.format, .Blob, unix_ends(bytes)) == id {
         return match how.ends {
