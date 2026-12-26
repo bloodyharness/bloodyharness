@@ -8,7 +8,7 @@ A tab beside Files and Terminal that shows everything that has changed in the pr
 
 ## What you see
 
-**Changes** is a second tab at the top of the files panel, and has its own key (⇧⌘D) and entry in ⌘K. So it has the same place, size and "expand" as the files. Two buttons in it choose the list, each with its number of files, and ↻ looks again:
+**Changes** is a second tab at the top of the files panel, and has its own key (⇧⌘D) and entry in ⌘K. So it has the same place, size and "expand" as the files. Two buttons in it choose the list, each with its number of files, and the arrow at the top looks again:
 
 - **All** (with Git): one row for each file with its name, folder, what happened to it and its lines, such as `parser.c  src  ● +12 −3`. The dot means that some of it is staged. A click opens the difference beside the list or in its place. "Show the file" leads to the file itself, which isn't read before.
 - **This thread:** only what this thread's calls have changed, from what the cards already know. Each file lists its changes one by one, with ↑ and ↓.
@@ -108,7 +108,7 @@ Under General, "On this computer":
 | A file name on a card that changed it opens | The change. Or: The file |
 | List new files that Git doesn't know yet | Yes |
 | Unchanged lines around a change | 3. Or: 1, 10, 25 |
-| Look for changes again | By itself. Or: After an agent's step, or When I click ↻ |
+| Look for changes again | By itself. Or: After an agent's step, or When I click Look again |
 
 ## Protocol
 

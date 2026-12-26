@@ -351,6 +351,11 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] `exit` and Ctrl+D close the tab. Run `sleep 5; exit 3` and wait: the tab stays and shows the code.
 - [ ] **Settings > General > Terminals**: another shell, fewer lines, and what happens to waiting ones. **Settings > Appearance**: the size of the text.
 - [ ] Look at it in light and dark.
+- [ ] Run `seq 5000`, press ⌘F and type `49`. The newest place comes first. Enter and ⌘G go to older ones, ⇧⌘G back. Escape goes back to the shell.
+- [ ] Run `echo https://example.com/some/path`. Hold ⌘ over it: a line below it. ⌘-click: the whole address is shown first. Open it. An ordinary click only selects.
+- [ ] Select an error, right-click it and choose **Put into the message**. It is in the message box as a block, and nothing was sent.
+- [ ] Do the same with `echo API_TOKEN=abc`. A question comes first.
+- [ ] Right-click in `htop` or in `vim` with `:set mouse=a`: the program gets it. With Shift, our menu opens.
 
 ## New: text files in messages
 
@@ -453,9 +458,15 @@ You need another machine. Tests can't log in with a real password.
 - [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
 - [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
 
+## New: icons on Linux
+
+- [ ] Every sign is there: the arrows of the menus in the header, ⋯ and + in the thread list, the crosses that close something, the arrows of folders, the ticks in Settings and the stars of models. No empty boxes.
+- [ ] Shortcuts are words, such as Ctrl+Enter.
+- [ ] A reply with `→ ✓ ★ 漢字`: which of them show? `fc-list | grep -c DejaVuSans.ttf` says whether the font is there that helps out. `sudo apt install fonts-dejavu-core` adds it.
+
 ## Not in this version
 
-Terminals can't search what was printed, open links, or put text into a message by themselves yet.
+A terminal doesn't open links that a program hides behind other words.
 
 
 The rest of the [small features](phases/small-features.md) is planned.
