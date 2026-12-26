@@ -221,7 +221,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message (the first half of part 2) is written, and not yet compiled or tested. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
+Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message (the first half of part 2) is built and tested in the same two ways. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -316,30 +316,37 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 
 What went through ACP has no place. So an earlier message of that time can't be edited, apart from the first one, and the app says why. The code is `packages/server/harness_versions.blood` and `OpenCode.branch`.
 
-**Undo with the files,** not built. `revert/stage` with `files: true` puts the files back to before a message, `DELETE …/revert` takes that back, and `revert/commit` makes it last. The plan:
+Tried with OpenCode 2.6.3 and pretend models on 26 December 2026 (`packages/e2e/opencode_tests.blood`, tag `real`). A copy has new message IDs and keeps the instructions and the model. It can also be made while the first one works. For an unknown message it is refused with 404. Later, OpenCode adds a note for the model to a copy, that it is one.
 
-1. "Go back to here, with the files" on one of the user's messages. The server asks `GET …/diff` for that message up to the last one, which changes nothing, and the app shows the files.
-2. After a yes, the files are put back, and the thread goes on as after editing, with the text of the message in the input.
-3. The version that is left behind stays. Choosing it doesn't bring its files back, and the app says so.
+**Undo with the files,** not built. What the real one does:
 
-It is refused while anything works. It is only offered if the user's OpenCode keeps snapshots: with `"snapshots": false` there is nothing to go back to.
+- It needs a git repository that is there when the program starts, and snapshots, which are on unless the user's settings say `"snapshots": false`. Without them it restores nothing, and doesn't say so: the list of files is empty.
+- `GET …/diff?from=&to=` lists the files with their changes, and changes nothing. `POST …/revert/stage` with `files: true` puts them back, also those that a command made. `DELETE …/revert` takes that back, and `revert/commit` makes it last.
+- **What the user changed since in one of these files is lost without a warning.** Files that only the user made stay.
+- A copy of the whole conversation knows the files' earlier states.
+- By its documentation, new files above 2 MiB, files that git ignores, and files outside the folder aren't kept, and it refuses while anything works. We didn't try these.
+
+The plan:
+
+1. "Go back to here, with the files" on one of the user's messages. The server asks for the list, and the app shows the files and says that later changes in them are lost. With an empty list there is nothing to agree to, and the app says why.
+2. After a yes, the whole conversation is copied, the files are put back in the copy, and that is made to last. The thread goes on as after editing, with the text of the message in the input.
+3. The version that is left behind stays whole. Choosing it doesn't bring its files back, and the app says so.
 
 **Sending during a reply,** not built. `POST …/prompt` with `delivery: "steer"` and `resume: false`. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply". Only for a harness that can `steer`.
 
-- The message is shown in the reply, at the place where OpenCode took it in. If the reply ends first, it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
+- OpenCode takes it into the running reply, also while a question is open, and it stands there as a message of the user. The app shows it at that place.
+- If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
 - Codex has the same with `turn/steer`, so the command in our protocol is for both.
 
-**To be found out with the real program,** all in one run:
+**One program for all threads,** not built. It will be a setting, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
 
-| Question | It decides |
-|---|---|
-| Does a copy have new message IDs, and the instructions, model and mode of the first? | Nothing in our plan needs the old IDs. The others are set again anyway |
-| Can a conversation be copied while it works? | Whether a copy in a new thread has to wait |
-| Does undo work without git, and with files that a command made? | What the app may promise |
-| Does it overwrite what the user changed in a file since? | Which warning the app shows |
-| Does a copy know the files' earlier states? | Whether undo works in the copy, or has to be done in the first conversation and taken back there |
-| Does a message without `resume` wait after the reply has ended? | Whether it can be taken back |
-| How much memory do 1, 3 and 6 threads take, in one program and in one each? | Whether sharing is worth it |
+| Threads | One program for each | One program for all |
+|---|---|---|
+| 1 | 186 MB | 186 MB |
+| 3 | 180 + 185 + 183, about 547 MB | 192 to 206 MB |
+| 6 | Not measured | Not measured |
+
+So sharing saves about 340 MB with three threads. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
 
 ## Codex
 
