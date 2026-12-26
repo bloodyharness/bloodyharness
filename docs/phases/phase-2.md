@@ -21,7 +21,7 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 
 - Any network port of our own.
 - Windows machines, 32-bit devices and starting at login.
-- Copying threads or keys between servers, and one list with the threads of all servers. The list is planned in [one list for all machines](one-list.md), with keys after a clear yes.
+- Copying threads or keys between servers, and one list with the threads of all servers. The list is planned in [one list for all machines](one-list.md). Keys stay where they are.
 
 ## Done when
 
@@ -298,7 +298,7 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 ## Left out for now
 
-- **Add my accounts from...**
+- **Add my accounts from...** The user decided on 2026-12-26 that [no key is copied](one-list.md#who-answers-on-a-new-machine).
 - The quiet offer of a newer build when the protocol version is the same. An update is offered only when the server is too old to talk to.
 - Hosts from your SSH config as suggestions.
 

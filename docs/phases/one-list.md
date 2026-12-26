@@ -1,6 +1,6 @@
 # One list for all machines
 
-Status: proposed, 2026-12-26. Nothing is built. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. Only the merging of the lists is written, and not tested yet. It changes how [remote servers](phase-2.md) look, not how they are reached.
 
 ## Goal
 
@@ -47,7 +47,7 @@ So **where a project lives is a property of the project**. There is one list, an
 
 - **A remote project shows its machine's name**, small, at the end of its row. Its place is always kept, so `⋯` on hover moves nothing.
 - **Connected is what one expects**, so it has no sign. `○` is not connected, and a blue dot is connecting. A tip says it in words, and so does VoiceOver.
-- **Projects stand in one order, the last used first**, wherever they are. The times come from each machine's own clock. One that lies in the future counts as now, so a wrong clock can't keep a project on top.
+- **Projects stand in one order, the last used first**, wherever they are. The times come from each machine's own clock. One that lies in the future counts as now, so it stands beside what was just used. A clock that is far ahead can still keep its projects near the top, because servers don't tell their time.
 - **Two projects with the same name** on two machines stay two projects.
 - **Chats** without a project are grouped by machine only if another machine has some. Pinned threads of all machines stand together.
 - **A machine without projects and chats isn't in the list**, only in Settings. If it was never read, for example because it wants a password, it has one row of its own with what to do.
@@ -131,51 +131,52 @@ The project decides. **New thread** and ⌘N make a chat on this computer. With 
 - Titles can say something about the work, so **Remember the lists of other machines** in Settings turns it off and deletes the files. It is on by default.
 - The file goes when the machine is removed or gets another address, because that may be another machine. A damaged file only means an empty list.
 
-## Accounts on a new machine
+## Who answers on a new machine
 
-A new machine has no accounts. When its New thread page would show the welcome, it asks instead:
+**Decided by the user on 2026-12-26: keys are not copied.** No key ever leaves the server that keeps it, and nothing in the app offers to copy one. Each machine works with the harnesses that are installed and logged in there, by hand. So a remote machine is ready when its owner has made it ready, and [the rule that keys never come out](../architecture/client-server.md#rules-to-follow-from-the-start) stays without an exception.
+
+The New thread page of a machine without provider accounts shows what is there:
 
 ```
-  Use your accounts on build-box too?
+  On build-box
 
-  ☑ OpenAI            with its key
-  ☑ Anthropic work    with its key
-  ☐ Ollama            would mean the Ollama on build-box
-  ☐ Google Cloud      signs in with a command. It must exist there
+  ┌──────────────────────────┐  ┌──────────────────────────┐
+  │ Claude Code              │  │ OpenCode                 │
+  │ Found on build-box       │  │ Found on build-box       │
+  └──────────────────────────┘  └──────────────────────────┘
 
-  The keys are stored on build-box. Its administrators can read them.
-  Later changes here don't go there by themselves.
-
-  [Not now]   [Use them there]        Set up another account · Use a harness
+  No accounts on build-box yet. Add one…
 ```
 
-- **Nothing is sent before the click**, Enter means "Not now", and the page never comes back after that. It stays at **Settings > Accounts > Copy from this computer…**.
-- An account goes with its address, its own models and their settings. One that is there already is left alone.
-- Only from this computer to another machine. Never between two others, and never back.
-- Logins of harnesses stay with their machine. The page says how to log in there, in the terminal of the app.
+- Choosing a harness is choosing who answers, as in the model menu.
+- **Add one…** opens the accounts of that machine. A key typed there is stored there.
+- If no harness is found either, the page says so, and that one has to be installed and logged in on that machine.
 
-**This needs a new decision.** Today keys go in and [never come out](../architecture/client-server.md#rules-to-follow-from-the-start), so the app can't copy one. Three ways:
+## Keeping our server up to date
 
-| Way | For | Against |
-|---|---|---|
-| **A new command to this computer's server** hands the chosen keys to the app, which passes them on | One click. The key is in no file, argument, variable or log on the way | It breaks a clear rule. Whoever reaches our socket can then ask for keys. But whoever can do that has your rights and can read `secrets.json` anyway. The server refuses programs that a model runs, which is [a hurdle and not a boundary](harnesses.md#the-server) |
-| **Copy all but the key**, and ask for each key once | The rule stays | You need each key again, which many keep nowhere else |
-| **Requests go through this computer**, so keys never leave it | Safest for keys | Work there stops when the laptop sleeps, which is what remote machines are for |
+The user allows the app to copy and update our own program without a question. So a machine whose server is too old for this app is updated by itself.
 
-Recommended: the first, and the second when the user says no to it or a server is too old.
+- **Only when nothing runs there.** The app asks the old server for its status first. While something runs, it waits and looks again, and the list says "Will be updated when its work is done", with **Update now**. Then the server is asked to stop `WhenQuiet`, so a reply that begins just then still ends well.
+- **It says so:** "Updating the server on build-box…" in the list, and afterwards one line that can be closed, with the version.
+- **Only to a newer version, never back.** The program is checked before it replaces the old one, as [today](phase-2.md). If it fails, the old one stays, the list says why, and the app doesn't try again by itself with the same version.
+- **Only our own program in `~/.bloodyharness/bin`,** and only where the login works without asking. The first installation on a machine always asks. A server reached by a command of your own is never replaced.
+- **Setting for each machine:** "Update the server there": **By itself** (default) or **Ask first**.
+- **If two computers use one machine,** the app on the other may be too old afterwards. It then says that the server is newer and that this app needs an update.
+
+Updating a harness is something else: it changes a program of the user's, so it needs their yes each time. That is a separate task.
 
 ## Settings
 
-- **Machines** is a new page: every machine with its state, its projects, **Change**, **Test**, **Disconnect**, **Update**, **Remove**, "Connect when the app starts" and "Remember the lists". It also adds a machine without a project.
+- **Machines** is a new page: every machine with its state, its projects, **Change**, **Test**, **Disconnect**, **Update**, **Remove**, "Connect when the app starts", "Update the server there" and "Remember the lists". It also adds a machine without a project.
 - **Pages of this computer:** Appearance, Notifications, Machines.
 - **Pages of one machine:** Accounts, Harnesses, Permissions, Prompts, Terminals and the rest. They have a line at the top, "For: build-box ▾", if there is more than one. They open for the machine of the open thread.
 
 ## Data
 
 - **No stored format of a server changes.** Projects, threads and settings stay as they are, so older apps still work with them.
-- `servers.json` gets nothing new. "Connect when the app starts" and "Not now" go into the app's own settings, as optional fields.
+- `servers.json` gets nothing new. "Connect when the app starts" and "Update the server there" go into the app's own settings, as optional fields.
 - New is only the folder `known/`.
-- The first way for accounts adds one command with its name in `Welcome.features`. The version of the protocol stays.
+- No new command, and the version of the protocol stays.
 
 ## Memory and speed
 
@@ -207,31 +208,37 @@ To be measured with five machines and 2,000 threads each, before the first step 
 Each can be released.
 
 1. **One list.** All machines connect at the start, projects and threads of all in one list, choosing a thread shows its machine. "Add a project" asks which known machine. Filter, unread, next thread, and threads and projects in ⌘K cover all. Page "Machines" in place of the menu, with today's form.
-2. **Another machine while adding a project:** the one dialog from the address to the folder.
-3. **Machines that aren't there:** the last known lists, what needs you in the list, opening a thread connects.
-4. **Accounts on a new machine.**
+2. **Another machine while adding a project:** the one dialog from the address to the folder, and the New thread page with the harnesses found there.
+3. **Our server is kept up to date** by itself.
+4. **Machines that aren't there:** the last known lists, what needs you in the list, opening a thread connects.
 5. **The rest of the table:** words in messages, archive, reports, "For: … ▾" in Settings.
 
-After steps 1 and 2 the user can work with local and remote projects side by side. Step 4 may come before 3 if entering keys again hurts more than an empty list at the start.
+Steps 1 and 2 are what the user asked for, so they stay small and come soon after each other. Step 1 begins with measuring the wake-ups of remote connections. If there are 50 a second for each, removing them belongs to it. Until step 4, a machine that can't be reached at the start has one row of its own in the list.
 
 ## Tests
 
 - Several servers in memory, as the screens have now: two with the same thread and project IDs, one that never answers, one with a wrong clock, one that wants a password, one that is removed or moved while it is shown.
 - Nothing typed, chosen, copied or deleted for one machine reaches another. That includes several selected threads.
 - The start with five dead machines, with real time limits, through `Fleet`.
-- No key in a file, argument, variable, log or error, and none sent before the click or after "Not now".
+- Nothing in the app reads a key from one machine or sends one to another.
+- An update by itself: only when nothing runs, never to an older version, never with a question, never for a command, once for each version, and not with "Ask first".
 - The known list holds only what the table says. It is gone after removing the machine or changing its address.
 - By hand: a real LAN machine from "Add a project…" to the first reply, without opening another page.
 
 ## Left out
 
+- Copying keys, by the user's decision above.
+- Updating a server that is older but still understands this app. The app only learns that it is another build.
 - Moving or copying a project or thread between machines.
 - Suggestions from your SSH config. Good for the address field later.
 - Marking what happened while the app was closed as unread. The known list would make that possible.
 
-## Questions
+## Decided
 
-1. **May this computer's server hand keys to the app**, after a clear yes? Recommended: yes. It changes a rule, so it needs the user's own answer.
-2. **May the titles of other machines' threads be kept on this computer?** Recommended: yes, with the switch.
-3. **Connect to every machine at the start?** Recommended: yes. It starts our server there.
-4. **Does New thread without a project always mean this computer?** Recommended: yes. The other way is the machine of the open thread, which is easy to overlook.
+| Question | Answer |
+|---|---|
+| Copying keys to another machine | No, by the user |
+| Titles of other machines' threads on this computer | Yes, with the switch, in a file only you can read. The user was told and hasn't answered |
+| Connecting to every machine at the start | Yes, with a switch for each, and never asking anything unattended |
+| New thread without a project | On this computer. Inside a project, on its machine |
+| Updating our own server on other machines | By itself, by the user |
