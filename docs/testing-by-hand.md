@@ -232,10 +232,10 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] Send `goes-on`. The reply ends, and the thread still shows as working. Stop ends it.
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
 - [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
-- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered.
+- [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered. `agents` shows two subagents, and `colour` a form of an MCP server.
 - [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
 - [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
-- [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set.
+- [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set. `team` shows a subagent, `colour` a form of an MCP server and `web` a search.
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
@@ -474,6 +474,13 @@ You need another machine. Tests can't log in with a real password.
 - [ ] **Update all…** asks once for all machines, and says what it leaves out and why.
 - [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
 - [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
+
+## New: questions that wait across a restart
+
+- [ ] Ask one of your own models for a command, and don't answer. **Settings > General > Stop the server… > Stop now**, then connect again. The thread shows at once that it waits for you, and the card asks again. **Allow** runs the command once.
+- [ ] The same with an edit, and change the file yourself while no server runs. Nothing is asked then: the model hears that the file has changed, reads it again and goes on. That needs no yes, but it does ask before the next edit.
+- [ ] The same with Claude Code, Codex or OpenCode. The reply says that the server was ended before you answered. **Continue** goes on in the same conversation. Look whether it asks again: the pretend ones can't tell us that.
+- [ ] Leave a question until the next day. The card says when it was asked.
 
 ## New: icons on Linux
 

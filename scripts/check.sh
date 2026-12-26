@@ -25,16 +25,21 @@ subject() { [ -z "$(git status --porcelain)" ] && echo "$(git rev-parse 'HEAD^{t
 before=$(subject)
 
 began=$(date +%s)
+began_at=$(date "+%Y-%m-%d %H:%M:%S")
 # Swap in use (on a Mac) and what Blood's own processes take together, in MB, every few seconds.
 swap() { sysctl -n vm.swapusage 2>/dev/null | sed 's/.*used = \([0-9]*\).*/\1/' | grep . || echo 0; }
 while :; do echo "$(swap) $(ps -axo rss=,comm= | awk '$2 ~ /blood$/ { sum += $1 } END { print int(sum / 1024) }')"; sleep 3; done >"$work/memory" &
 memory_log=$!
 failed=""
+failed_tests=""
 # Prints one part's output, then notes whether it failed. $1: name, $2: exit status.
 report() {
     echo "== $1"
     grep -v -e '^$' -e '^()$' -e '^  pass ' "$work/$1.log"
-    [ "$2" -eq 0 ] || failed="$failed $1"
+    [ "$2" -eq 0 ] && return
+    failed="$failed $1"
+    failed_tests="$failed_tests$(sed -n "s/^  rerun: blood test '\(.*\)' --engine .*/  $1: \1/p" "$work/$1.log" | sed "s/'\\\\''/'/g")
+"
 }
 
 # First and alone: it takes in changed files. A test run that is under way when that happens gives up
@@ -55,7 +60,8 @@ if ! cp -Rc .blood/store-main "$e2e_store" 2>/dev/null && ! cp -R --reflink=alwa
 fi
 
 # These don't affect each other. The end-to-end tests need the build.
-"$timed" tests blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore --slowest 30 --self-profile-trace build/tests.trace >"$work/tests.log" 2>&1 &
+# But they share this computer, so a test has more than the usual 30 s. Those that measure time run alone, below.
+"$timed" tests blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore --timeout 120 --slowest 30 --self-profile-trace build/tests.trace >"$work/tests.log" 2>&1 &
 tests=$!
 { scripts/build.sh && "$timed" mock-harness blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?
@@ -90,7 +96,11 @@ echo
 awk 'NR == 1 { first = $1 } { last = $1; if ($1 > most) most = $1; if ($2 > blood) blood = $2 }
     END { print "memory: swap " first " MB before, " last " MB after, " most " MB at most. Blood at most " blood " MB at once" }' "$work/memory"
 echo "time: the whole check $(($(date +%s) - began)) s"
+# A failure stays one, whatever the Mac did. This only says where to look first.
+slept=$(scripts/slept.sh "$began_at")
+[ -z "$slept" ] || echo "$slept"
 if [ -n "$failed" ]; then
+    [ -z "$(echo "$failed_tests" | tr -d ' \n')" ] || { echo "Failed tests:"; echo "$failed_tests" | grep .; }
     echo "FAIL:$failed"
     exit 1
 fi

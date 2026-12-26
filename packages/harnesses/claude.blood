@@ -15,7 +15,7 @@ const CLAUDE_LEAST: Vec<u64> = [2, 1, 295]
 enum Said {
     /// The first message of a run, apart from those of hooks that run at the start.
     /// `skills` are the names of all that can be called now.
-    Begins { session: str, mode: str, effort: str, commands: Vec<protocol.HarnessCommand>, skills: Vec<str> },
+    Begins { session: str, mode: str, effort: str, commands: Vec<protocol.HarnessCommand>, skills: Vec<str>, failed_servers: Vec<str> },
     /// A message of the model begins, with so many tokens to read.
     Message { id: str, used: u64 },
     /// It begins to write a call, whose input comes later.
@@ -24,11 +24,14 @@ enum Said {
     ThinkingPiece { text: str },
     /// Why the message ends, and what it wrote.
     Stopping { reason: str, usage: protocol.Usage },
-    /// One finished part of a message, with all of it. `nested` when a subagent wrote it.
-    Whole { id: str, nested: bool, problem: str, parts: Vec<Piece> },
+    /// One finished part of a message, with all of it. `parent` is the call of the subagent that wrote it, or empty.
+    Whole { id: str, parent: str, problem: str, parts: Vec<Piece> },
     Results { results: Vec<CallResult> },
     /// All that runs in the background now, in its words, and whether a subagent is among it.
     Background { tasks: Vec<str>, has_agent: bool },
+    /// The subagent of this call goes on in the background, or has ended there, with a word about how.
+    Leaves { call: str },
+    Comes { call: str, failed: bool, text: str },
     Ended { end: RunEnd },
     /// One that we don't know, or don't need.
     Other,
@@ -62,12 +65,12 @@ fn read_said(bytes: [u8]) -> Said {
     let nested = n.get("parent_tool_use_id") is .Some(p) && p.is_str()
     match text_at(n, "type", 100) {
         "" => .Nonsense
-        "system" => match text_at(n, "subtype", 100) { "init" => read_beginning(n), "background_tasks_changed" => read_background(n), _ => .Other }
+        "system" => match text_at(n, "subtype", 100) { "init" => read_beginning(n), "background_tasks_changed" => read_background(n), "task_started" | "task_notification" => read_task(n), _ => .Other }
         // Only the main conversation streams (`agent-sdk/streaming-output`).
         "stream_event" => if nested { .Other } else if n.get("event") is .Some(e) { read_event(e) } else { .Other }
         "assistant" => {
             let .Some(m) = n.get("message") else { return .Other }
-            .Whole { id: text_at(m, "id", MAX_ID), nested, problem: text_at(n, "error", 100), parts: read_pieces(m) }
+            .Whole { id: text_at(m, "id", MAX_ID), parent: if nested { text_at(n, "parent_tool_use_id", MAX_ID) } else { "" }, problem: text_at(n, "error", 100), parts: read_pieces(m) }
         }
         "user" => if n.get("message") is .Some(m) { .Results { results: read_results(m) } } else { .Other }
         "result" => .Ended { end: read_end(n) }
@@ -79,7 +82,24 @@ priv fn read_beginning(n: std.json.DocNode) -> Said {
     let in_terminal = texts_in(n.get("terminal_slash_commands"))
     // They are names only (`agent-sdk/typescript`, SDKSystemMessage).
     let commands = [protocol.HarnessCommand { name: name.clone() } for name in texts_in(n.get("slash_commands")) if !in_terminal.contains(name) && !name.contains(" ")]
-    .Begins { session: text_at(n, "session_id", MAX_ID), mode: text_at(n, "permissionMode", 100), effort: text_at(n, "effort", 100), commands, skills: all_names(n) }
+    .Begins { session: text_at(n, "session_id", MAX_ID), mode: text_at(n, "permissionMode", 100), effort: text_at(n, "effort", 100), commands, skills: all_names(n), failed_servers: failed_servers(n) }
+}
+
+/// Only those that failed. One that waits for a login is often one that nobody wants.
+priv fn failed_servers(n: std.json.DocNode) -> Vec<str> {
+    let found: Vec<str> = []
+    let .Some(list) = n.get("mcp_servers") else { return found }
+    let all = list.elems()
+    while list.is_array() && found.len() < MAX_LIST && all.next(list) is .Some(s) { let name = line_at(s, "name"); if text_at(s, "status", 100) == "failed" && !name.is_empty() { found.push(name) } }
+    found
+}
+
+/// `agent-sdk/typescript`, SDKTaskStartedMessage and SDKTaskNotificationMessage.
+priv fn read_task(n: std.json.DocNode) -> Said {
+    let call = text_at(n, "tool_use_id", MAX_ID)
+    if call.is_empty() || is_true(n.get("ambient")) { return .Other }
+    if text_at(n, "subtype", 100) == "task_started" { return if is_true(n.get("is_backgrounded")) { .Leaves { call } } else { .Other } }
+    .Comes { call, failed: text_at(n, "status", 100) != "completed", text: start_and_end(any_text(n, "summary"), MAX_OUTPUT) }
 }
 
 /// As they are, because what is asked about later is compared with them.
@@ -227,8 +247,33 @@ fn written_path(name: str, input: str) -> Option<str> {
 @derive(Eq, Show)
 enum Before { Nothing, Text { text: str }, Unreadable }
 
-/// A call for people. `input` is JSON.
-fn claude_call(id: str, name: str, input: str, nested: bool, before: Before) -> CallChange {
+/// `notes: write` out of `mcp__notes__write` (`mcp`, tool names). `.None` for any other tool.
+priv fn mcp_name(name: str) -> Option<str> {
+    if !name.starts_with("mcp__") { return .None }
+    let rest = name[5..name.len()].clone()
+    let at = std.text.find(rest, "__") ?? return .None
+    if at == 0 || at + 2 >= rest.len() { .None } else { .Some("${rest[0..at]}: ${rest[at + 2..rest.len()]}") }
+}
+
+/// Whether a tool starts a subagent (`agent-sdk/typescript`, Agent).
+fn is_agent_tool(name: str) -> bool { name is "Agent" | "Task" }
+
+/// What a subagent is called: the name that Claude gave it, or else its kind.
+fn agent_name(input: str) -> str {
+    let doc = try { std.json.Doc.parse(input)? } catch { _ => return "" }
+    let name = line_at(doc.root(), "name")
+    if name.is_empty() { line_at(doc.root(), "subagent_type") } else { name }
+}
+
+/// What a subagent reports with the tool for that (`tools-reference`, SubagentHandback).
+fn handed_back(name: str, input: str) -> Option<str> {
+    if name != "SubagentHandback" { return .None }
+    let doc = try { std.json.Doc.parse(input)? } catch { _ => return .None }
+    .Some(any_text(doc.root(), "message"))
+}
+
+/// A call for people. `input` is JSON. `who` made it, such as "Subagent Explore", or nobody but Claude itself.
+fn claude_call(id: str, name: str, input: str, who: str, before: Before) -> CallChange {
     let call = CallChange { id: id.clone(), name: .Some(name.clone()), kind: .Some(kind_of_tool(name)) }
     let title = name.clone()
     let shown = input.clone()
@@ -239,6 +284,9 @@ fn claude_call(id: str, name: str, input: str, nested: bool, before: Before) -> 
             let line = line_at(n, key)
             if !line.is_empty() { title = line; break }
         }
+        // Its server and its name say more than one of its arguments.
+        if mcp_name(name) is .Some(tool) { title = tool }
+        if is_agent_tool(name) { let kind = agent_name(input); let task = line_at(n, "description"); title = "Start ${if kind.is_empty() { "a subagent" } else { "subagent $kind" }}${if task.is_empty() { "" } else { ": $task" }}" }
         let path = any_text(n, "file_path")
         if path.is_empty() { path = any_text(n, "notebook_path") }
         if !path.is_empty() { call.paths = .Some([one_line(path)]); if path.len() > MAX_LINE { call.partial = true } }
@@ -258,7 +306,7 @@ fn claude_call(id: str, name: str, input: str, nested: bool, before: Before) -> 
             if to.len() + (from ?? "").len() > MAX_COMPARED { call.diff = .Some(("[The change is too large to show]\n", true)) } else { call.diff = .Some(tools.show_change(shortened(path, MAX_LINE), from, to, MAX_DIFF)) }
         }
     }
-    call.title = .Some(if nested { "Subagent: $title" } else { title })
+    call.title = .Some(if who.is_empty() { title } else { "$who: $title" })
     call.input = .Some(tools.visible(shortened(shown, MAX_INPUT)))
     call.partial = call.partial || shown.len() > MAX_INPUT
     call
@@ -271,6 +319,7 @@ priv fn kind_of_tool(name: str) -> protocol.HarnessToolKind {
         "Bash" | "PowerShell" | "Monitor" => .Run
         "Glob" | "Grep" | "LS" | "ToolSearch" => .Search
         "WebFetch" | "WebSearch" => .Fetch
+        "Agent" | "Task" => .Think
         _ => .Other
     }
 }
@@ -312,8 +361,8 @@ struct Asked {
     choices: Vec<protocol.AnswerChoice> = []
     /// What to remember with some of the choices, as JSON.
     kept: Vec<(str, str)> = []
-    /// A subagent asks (`hooks`, "Common input fields").
-    nested: bool = false
+    /// The subagent that asks (`hooks`, "Common input fields"), or nobody.
+    who: str = ""
 }
 
 const ALLOW: str = "allow"
@@ -327,7 +376,7 @@ fn read_asked(text: str, folder: str) -> Option<Asked> {
     let tool = line_at(n, "tool_name")
     if tool.is_empty() { return .None }
     let .Some(input) = n.get("tool_input") else { return .None }
-    let a = Asked { tool, input: std.text.from_utf8_lossy(input.raw_bytes()), nested: n.get("agent_id") is .Some(_) }
+    let a = Asked { tool, input: std.text.from_utf8_lossy(input.raw_bytes()), who: if n.get("agent_id") is .Some(_) { subagent(line_at(n, "agent_type")) } else { "" } }
     let r = Rest {}
     // Documented ones that say nothing about what it would do. Who asks and which server it is for aren't among them.
     r.fields(n, ["session_id", "transcript_path", "cwd", "permission_mode", "hook_event_name", "tool_name", "tool_input", "permission_suggestions", "prompt_id", "scratchpad_dir", "effort", "model", "context_window"])
@@ -352,6 +401,27 @@ fn read_asked(text: str, folder: str) -> Option<Asked> {
     a.is_whole = r.is_whole && r.text.len() <= MAX_INPUT
     a.more = start_and_end(r.text, MAX_INPUT)
     .Some(a)
+}
+
+fn subagent(name: str) -> str { if name.is_empty() { "Subagent" } else { "Subagent $name" } }
+
+/// What the hook gets when an MCP server asks something (`hooks`, "Elicitation input").
+fn read_elicitation(text: str) -> Option<Option<Form>> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    if text_at(doc.root(), "hook_event_name", 100) != "Elicitation" { return .None }
+    .Some(read_form(doc.root(), "mcp_server_name", "requested_schema"))
+}
+
+/// What the hook prints then (`hooks`, "Elicitation output"). `.None` gives no answer.
+fn form_decision(answers: Option<Vec<(str, str)>>) -> str {
+    let said = if answers is .Some(all) { "\"accept\",\"content\":${form_content(all)}" } else { "\"decline\"" }
+    "{\"hookSpecificOutput\":{\"hookEventName\":\"Elicitation\",\"action\":$said}}"
+}
+
+/// Anything that isn't an answer to a form is a no.
+fn only_form_decision(answer: str) -> str {
+    let doc = try { std.json.Doc.parse(answer)? } catch { _ => return form_decision(.None) }
+    if doc.root().get("hookSpecificOutput") is .Some(o) && text_at(o, "hookEventName", 100) == "Elicitation" { answer.clone() } else { form_decision(.None) }
 }
 
 /// What a suggestion would remember, in words that leave nothing out. `.None` when we don't know all that it means
@@ -462,7 +532,7 @@ priv fn is_same_node(a: std.json.DocNode, b: std.json.DocNode, depth: u64) -> bo
 /// and before it goes into a worktree, and doesn't take up settings, skills, commands or agents of the project that change while
 /// it runs (`hooks`, "PreToolUse" and "ConfigChange"): the user agreed to those that were there at the start.
 fn hook_settings(program: str, socket: str, guards: bool) -> str {
-    let all = "${hook_entry("PermissionRequest", "*", program, socket, "")},${hook_entry("SessionStart", "*", program, socket, START_HOOK)}"
+    let all = "${hook_entry("PermissionRequest", "*", program, socket, "")},${hook_entry("SessionStart", "*", program, socket, START_HOOK)},${hook_entry("Elicitation", "*", program, socket, FORM_HOOK)}"
     if guards { all = "$all,${hook_entry("PreToolUse", "Skill|EnterWorktree", program, socket, TOOL_HOOK)},${hook_entry("ConfigChange", "project_settings|local_settings|skills", program, socket, CHANGE_HOOK)}" }
     "{\"hooks\":{$all}}"
 }

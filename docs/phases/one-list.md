@@ -4,7 +4,7 @@ Status: agreed, 2026-12-26. All five steps are built. It changes how [remote ser
 
 ## What became different while building
 
-- **The foot of the sidebar** keeps its status line ("2 of 3 machines connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K leads there too.
+- **The foot of the sidebar** keeps its status line ("2 of 3 connected") and has one more row, **Machines**. That opens a dialog over the window, not a page in Settings. ⌘K leads there too.
 - **Settings** are those of one machine, and "For: … ▾" at the top names it. Another choice shows the same page of that machine. Closing Settings leads back to where you were. Notifications, updates and the look of the app are the same for all, so "For" isn't there.
 - **Reports** has one "For: … ▾" for both Export and Delete, not a name on each. Choosing one machine in the filter chooses it there too. The Reports button in **Machines** opens the page with that filter set.
 - **Adding up** happens in the app: each server counts its own records, and none learns of the others. What was read before a connection was lost still counts.
