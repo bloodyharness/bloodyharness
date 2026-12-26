@@ -1,6 +1,6 @@
 # Updates
 
-Status: agreed, 2026-12-26. The part below the page (protocol, server, harnesses) is written, but was never compiled or run. The page isn't written. Updating our own server by itself is step 3 of the one list for all machines. This page shows it, in the same words as a harness.
+Status: built, 2026-12-26, with pretend programs. None of the real update commands was ever run by us, and the two public lists were never asked by a server of ours. Updating our own server by itself is step 3 of the one list for all machines. This page shows its state, and its button leads to the question that Machines asks, too.
 
 ## Goal
 
@@ -11,25 +11,30 @@ One page says for every machine which version of our server and of each harness 
 **Settings > Updates**, one page for all machines:
 
 ```
-Updates                                     [Check now]   [Update all…]
-Checked today at 14:05
+[Check now] [Update all…]
+Looked for new versions 26 Dec 2026, 08:20 UTC
 
 This computer
-  BloodyHarness server    0.1.0                Up to date
+  BloodyHarness server    Came with this app
   Claude Code             2.1.300 → 2.1.323    [Update…]
-  OpenCode                2.6.3 → 2.6.7        [Update…]
-  Goose                   1.64.0               Up to date
+  Goose                   1.64.0, up to date   [Update…]
 
 build-box
-  BloodyHarness server    0.0.9 → 0.1.0        Will be updated when its work is done
-  Codex                   0.179.0 → 0.180.0    Works in 1 thread    [Update…]
-  Mine                    1.2                  Newest version not known
+  BloodyHarness server    Works with this app
+  Codex                   0.179.0 → 0.180.0    [Update…]
+  It works in 1 thread now, so it can't be updated.
+  Mine                    Version not known
+  We don't know how it is updated. You can write the command into its settings.
 
-pi                        Not connected        [Connect]
+old-box
+  BloodyHarness server    Older than this app  [Update…]
+
+pi
+  BloodyHarness server    Not connected        [Connect]
 ```
 
 - **Update…** opens the question: the machine, the program's full path, both versions, and the command exactly as it will run. Only the button there starts it.
-- **Update all…** opens the same question with every command, grouped by machine, each with a check mark that can be taken away. Below it stands what is left out and why: not connected, works at the moment, needs an administrator, no known command.
+- **Update all…** opens the same question with every command, grouped by machine, each with a button to leave it out. Below it stands what is left out and why: not connected, works at the moment, needs an administrator, no known command.
 - **While it runs,** the row shows its state, without its output. Afterwards it says "2.6.3 → 2.6.7", or that it failed, and the end of the output can be opened. Test runs then by itself. It asks no model.
 - **Entries that share a program** are one row. What counts is the program's real path.
 - An old server that can't do this says "Update the server first".
@@ -94,13 +99,13 @@ None of these was ever run by us. Without a command, there is a link to the vend
   - npm's public list for Claude Code, Codex and Crush, which that file doesn't have itself
 - **Nobody learns what is installed.** The requests are always the same four, whatever is there. They name no version, no machine and no user. Who runs those lists sees the network address and that somebody asks.
 - **The list can be behind.** If the installed version is newer than "newest", it is up to date. If an update changes nothing, for example because Claude Code follows its stable channel, the row says "Its own command found nothing newer", which isn't a failure.
-- **Update…** also stays reachable in the row's menu when no newer version is known.
-- **Setting "Look for new versions":** **When I open this page** (default, at most once a day unless you press **Check now**), **Only when I click**, or **Once a day**. The last one puts a small mark on Settings, never a question. None of them ever updates.
-- **The addresses of both lists** are settings, for a company with its own copy of npm's list.
+- **Update…** also stays when no newer version is known, only without the colour.
+- **Setting "Look for new versions":** **When I open this page** (default, at most once a day while the app runs, unless you press **Check now**), **Only when I click**, or **Once a day**. The last one puts a small mark on Settings, never a question. None of them ever updates.
+- **The addresses of both lists** are settings behind **Which lists…**, for a company with its own copy of npm's list. This computer's server keeps them.
 
 ## Data
 
-- A feature `updates`, so that older servers and apps go on working. Commands to look, to update and to stop, and one event for the progress.
+- A feature `update-harnesses`, so that older servers and apps go on working. Commands to look, to update and to stop, and one event for the progress.
 - The table of known harnesses gets the update command and the names in the two sources.
 - `HarnessEntry` gets the optional update command.
 - Nothing secret is involved. Output is cleaned like that of a command, and the update command doesn't get an entry's hidden values in its environment, so it can't print them.

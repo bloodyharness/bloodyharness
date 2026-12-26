@@ -387,6 +387,18 @@ You need another machine. Tests can't log in with a real password.
 - [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
 - [ ] Filter, archive and ⌘K find threads of all machines.
 
+## New: updates
+
+`build/latest/bloodyharness --demo` shows all of it with pretend harnesses. In the real app, **Update** really runs the command that it shows.
+
+- [ ] **Settings > Updates** lists every machine with our server and the program of each harness, with the installed and the newest version.
+- [ ] **Update…** shows the exact command first. **Cancel** and Escape change nothing.
+- [ ] After an update, the row says from which version to which, and **Show its output** what the command printed. A thread of that harness goes on.
+- [ ] While a harness writes a reply, it can't be updated.
+- [ ] **Update all…** asks once for all machines, and says what it leaves out and why.
+- [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
+- [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
+
 ## Not in this version
 
 Terminals can't search what was printed, open links, or put text into a message by themselves yet.
