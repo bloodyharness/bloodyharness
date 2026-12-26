@@ -1,0 +1,119 @@
+/// Making a file as it was before.
+///
+/// A copy of what is there now is kept first. Only then does the old text take its place, in the way in which a text
+/// is saved. So the file never misses, and keeps what belongs to it. In the Trash the copy has the file's name, but
+/// the Trash can't know where the file was.
+namespace tools
+
+priv fn put_file_back(locks: FileLocks, place: protocol.ToolPlace, own: Vec<str>, file: protocol.FileToPutBack) -> protocol.PutBack needs { SystemCalls, Trash, std.sys.Fs } fails { protocol.Error } {
+    if file.now.is_none() && file.text_in.is_some() { make_way(place, own, file.path)? }
+    let at = find_spot(place, own, file.path)?
+    provide { SystemBelongings } { with_lock(locks, at.path, { => put_spot_back(at, file)? })? }
+}
+
+/// The folders around it may be gone too. Nothing is made through a link.
+priv fn make_way(place: protocol.ToolPlace, own: Vec<str>, path: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let around = ""
+    for name in std.text.split(std.path.parent(path) ?? "", "/") {
+        if name.is_empty() { continue }
+        around = if around.is_empty() { name.clone() } else { "$around/$name" }
+        let at = find_spot(place, own, around)?
+        let st = match try std.sys.Fs.stat(at.path) {
+            .Ok(st) => st
+            .Err(e) => { if !(e.kind is .NotFound) { fail problem("Can't open", at.shown, e.kind) }; let _ = take_name(at, true)?; spot_info(at)? }
+        }
+        if !(st.kind is .Dir) { fail wrong("${visible_name(at.shown)} isn't a folder any more") }
+    }
+}
+
+/// The caller holds the file's lock.
+priv fn put_spot_back(at: Spot, file: protocol.FileToPutBack) -> protocol.PutBack needs { Belongings, Trash, std.sys.Fs } fails { protocol.Error } {
+    if !is_unmoved(at.around) { fail is_replaced(at) }
+    let there = try std.sys.Fs.stat(at.path)
+    let .Some(now) = file.now else {
+        if there.is_ok() { return .Changed }
+        let .Some(text_in) = file.text_in else { return .Done { version: .None, ran: false } }
+        if !(save_new(target_of(at), text_in)? is .Saved { .. }) { return .Changed }
+        return finish(at, file.runs, false)
+    }
+    let .Ok(st) = there else { return .Changed }
+    if !(st.kind is .File) || version_of(st) != now { return .Changed }
+    let ran = (st.mode.to_u32() & 0o100) != 0
+    let .Some(text_in) = file.text_in else { return put_away(at, file.keep, ran)? }
+    if content_hash(at.path, at.shown)? == content_hash(text_in, at.shown)? { return finish(at, file.runs, ran) }
+    if !keep_copy(at, st, file.keep)? { return .NoTrash }
+    let saved = try save_held(target_of(at), protocol.FileToSave { path: file.path.clone(), text_in: text_in.clone(), end: protocol.SaveEnd { based_on: .Some(now.clone()) } })
+    match move saved {
+        .Ok(.Saved { .. }) => finish(at, file.runs, ran)
+        .Ok(.NotSaved { kept: .Some(name), .. }) => .Unsure { message: "Another program wrote to ${visible_name(at.shown)} at the same moment. What one of them wrote is in ${visible_name(name)} beside it" }
+        .Ok(_) => .Changed
+        // A full disk can cut a file that can't be replaced in one step.
+        .Err(e) => if (try std.sys.Fs.stat(at.path)) is .Ok(s) && version_of(s) == now { fail e } else { .Unsure { message: e.message } }
+    }
+}
+
+priv fn target_of(at: Spot) -> Target { Target { path: at.path.clone(), shown: at.shown.clone(), outside: false, secret: false, unsure: false } }
+
+/// The file goes and nothing takes its place.
+priv fn put_away(at: Spot, keep: protocol.KeepCopy, ran: bool) -> protocol.PutBack needs { Trash, std.sys.Fs } fails { protocol.Error } {
+    if keep is .In { .. } {
+        let st = spot_info(at)?
+        let _ = keep_copy(at, st, keep)?
+    }
+    if delete_spot(at, !(keep is .Trash { .. }))? is .NotDone { .. } { .NoTrash } else { .Done { version: .None, ran } }
+}
+
+/// False if there is no Trash for it. `st` is the file that is meant.
+priv fn keep_copy(at: Spot, st: std.sys.Stat, keep: protocol.KeepCopy) -> bool needs { Trash, std.sys.Fs } fails { protocol.Error } {
+    let copy = match keep { .Trash { folder } => std.path.join(folder, std.path.file_name(at.path) ?? "file"), .In { at: path } => path.clone(), .Nothing => return true }
+    let is_made = false
+    let done = try {
+        // Only for the user, whatever is in it.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(copy), .CreateNew, 0o600)?
+        is_made = true
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = copy_text(at.path, fd)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.stat(at.path)?
+    }
+    let is_whole = done is .Ok(after) && version_of(after) == version_of(st)
+    if !is_whole && is_made { std.sys.Fs.remove(copy) ?? () }
+    match move done {
+        .Err(e) => fail problem("Can't keep a copy of", at.shown, e.kind)
+        .Ok(_) => if !is_whole { fail protocol.Error { kind: .Busy, message: "${visible_name(at.shown)} was changed just now. Try again" } }
+    }
+    if keep is .In { .. } { sync_folder(copy); return true }
+    Trash.put(copy)
+}
+
+/// The text is there. Now the right to be run, for everyone who may read it, as Git does.
+priv fn finish(at: Spot, runs: Option<bool>, ran: bool) -> protocol.PutBack needs { std.sys.Fs } {
+    let done = try {
+        let fd = std.sys.Fs.open(at.path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let mode = std.sys.Fs.stat_fd(fd)?.mode.to_u32() & 0o7777
+        let wanted = if runs is .Some(on) { if on { mode | ((mode & 0o444) >> 2) } else { mode & 0o7666 } } else { mode }
+        if wanted != mode { std.sys.set_file_mode(fd, wanted)? }
+        std.sys.Fs.stat_fd(fd)?
+    }
+    match move done { .Ok(st) => .Done { version: .Some(version_of(st)), ran }, .Err(e) => .Unsure { message: problem("Can't change", at.shown, e.kind).message } }
+}
+
+/// Reads a file piece by piece, and answers with its version. `.None` if it isn't an ordinary file, or changed
+/// while it was read. So whatever `each` was given belongs to that version.
+pub fn read_version(path: str, each: |[u8]| -> ()) -> Option<str> needs { std.sys.Fs } {
+    let read = try {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = std.sys.Fs.stat_fd(fd)?
+        if !(before.kind is .File) { return .None }
+        let piece = std.bytes.Bytes.new()
+        loop {
+            piece.clear()
+            if std.sys.Fs.read_some(fd, mut piece)? == 0 { break }
+            each(piece)
+        }
+        (version_of(before), version_of(std.sys.Fs.stat_fd(fd)?))
+    }
+    if read is .Ok(r) && r.0 == r.1 { .Some(r.0.clone()) } else { .None }
+}
