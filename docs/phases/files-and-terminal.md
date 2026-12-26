@@ -359,7 +359,7 @@ Pictures that a Markdown file points to aren't loaded: one from the web would te
 
 ### PDF: the design
 
-Accepted on 2026-12-26. macOS comes first, then Linux.
+Accepted on 2026-12-26. Built for macOS. Linux comes next, and until then it says there that PDFs can't be shown.
 
 A PDF is the most dangerous file that the panel would open. It holds fonts, pictures and compressed data in many formats, and their readers have had many security holes. So these are the rules:
 
@@ -396,7 +396,11 @@ A PDF is the most dangerous file that the panel would open. It holds fonts, pict
 | Hostile: a picture of 400 million points in 0.4 MB | 554 ms | 1,614 MB |
 | Hostile: forms in each other, a billion squares | ended after 10 s | |
 
-So besides the 10 seconds there is a limit of **500 MB**. The app watches both from outside and ends the process, so they don't depend on it. Only one page is drawn at a time in a window, and a page that was scrolled away is given up.
+The built app as the helper takes 30 to 130 ms for a page from start to end, and 13 to 34 MB.
+
+So besides the 10 seconds there is a limit of **500 MB**. The app watches both from outside and ends the process, so they don't depend on it. Only one page is drawn at a time in a window, and a page that was scrolled away is given up. At most 10,000 pages are shown. Finding their sizes ends after 2 seconds, since it took 15 seconds in a file with 100,000 pages in one list. The other pages are then taken to be like the last one, and a page of another shape is fitted into that.
+
+What can't be shown has **Show in Finder**, not "Open": the app never opens a project's file by its kind, because that could start something.
 
 ## Later
 
