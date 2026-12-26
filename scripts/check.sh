@@ -7,8 +7,13 @@ cd "$(dirname "$0")/.."
 # Short, because socket paths have a limit of about 100 bytes. Every server the end-to-end tests
 # start runs from inside this folder, so its path tells them from any other server.
 work=$(mktemp -d /tmp/bhe.XXXXXX) || exit 1
+# Test runs in one store of Blood's wait for each other, so the end-to-end tests have their own. Always this folder,
+# so that a check that was killed leaves at most one.
+e2e_store=$PWD/build/e2e-store
+
 end_servers() { pkill -9 -f "$work/" 2>/dev/null; }
-trap 'end_servers; rm -rf "$work"' EXIT
+memory_log=""
+trap 'end_servers; [ -z "$memory_log" ] || kill "$memory_log" 2>/dev/null; rm -rf "$work" build/e2e-store' EXIT
 trap 'exit 1' INT TERM HUP
 
 timed=$PWD/scripts/timed.sh
@@ -20,6 +25,10 @@ subject() { [ -z "$(git status --porcelain)" ] && echo "$(git rev-parse 'HEAD^{t
 before=$(subject)
 
 began=$(date +%s)
+# Swap in use (on a Mac) and what Blood's own processes take together, in MB, every few seconds.
+swap() { sysctl -n vm.swapusage 2>/dev/null | sed 's/.*used = \([0-9]*\).*/\1/' | grep . || echo 0; }
+while :; do echo "$(swap) $(ps -axo rss=,comm= | awk '$2 ~ /blood$/ { sum += $1 } END { print int(sum / 1024) }')"; sleep 3; done >"$work/memory" &
+memory_log=$!
 failed=""
 # Prints one part's output, then notes whether it failed. $1: name, $2: exit status.
 report() {
@@ -36,6 +45,15 @@ report check $?
 astray=$(find packages/app -mindepth 2 -name '*_tests.blood' -not -path 'packages/app/tests/*')
 [ -z "$astray" ] || printf 'Slow: tests of the app outside packages/app/tests, about 20 s more for each folder:\n%s\n' "$astray"
 
+# A copy made here has all that the check just took in, and takes no space on a Mac. Every end-to-end test still
+# really runs, see below. Without a copy they share the store, and only take longer.
+rm -rf "$e2e_store"
+if ! cp -Rc .blood/store-main "$e2e_store" 2>/dev/null && ! cp -R --reflink=always .blood/store-main "$e2e_store" 2>/dev/null; then
+    rm -rf "$e2e_store"
+    echo "The end-to-end tests have no store of their own"
+    e2e_store=.blood/store-main
+fi
+
 # These don't affect each other. The end-to-end tests need the build.
 "$timed" tests blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore --slowest 30 --self-profile-trace build/tests.trace >"$work/tests.log" 2>&1 &
 tests=$!
@@ -47,7 +65,7 @@ if [ $built -eq 0 ]; then
     cp build/bloodyharness build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
     BLOODYHARNESS_APP="$work/bloodyharness" BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
-        "$timed" e2e blood test --tag e2e --show-output --timeout 120 --slowest 30 --self-profile-trace build/e2e.trace >"$work/e2e.log" 2>&1
+        "$timed" e2e blood test --tag e2e --db "$e2e_store" --show-output --timeout 120 --slowest 30 --self-profile-trace build/e2e.trace >"$work/e2e.log" 2>&1
     report e2e $?
 fi
 wait $tests; report tests $?
@@ -69,6 +87,8 @@ if [ $built -eq 0 ]; then
 fi
 
 echo
+awk 'NR == 1 { first = $1 } { last = $1; if ($1 > most) most = $1; if ($2 > blood) blood = $2 }
+    END { print "memory: swap " first " MB before, " last " MB after, " most " MB at most. Blood at most " blood " MB at once" }' "$work/memory"
 echo "time: the whole check $(($(date +%s) - began)) s"
 if [ -n "$failed" ]; then
     echo "FAIL:$failed"
