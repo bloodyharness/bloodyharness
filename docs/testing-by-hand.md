@@ -173,11 +173,11 @@ Sync the models of the **Mock** account first. Use a project whose permissions a
 
 You need a machine that takes SSH connections. On a Mac, that is **System Settings > General > Sharing > Remote Login**. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
 
-- [ ] With only this computer, the app looks as before, apart from "Add a server…" at the bottom of the sidebar.
-- [ ] Add a server. Test shows each step. After saving, the app asks before it installs, and shows the progress.
+- [ ] With only this computer, the app looks as before, apart from **Machines** at the bottom of the sidebar.
+- [ ] Add a machine there. Test shows each step. After saving, the app asks before it installs, and shows the progress.
 - [ ] Add an account there in Settings, which says whose settings they are, and get a reply.
 - [ ] A machine behind another one, with "Jumps".
-- [ ] Type on one server without sending, switch to another and come back. The text is still there, and only there.
+- [ ] Type in a thread of one machine without sending, click a thread of another and come back. The text is still there, and only there.
 - [ ] Turn off Wi-Fi during a reply. Within a minute it says "Reconnecting", and you can still read and type. Turn it on again: the reply is complete.
 - [ ] Close the laptop for ten minutes during a reply. Same result.
 - [ ] Restart the other machine. The app finds it again.
@@ -281,6 +281,13 @@ Try this in a folder that you can lose.
 - [ ] Move something to the Trash. It is there in Finder, and **Put Back** may not be offered. If the file has unsaved text, it asks first. A setting under **On this computer** always asks.
 - [ ] On a server on another machine, deleting always asks, says how many files a folder has, and that nothing brings it back.
 
+## New: the preview of Markdown files
+
+- [ ] Open a `.md` file and click the eye above it, or press ⇧⌘V. It reads like a message of a model. The pencil, or the same keys, go back to the text at the same part.
+- [ ] Scroll with the wheel, the arrows, Page Down and the bar. Links and **Copy** at code work.
+- [ ] Type something, then look at the preview: it shows what isn't saved yet. ⌘S also saves from there.
+- [ ] **Settings > General > On this computer** can open Markdown files as a preview at once.
+
 ## New: terminals
 
 You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J and Ctrl+Shift+T.
@@ -342,7 +349,7 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 
 ## New: a tidy thread list
 
-- [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
+- [ ] In the thread list, all words start on one line, from New thread down to Settings. Each action has an icon before it.
 - [ ] Point at the actions at the bottom, and open Reports and Settings. They look like the rows of the threads.
 - [ ] Drag the right edge of the list. Long titles show more. Double-click the edge: it has its usual width again. The width stays after a restart.
 - [ ] Do it once with the files open, once with them expanded, and in a narrow window.
@@ -353,17 +360,32 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 You need another machine. Tests can't log in with a real password.
 
 - [ ] Without a machine: in `build/latest/bloodyharness --demo`, add `pass-box` (its password is `tea`), `fresh-box` or `new-logout-box`. They ask as real ones do.
-- [ ] **Add a server…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
+- [ ] **Machines > Add a machine…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
 - [ ] Type a wrong password first. It says so and asks again. **Show** shows what you type.
 - [ ] Click **Add**. Installing the server and connecting ask nothing again.
 - [ ] Turn the network off and on. It connects by itself, without a question.
-- [ ] Close and open the app. The server says "Needs your password", and only **Log in…** asks for it.
+- [ ] Close and open the app. The list says that the machine needs your password, and only a click there asks for it.
 - [ ] Open a folder of that machine as a project, and get a reply there.
 - [ ] Add Claude Code or another harness there in Settings. It is found without its full path if a terminal on that machine finds it. **On another Mac, Claude Code may say that you aren't logged in**, because it keeps its login in the keychain, which stays locked for SSH.
 - [ ] Linux: while a reply runs, close the app for a minute. The reply has gone on. If the app said before installing that the machine ends your programs, run the command that it shows there first.
 - [ ] A cloud machine with a new `.pem` file: choose it as **Key file**. The app says that others can read it. **Let only me read it** solves that.
 - [ ] A machine that works without anything still does.
 - [ ] If you have them: a code from an app, a security key.
+
+## New: one list for all machines
+
+`build/latest/bloodyharness --demo` is enough for most of it.
+
+- [ ] Threads and projects of all machines stand in one list. A project of another machine shows that machine's name, and + and ⋯ in its place while you point at it.
+- [ ] Click a thread of another machine. Nothing else in the list moves, and the title says where it is.
+- [ ] Point at a thread of another machine and use ⋯: rename, pin, archive and delete work without opening it.
+- [ ] **Add a project… > another machine**, then choose a folder. The New thread page of that project opens.
+- [ ] **Add a project… > Another machine…**: type only the address. The app asks about the fingerprint, your password and installing in turn, and then for the folder. **Cancel** on the way leaves no machine behind.
+- [ ] A machine without accounts: New thread offers the harnesses that are installed there.
+- [ ] **⌘N** starts a thread on this computer. **On: … ▾** chooses another machine.
+- [ ] Turn a machine off. Its threads stay in the list, and one row says what is wrong. Nothing opens by itself.
+- [ ] **Machines**: switch off "Connects when the app starts" for one, and restart the app.
+- [ ] Filter, archive and ⌘K find threads of all machines.
 
 ## Not in this version
 

@@ -21,7 +21,7 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 
 - Any network port of our own.
 - Windows machines, 32-bit devices and starting at login.
-- Copying threads or keys between servers, and one list with the threads of all servers.
+- Copying threads or keys between servers, and one list with the threads of all servers. The list is planned in [one list for all machines](one-list.md). Keys stay where they are.
 
 ## Done when
 
@@ -84,7 +84,7 @@ This path was [tested over real SSH](../reference/experiments.md#the-bridge-over
 
 ### Several servers at once
 
-The app connects to the local server and the last one you used. A server you open stays connected until you disconnect it or quit, so its unread marks keep working.
+The app connects to every saved machine at the start, except those you switched off in **Machines**. At the start it never asks anything by itself: a machine that needs an answer from you gets a row in the list. All threads stand in [one list](one-list.md).
 
 Each server gets its own `client.Link` and its own `app.State`. IDs and event numbers are only unique per server, so nothing is shared between them. `protocol.Harness` stays as it is: the layer `protocol.At(id)` leads to one server. `app.servers.State` holds the list, one set of screens for each server, and which one is shown.
 
@@ -278,18 +278,9 @@ Each server has its own accounts, models and keys, in its own files. Settings al
 
 ### What the user sees
 
-```
-┌────────────────┐
-│ build-box    ▾ │   ● This Mac
-│ ● Connected    │   ● build-box
-├────────────────┤   ○ pi          reconnecting
-│ + New thread   │   ─────────────
-│ Thread A  ●    │   + Add server…
-```
+The menu for switching servers is gone since there is [one list for all machines](one-list.md). **Machines**, at the bottom of the sidebar and in ⌘K, lists them all, with their settings, reports and address.
 
-With only this computer there is no menu, just **Add a server…** at the bottom of the sidebar. With more servers, the name of the shown one stands above **New thread**, or in the top strip while the sidebar is hidden. ⌘K has an entry for the servers too.
-
-The menu marks servers with unread threads. **Add a server…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
+**Add a machine…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
 
 ## Security
 
@@ -301,7 +292,7 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 ## Left out for now
 
-- **Add my accounts from...**
+- **Add my accounts from...** The user decided on 2026-12-26 that [no key is copied](one-list.md#who-answers-on-a-new-machine).
 - The quiet offer of a newer build when the protocol version is the same. An update is offered only when the server is too old to talk to.
 - Hosts from your SSH config as suggestions.
 
@@ -343,7 +334,7 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
 | The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
-| Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
+| Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. A quiet connection wakes every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
 
