@@ -341,6 +341,51 @@ So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "O
 
 Each step can be released by itself.
 
+## Managing files
+
+Steps 1, 2 and 4 are built, and step 3 without **Compare**.
+
+- **New, rename, move, copy and delete** are in the menus, on keys and by dragging. A name that is taken is refused while you type it, and by the server again at the moment of doing it, so nothing is ever replaced.
+- **Several rows** can be chosen with ⌘ and ⇧ and moved, copied or deleted together.
+- **Delete** puts things into the Trash on this computer. If the Trash refuses, nothing is deleted and the panel says so. On a remote server it asks, with the number of files.
+- **Copies** keep permissions, but not dates or extended attributes.
+- **Not tried yet:** the real Trash of macOS, and all of it on Linux.
+
+## Preview
+
+**Markdown** is laid out and drawn by the same code as a reply. A button above the file and ⇧⌘V switch between the text and the preview, and both stay at the same part of the file. It shows unsaved text too. Typing does nothing in it. Find goes back to the text. A setting opens Markdown files as a preview; it is off. Files over 1 MB have no preview, because all of it is laid out at once.
+
+Pictures that a Markdown file points to aren't loaded: one from the web would tell its owner that you opened the file.
+
+### PDF: a proposal, not decided
+
+A PDF is the most dangerous file that the panel would open. It holds fonts, pictures and compressed data in many formats, and their readers have had many security holes. So these are the rules:
+
+1. **Never in the server and never in the app's own process**, but in a small process that lives for one page and has a limit of time.
+2. **That process may do nothing else:** no network, no writing, no starting programs, and no reading of your files. It gets the PDF through its input and gives points of colour back.
+3. **No PDF library in our programs.** The system's own is used, and gets its security fixes with the system.
+
+| | macOS | Linux |
+|---|---|---|
+| Who draws | CoreGraphics, part of the system | `pdftoppm` from poppler, if it is installed |
+| The process | Our app, started again with a hidden argument. It locks itself in before it reads the first byte | `pdftoppm`, started inside `bwrap` (bubblewrap) |
+| Locked in by | The system's sandbox (`sandbox_init`: old and marked as deprecated, but still there) | `bwrap`: only the system's programs and fonts can be read, and there is no network |
+| If something is missing | Doesn't happen | Says which package is missing, and offers to open the file outside. It never draws without the lock |
+| New code | About 100 lines of C in `packages/system` | None in C |
+
+**In the panel:** one page after the other, scrolled like a text, with "Page 3 of 12". Only the pages in sight and the next one are drawn, one at a time, and a few are kept. The size follows the panel's width. A PDF with a password, a damaged one, one over 32 MB (the limit for pictures) and a page that takes over 10 seconds say so and offer to open the file outside. Selecting and searching its text come later, if at all.
+
+**Remote servers:** the bytes come to the app in pieces, as for pictures, and are drawn on this computer. The server needs nothing new.
+
+**Other ways that were looked at:**
+
+- **PDFium or MuPDF in the app:** the same on both systems, but a large library to build, ship and update for every security hole. MuPDF's licence (AGPL) is a question of its own.
+- **`sips` or Quick Look on macOS:** no code, but only the first page.
+- **Drawing on the server:** a hostile file would then be read beside your keys and projects, and each machine would need the tools.
+- **Only "Open in another app":** no work and no risk for us. It is what happens wherever the preview can't.
+
+**Still to measure before a decision:** time and memory for each page, and whether CoreGraphics works at all when it is locked in this tightly. If it doesn't, the proposal for macOS changes.
+
 ## Later
 
 - **Pictures** larger than 32 million points aren't shown, and a PNG already above about 28 million, so that decoding never takes more than about 150 MB. Showing them would need decoding in strips.
