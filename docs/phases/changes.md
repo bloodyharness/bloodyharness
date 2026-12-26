@@ -24,14 +24,14 @@ A tab beside Files and Terminal that shows everything that has changed in the pr
 
 Blood's `git` package (read in version 0.0.22) reads the index, commits and files itself. It starts nothing and writes nothing. It also works on a machine without Git.
 
-**In a process of its own:** the server starts itself once more with a hidden option, as it does for watching over commands. That process reads, answers and ends. So a large or damaged repository can't take the server's memory or bring it down. It is ended after 10 seconds or above 300 MB.
+**In a process of its own:** the server starts itself once more with a hidden option, as it does for watching over commands. That process reads, answers and ends. So a large or damaged repository can't take the server's memory or bring it down. It ends after 10 seconds. A repository whose index is over 64 MB, or whose pack indexes are over 128 MB together, is refused at the start, because the package loads those whole.
 
 | Case | What we do |
 |---|---|
 | The project is a folder inside a repository | Only that folder is compared and shown |
 | Linked worktrees | Work. Their `.git` leads out of the project, which is only read |
-| Submodules and repositories inside | Named as such, and not looked into |
-| Your own ignore file (`~/.config/git/ignore`) | Read. Another place named in your Git settings isn't, at first |
+| Submodules and repositories inside | Listed as a repository if new, or if another commit of it is staged, and never looked into |
+| Your own ignore file | Read, also from another place that your Git settings name. Settings that they include from other files aren't followed |
 | Conflicts | Marked "Conflict", with the file as it is now |
 | Renames | One deleted and one new file, at first |
 | Sparse index, split index, `reftable` | Not read by the package. The tab says so, and shows the thread's list |

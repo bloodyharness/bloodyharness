@@ -1,0 +1,228 @@
+namespace changes
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?; std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// Runs a line in a shell, with a home of its own.
+priv fn sh(base: str, line: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let env = ["PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME=$base/home", "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com"]
+    let out = std.sys.Process.run_status(std.sys.Command { args: ["-ec", line.clone()], cwd: "$base/p", env: .Some(env), timeout_ns: 60000000000, ..std.sys.command("/bin/sh") })?
+    if !(out.status is .Code { code: 0 }) { std.sys.Stdio.eprintln("$line\n${out.stdout}${out.stderr}") }
+    out.stdout
+}
+
+/// An empty repository `p` in a folder with a home beside it.
+@inline
+priv fn with_repository(body: |str| -> () fails E) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, E } {
+    let d = std.r#test.TempDir.with_prefix("changes")?
+    defer std.r#test.TempDir.close(move d)?
+    let base = std.sys.Fs.resolve(d.path())?
+    std.sys.Fs.make_dir_all("$base/p")?
+    std.sys.Fs.make_dir_all("$base/home")?
+    let _ = sh(base, "git init -q -b main .")?
+    body(base)?
+}
+
+priv fn project(base: str) -> Project { Project { root: "$base/p", home: "$base/home", secret_patterns: protocol.SECRET_PATTERNS.to_vec() } }
+priv fn listed(p: Project) -> protocol.ChangeList needs { std.sys.Fs, std.sys.Clock } { if list(p) is .List { list } { list.clone() } else { protocol.ChangeList { branch: "no list" } } }
+priv fn why(p: Project) -> Option<protocol.NoChanges> needs { std.sys.Fs, std.sys.Clock } { if list(p) is .Nothing { why } { .Some(why) } else { .None } }
+
+/// One line for each file, such as `Changed src/a.c staged +1 -2`.
+priv fn told(l: protocol.ChangeList) -> Vec<str> {
+    [
+        "${f.kind} ${f.path}${if f.note is .Some(n) { " $n" } else { "" }}${if f.staged { " staged" } else { "" }}${if f.added is .Some(n) && f.removed is .Some(m) { " +$n -$m" } else { "" }}"
+        for f in l.files
+    ]
+}
+
+/// What Git itself says, as `path staged`, and the same of our list without what we aren't sure of.
+priv fn assert_as_git(base: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let ours = listed(project(base))
+    let unsure = [f.path.clone() for f in ours.files if f.kind == .Unsure]
+    let theirs: Set<str> = Set.new()
+    // Ours comes first, because this writes the index anew.
+    for line in std.text.split(sh(base, "git status --porcelain=v1 -uall --no-renames -z")?, "\0") {
+        if line.len() < 4 { continue }
+        let path = line[3..line.len()].to_owned()
+        if unsure.contains(path) { continue }
+        let x = line.byte(0)
+        let conflict = x == 'U' || line.byte(1) == 'U' || line.starts_with("AA") || line.starts_with("DD")
+        let row = "$path ${x != ' ' && x != '?' && !conflict}"
+        let _ = theirs.insert(row)
+        // Staged as deleted and there again are two lines of Git.
+        if x == 'D' { let _ = theirs.remove("$path false") }
+        if x == '?' && theirs.contains("$path true") { let _ = theirs.remove(row) }
+    }
+    let mine = ["${f.path} ${f.staged}" for f in ours.files if f.kind != .Unsure]
+    let git_says = theirs.items()
+    mine.sort()
+    git_says.sort()
+    assert mine == git_says
+}
+
+test "changed, new, deleted, staged and moved files are listed as git does" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let p = "$base/p"
+            assert why(Project { root: "$base/home" }) == .Some(.NoGit)
+            assert listed(project(base)).files.is_empty() && !listed(project(base)).has_commit
+            for n in ["a", "b", "c", "d", "e", "f", "g", "h", "x y/ü"] { put("$p/$n", "one\ntwo\n")? }
+            put("$p/.gitignore", "*.log\n!keep.log\nout/\n")?
+            assert listed(project(base)).files.len() == 10
+            assert_as_git(base)?
+            let _ = sh(base, "git add -A && git commit -qm one && ln -s a l && git add l && git commit -qm two")?
+            assert listed(project(base)).files.is_empty() && listed(project(base)).branch == "main"
+            let _ = sh(base, "printf 'one\\n2\\nthree\\n' > a; rm b; rm c; ln -s a c; chmod +x d; echo x >> e; git add e; echo y >> f; git add f; echo z >> f; echo q >> g; git add g; git checkout -q HEAD -- a; printf 'one\\n2\\nthree\\n' > a; git rm -q --cached h; echo new > n; git add n; echo t > un; mkdir out deep deep/er; echo x > out/x; echo x > x.log; echo x > keep.log; echo x > deep/er/z; printf 'one\\ntwo\\n' > g; rm l; echo real > l; echo s > .env")?
+            let l = listed(project(base))
+            assert told(l) == [
+                "New .env +1 -0", "Changed a +2 -1", "Deleted b +0 -2", "Changed c Link", "Changed d RightToRun +0 -0", "New deep/er/z +1 -0", "Changed e staged +1 -0", "Changed f staged +2 -0"
+                "Staged g staged", "Staged h staged", "New keep.log +1 -0", "Changed l Link", "New n staged +1 -0", "New un +1 -0"
+            ]
+            assert [f.path.clone() for f in l.files if f.secret] == [".env"]
+            assert_as_git(base)?
+            assert listed(Project { new_files: false, ..project(base) }).files.len() == 10
+            assert !told(listed(Project { own: ["$p/deep"], ..project(base) })).any({ t => t.contains("deep") })
+        }?
+    }
+}
+
+test "a file changed in the same second, with its old size and time, is still found" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let _ = sh(base, "echo aaaa > a; touch -t 202001010101 a; git add a; git commit -qm one; sleep 1; git status > /dev/null; sleep 0.1; echo bbbb > a; touch -t 202001010101 a")?
+            assert told(listed(project(base))) == ["Changed a +1 -1"]
+        }?
+    }
+}
+
+test "line ends that git converts are no change" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let _ = sh(base, "printf 'a\\nb\\n' | tee auto kept always plain both > /dev/null; printf 'a\\0\\n' > bin; printf 'auto text=auto\\nkept -text\\nalways text\\nboth text eol=crlf\\n' > .gitattributes; git add -A; git commit -qm one; for f in auto kept always plain; do printf 'a\\r\\nb\\r\\n' > \$f; done; printf 'a\\0\\r\\n' > bin; printf 'a\\r\\nc\\r\\n' > both")?
+            assert told(listed(project(base))) == ["Changed bin LineEnds", "Changed both +1 -1", "Changed kept LineEnds +2 -2", "Changed plain LineEnds +2 -2"]
+            assert_as_git(base)?
+            let _ = sh(base, "git config core.autocrlf true; touch *")?
+            assert told(listed(project(base))) == ["Changed bin LineEnds", "Changed both +1 -1", "Changed kept LineEnds +2 -2"]
+            assert_as_git(base)?
+            // What the other file says isn't known.
+            let _ = sh(base, "git config --unset core.autocrlf; git config include.path other; touch *")?
+            assert told(listed(project(base))).contains("Unsure plain LineEnds")
+        }?
+    }
+}
+
+test "attributes of deeper folders, later lines and macros win" {
+    let repo = git.Repo { root: "/none", git_dir: "/none", common_dir: "/none", prefix: "" }
+    provide { std.sys.Host } {
+        let a = Attributes.new(repo, Settings {})
+        a.add("*.bin binary\n* text=auto\n*.sh text eol=lf\n[attr]big filter=lfs -text\n*.psd big\n\"a b\" -text\n# no\nsub/ -text\n", "", 1)
+        a.add("*.sh -text\n*.txt !text\n", "deep", 2)
+        assert a.treatment("x.c") == Treatment { ends: .TurnedInText } && a.treatment("x.sh") == Treatment { ends: .Turned } && a.treatment("deep/x.sh") == Treatment { ends: .Kept }
+        assert a.treatment("p/q.psd") == Treatment { ends: .Kept, special: .Some(.Lfs) } && a.treatment("a b").ends == .Kept && a.treatment("deep/x.txt").ends == .Kept && a.treatment("sub/x").ends == .TurnedInText
+    }
+}
+
+test "settings are read as git writes them" {
+    let s = Settings {}
+    s.read("; note\n[core]\n\tautocrlf = input # why\n\tfileMode = false\n\tignorecase\n\texcludesFile = \"~/my ignores\" ; x\n[other \"core\"]\n\tautocrlf = false\n[core] attributesfile = a\\\\b\n")
+    assert s == Settings { turns_ends: true, file_mode: false, ignores_case: true, ignore_file: .Some("~/my ignores"), attribute_file: .Some("a\\b") }
+    s.read("[includeIf \"gitdir:~/x\"]\npath = y\n")
+    assert !s.is_sure
+    s.read("[core]\nautocrlf = false")
+    assert s.is_sure && !s.turns_ends
+    // Nothing of it may stop us.
+    for bad in ["[", "[core", "=", "[core]\n=\n=x\n\\", "[]", "\"", "[core]\nautocrlf=\"\\"] { Settings {}.read(bad) }
+}
+
+test "a file kept by git lfs is compared by what its pointer says, and another filter isn't started" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let p = "$base/p"
+            let pointer = |text: str| -> str { "version https://git-lfs.github.com/spec/v1\noid sha256:${std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))}\nsize ${text.len()}\n" }
+            for n in ["same", "other", "longer", "unfetched"] { put("$p/$n.big", pointer("whole"))? }
+            for n in ["x.odd", "y.odd", "z.id"] { put("$p/$n", "text")? }
+            let _ = sh(base, "git add -A; git commit -qm one; printf '*.big filter=lfs -text\\n*.odd filter=odd\\n*.id ident\\n' > .gitattributes; git add -A; git commit -qm two; git config filter.odd.clean 'touch ran; cat'; git config filter.odd.required true; git config core.fsmonitor 'touch ran'; git config core.hooksPath hooks")?
+            put("$p/same.big", "whole")?
+            put("$p/other.big", "While")?
+            put("$p/longer.big", "whole and more")?
+            put("$p/x.odd", "Text")?
+            put("$p/z.id", "Text")?
+            let _ = sh(base, "touch unfetched.big y.odd")?
+            assert told(listed(project(base))) == ["Changed longer.big Lfs", "Changed other.big Lfs", "Unsure x.odd Filter", "Unsure z.id Filter"]
+            assert !(std.sys.Fs.lstat("$p/ran") is .Ok(_))
+        }?
+    }
+}
+
+test "a project may be a folder of a repository, or a linked worktree, and other repositories in it aren't looked into" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let _ = sh(base, "mkdir -p sub/in; printf 'sub/*.tmp\\n' > .gitignore; echo 1 > top; echo 1 > sub/in/a; git add -A; git commit -qm one; echo 2 >> top; echo 2 >> sub/in/a; echo 2 > sub/new; echo 2 > sub/x.tmp; git worktree add -q ../tree -b other; echo 3 >> ../tree/top")?
+            assert told(listed(Project { root: "$base/p/sub", ..project(base) })) == ["Changed in/a +1 -0", "New new +1 -0"]
+            let l = listed(Project { root: "$base/tree", ..project(base) })
+            assert told(l) == ["Changed top +1 -0"] && l.branch == "other"
+            let _ = sh(base, "git clone -q . mod; git add mod 2>/dev/null; git clone -q . apart")?
+            let rows = told(listed(project(base)))
+            assert rows.contains("New mod Repository staged") && rows.contains("New apart Repository") && !rows.any({ r => r.contains("mod/") || r.contains("apart/") })
+        }?
+    }
+}
+
+test "conflicts are listed once" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let _ = sh(base, "echo 1 > a; echo 1 > b; git add -A; git commit -qm one; git checkout -qb x; echo x > a; git rm -q b; git commit -qam x; git checkout -q main; echo y > a; echo y > b; git commit -qam y; git merge -q x > /dev/null 2>&1 || true")?
+            assert told(listed(project(base))) == ["Conflict a", "Conflict b"]
+            assert_as_git(base)?
+        }?
+    }
+}
+
+test "a link in place of a folder shows nothing from where it leads" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            put("$base/away/a", "1\n")?
+            put("$base/away/other", "secret\n")?
+            let _ = sh(base, "mkdir d; echo 1 > d/a; git add -A; git commit -qm one; rm -r d; ln -s ../away d")?
+            assert told(listed(project(base))) == ["New d +1 -0", "Deleted d/a +0 -1"]
+            assert_as_git(base)?
+        }?
+    }
+}
+
+test "packed objects are read, and a damaged or strange repository is only said to be so" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let p = "$base/p"
+            let _ = sh(base, "for i in 1 2 3 4 5 6 7 8 9; do seq 1 2000 > a; echo \$i >> a; git add a; git commit -qm \$i; done; git gc -q; echo more >> a")?
+            assert told(listed(project(base))) == ["Changed a +1 -0"]
+            let _ = sh(base, "cp .git/index ../index; cp .git/config ../config; cp .git/HEAD ../HEAD")?
+            for broken in [("index", "DIRC"), ("index", "x"), ("HEAD", "ref: ../../../x"), ("HEAD", ""), ("HEAD", "0123456789012345678901234567890123456789")] {
+                put("$p/.git/${broken.0}", broken.1)?
+                assert why(project(base)).is_some()
+                let _ = sh(base, "cp ../index .git/index; cp ../HEAD .git/HEAD")?
+            }
+            let _ = sh(base, "git config core.repositoryformatversion 1; git config extensions.refStorage reftable")?
+            assert why(project(base)) == .Some(.Unknown)
+            let _ = sh(base, "cp ../config .git/config; for f in .git/objects/pack/*.pack; do chmod +w \$f; printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' > \$f; done")?
+            assert why(project(base)) == .Some(.Damaged)
+        }?
+    }
+}
+
+test "one difference is that of the last commit with the file as it is now" {
+    provide { std.sys.Host } {
+        with_repository { base =>
+            let _ = sh(base, "printf 'one\\ntwo\\n' > a; cp a gone; cp a same; git add -A; git commit -qm one; printf 'one\\n2\\n' > a; git add a; printf 'one\\n2\\n3\\n' > a; rm gone; echo n > new; mkdir out; echo x > out/x; echo out > .gitignore")?
+            let of = |path: str| -> protocol.ChangeText { if difference(project(base), path) is .One { change } { change.clone() } else { protocol.ChangeText { file: protocol.ChangedFile { path: "", kind: .Unsure } } } }
+            let a = of("a")
+            assert a.diff == "--- a\n+++ a\n@@ -1,2 +1,3 @@\n one\n-two\n+2\n+3\n" && a.file.kind == .Changed && a.file.staged && a.file.added == .Some(2) && !a.version.is_empty()
+            assert of("gone").diff.contains("-two") && of("gone").file.kind == .Deleted
+            assert of("new").diff.starts_with("--- /dev/null") && of("new").file.kind == .New
+            for none in ["same", "nowhere", "../home", "", "out/x", ".git/config"] { assert difference(project(base), none) is .Same }
+            // As the process of our own answers.
+            let answer = std.json.decode_bytes<Answer>(std.bytes.of_str(answer_to(std.bytes.of_str(std.json.encode(Request { project: project(base), path: .Some("a") })))))?
+            assert answer is .One { change } && change.diff == a.diff
+            assert answer_to(b"{") == std.json.encode(Answer.Nothing { why: .Damaged })
+        }?
+    }
+}
