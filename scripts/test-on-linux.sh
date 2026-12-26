@@ -64,7 +64,7 @@ else
     try "stopping commands" blood test packages/tools
     try "the server" blood test packages/server packages/store packages/protocol packages/providers
     try "the app's side" blood test packages/client
-    try "building the server" blood build packages/server --release -o "$work/bloodyharness-server"
+    try "building the server" blood build packages/server --release --opt s -o "$work/bloodyharness-server"
     if [ -x "$work/bloodyharness-server" ]; then
         try "the built server" answers "$work/bloodyharness-server"
         try "everything together, also through SSH" env BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 blood test packages/e2e --show-output --timeout 120
