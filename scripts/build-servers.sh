@@ -14,6 +14,8 @@ set -eu
 cd "$(dirname "$0")/.."
 # Blood builds for processors from about 2013 on. Rented machines often have less, or don't show what they have.
 export BLOOD_CPU=generic
+# In bytes, for each of them. It is the user's own number: see docs/architecture/client-server.md.
+limit=10000000
 systems=${*:-macos-arm64 macos-x86_64 linux-x86_64 linux-arm64}
 out=$PWD/build/servers
 parts=$PWD/build/linux-parts
@@ -75,13 +77,14 @@ root=$PWD
 source=$(scripts/server-build.sh folder)
 cd "$source"
 entries=""
+too_large=""
 for system in $systems; do
     file=bloodyharness-server-$system
     echo "Building $file"
     case $system in
-        macos-arm64) blood build packages/server --release --target aarch64-apple-darwin -o "$out.new/$file" ;;
+        macos-arm64) blood build packages/server --release --opt s --target aarch64-apple-darwin -o "$out.new/$file" ;;
         # In one piece: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
-        macos-x86_64) blood build packages/server --release --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
+        macos-x86_64) blood build packages/server --release --opt s --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
         linux-*)
             if [ "$system" = linux-arm64 ]; then
                 processor=aarch64
@@ -92,15 +95,19 @@ for system in $systems; do
             fi
             linker=$(find_linker)
             PATH="$linker:$PATH" BLOOD_MUSL_SYSROOT="$parts/$processor" \
-                blood build packages/server --release --target "$processor-unknown-linux-musl" -o "$out.new/$file"
+                blood build packages/server --release --opt s --target "$processor-unknown-linux-musl" -o "$out.new/$file"
             file "$out.new/$file" | grep -q "statically linked\|static-pie linked" || give_up "$file isn't static"
             ;;
         *) give_up "there is no system called $system" ;;
     esac
     size=$(wc -c <"$out.new/$file" | tr -d ' ')
+    [ "$size" -le "$limit" ] || too_large="$too_large
+  $file has $size bytes"
     entries="$entries${entries:+,}
     {\"system\": \"$system\", \"file\": \"$file\", \"bytes\": $size, \"sha256\": \"$(checksum "$out.new/$file")\"}"
 done
+
+[ -z "$too_large" ] || give_up "over the limit of $limit bytes:$too_large"
 
 # What they all say about themselves.
 version=$("$out.new/bloodyharness-server-$own" --version)

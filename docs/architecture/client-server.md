@@ -146,11 +146,21 @@ The server ships in SDKs and runs on remote machines, so small and instant are r
 
 | | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Program size | 10 MB, raised by the user from 5 MB | 5.0 MB |
+| Program size, for each system | 10 MB, which is 10,000,000 bytes, raised by the user from 5 MB | 7.8 MB |
 | Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
 | Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
 Idle CPU use was too small to measure over 20 seconds. The threads in this test were small and empty.
+
+The server is built for size (`--opt s`). On 2026-12-26, with the reading of changes in it:
+
+| Bytes | As before | `--opt s`, used | `--opt z` |
+|---|---|---|---|
+| macOS, Apple Silicon | 8,954,788 | 7,830,208 | 7,080,592 |
+| macOS, Intel (`--lto full`) | 10,718,800 | 8,713,024 | 8,378,576 |
+| Linux, Intel | 10,435,272 | 8,846,152 | 8,610,824 |
+
+On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` would save 0.3 to 0.5 MB more, but was 8 % slower there. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
 
 To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
 
