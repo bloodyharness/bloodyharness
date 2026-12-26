@@ -270,7 +270,7 @@ What then happens:
 ### When the file on disk changes
 
 - **Nothing unsaved:** the new text appears by itself, at the same place, as today.
-- **Something unsaved:** your text stays, and a line above it says "This file changed on disk." with **Compare**, **Take the one on disk** and **Keep mine**. Taking the other one is one step of Undo, so your text isn't lost. Keeping yours allows the next save over exactly that version, not over a later one. Nothing is merged by itself.
+- **Something unsaved:** your text stays, and a line above it says "This file changed on disk." with **Compare**, **Take the one on disk** and **Keep mine**. Taking the other one is one step of Undo, so your text isn't lost. Keeping yours allows the next save over exactly that version, not over a later one. Nothing is merged by itself. The comparison shows both texts in the place of your own, only for looking, and follows a newer change. More than 20,000 changed lines are shown as one replacement.
 - **Gone or renamed:** "This file is gone." Saving then makes it again, but never over something new with that name.
 
 ### How a save works
@@ -323,7 +323,9 @@ The app's own view of a file already draws only the lines in sight, with colours
 | 100,000 lines, 10 MB | about 1 ms, slowest 29 ms | 2.7 ms |
 | 1,000,000 lines, 60 MB | 6 ms, slowest 80 ms | 20 ms |
 
-So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "Open in editor" beside them. Not measured yet: colours after each key, long lines, input methods, and memory.
+So files up to **4 MB** can be edited, as a setting. Larger ones say so, with "Open in editor" beside them. Not measured yet: long lines, input methods, and memory.
+
+Measured in the finished panel on 2026-12-26, 200 keys in the middle of a C file, each with its colours and a new draw in the tests' window: 1.8 ms a key at 0.2 MB and 2.4 ms at 4 MB, with one key of 18 and 44 ms. Moving the caret takes 2 ms at both sizes.
 
 ### Also decided
 
@@ -343,7 +345,7 @@ Each step can be released by itself.
 
 ## Managing files
 
-Steps 1, 2 and 4 are built, and step 3 without **Compare**.
+All four steps are built.
 
 - **New, rename, move, copy and delete** are in the menus, on keys and by dragging. A name that is taken is refused while you type it, and by the server again at the moment of doing it, so nothing is ever replaced.
 - **Several rows** can be chosen with ⌘ and ⇧ and moved, copied or deleted together.
@@ -359,7 +361,7 @@ Pictures that a Markdown file points to aren't loaded: one from the web would te
 
 ### PDF: the design
 
-Accepted on 2026-12-26. Built for macOS. Linux comes next, and until then it says there that PDFs can't be shown.
+Accepted on 2026-12-26. Built for macOS. The Linux part is written, and was only tested with programs that stand in for the real ones.
 
 A PDF is the most dangerous file that the panel would open. It holds fonts, pictures and compressed data in many formats, and their readers have had many security holes. So these are the rules:
 
@@ -369,11 +371,11 @@ A PDF is the most dangerous file that the panel would open. It holds fonts, pict
 
 | | macOS | Linux |
 |---|---|---|
-| Who draws | CoreGraphics, part of the system | `pdftoppm` from poppler, if it is installed |
+| Who draws | CoreGraphics, part of the system | `pdftoppm` from poppler, if it is installed. `pdfinfo` from the same package gives the sizes |
 | The process | Our app, started again with a hidden argument. It locks itself in before it reads the first byte | `pdftoppm`, started inside `bwrap` (bubblewrap) |
 | Locked in by | The system's sandbox (`sandbox_init`: old and marked as deprecated, but still there) | `bwrap`: only the system's programs and fonts can be read, and there is no network |
 | If something is missing | Doesn't happen | Says which package is missing, and offers to open the file outside. It never draws without the lock |
-| New code | About 100 lines of C in `packages/system` | None in C |
+| New code | About 100 lines of C in `packages/system` | About 200 lines of C there. They start the programs, and read a list of sizes and a plain picture (PPM), never the PDF |
 
 **In the panel:** one page after the other, scrolled like a text, with "Page 3 of 12". Only the pages in sight and the next one are drawn, one at a time, and a few are kept. The size follows the panel's width. A PDF with a password, a damaged one, one over 32 MB (the limit for pictures) and a page that takes over 10 seconds say so and offer to open the file outside. Selecting and searching its text come later, if at all.
 
@@ -400,7 +402,9 @@ The built app as the helper takes 30 to 130 ms for a page from start to end, and
 
 So besides the 10 seconds there is a limit of **500 MB**. The app watches both from outside and ends the process, so they don't depend on it. Only one page is drawn at a time in a window, and a page that was scrolled away is given up. At most 10,000 pages are shown. Finding their sizes ends after 2 seconds, since it took 15 seconds in a file with 100,000 pages in one list. The other pages are then taken to be like the last one, and a page of another shape is fitted into that.
 
-What can't be shown has **Show in Finder**, not "Open": the app never opens a project's file by its kind, because that could start something.
+**On Linux** the app looks for the three programs only in the system's own folders, starts them without its variables and files, and lets them see `/usr`, the libraries and the fonts, but not `/home`, `/etc` as a whole or `/run`. The system itself keeps them to 500 MB, plus 300 MB for the libraries, since that limit counts reserved room as well. The 10 seconds are watched from outside. Finding the sizes doesn't stop after 2 seconds there, so a file with very many pages may say that it takes too long.
+
+What can't be shown has **Show in Finder** (on Linux **Show its folder**), not "Open": the app never opens a project's file by its kind, because that could start something.
 
 ## Later
 
