@@ -46,6 +46,8 @@ So the reply ends as failed, with "The server was restarted before you answered,
 | Codex | the same thread | it asks again |
 | Others through ACP | loading the session, if they can | otherwise Continue says that the conversation is lost, as today |
 
+A harness can also ask in the middle of a call, such as when a command that runs wants to connect somewhere. So we never say that such a call did nothing, only that what it asked for wasn't done.
+
 Before a yes goes to a harness, `waits` is removed too (rule 4). Other calls of the harness that were open say that they may have been done partly.
 
 ## What you see
