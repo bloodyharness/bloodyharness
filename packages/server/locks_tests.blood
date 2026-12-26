@@ -3,8 +3,9 @@ namespace server
 
 /// A store whose steps can be held up by name. `shut` holds the names that wait, and `came` who has come that far:
 /// `start` is the save of a thread whose reply begins, `end` any other save of a thread, `record` that of a tool
-/// call, `load` is after a thread was read, `projects` before they are, and `forget` is before one is deleted.
-struct Gates { shut: Vec<str> = [], came: Vec<str> = [] }
+/// call, `load` is after a thread was read, `projects` before they are, `project` is the save of one, and
+/// `forget` is before one is deleted. With a name in `first`, only whoever comes next waits, before `NAME first`.
+struct Gates { shut: Vec<str> = [], came: Vec<str> = [], first: Vec<str> = [] }
 
 layer Gated(gates: std.sync.Shared<std.sync.Mutex<Gates>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
     fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
@@ -18,17 +19,32 @@ layer Gated(gates: std.sync.Shared<std.sync.Mutex<Gates>>): protocol.Store needs
     }
     fn delete_project(id: str) fails { protocol.Error } { pass(gates, "forget"); protocol.Store.delete_project(id)? }
     fn projects() -> Vec<protocol.Project> fails { protocol.Error } { pass(gates, "projects"); protocol.Store.projects()? }
+    fn save_project(project: protocol.Project) fails { protocol.Error } { pass(gates, "project"); protocol.Store.save_project(project)? }
     fn thread(id: str) -> protocol.Thread fails { protocol.Error } {
         let t = protocol.Store.thread(id)?
         pass(gates, "load")
         t
     }
+    // Every file is old enough to go. First come those whose thread isn't saved.
+    fn old_attachments(_before: i64) -> Vec<str> fails { protocol.Error } {
+        let all = protocol.Store.old_attachments(testkit.LATER)?
+        let known = [t.id.clone() for t in protocol.Store.thread_summaries()]
+        let first = [id.clone() for id in all if !known.contains(id)]
+        first.append_move([id.clone() for id in all if known.contains(id)])
+        first
+    }
+    fn clean_attachments(thread_id: str, in_use: Vec<str>, _before: i64) fails { protocol.Error } { protocol.Store.clean_attachments(thread_id, in_use, testkit.LATER)? }
     ..
 }
 
 priv fn pass(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) needs { std.tasks.Tasks } {
-    let waits = gates.with_mutex { mut g => g.came.push(name.clone()); g.shut.contains(name) }
-    while waits { std.tasks.sleep(std.time.millis(1)) catch { _ => () }; waits = gates.with_mutex { mut g => g.shut.contains(name) } }
+    let mine = gates.with_mutex { mut g =>
+        let mine = name.clone()
+        if g.first.contains(name) { g.first.retain({ n => n != name }); mine = "$name first"; g.shut.push(mine.clone()) }
+        g.came.push(mine.clone())
+        mine
+    }
+    while gates.with_mutex({ mut g => g.shut.contains(mine) }) { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
 }
 
 priv fn shut(gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) { gates.with_mutex { mut g => g.shut.push(name.clone()); g.came.clear() } }
@@ -337,6 +353,106 @@ test "no terminal opens in a project that is being removed" {
             let second = t.project(b, d.path())
             assert t.ask(b, .OpenTerminal { project_id: second.clone(), rows: 24, cols: 80 }) is .Reply { .. }
             assert t.ask(b, .ForgetProject { project_id: second.clone() }) is .Failed { error, .. } && error.kind == .Busy
+        }?
+    }
+}
+
+test "an answer that another one for the whole project overtakes is refused, and its call runs once" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Gated(gates) } {
+        with_tools { b, mut t, account, project =>
+            let one = t.project_thread(b, account, project, "ls")
+            let two = t.project_thread(b, account, project, "ls")
+            for id in [one.clone(), two.clone()] { assert is_started(t.say(b, id, "go")) }
+            let calls = [t.question(b, one), t.question(b, two)]
+            assert calls[0] != "" && calls[1] != "" && is_let_go(b)
+            // The first has saved the project's rules and let go of `projects`, but not yet told its own call.
+            shut(gates, "project")
+            let slow = t.send(b, .AnswerTool { thread_id: one.clone(), call_id: calls[0].clone(), answer: .AllowInProject })
+            assert has_come(gates, "project")
+            gates.with_mutex { mut g => g.first.push("projects") }
+            open_gate(gates, "project")
+            assert has_come(gates, "projects first")
+            // The second lets both go on.
+            let u = b.join(2)
+            assert is_done(u.ask(b, .AnswerTool { thread_id: two.clone(), call_id: calls[1].clone(), answer: .AllowInProject }))
+            assert t.wait_finished(b, two)
+            for _ in 0..3000 { if log.with_mutex({ mut l => l.count({ x => x.starts_with("run ") }) }) == 2 { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            open_gate(gates, "projects first")
+            assert t.wait(b, { o => o is .Failed { id: x, error } && x == .Some(slow) && error.kind == .NotFound })
+            for id in [one.clone(), two.clone()] { let _ = t.wait_quiet(b, id); assert t.last(b, id).status == .Complete }
+            assert log.with_mutex({ mut l => l.count({ x => x.starts_with("run ") }) }) == 2 && b.is_free()
+        }?
+    }
+}
+
+/// Cleans up while somebody stands before a gate, which opens a little later.
+priv fn clean_while_shut(b: Bench, gates: std.sync.Shared<std.sync.Mutex<Gates>>, name: str) needs { protocol.Store, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let cleaning = fork { b.core.clean_files() }
+        std.tasks.sleep(std.time.millis(50)) catch { _ => () }
+        open_gate(gates, name)
+        std.tasks.Task.join_ok(move cleaning)
+    }
+}
+
+test "files stay while the thread that will name them is being saved" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            let id = t.thread(b, account, "quick")
+            // Sending.
+            let one = t.attach(b, "one.txt", "first")
+            shut(gates, "start")
+            let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "go", attachments: [one.id.clone()] })
+            assert has_come(gates, "start")
+            clean_while_shut(b, gates, "start")
+            assert t.wait_finished(b, id) && t.content(b, id, one.id) == "first"
+            // A copy, whose files are there before it is.
+            let message = t.open(b, id).0.messages[1].id.clone()
+            shut(gates, "end")
+            let fork_ = t.send(b, .ForkThread { thread_id: id.clone(), message_id: message })
+            assert has_come(gates, "end")
+            clean_while_shut(b, gates, "end")
+            assert t.wait(b, { o => answered(o, fork_) })
+            let copy = [x.id.clone() for x in protocol.Store.thread_summaries() if x.id != id][0].clone()
+            assert t.content(b, copy, one.id) == "first"
+            // A thread that goes takes only its own.
+            assert is_done(t.ask(b, .DeleteThread { thread_id: id.clone() }))
+            b.core.clean_files()
+            assert t.content(b, copy, one.id) == "first" && b.is_free()
+        }?
+    }
+}
+
+priv fn draft_with(is_new: bool, id: str, files: Vec<str>) -> protocol.Command { if is_new { .SetNewDraft { project_id: .None, text: "", writer: "w", attachments: .Some(files.clone()) } } else { .SetDraft { thread_id: id.clone(), text: "", writer: "w", attachments: .Some(files.clone()) } } }
+
+test "the files of a draft stay until its message is sent, also those of a new thread" {
+    let gates = std.sync.Shared.new_mutex<Gates>(Gates {})
+    defer std.sync.Shared.release_mutex(move gates)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoTools, testkit.ScriptedModels(scripts()), Paced, Gated(gates) } {
+        with_client { b, mut t, account =>
+            for (is_new, is_saved) in [(true, false), (true, true), (false, false), (false, true)] {
+                let id = t.thread(b, account, "quick")
+                let one = t.attach(b, "one.txt", "first")
+                assert is_done(t.ask(b, draft_with(is_new, id, [one.id.clone()])))
+                if is_saved { b.core.save_drafts(false) }
+                b.core.clean_files()
+                b.core.clean_files()
+                // The app empties the draft and sends the message, and just then it is cleaned up.
+                assert is_done(t.ask(b, draft_with(is_new, id, [])))
+                if is_saved { b.core.save_drafts(false) }
+                b.core.clean_files()
+                assert is_started(t.ask(b, .SendMessage { thread_id: id.clone(), text: "go", attachments: [one.id.clone()] })) && t.wait_finished(b, id)
+                assert t.content(b, id, one.id) == "first"
+                // The next time, what is left of it goes.
+                b.core.clean_files()
+                assert t.content(b, id, one.id) == "first" && t.content(b, "", one.id) == "No such file"
+            }
         }?
     }
 }

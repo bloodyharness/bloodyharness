@@ -14,6 +14,9 @@ priv struct Kept {
     new_drafts: Vec<protocol.NewDraft> = []
     terminals: Vec<protocol.TerminalRecord> = []
     prompts: Vec<protocol.SavedPrompt> = []
+    /// By thread, or nothing for a new one, a line break, and ID.
+    files: Map<str, Vec<u8>> = Map.new()
+    new_files: Map<str, protocol.Attachment> = Map.new()
     usage: Vec<protocol.UsageRecord> = []
     harnesses: Vec<protocol.HarnessEntry> = []
     abouts: Map<str, protocol.HarnessAbout> = Map.new()
@@ -25,6 +28,12 @@ priv fn missing(what: str) -> protocol.Error { protocol.Error { kind: .NotFound,
 pub fn summary(t: protocol.Thread) -> protocol.ThreadSummary {
     protocol.ThreadSummary { id: t.id.clone(), title: t.title.clone(), account_id: t.account_id.clone(), model: t.model.clone(), project_id: t.project_id.clone(), updated_at: t.updated_at, pinned: t.pinned, archived: t.archived, has_harness: t.harness.is_some() }
 }
+
+/// For [[MemoryStore]]: with this as the time before which files are old, all of them are.
+pub const LATER: i64 = 4102444800000
+
+/// The thread that has a file, or nothing for a new one.
+priv fn owner_of(key: str) -> str { let id = key.split("\n")[0].clone(); if id == "part" { "" } else { id } }
 
 /// Keeps everything in memory.
 pub layer MemoryStore: protocol.Store {
@@ -74,6 +83,7 @@ pub layer MemoryStore: protocol.Store {
         std.sync.Shared.with_mutex(kept, { mut k =>
             k.threads.retain({ t => t.id != id })
             k.records.retain({ key, _r => !key.starts_with("$id\n") })
+            k.files.retain({ key, _r => !key.starts_with("$id\n") })
         })
     }
     fn harnesses() -> Vec<protocol.HarnessEntry> { std.sync.Shared.with_mutex(kept, { mut k => k.harnesses.clone() }) }
@@ -121,6 +131,71 @@ pub layer MemoryStore: protocol.Store {
     fn save_new_drafts(drafts: Vec<protocol.NewDraft>) { std.sync.Shared.with_mutex(kept, { mut k => k.new_drafts = drafts.clone() }) }
     fn terminals() -> Vec<protocol.TerminalRecord> { std.sync.Shared.with_mutex(kept, { mut k => k.terminals.clone() }) }
     fn save_terminals(terminals: Vec<protocol.TerminalRecord>) { std.sync.Shared.with_mutex(kept, { mut k => k.terminals = terminals.clone() }) }
+    fn write_attachment(id: str, at: u64, data: Vec<u8>) {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let all = k.files.lookup("part\n$id") ?? []
+            all.truncate(at)
+            all.append_cloned(data)
+            k.files.insert("part\n$id", move all)
+        })
+    }
+    fn unfinished_attachment(id: str) -> Vec<u8> fails { protocol.Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut k => k.files.lookup("part\n$id") })
+        found ?? fail missing("file")
+    }
+    fn finish_attachment(attachment: protocol.Attachment) {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let id = attachment.id.clone()
+            if k.files.remove("part\n$id") is .Some(bytes) { k.files.insert("\n$id", bytes) }
+            k.new_files.insert(id, attachment.clone())
+        })
+    }
+    fn new_attachment(id: str) -> protocol.Attachment fails { protocol.Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut k => k.new_files.lookup(id) })
+        found ?? fail missing("file")
+    }
+    fn delete_attachment(id: str) {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let _ = k.new_files.remove(id)
+            let _ = k.files.remove("\n$id")
+            let _ = k.files.remove("part\n$id")
+        })
+    }
+    fn keep_attachment(thread_id: str, from: Option<str>, attachment: protocol.Attachment) fails { protocol.Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut k =>
+            let key = "$thread_id\n${attachment.id}"
+            if k.files.contains(key) { return true }
+            let .Some(bytes) = k.files.lookup("${from ?? ""}\n${attachment.id}") else { return false }
+            k.files.insert(key, bytes)
+            true
+        })
+        if !found { fail missing("file") }
+    }
+    fn attachment_bytes(thread_id: str, attachment: protocol.Attachment, from: u64, most: u64) -> Vec<u8> fails { protocol.Error } {
+        let found = std.sync.Shared.with_mutex(kept, { mut k => k.files.lookup("$thread_id\n${attachment.id}") })
+        let all = found ?? fail missing("file")
+        let begin = std.num.min(from, all.len())
+        all[begin..begin + std.num.min(most, all.len() - begin)].to_vec()
+    }
+    /// Time doesn't pass here, so none is ever old unless [[LATER]] is asked for.
+    fn old_attachments(before: i64) -> Vec<str> {
+        if before < LATER { return [] }
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let ids: Vec<str> = []
+            for key in k.files.keys() { let id = owner_of(key); if !ids.contains(id) { ids.push(id) } }
+            ids
+        })
+    }
+    fn clean_attachments(thread_id: str, in_use: Vec<str>, before: i64) {
+        if before < LATER { return }
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let named = in_use.clone()
+            if thread_id.is_empty() { for d in k.new_drafts { for a in d.attachments { named.push(a.id.clone()) } } }
+            for t in k.threads { if t.id == thread_id { for a in protocol.attachments_of(t) { named.push(a.id.clone()) } } }
+            k.files.retain({ key, _bytes => owner_of(key) != thread_id || named.any({ id => key.ends_with("\n$id") }) })
+            if thread_id.is_empty() { k.new_files.retain({ id, _a => named.contains(id) }) }
+        })
+    }
     fn save_tool_record(thread_id: str, call_id: str, record: protocol.ToolRecord) fails { protocol.Error } {
         let found = std.sync.Shared.with_mutex(kept, { mut k =>
             if !k.threads.any({ t => t.id == thread_id }) { return false }

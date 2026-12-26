@@ -18,35 +18,94 @@ priv fn Core.check_draft(core: Core, d: protocol.Draft) fails { protocol.Error }
 /// Has the drafts saved soon, but not later because more come.
 fn State.drafts_due(mut s: State, now: u64, after: u64 = DRAFT_SAVE_NS) { if s.drafts_at.is_none() { s.drafts_at = .Some(now + after) } }
 
-/// Doesn't look for the thread first, which would mean reading it. A draft for none is dropped when it
-/// can't be saved.
-fn Core.set_draft(core: Core, work: Work, id: str, draft: protocol.Draft, writer: str) needs { std.sys.Clock } fails { protocol.Error } {
+/// Doesn't look for the thread first unless the files changed, which would mean reading it. A draft for none is
+/// dropped when it can't be saved.
+fn Core.set_draft(core: Core, work: Work, id: str, typed: protocol.Draft, files: Option<Vec<str>>, writer: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
     if !is_id(id) { fail error(.NotFound, "No such thread") }
-    core.check_draft(draft)?
+    core.check_draft(typed)?
     let now = std.sys.Clock.now()
+    let done = core.state.with({ mut s =>
+        let have = s.files_of_draft(id)
+        // `.None` comes only from an app that doesn't know of them.
+        let same = match files { .Some(ids) => ids.is_empty() || (have is .Some(all) && [a.id.clone() for a in all] == ids), .None => have.is_some() }
+        if same { s.put_draft(work, id, protocol.Draft { attachments: if files is .Some(ids) && ids.is_empty() { [] } else { have ?? [] }, ..typed.clone() }, writer, now) }
+        same
+    })
+    if done { core.waker.wake(); return }
+    // From here until the draft names them, or they could be cleaned up in between.
+    core.hold(id)
+    defer core.let_go(id)
+    let thread = try core.held_thread(id)
+    let found: Vec<protocol.Attachment> = []
+    if files is .Some(ids) {
+        let t = thread?
+        check_attachments(t, ids)?
+        let known = core.known_files(t)
+        found = find_attachments(ids, known)?
+        keep_attachments(id, found, known)?
+    } else if thread is .Ok(t) { found = t.draft_attachments.clone() }
     core.state.with({ mut s =>
-        s.drafts.insert(id.clone(), draft.clone())
-        s.drafts_due(now)
-        s.answer(work, .Done)
-        s.emit(.DraftChanged { thread_id: id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone() })
+        let all = if files.is_none() { s.files_of_draft(id) ?? found.clone() } else { found.clone() }
+        s.put_draft(work, id, protocol.Draft { attachments: all, ..typed.clone() }, writer, now)
     })
     core.waker.wake()
 }
 
+/// Those of a thread's draft, if they are in memory.
+priv fn State.files_of_draft(s: State, id: str) -> Option<Vec<protocol.Attachment>> {
+    if s.drafts.lookup(id) is .Some(d) { .Some(d.attachments) } else if s.find(id) is .Some(i) { .Some(s.active[i].thread.draft_attachments.clone()) } else { .None }
+}
+
+priv fn State.put_draft(mut s: State, work: Work, id: str, draft: protocol.Draft, writer: str, now: u64) {
+    s.spare(id, s.files_of_draft(id) ?? [], draft.attachments)
+    s.drafts.insert(id.clone(), draft.clone())
+    s.drafts_due(now)
+    s.answer(work, .Done)
+    s.emit(.DraftChanged { thread_id: id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() })
+}
+
+/// A file that a draft had, and its thread, or nothing for a new one.
+struct Spared { thread_id: str, file: protocol.Attachment, seen: bool = false }
+
+/// A draft had these files and now has only `kept`. The message that takes the others may still be on its way, so the
+/// thread still knows them, and the next clean-up leaves them.
+priv fn State.spare(mut s: State, thread_id: str, had: Vec<protocol.Attachment>, kept: Vec<protocol.Attachment>) {
+    for a in had {
+        if kept.any({ k => k.id == a.id }) { continue }
+        s.spared.retain({ x => !(x.thread_id == thread_id && x.file.id == a.id) })
+        s.spared.push(Spared { thread_id: thread_id.clone(), file: a.clone() })
+    }
+}
+
+/// The files that a thread has: those that it names, those of its newest draft, and those that a draft has just let
+/// go. The caller holds the thread.
+fn Core.known_files(core: Core, t: protocol.Thread) -> Vec<protocol.Attachment> {
+    let known = protocol.attachments_of(t)
+    known.append_move(core.state.with({ mut s =>
+        let more = s.files_of_draft(t.id) ?? []
+        for x in s.spared { if x.thread_id == t.id { more.push(x.file.clone()) } }
+        more
+    }))
+    known
+}
+
 /// For a thread that doesn't exist yet.
-fn Core.set_new_draft(core: Core, work: Work, project_id: Option<str>, draft: protocol.Draft, writer: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
-    core.check_draft(draft)?
+fn Core.set_new_draft(core: Core, work: Work, project_id: Option<str>, typed: protocol.Draft, files: Option<Vec<str>>, writer: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
+    core.check_draft(typed)?
     core.projects.acquire(1)
     defer core.projects.release(1)
     if project_id is .Some(id) { let _ = find_project(id)? }
+    let had = core.state.with({ mut s => if s.new_drafts.find({ d => d.project_id == project_id }) is .Some(d) { d.attachments } else { [] } })
+    let draft = protocol.Draft { attachments: if files is .Some(ids) { find_attachments(ids, had)? } else { had }, ..typed.clone() }
     let now = std.sys.Clock.now()
     core.state.with({ mut s =>
+        s.spare("", had, draft.attachments)
         s.new_drafts.retain({ d => d.project_id != project_id })
-        if !draft.text.is_empty() { s.new_drafts.push(protocol.NewDraft { project_id: project_id.clone(), text: draft.text.clone(), places: draft.places.clone() }) }
+        if !draft.text.is_empty() || !draft.attachments.is_empty() { s.new_drafts.push(protocol.NewDraft { project_id: project_id.clone(), text: draft.text.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() }) }
         s.new_drafts_unsaved = true
         s.drafts_due(now)
         s.answer(work, .Done)
-        s.emit(.NewDraftChanged { project_id: project_id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone() })
+        s.emit(.NewDraftChanged { project_id: project_id.clone(), text: draft.text.clone(), writer: writer.clone(), places: draft.places.clone(), attachments: draft.attachments.clone() })
     })
     core.waker.wake()
 }
@@ -56,7 +115,7 @@ fn State.shown(s: State, t: protocol.Thread) -> protocol.Thread {
     let thread = t.clone()
     thread.compacting = s.find_idle(t.id).is_some() || (if s.find(t.id) is .Some(i) { s.active[i].fitting.is_compacting } else { false })
     if s.queue_goes_on(t.id) { thread.queue.paused = false }
-    if s.drafts.lookup(t.id) is .Some(d) { thread.draft = d.text; thread.draft_places = d.places }
+    if s.drafts.lookup(t.id) is .Some(d) { thread.draft = d.text; thread.draft_places = d.places; thread.draft_attachments = d.attachments }
     thread
 }
 
@@ -91,7 +150,7 @@ priv fn Core.save_draft(core: Core, id: str) -> bool needs { protocol.Store } {
         let .Some(d) = s.drafts.lookup(id) else { return (Option<protocol.Draft>.None, false) }
         let _ = s.drafts.remove(id)
         let .Some(i) = s.find(id) else { return (Option.Some(d), false) }
-        if s.active[i].thread.draft != d.text || s.active[i].thread.draft_places != d.places { s.active[i].thread.draft = d.text.clone(); s.active[i].thread.draft_places = d.places.clone(); s.active[i].unsaved = true }
+        if s.active[i].thread.draft != d.text || s.active[i].thread.draft_places != d.places || s.active[i].thread.draft_attachments != d.attachments { s.active[i].thread.draft = d.text.clone(); s.active[i].thread.draft_places = d.places.clone(); s.active[i].thread.draft_attachments = d.attachments.clone(); s.active[i].unsaved = true }
         (Option.Some(d), true)
     })
     let .Some(d) = draft else { return true }
@@ -99,9 +158,12 @@ priv fn Core.save_draft(core: Core, id: str) -> bool needs { protocol.Store } {
     if active { core.save_waiting(id); return true }
     let saved = try {
         let thread = load_thread(id)?
-        if thread.draft != d.text || thread.draft_places != d.places {
+        if thread.draft != d.text || thread.draft_places != d.places || thread.draft_attachments != d.attachments {
             thread.draft = d.text.clone()
             thread.draft_places = d.places.clone()
+            // The draft wasn't in memory when it let them go.
+            core.state.with({ mut s => s.spare(id, thread.draft_attachments, d.attachments) })
+            thread.draft_attachments = d.attachments.clone()
             protocol.Store.save_thread(thread)?
         }
     }
