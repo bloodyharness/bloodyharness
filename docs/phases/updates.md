@@ -1,6 +1,6 @@
 # Updates
 
-Status: built, 2026-12-26, with pretend programs. None of the real update commands was ever run by us, and the two public lists were never asked by a server of ours. Updating our own server by itself is step 3 of the one list for all machines. This page shows its state, and its button leads to the question that Machines asks, too.
+Status: built, 2026-12-26, with pretend programs. None of the real update commands was ever run by us, and the two public lists were never asked by a server of ours. Our own server updates itself, see [one list for all machines](one-list.md#keeping-our-server-up-to-date). This page shows its state, and its button leads to the question that Machines asks, too.
 
 ## Goal
 
@@ -15,19 +15,22 @@ One page says for every machine which version of our server and of each harness 
 Looked for new versions 26 Dec 2026, 08:20 UTC
 
 This computer
-  BloodyHarness server    Came with this app
+  BloodyHarness server    0.1.0 (build 412), came with this app
   Claude Code             2.1.300 → 2.1.323    [Update…]
   Goose                   1.64.0, up to date   [Update…]
 
 build-box
-  BloodyHarness server    Works with this app
+  BloodyHarness server    0.1.0 (build 412), up to date
   Codex                   0.179.0 → 0.180.0    [Update…]
   It works in 1 thread now, so it can't be updated.
   Mine                    Version not known
   We don't know how it is updated. You can write the command into its settings.
 
 old-box
-  BloodyHarness server    Older than this app  [Update…]
+  BloodyHarness server    0.1.0 (build 398 → 412)  [Update…]
+
+lab
+  BloodyHarness server    Will be updated when its work is done  [Update now…]
 
 pi
   BloodyHarness server    Not connected        [Connect]
