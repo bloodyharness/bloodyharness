@@ -7,20 +7,16 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <math.h>
-#include <poll.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
-#include "system.h"
+#include "pdf.h"
 
 // In every macOS, though marked as deprecated and no longer in its headers for this kind of use.
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);
@@ -36,12 +32,6 @@ static const char LOCK[] =
 
 // How long to look at the sizes of pages. Finding each takes longer the further down it is.
 static const uint64_t LOOKING_MS = 2000;
-
-static uint64_t now_ms(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
-}
 
 static CGPDFDocumentRef open_pdf(const uint8_t *data, size_t len, int32_t *why) {
     CGDataProviderRef from = CGDataProviderCreateWithData(NULL, data, len, NULL);
@@ -74,11 +64,11 @@ int64_t bloodyharness_system_pdf_sizes(const uint8_t *data, size_t len, uint8_t 
     CGPDFDocumentRef pdf = open_pdf(data, len, &why);
     if (!pdf) return -why;
     size_t all = CGPDFDocumentGetNumberOfPages(pdf), used = 0;
-    uint64_t begun = now_ms();
+    uint64_t begun = bloodyharness_pdf_now_ms();
     double w = 612, h = 792;
     for (size_t i = 1; i <= all && used + 8 <= cap; i++) {
         // After a while the others are taken to be like the last one. A page that isn't is fitted into that.
-        if (now_ms() - begun <= LOOKING_MS) {
+        if (bloodyharness_pdf_now_ms() - begun <= LOOKING_MS) {
             CGPDFPageRef page = CGPDFDocumentGetPage(pdf, i);
             // One that is broken keeps its place, so that the others keep their numbers.
             if (!page || !size_of(page, &w, &h)) { w = 612; h = 792; }
@@ -164,23 +154,6 @@ int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) {
 
 // ------------------------------------------------------------ watching it
 
-static _Atomic uint32_t cancelled;
-
-void bloodyharness_system_pdf_cancel(uint32_t job) { atomic_store(&cancelled, job); }
-
-static bool is_too_large(pid_t id, uint32_t most_mb) {
-    struct rusage_info_v2 used;
-    return proc_pid_rusage(id, RUSAGE_INFO_V2, (rusage_info_t *)&used) == 0 && used.ri_phys_footprint / 1000000 > most_mb;
-}
-
-static void shut(int *file) { if (*file >= 0) close(*file); *file = -1; }
-
-static bool make_pipe(int ends[2]) {
-    if (pipe(ends)) return false;
-    for (int i = 0; i < 2; i++) fcntl(ends[i], F_SETFD, FD_CLOEXEC);
-    return true;
-}
-
 int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
                                      uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap) {
     char path[4096], numbers[3][16];
@@ -191,8 +164,9 @@ int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len,
     snprintf(numbers[1], 16, "%d", w);
     snprintf(numbers[2], 16, "%d", h);
     char *args[] = {path, "--draw-pdf", numbers[0], numbers[1], numbers[2], NULL}, *nothing[] = {NULL};
-    int in[2] = {-1, -1}, from[2] = {-1, -1};
-    if (!make_pipe(in) || !make_pipe(from)) { shut(&in[0]); shut(&in[1]); shut(&from[0]); shut(&from[1]); return -PDF_FAILED; }
+    int in[2], from[2];
+    if (!bloodyharness_pdf_input(in)) return -PDF_FAILED;
+    if (!bloodyharness_pdf_pipe(from)) { close(in[0]); close(in[1]); return -PDF_FAILED; }
     posix_spawn_file_actions_t files;
     posix_spawnattr_t how;
     posix_spawn_file_actions_init(&files);
@@ -211,54 +185,14 @@ int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len,
     int failed = posix_spawn(&id, path, &files, &how, args, nothing);
     posix_spawn_file_actions_destroy(&files);
     posix_spawnattr_destroy(&how);
-    shut(&in[0]);
-    shut(&from[1]);
-    if (failed) { shut(&in[1]); shut(&from[0]); return -PDF_FAILED; }
-    fcntl(in[1], F_SETFL, O_NONBLOCK);
-    fcntl(in[1], F_SETNOSIGPIPE, 1);
-    fcntl(from[0], F_SETFL, O_NONBLOCK);
-    uint64_t begun = now_ms();
-    size_t given = 0, got = 0;
-    int32_t why = 0;
-    int status = 0;
-    bool ended = false;
-    while (!ended && !why) {
-        // What it can't read any more isn't an error by itself. Its status says what happened.
-        struct pollfd at[2] = {{from[0], POLLIN, 0}, {in[1], POLLOUT, 0}};
-        if (from[0] < 0) usleep(1000);
-        else poll(at, 2, 5);
-        if (in[1] >= 0 && at[1].revents) {
-            ssize_t n = given < len ? write(in[1], data + given, len - given) : 0;
-            if (n > 0) given += (size_t)n;
-            if (given == len || (n < 0 && errno != EAGAIN && errno != EINTR)) shut(&in[1]);
-        }
-        if (from[0] >= 0 && at[0].revents) {
-            // One byte more than there may be, to notice that there is more.
-            uint8_t extra;
-            ssize_t n = got < cap ? read(from[0], out + got, cap - got) : read(from[0], &extra, 1);
-            if (n > 0 && got == cap) why = PDF_FAILED;
-            else if (n > 0) got += (size_t)n;
-            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) shut(&from[0]);
-        }
-        if (from[0] < 0) {
-            pid_t it = waitpid(id, &status, WNOHANG);
-            if (it == id) ended = true;
-            else if (it < 0 && errno != EINTR) { why = PDF_FAILED; ended = true; }
-        }
-        if (ended || why) break;
-        if (atomic_load(&cancelled) == job) why = PDF_STOPPED;
-        else if (now_ms() - begun > most_ms) why = PDF_TIME;
-        else if (is_too_large(id, most_mb)) why = PDF_MEMORY;
-    }
-    shut(&in[1]);
-    shut(&from[0]);
-    if (!ended) {
-        kill(id, SIGKILL);
-        while (waitpid(id, &status, 0) < 0 && errno == EINTR) {}
-    }
-    if (why) return -why;
-    if (!WIFEXITED(status)) return -PDF_DAMAGED;
-    int code = WEXITSTATUS(status);
+    close(in[0]);
+    close(from[1]);
+    if (failed) { close(in[1]); close(from[0]); return -PDF_FAILED; }
+    struct pdf_child child = {.id = id, .in = in[1], .from = from[0], .said = -1};
+    int64_t got = bloodyharness_pdf_watch(&child, data, len, most_ms, most_mb, job, out, cap);
+    if (got < 0) return got;
+    if (!WIFEXITED(child.status)) return -PDF_DAMAGED;
+    int code = WEXITSTATUS(child.status);
     if (code) return code < PDF_LAST ? -code : -PDF_FAILED;
-    return (int64_t)got;
+    return got;
 }
