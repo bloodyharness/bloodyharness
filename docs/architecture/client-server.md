@@ -108,7 +108,9 @@ Starting at login through launchd or systemd is for later. It matters most on re
 
 - Each command gets one answer or one failure. **Nothing is sent twice**, because the server may already have done it.
 - A command sent while disconnected waits for the current or next attempt to connect. If that fails, it fails with "Not sent".
-- If the connection drops before an answer, the command fails with "may or may not have been done".
+- If the connection drops before an answer, the command fails as `Unanswered`: it may or may not have been done. That is no refusal. A command that was never given to a server fails as `Unreachable`, so that one wasn't done.
+- **Messages carry an ID that the app made.** After connecting again, the app looks for it in the thread, its queue and its versions. A message that is there needs nothing more. One that isn't goes back into the message box, once. If it arrives even later, out of what a broken line still held, it goes from the box again, unless the text was changed. The server takes each ID once, so sending the same message again does no harm. A server that doesn't list `message-ids` is searched for the text instead.
+- What else was asked for just then isn't sent again. The app loads everything anew, and says to check whether the last thing was done. Saving a file is the exception: it is sent again, because the server compares first.
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.

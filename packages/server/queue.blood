@@ -17,29 +17,32 @@ priv const MAX_QUEUE_BYTES: u64 = 524288u64
 fn find_queued(q: protocol.Queue, id: str) -> u64 fails { protocol.Error } { q.messages.find_index({ m => m.id == id }) ?? fail error(.NotFound, "That message isn't in the queue any more") }
 
 /// Adds to the queue, or sends at once if there is nothing to wait for.
-fn Core.queue_message(core: Core, work: Work, id: str, text: str) needs { Services } fails { protocol.Error } {
-    if core.queue_or_start(work, id, text)? is .Some(reply_id) { core.work_on(reply_id) }
+fn Core.queue_message(core: Core, work: Work, id: str, text: str, own: str) needs { Services } fails { protocol.Error } {
+    if core.queue_or_start(work, id, text, own)? is .Some(reply_id) { core.work_on(reply_id) }
 }
 
-priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+/// `own` is the client's ID for it, or empty. Nothing starts when that had arrived before.
+priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str, own: str) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     check_queued_text(text)?
     core.hold(id)
     defer core.let_go(id)
+    if core.already_has(id, own) { core.answer(work, .Done); return .None }
     if !core.is_active(id) {
         let thread = load_thread(id)?
+        if has_message(thread, own) { core.answer(work, .Done); return .None }
         if thread.queue.messages.is_empty() {
             let waits = core.state.with({ mut s => match s.find_idle(id) { .Some(i) => { s.idle[i].queue_goes_on = true; true }, .None => false } })
-            if waits { core.push_queued(work, id, text)?; return .None }
+            if waits { core.push_queued(work, id, text, own)?; return .None }
             core.take_place(id)?
-            return .Some(try { core.launch(.Some(work.clone()), core.prepare_reply(thread, .Send { text: text.clone() })?)? } catch { e => { core.give_place_back(id); fail e } })
+            return .Some(try { core.launch(.Some(work.clone()), core.prepare_reply(thread, .Send { text: text.clone(), id: own.clone() })?)? } catch { e => { core.give_place_back(id); fail e } })
         }
     }
-    core.push_queued(work, id, text)?
+    core.push_queued(work, id, text, own)?
     .None
 }
 
-priv fn Core.push_queued(core: Core, work: Work, id: str, text: str) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
-    let queued = protocol.Queued { id: new_id("q")?, text: text.clone() }
+priv fn Core.push_queued(core: Core, work: Work, id: str, text: str, own: str) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+    let queued = protocol.Queued { id: if own.is_empty() { new_id("q")? } else { own.clone() }, text: text.clone() }
     core.change_queue(work, id, { mut q => q.messages.push(queued.clone()); .None })?
 }
 
@@ -148,28 +151,33 @@ fn Core.tell_waiting(core: Core, thread: protocol.Thread) {
 /// Sends a message at once, first stopping the thread's reply if there is one. An open question counts as
 /// answered with a Stop.
 fn Core.send_now(core: Core, work: Work, id: str, start: Start) needs { Services } fails { protocol.Error } {
-    core.work_on(core.stop_and_start(work, id, start)?)
+    if core.stop_and_start(work, id, start)? is .Some(reply_id) { core.work_on(reply_id) }
 }
 
-priv fn Core.stop_and_start(core: Core, work: Work, id: str, start: Start) -> str needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+priv fn Core.stop_and_start(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     core.hold(id)
     defer core.let_go(id)
     core.take_place(id, true)?
-    try { core.replace_reply(work, id, start)? } catch { e => { core.give_place_back(id); fail e } }
+    let started = try { core.replace_reply(work, id, start)? } catch { e => { core.give_place_back(id); fail e } }
+    if started.is_none() { core.give_place_back(id); core.answer(work, .Done) }
+    started
 }
 
-/// The caller holds the thread and has its place.
-priv fn Core.replace_reply(core: Core, work: Work, id: str, start: Start) -> str needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+/// The caller holds the thread and has its place. `.None` when the message had arrived before.
+priv fn Core.replace_reply(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let active = core.state.with({ mut s => match s.find(id) { .Some(i) => Option.Some((s.active[i].thread.clone(), s.active[i].thread.messages[s.active[i].reply()].id.clone())), .None => Option.None } })
     let .Some((now, reply_id)) = active else {
-        let ready = core.prepare_reply(load_thread(id)?, start)?
+        let thread = load_thread(id)?
+        if has_message(thread, start.own_id()) { return .None }
+        let ready = core.prepare_reply(thread, start)?
         let _ = core.end_idle(id, .None, false)
-        return core.launch(.Some(work.clone()), ready)?
+        return .Some(core.launch(.Some(work.clone()), ready)?)
     }
+    if has_message(now, start.own_id()) { return .None }
     // A reply isn't stopped for a message that can't be sent.
     let _ = core.prepare_reply(now, start)?
     let ended = core.end_reply(reply_id, .Stopped, .None, .None, true)
     defer core.after_end()
     let thread = ended ?? fail error(.Internal, "The reply had ended")
-    try { core.launch(.Some(work.clone()), core.prepare_reply(thread, start)?)? } catch { e => { core.tell_waiting(thread); fail e } }
+    .Some(try { core.launch(.Some(work.clone()), core.prepare_reply(thread, start)?)? } catch { e => { core.tell_waiting(thread); fail e } })
 }
