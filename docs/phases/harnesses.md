@@ -314,7 +314,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 - **The program stays,** with what earlier replies left running. What it still works on in the old conversation is stopped.
 - **Files stay as they are,** as with our own models.
 
-What went through ACP has no place. So an earlier message of that time can't be edited, apart from the first one, and the app says why. The code is `packages/server/harness_versions.blood` and `OpenCode.copy`.
+What went through ACP has no place. So an earlier message of that time can't be edited, apart from the first one, and the app says why. The code is `packages/server/harness_versions.blood` and `OpenCode.branch`.
 
 **Undo with the files,** not built. `revert/stage` with `files: true` puts the files back to before a message, `DELETE …/revert` takes that back, and `revert/commit` makes it last. The plan:
 
