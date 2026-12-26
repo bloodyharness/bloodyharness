@@ -126,6 +126,14 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 **All that a question carries is shown, or it can only be refused,** as with ACP. The input is shown as it is, and a file's change as a diff. Fields that we don't know are shown as JSON, also who asks if that is a subagent. The hook doesn't get the ID of the call (`hooks`), so a question belongs to a call only if the tool and its whole input are the same. Otherwise it has a card of its own. Answers: "Allow once", "Refuse", and what Claude Code suggests to remember, only if we know what it means, with the exact rule and where it is kept.
 
+**Forms of MCP servers** come through a third hook, `Elicitation` (`hooks`). They are asked like those of [Codex](#codex), field by field. Without an answer the hook says "decline", which is also what `-p` does without a hook. An MCP server that failed to start gets one card in a new conversation. One that only waits for a login isn't named, because many people have some that they don't use.
+
+**Subagents** (`sub-agents`, `agent-sdk/typescript`): the card "Start subagent Explore: …" stays open while it works in the background, and then shows what it said last. If it failed, Claude Code's word about that comes first. Its calls and questions name it. Two of the same kind get numbers.
+
+- **Guess:** `task_notification` carries the ID of the call that started it. If it doesn't come, the card closes when nothing works in the background any more.
+- **Guess:** if two of the same kind ask, a question that belongs to no known call names only the kind.
+- `AskUserQuestion` and `ExitPlanMode` are only offered to programs that answer through `--permission-prompt-tool` (`hooks`), so they don't appear with us. That would be worth a try later.
+
 **What it loads:** your own settings, hooks, MCP servers and skills always, and those of the project after a yes. The entry offers "Only my own", which never loads the project's. In a terminal, Claude Code asks whether you trust a folder. `-p` runs what a project brings **without that question** (`headless`, `permissions`), so we ask it.
 
 **Without a yes, Claude Code itself leaves the project out:** we start it with `--setting-sources user`. By the documentation (`permissions`, "What runs before you trust a folder", and `agent-sdk/claude-code-features`, read on 2026-12-26) that leaves out settings, hooks, `.mcp.json`, skills, commands, agents, rules and `CLAUDE.md`. So it doesn't matter whether we know every place where a project can give itself something. **What we don't see is left out, not let in.**
@@ -331,7 +339,44 @@ What the real one showed:
 8. It lists `availableDecisions` for a question, without "for this session", but takes that answer, and then doesn't ask again about the same command.
 9. In its settings, `approvals_reviewer` can have a model answer its questions. "Default" leaves that as it is, and the other modes ask the user.
 
-Not tried, as the box doesn't let Codex's own sandbox begin: a command that succeeds inside of it. Nor a real login, a plan and its limits, subagents, MCP servers, web search, questions about the network and for more rights. Not shown yet: pictures that it makes, and its reviews.
+Not tried, as the box doesn't let Codex's own sandbox begin: a command that succeeds inside of it. Nor a real login, a plan and its limits, questions about the network and for more rights. Not shown yet: pictures that it makes, and its reviews.
+
+**MCP servers, tried with a server of our own:**
+
+- A tool that isn't marked as read-only asks through `mcpServer/elicitation/request`, with `codex_approval_kind` in `_meta`. We offer "Allow", "Allow for this session" and "Refuse". "Always" would change Codex's own settings, so we leave it out.
+- A form of the server itself comes the same way. The user answers it field by field, with choices. What has to be typed can't be asked yet: a form that needs it gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
+- "Work in the project" together with Codex's own "never" refuses such a tool without a question.
+- A server that doesn't start is reported again with each message. We show one card for it.
+
+**Subagents:**
+
+- They work in threads of their own, and go on after the main turn has ended. They can still ask then. So our reply stays open until all of them are done.
+- The card "Start subagent Kepler: …" is open until then, and gets what it answered. Its commands are cards of their own, called "Subagent Kepler: …", and so are its questions.
+- `turn/interrupt` of the main turn doesn't stop them. Stop interrupts each one.
+- Codex itself learns the result of a late one only with the next message.
+- There is a second kind, `multi_agent_v2`, which is off in 0.180.0. We read its items too.
+
+**Web search** asks nothing. A card says what was looked for, which page was opened, or what was looked for in it.
+
+### What else Codex offers
+
+Not used yet, the most useful first:
+
+| What | Cost |
+|---|---|
+| Pictures in a message (`localImage`) | Small to medium: the file has to be on the server's machine for the turn |
+| Limits of the plan (`account/rateLimits/read`) | Small, but it needs a real login to try |
+| Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
+| Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |
+| Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
+| Forking and going back (`thread/fork`) | Medium: our versions of a message have to match its turns |
+| Login with a link and a code | Medium, and it needs a real login to try |
+| Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
+| State and login of MCP servers | Medium: a page in Settings |
+| Pictures that it makes (`imageGeneration`) | Small, once replies can show pictures |
+| Questions with choices (`request_user_input`) | Medium: only in its plan mode, which counts as experimental |
+
+Summaries of its thinking and its plan are shown already.
 
 - **One `codex app-server` for each thread,** as with ACP, with JSON lines over its input and output. We say `initialize` as `bloodyharness`, without the experimental parts, so that only what OpenAI calls stable is used.
 - **A conversation** begins with `thread/start` and goes on with `thread/resume` and `excludeTurns`, because we have our own copy. A message is `turn/start` with its text, model and effort. The user's instructions go into `developerInstructions`, which adds to Codex's own instead of replacing them. It takes the place of a `developer_instructions` in the user's Codex settings, so it is only sent when there are any here.
@@ -344,7 +389,7 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 | `turn/completed` | The end: `completed`, `interrupted`, or `failed` with its message. `usageLimitExceeded` and `unauthorized` get words of their own |
 | `error` with `willRetry` | Nothing. The turn goes on |
 
-- **Questions** are requests for a command, for a change, or for more rights. The choices are "Allow", "Allow for this session" and "Refuse", which are `accept`, `acceptForSession` and `decline`. Offers to change Codex's own rules aren't shown, because we never change its configuration. A question about the network shows the host. A change is shown with the diff of its item, and if there is none, nobody can agree to it. If the change becomes another one while the question waits, the answer counts as a no. Every other request, also a form of an MCP server, is refused, and the card says so.
+- **Questions** are requests for a command, for a change, or for more rights. The choices are "Allow", "Allow for this session" and "Refuse", which are `accept`, `acceptForSession` and `decline`. Offers to change Codex's own rules aren't shown, because we never change its configuration. A question about the network shows the host. A change is shown with the diff of its item, and if there is none, nobody can agree to it. If the change becomes another one while the question waits, the answer counts as a no. Every other request is refused, and the card says so.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
