@@ -171,7 +171,7 @@ Sync the models of the **Mock** account first. Use a project whose permissions a
 
 `build/latest/bloodyharness --demo` shows pretend servers without any real machine: `build-box` works, `off-pi` is turned off, and `new-box` asks to install.
 
-You need a machine that `ssh` reaches from a terminal without asking for a password. Connect once in a terminal first, so that your computer knows it. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
+You need a machine that takes SSH connections. On a Mac, that is **System Settings > General > Sharing > Remote Login**. Installing puts one file into `~/.bloodyharness/bin` there. **The programs for Linux and Intel Macs were never started, so please try those first.**
 
 - [ ] With only this computer, the app looks as before, apart from "Add a server…" at the bottom of the sidebar.
 - [ ] Add a server. Test shows each step. After saving, the app asks before it installs, and shows the progress.
@@ -333,6 +333,11 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Do the same with the terminals. Escape goes to the program there, as `vim` needs it.
 - [ ] Right-click a file and add its name to the message. The conversation is back.
 
+## New: a connection that breaks while you send
+
+- [ ] With a server on another computer, turn off the network, send a message at once, and turn it on again after a minute. The message is there once, or back in the message box, never both.
+- [ ] Do the same with a message for the queue, and with one that you changed.
+
 ## New: a tidy thread list
 
 - [ ] In the thread list, all words start on one line, from the server's name down to Settings. Each action has an icon before it.
@@ -340,6 +345,22 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Drag the right edge of the list. Long titles show more. Double-click the edge: it has its usual width again. The width stays after a restart.
 - [ ] Do it once with the files open, once with them expanded, and in a narrow window.
 - [ ] **Settings > Appearance**: make the text of the thread list large and small. The icons follow.
+
+## New: servers with a password or a key file
+
+You need another machine. Tests can't log in with a real password.
+
+- [ ] **Add a server…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
+- [ ] Type a wrong password first. It says so and asks again. **Show** shows what you type.
+- [ ] Click **Add**. Installing the server and connecting ask nothing again.
+- [ ] Turn the network off and on. It connects by itself, without a question.
+- [ ] Close and open the app. The server says "Needs your password", and only **Log in…** asks for it.
+- [ ] Open a folder of that machine as a project, and get a reply there.
+- [ ] Add Claude Code or another harness there in Settings. It is found without its full path if a terminal on that machine finds it. **On another Mac, Claude Code may say that you aren't logged in**, because it keeps its login in the keychain, which stays locked for SSH.
+- [ ] Linux: while a reply runs, close the app for a minute. The reply has gone on. If the app said before installing that the machine ends your programs, run the command that it shows there first.
+- [ ] A cloud machine with a new `.pem` file: choose it as **Key file**. The app says that others can read it. **Let only me read it** solves that.
+- [ ] A machine that works without anything still does.
+- [ ] If you have them: a code from an app, a security key.
 
 ## Not in this version
 

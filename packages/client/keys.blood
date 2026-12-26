@@ -1,0 +1,72 @@
+/// The key file that a user chose for a machine. We read how it begins, to tell the usual mistakes apart before `ssh`
+/// does, and nothing of it is kept.
+namespace client
+
+priv const BEGINNING: u64 = 4096
+/// Everyone but the owner.
+priv const OTHERS: u64 = 0o077
+
+/// `path` with the user's folder in place of `~`.
+fn whole_path(path: str, home: str) -> str { if path.starts_with("~/") { std.path.join(home, path[2..path.len()].clone()) } else { path.clone() } }
+
+/// Why `ssh` couldn't use the file, as far as we can tell.
+fn key_fault(path: str) -> Option<protocol.KeyFault> needs { std.sys.Fs } {
+    let about = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(s) => s, .Err(e) => return .Some(if e.kind is .NotFound { .Missing } else { .Unreadable }) }
+    // Opening something else, such as a pipe, could take for ever.
+    if !(about.kind is .File) { return .Some(.Unreadable) }
+    let start = std.bytes.Bytes.new()
+    let read = try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close(move fd) ?? () }
+        let _ = std.sys.Fs.read_at(fd, 0, BEGINNING, mut start)?
+    }
+    if read is .Err(_) { return .Some(.Unreadable) }
+    if fault_in(std.text.from_utf8_lossy(start.view_of())) is .Some(f) { return .Some(f) }
+    if about.mode.to_u64() & OTHERS != 0 { .Some(.Open) } else { .None }
+}
+
+priv fn fault_in(start: str) -> Option<protocol.KeyFault> {
+    let text = start.trim()
+    if text.starts_with("PuTTY-User-Key-File") { return .Some(.Putty) }
+    if text.contains("PRIVATE KEY-----") { return .None }
+    let public: Vec<str> = ["ssh-", "ecdsa-", "sk-", "---- BEGIN SSH2 PUBLIC KEY", "-----BEGIN PUBLIC KEY", "-----BEGIN RSA PUBLIC KEY"]
+    if public.any({ p => text.starts_with(p) }) { .Some(.Public) } else { .Some(.NoKey) }
+}
+
+/// Takes the file away from everyone but its owner. Answers why not, if it can't. Only for a file that is a private
+/// key and has this one fault.
+fn protect_key(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if key_fault(path) != .Some(.Open) { return .None }
+    // `std` can't change the permissions of a file that is there.
+    let _ = try std.sys.Process.run_status(std.sys.Command { args: ["600", path.clone()], timeout_ns: 5000000000, ..std.sys.command("/bin/chmod") })
+    if key_fault(path) == .Some(.Open) { .Some("The permissions of this file can't be changed. It may belong to someone else.") } else { .None }
+}
+
+test "the usual mistakes with a key file are told apart" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        // Only the first and last lines matter, so there is no real key here.
+        let cases: Vec<(str, str, Option<protocol.KeyFault>)> = [
+            ("good.pem", "-----BEGIN RSA PRIVATE KEY-----\nx\n-----END RSA PRIVATE KEY-----\n", .None)
+            ("new", "-----BEGIN OPENSSH PRIVATE KEY-----\nx\n", .None)
+            ("aws.ppk", "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\n", .Some(.Putty))
+            ("id.pub", "ssh-ed25519 AAAA me@box\n", .Some(.Public))
+            ("notes", "nothing\n", .Some(.NoKey))
+            ("empty", "", .Some(.NoKey))
+        ]
+        for (name, text, fault) in cases {
+            std.sys.write_text("$dir/$name", text)?
+            let _ = std.sys.Process.run_status(std.sys.Command { args: ["600", "$dir/$name"], ..std.sys.command("/bin/chmod") })?
+            std.test.assert_eq(name, key_fault("$dir/$name"), fault)
+        }
+        assert key_fault("$dir/none") == .Some(.Missing) && key_fault(dir) == .Some(.Unreadable)
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["644", "$dir/good.pem", "$dir/notes"], ..std.sys.command("/bin/chmod") })?
+        assert key_fault("$dir/good.pem") == .Some(.Open)
+        assert protect_key("$dir/good.pem").is_none() && key_fault("$dir/good.pem").is_none()
+        // Nothing else is changed.
+        assert protect_key("$dir/notes").is_none() && std.sys.Fs.stat("$dir/notes")?.mode.to_u64() & 0o777 == 0o644
+        assert whole_path("~/.ssh/a b.pem", "/Users/me") == "/Users/me/.ssh/a b.pem" && whole_path("/x", "/Users/me") == "/x"
+    }
+}

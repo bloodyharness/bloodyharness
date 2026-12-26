@@ -1,0 +1,466 @@
+/// What `ssh` asks while it logs in, and the way to the user and back. `ssh` starts our server program for each
+/// question, which connects to a socket of ours and waits. One task answers all of them: [[Fleet.answer_ssh]].
+///
+/// What the user types is only ever here, in memory, and on its way over that socket. An answer that let us in is
+/// kept until the app ends, so that a lost connection comes back by itself. It is given once to each `ssh`: when that
+/// asks again, it was wrong.
+///
+/// Who gets an answer has to pass three checks, or its connection just ends:
+/// - It knows the secret of a login. Each `ssh` gets a new one, in its variables, and it dies with the login.
+/// - The system says that it was started by the `ssh` of that login. That one is a child of ours which we haven't
+///   waited for yet, so its number can't belong to another process: see [[Asker.stop]].
+/// - A password is given from memory once for each login, for the question with exactly the same words.
+///
+/// `ssh` also starts programs that the user's SSH config names, such as a `ProxyCommand`. They pass the first two, so
+/// they can take a password in its place once, and a passphrase unseen. Decision 0012 says what that means.
+namespace client
+
+/// How often we look at those who ask, while there are any.
+priv const DESK_TURN_NS: u64 = 20000000
+/// What the machines said before a question arrives over another way, so it gets a moment.
+priv const SETTLE_NS: u64 = 60000000
+/// How long someone may be connected without being known, or without a question.
+priv const UNKNOWN_NS: u64 = 3000000000
+/// A machine usually gives up on a login after two minutes.
+priv const LATE_NS: u64 = 110000000000
+priv const MAX_ASKERS: u64 = 32
+priv const MAX_PROMPT_BYTES: u64 = 65536
+/// The longest question and explanation to show.
+priv const MAX_QUESTION: u64 = 1000
+priv const MAX_SAID: u64 = 600
+priv const VERSION_NS: u64 = 5000000000
+
+/// What the task that answers and those with an `ssh` share. Nothing else is ever locked while it is.
+struct Logins {
+    waker: Option<std.sys.Waker> = .None
+    news: Vec<protocol.ServerNews> = []
+    /// Of a login or a question.
+    next: u64 = 1
+    running: Vec<Login> = []
+    open: Vec<OpenQuestion> = []
+    kept: Vec<Kept> = []
+    stopping: bool = false
+}
+
+/// One `ssh`, with those that it starts for the machines in between, until it is through or ends.
+struct Login {
+    number: u64
+    secret: str
+    /// 0 until it runs.
+    process: i32 = 0
+    /// Nobody gets an answer for it any more.
+    over: bool = false
+    server_id: str
+    request: u64
+    way: str
+    /// The last one of the way.
+    machine: str
+    /// The user waits for it, so a question may come up.
+    may_ask: bool
+    said: str = ""
+    /// Which process asked what, and got an answer.
+    answered: Vec<(i32, str)> = []
+    given: Vec<Kept> = []
+    /// It can't go on, because of this.
+    ended: Option<protocol.Problem> = .None
+    /// The problem if it fails now, because the user took too long.
+    late: Option<protocol.Problem> = .None
+}
+
+/// An answer that can be given again. It has no `Show`. `way` is empty for a key's passphrase, which is the same
+/// for every machine.
+struct Kept { way: str, prompt: str, text: str }
+
+struct OpenQuestion { id: u64, login: u64, caller: u64, parent: i32, prompt: str, wants: protocol.Wanted, problem: protocol.Problem, since: u64, answer: Option<protocol.LoginAnswer> = .None }
+
+fn Logins.wake(l: Logins) { if l.waker is .Some(w) { w.wake() } }
+fn Logins.set_waker(mut l: Logins, move waker: Option<std.sys.Waker>) { if std.mem.replace(mut l.waker, move waker) is .Some(w) { w.release() } }
+fn Logins.close(move l: Logins) {
+    let Logins { waker, .. } = move l
+    if move waker is .Some(w) { w.release() }
+}
+
+// ------------------------------------------------------------ the prompt
+
+/// What a prompt of `ssh` is about: what it wants, who asks, and what is left to show. Since version 8.5, `ssh` puts
+/// `(user@machine)` before everything that a machine asks, so nothing from there passes for a question of its own.
+fn read_prompt(prompt: str, hint: str) -> (protocol.Wanted, str, str) {
+    let text = prompt.trim()
+    let shown = short(plain(text), MAX_QUESTION)
+    if hint == "none" { return (.Touch, "", shown) }
+    if text.starts_with("(") && (try text.find(") ")) is .Ok(end) {
+        let rest = text[end + 2..text.len()].clone()
+        return (if is_password_prompt(rest) { .Password } else { .Other }, short(one_line(text[1..end]), 200), short(plain(rest), MAX_QUESTION))
+    }
+    if text.starts_with(HOST_PROMPT) {
+        let rest = text[HOST_PROMPT.len()..text.len()].clone()
+        let name = if (try rest.find("'")) is .Ok(end) { short(one_line(rest[0..end]), 200) } else { "" }
+        let end = text.find("Are you sure") ?? text.len()
+        return (.Trust, name, short(plain(text[0..end]), MAX_QUESTION))
+    }
+    if text.starts_with(KEY_PROMPT) && text.ends_with("':") { return (.Passphrase { path: text[KEY_PROMPT.len()..text.len() - 2].clone() }, "", "") }
+    if text.ends_with(PASSWORD_PROMPT) { return (.Password, short(one_line(text[0..text.len() - PASSWORD_PROMPT.len()]), 200), "") }
+    (.Other, "", shown)
+}
+
+priv const HOST_PROMPT: str = "The authenticity of host '"
+priv const KEY_PROMPT: str = "Enter passphrase for key '"
+priv const PASSWORD_PROMPT: str = "'s password:"
+
+/// Whether a machine asks for the usual password, and not for a code that works only once.
+priv fn is_password_prompt(text: str) -> bool {
+    let t = std.text.lower(text)
+    let other: Vec<str> = ["code", "token", "otp", "one-time", "one time", "passcode", "pin", "verif", "new ", "old ", "current", "again", "retype"]
+    t.contains("password") && !other.any({ w => t.contains(w) })
+}
+
+/// `OpenSSH_9.6p1, …`: whether it says who asks. Before 8.5 it doesn't, and we couldn't tell the user.
+fn names_who_asks(version: str) -> bool {
+    let .Ok(at) = try version.find("OpenSSH_") else { return false }
+    let numbers: Vec<u64> = [0]
+    for c in version[at + 8..version.len()].chars() {
+        if c >= 48 && c <= 57 { let last = numbers.len() - 1; numbers[last] = std.num.min(numbers[last] * 10 + (c - 48).to_u64(), 10000) }
+        else if c == 46 && numbers.len() == 1 { numbers.push(0) } else { break }
+    }
+    numbers[0] > 8 || (numbers[0] == 8 && numbers.len() == 2 && numbers[1] >= 5)
+}
+
+fn SshSettings.is_new_enough(s: SshSettings) -> bool needs { std.sys.Process } {
+    let ran = try std.sys.Process.run_status(std.sys.Command { args: ["-V"], env: .Some(s.env.clone()), timeout_ns: VERSION_NS, ..std.sys.command(s.program) })
+    // It has always said it on its error output.
+    match ran { .Ok(out) => names_who_asks(out.stderr) || names_who_asks(out.stdout), .Err(_) => false }
+}
+
+// ------------------------------------------------------------- the logins
+
+/// Before its `ssh` starts, which has to be given the secret.
+fn Logins.begin(mut l: Logins, move login: Login) -> u64 {
+    let number = l.next
+    l.next += 1
+    login.number = number
+    l.running.push(login)
+    number
+}
+
+priv fn Logins.at(l: Logins, number: u64) -> Option<u64> { l.running.find_index({ r => r.number == number }) }
+/// The same, while it may still get answers.
+priv fn Logins.live(l: Logins, number: u64) -> Option<u64> { l.running.find_index({ r => r.number == number && !r.over }) }
+/// The login with this secret, and its `ssh`.
+priv fn Logins.with_secret(l: Logins, secret: str) -> Option<(u64, i32)> {
+    let .Some(i) = l.running.find_index({ r => !r.over && !r.secret.is_empty() && r.secret == secret }) else { return .None }
+    .Some((l.running[i].number, l.running[i].process))
+}
+
+fn Logins.stop(mut l: Logins, number: u64) {
+    let .Some(i) = l.at(number) else { return }
+    l.running[i].over = true
+    l.close_questions({ o => o.login == number })
+    // Those who still wait see the connection end.
+    l.wake()
+}
+
+enum Going {
+    Well,
+    /// The user is being asked, however long that takes.
+    Asking,
+    Ended { problem: protocol.Problem },
+}
+
+fn Logins.look(mut l: Logins, number: u64, said: str) -> Going {
+    let .Some(i) = l.at(number) else { return .Well }
+    if l.running[i].said != said { l.running[i].said = said.clone() }
+    if l.running[i].ended is .Some(p) { return .Ended { problem: p.clone() } }
+    if l.open.any({ o => o.login == number }) { .Asking } else { .Well }
+}
+
+/// Nothing more is asked for it. `worked` when the login did, so what was given is right. Answers the problem if
+/// the user took too long.
+fn Logins.end(mut l: Logins, number: u64, worked: bool, refused: bool) -> Option<protocol.Problem> {
+    l.stop(number)
+    let .Some(i) = l.at(number) else { return .None }
+    let .Some(login) = l.running.try_remove(i) else { return .None }
+    for g in login.given {
+        if worked || refused { l.forget(g.way, g.prompt) }
+        if worked { l.kept.push(Kept { way: g.way.clone(), prompt: g.prompt.clone(), text: g.text.clone() }) }
+    }
+    if worked { .None } else { login.late.clone() }
+}
+
+priv fn Logins.close_questions(mut l: Logins, over: |OpenQuestion| -> bool) {
+    for id in [o.id for o in l.open if over(o)] { l.news.push(.AskedEnough { question: id }) }
+    l.open.retain({ o => !over(o) })
+}
+
+priv fn Logins.forget(mut l: Logins, way: str, prompt: str) { l.kept.retain({ k => !(k.way == way && k.prompt == prompt) }) }
+
+/// The user took a server away, or doesn't want to be asked any more.
+fn Logins.forget_way(mut l: Logins, way: str) { l.kept.retain({ k => k.way != way }) }
+fn Logins.forget_all(mut l: Logins) { l.kept.clear() }
+
+fn Logins.answer(mut l: Logins, id: u64, answer: protocol.LoginAnswer) {
+    let .Some(i) = l.open.find_index({ o => o.id == id }) else { return }
+    if l.open[i].answer.is_none() { l.open[i].answer = .Some(answer.clone()) }
+    l.wake()
+}
+
+/// Someone asks. Answers what to say when that is known already.
+fn Logins.asked(mut l: Logins, number: u64, caller: u64, parent: i32, p: protocol.LoginPrompt, now: u64) -> Option<str> {
+    let .Some(i) = l.live(number) else { return .None }
+    let (wants, from, text) = read_prompt(p.prompt, p.hint)
+    let way = if wants is .Passphrase { .. } { "" } else { l.running[i].way.clone() }
+    // Two of a chain may want the same key, but each password is asked for by one of them only.
+    let is_key = wants is .Passphrase { .. }
+    let again = l.running[i].answered.any({ a => (a.0 == parent || !is_key) && a.1 == p.prompt })
+    if again {
+        l.forget(way, p.prompt)
+        l.running[i].given.retain({ g => !(g.way == way && g.prompt == p.prompt) })
+    } else if l.known(i, way, p.prompt) is .Some(known) {
+        l.running[i].answered.push((parent, p.prompt.clone()))
+        return .Some(known)
+    }
+    let problem: protocol.Problem = .NeedsAnswer { machine: if from.is_empty() { l.running[i].machine.clone() } else { from.clone() }, wants: wants.clone() }
+    if !l.running[i].may_ask {
+        // Saying no here ends it with the right words.
+        if wants is .Trust { return .Some("no") }
+        l.running[i].ended = .Some(problem)
+        return .None
+    }
+    let id = l.next
+    l.next += 1
+    l.news.push(.Asks { question: protocol.ServerQuestion {
+        id, server_id: l.running[i].server_id.clone(), request: l.running[i].request, wants: wants.clone(), from, text
+        said: short(l.running[i].said, MAX_SAID), is_again: again
+    } })
+    l.open.push(OpenQuestion { id, login: number, caller, parent, prompt: p.prompt.clone(), wants, problem, since: now })
+    .None
+}
+
+/// An answer from the same login, or one kept from an earlier one.
+fn Logins.known(mut l: Logins, i: u64, way: str, prompt: str) -> Option<str> {
+    for g in l.running[i].given { if g.way == way && g.prompt == prompt { return .Some(g.text.clone()) } }
+    let .Some(k) = l.kept.find_index({ k => k.way == way && k.prompt == prompt }) else { return .None }
+    let text = l.kept[k].text.clone()
+    l.running[i].given.push(Kept { way: way.clone(), prompt: prompt.clone(), text: text.clone() })
+    .Some(text)
+}
+
+/// What the user has answered since the last call: to whom, and what to say.
+fn Logins.take_answers(mut l: Logins, now: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let n = 0u64
+    while n < l.open.len() {
+        if l.open[n].answer.is_none() { n += 1; continue }
+        let .Some(o) = l.open.try_remove(n) else { break }
+        l.news.push(.AskedEnough { question: o.id })
+        let .Some(i) = l.live(o.login) else { continue }
+        let is_key = o.wants is .Passphrase { .. }
+        let said: Option<str> = match o.answer ?? .Cancel {
+            .Text { text } => if text.value.is_empty() || text.value.len() > protocol.MAX_LOGIN_ANSWER || text.value.contains("\n") || o.wants is .Trust | .Touch { .None } else { .Some(text.value.clone()) }
+            .Skip => if is_key { .Some("") } else { .None }
+            .Trust => if o.wants is .Trust { .Some("yes") } else { .None }
+            .Cancel => if o.wants is .Trust { .Some("no") } else { .None }
+        }
+        let .Some(text) = said else { l.running[i].ended = .Some(o.problem.clone()); continue }
+        l.running[i].answered.push((o.parent, o.prompt.clone()))
+        if now.saturating_sub(o.since) > LATE_NS && o.problem is .NeedsAnswer { machine, wants, .. } { l.running[i].late = .Some(.NeedsAnswer { machine: machine.clone(), wants: wants.clone(), late: true }) }
+        if !text.is_empty() && o.wants is .Password | .Passphrase { .. } { l.running[i].given.push(Kept { way: if is_key { "" } else { l.running[i].way.clone() }, prompt: o.prompt.clone(), text: text.clone() }) }
+        out.push((o.caller, text))
+    }
+    out
+}
+
+/// Caller `number` has gone, for example because a security key was touched.
+fn Logins.gone(mut l: Logins, number: u64) { l.close_questions({ o => o.caller == number }) }
+
+// ------------------------------------------------------- those with an ssh
+
+/// For whom something logs in.
+struct Asker {
+    logins: std.sync.Shared<std.sync.Mutex<Logins>>
+    server_id: str
+    request: u64
+}
+
+fn Asker.close(move a: Asker) { let Asker { logins, .. } = move a; release_logins(move logins) }
+fn release_logins(move logins: std.sync.Shared<std.sync.Mutex<Logins>>) { std.sync.Shared.release_mutex_with(move logins, { move l => l.close() }) }
+
+/// Starts the `ssh` of `target`, with a secret of its own if it may ask through us. Answers its login too, which is 0
+/// for a program that has none.
+fn Asker.start(a: Asker, target: Target, may_ask: bool) -> (Result<std.sys.IoChild, Ending>, u64) needs { std.sys.Process, std.sys.Random } {
+    let .Through { command, machines, .. } = target else { return (.Err(ending_with("Not a program", .Other)), 0) }
+    let env = command.env.clone() ?? []
+    let .Some(n) = env.find_index({ v => v.starts_with(LOGIN_START) }) else { return (start_program(command), 0) }
+    if machines.is_empty() { return (start_program(command), 0) }
+    let secret = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(16) catch { _ => return (.Err(ending_with("No random numbers for a login", .Other)), 0) } { secret.push_hex(b.to_u64(), 2, .Lower) }
+    let own = secret.to_str() ?? ""
+    env[n] = "$LOGIN_START$own ${env[n][LOGIN_START.len()..env[n].len()]}"
+    let login = std.sync.Shared.with_mutex(a.logins, { mut l =>
+        l.begin(Login { number: 0, secret: own.clone(), server_id: a.server_id.clone(), request: a.request, way: target.way(), machine: machines[machines.len() - 1].clone(), may_ask })
+    })
+    let started = start_program(std.sys.Command { env: .Some(env), ..command.clone() })
+    match move started {
+        .Ok(child) => {
+            let process = child.pid().to_i32()
+            std.sync.Shared.with_mutex(a.logins, { mut l => if l.at(login) is .Some(i) { l.running[i].process = process } })
+            (.Ok(move child), login)
+        }
+        .Err(e) => { std.sync.Shared.with_mutex(a.logins, { mut l => let _ = l.end(login, false, false) }); (.Err(move e), 0) }
+    }
+}
+priv const LOGIN_START: str = "BLOODYHARNESS_LOGIN="
+
+/// Nobody gets an answer for it any more. Always before we wait for the `ssh` to end: until then the system keeps its
+/// number for it, and afterwards another process may get it.
+fn Asker.stop(a: Asker, number: u64) { std.sync.Shared.with_mutex(a.logins, { mut l => l.stop(number) }) }
+
+fn Asker.look(a: Asker, number: u64, w: Wire) -> Going {
+    let said = plain(readable(w.errors.view_of()))
+    std.sync.Shared.with_mutex(a.logins, { mut l => l.look(number, said) })
+}
+
+/// It is through.
+fn Asker.succeed(a: Asker, number: u64) { std.sync.Shared.with_mutex(a.logins, { mut l => let _ = l.end(number, true, false) }) }
+
+/// It has ended. Answers why, now that we know whether the user took too long.
+fn Asker.fail_with(a: Asker, number: u64, end: Ending) -> Ending {
+    let refused = end.trouble.problem is .LoginRefused { .. }
+    let late = std.sync.Shared.with_mutex(a.logins, { mut l => l.end(number, false, refused) })
+    if late is .Some(p) && end.trouble.problem is .Other | .NoAnswer { .. } { Ending { reason: end.reason.clone(), trouble: protocol.Trouble { problem: p.clone(), said: end.trouble.said.clone() } } }
+    else { Ending { reason: end.reason.clone(), trouble: end.trouble.clone() } }
+}
+
+// ------------------------------------------------------------- the socket
+
+/// Our server program, on behalf of an `ssh`.
+priv linear struct Visitor {
+    fd: std.os.Fd
+    number: u64
+    since: u64
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    prompt: Option<protocol.LoginPrompt> = .None
+    login: u64 = 0
+    /// The `ssh` that started it.
+    parent: i32 = 0
+    /// It was looked at, so now it has its answer or the user has the question.
+    is_asked: bool = false
+    gone: bool = false
+}
+
+priv bundle DeskNeeds = { tools.SystemCalls, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+fn Visitor.close(move v: Visitor) needs { std.sys.Net } {
+    let Visitor { fd, .. } = move v
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// A folder that only this user can open, for the socket. Its name says whose it is, so that the next app can remove
+/// what a killed one left.
+fn make_login_folder() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("/tmp") ?? [] {
+        if !e.name.starts_with(LOGIN_FOLDER) { continue }
+        let rest = e.name[LOGIN_FOLDER.len()..e.name.len()].clone()
+        let owner = std.num.parse_u64(rest.split("-")[0]) ?? 0
+        if owner > 1 && (try std.sys.Process.kill(owner, 0)) is .Err(_) { std.sys.Fs.remove_tree("/tmp/${e.name}") ?? () }
+    }
+    let name = std.bytes.Bytes.new()
+    let numbers = try { std.sys.Random.bytes(8)? } catch { _ => fail std.sys.io(.Denied, "random numbers") }
+    for b in numbers { name.push_hex(b.to_u64(), 2, .Lower) }
+    let folder = "/tmp/$LOGIN_FOLDER${std.sys.Process.pid()}-${name.to_str() ?? ""}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    folder
+}
+priv const LOGIN_FOLDER: str = "bh-login-"
+
+/// Answers every `ssh` that asks, until [[stop_answering]]. Removes the folder at the end.
+fn answer_ssh(logins: std.sync.Shared<std.sync.Mutex<Logins>>, folder: str) needs { DeskNeeds } {
+    let opened = try { let l = std.sys.Unix.listen_with_mode("$folder/s", 16, 0o600)?; l }
+    if move opened is .Ok(listener) {
+        serve_logins(logins, listener) ?? ()
+        std.sys.Net.close(move listener) ?? ()
+    }
+    std.sync.Shared.with_mutex(logins, { mut l => l.set_waker(.None) })
+    std.sys.Fs.remove_tree(folder) ?? ()
+}
+
+fn stop_answering(logins: std.sync.Shared<std.sync.Mutex<Logins>>) { std.sync.Shared.with_mutex(logins, { mut l => l.stopping = true; l.kept.clear(); l.wake() }) }
+
+priv fn serve_logins(logins: std.sync.Shared<std.sync.Mutex<Logins>>, listener: std.os.Fd) needs { DeskNeeds } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), SERVER, std.sys.Interest.of(.Readable))?
+    let waker = poller.waker(WAKE)?
+    std.sync.Shared.with_mutex(logins, { mut l => l.set_waker(.Some(waker.share())) })
+    waker.release()
+    let events: Vec<std.sys.PollEvent> = []
+    let visitors = Vec.new_linear<Visitor>()
+    let next = 1u64
+    while !std.tasks.scope_cancelled() && !std.sync.Shared.with_mutex(logins, { mut l => l.stopping }) {
+        let time: Option<u64> = if visitors.is_empty() { .None } else { .Some(DESK_TURN_NS) }
+        try { let _ = std.sys.Poll.wait(mut poller, mut events, time)? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+        let now = std.sys.Clock.now()
+        while visitors.len() < MAX_ASKERS {
+            let came = try std.sys.Net.accept_nonblocking(listener)
+            match move came { .Ok(fd) => { visitors.push_linear(Visitor { fd: move fd, number: next, since: now }); next += 1 }, .Err(_) => break }
+        }
+        for i in 0..visitors.len() { visitors[i].turn(logins, now) }
+        for (number, text) in std.sync.Shared.with_mutex(logins, { mut l => l.take_answers(now) }) {
+            for i in 0..visitors.len() { if visitors[i].number == number { visitors[i].say(text) } }
+        }
+        let i = 0u64
+        while i < visitors.len() {
+            if !visitors[i].gone { i += 1; continue }
+            let number = visitors[i].number
+            if visitors.try_remove(i) is .Some(v) { v.close() }
+            std.sync.Shared.with_mutex(logins, { mut l => l.gone(number) })
+        }
+    }
+    for v in move visitors { v.close() }
+}
+
+/// An answer is far smaller than what a socket takes at once.
+priv fn Visitor.say(mut v: Visitor, text: str) needs { std.sys.Net } { std.sys.Net.send(v.fd, std.bytes.of_str("${std.json.encode(protocol.LoginReply { text: text.clone() })}\n")) catch { _ => { v.gone = true } } }
+
+priv fn Visitor.turn(mut v: Visitor, logins: std.sync.Shared<std.sync.Mutex<Logins>>, now: u64) needs { DeskNeeds } {
+    v.receive()
+    if v.gone { return }
+    if v.is_asked {
+        let login = v.login
+        if !std.sync.Shared.with_mutex(logins, { mut l => l.live(login).is_some() }) { v.gone = true }
+        return
+    }
+    if v.prompt.is_some() && v.login == 0 { v.identify(logins) }
+    if v.gone { return }
+    if v.login == 0 { if now > v.since + UNKNOWN_NS { v.gone = true }; return }
+    if now < v.since + SETTLE_NS { return }
+    v.is_asked = true
+    let .Some(p) = v.prompt else { return }
+    let (login, number, parent) = (v.login, v.number, v.parent)
+    if std.sync.Shared.with_mutex(logins, { mut l => l.asked(login, number, parent, p, now) }) is .Some(text) { v.say(text) }
+}
+
+priv fn Visitor.receive(mut v: Visitor) needs { std.sys.Net } {
+    loop {
+        match moved(try std.sys.Net.recv_upto(v.fd, mut v.input, 4096)) { .Some => (), .Nothing => break, .Closed => { v.gone = true; return } }
+        if v.input.len() > MAX_PROMPT_BYTES { v.gone = true; return }
+    }
+    if v.prompt.is_some() { return }
+    let end = std.bytes.find_byte(v.input.view_of(), 0, v.input.len(), 10u8)
+    if end == v.input.len() { return }
+    let read = try std.json.decode_bytes<protocol.LoginPrompt>(v.input.view_of()[0..end])
+    match read { .Ok(p) => v.prompt = .Some(p.clone()), .Err(_) => v.gone = true }
+}
+
+/// Refuses whoever doesn't belong to a login that is under way. What it says only chooses the login. Whether it was
+/// started by that `ssh` is what the system says. If the login ends meanwhile, [[Logins.asked]] finds none.
+priv fn Visitor.identify(mut v: Visitor, logins: std.sync.Shared<std.sync.Mutex<Logins>>) needs { DeskNeeds } {
+    let secret = if v.prompt is .Some(p) { p.secret.clone() } else { "" }
+    let .Some((login, process)) = std.sync.Shared.with_mutex(logins, { mut l => l.with_secret(secret) }) else { v.gone = true; return }
+    // It has only just started, and its number is noted in a moment.
+    if process == 0 { return }
+    let .Some(id) = tools.peer_process(v.fd) else { v.gone = true; return }
+    if !tools.is_below(id, process) { v.gone = true; return }
+    v.login = login
+    v.parent = tools.parent_of(id) ?? 0
+}

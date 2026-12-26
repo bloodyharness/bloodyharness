@@ -35,6 +35,8 @@ pub fn State.receive(mut s: State, move item: protocol.Incoming, mut cmds: ui.Cm
             }
         }
         .Failed { id, error } => {
+            // No refusal. `Lost` comes next, and looks after everything that has no answer.
+            if error.kind == .Unanswered { return }
             s.sidebar_rev += 1
             match s.asks.remove(id) {
                 .Some(why) => s.fail_ask(id, why, error)
@@ -65,6 +67,7 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
         s.threads_seq = 0
         s.thread_seq = 0
         s.refetch()
+        s.look_for_lost()
         s.renew_archive()
         s.search_again()
         s.fetch_the_rest()
@@ -74,15 +77,29 @@ priv fn State.set_connection(mut s: State, move state: protocol.Connection) need
     }
     if s.connection is .Lost { .. } {
         for (_, why) in move std.mem.replace(mut s.asks, Map.new<u64, Ask>()).into_entries() {
-            if why is .Create { said, project_id, .. } { s.creating = false; s.restore(new_draft_key(project_id), said) }
-            if why is .NewRules { thread_id, said } { s.creating = false; s.restore(thread_id, said) }
-            if why is .NewOptions { thread_id, said, .. } { s.creating = false; s.restore(thread_id, said) }
-            if why is .StopOther { s.other_answered("The connection was lost before it answered.") }
+            match why {
+                // The message itself was still to be sent.
+                .Create { said, project_id, own, .. } => {
+                    s.creating = false
+                    s.restore(new_draft_key(project_id), said)
+                    s.lost_new = .Some(LostNew { own, said, key: new_draft_key(project_id) })
+                }
+                .NewRules { thread_id, said } | .NewOptions { thread_id, said, .. } => {
+                    s.creating = false
+                    s.restore(thread_id, said)
+                    s.notice = .Some(NOT_READY)
+                }
+                .StopOther => s.other_answered("The connection was lost before it answered.")
+                .Alert { thread_id, what } => s.alert_answered(thread_id, what, .None)
+                // What the server has is shown again soon.
+                .Other | .Options | .Rules { .. } | .Fork { .. } | .Undo { .. } | .Answer { .. } => { s.notice = .Some("The connection was lost. Check whether the last thing you did was done.") }
+                _ => ()
+            }
         }
         for x in mut s.sending { x.unsure = true }
         for x in mut s.queue.pending { x.unsure = true }
         s.retrying.clear()
-        for e in mut s.edits { e.saving = false }
+        for e in mut s.edits { if e.saving { e.saving = false; e.unsure = true } }
         s.cards.lose_connection()
         s.files_lost()
         s.terminals_lost()
@@ -135,7 +152,7 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .Search => s.search_answered(id, move reply)
         .NewDrafts => { if move reply is .NewDrafts { drafts } { s.new_drafts_came(drafts, id) } }
         .Export => s.thread_export_came(id, move reply)
-        .Create { said, project_id, rules } => {
+        .Create { said, project_id, rules, .. } => {
             s.creating = false
             let .Thread { thread, seq } = move reply else { s.restore(new_draft_key(project_id), said); return }
             let thread_id = thread.id.clone()
@@ -161,13 +178,15 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
         .Folders => s.show_folder(id, move reply)
         .StopOther => s.other_answered("")
         .Send { thread_id } => {
-            let .Started { message_id, .. } = reply else { return }
-            for x in mut s.sending { if x.thread_id == thread_id { x.message_id = message_id.clone() } }
+            // It had arrived before, so it is there already.
+            let .Started { message_id, .. } = reply else { s.sending.retain({ x => x.thread_id != thread_id || x.unsure }); if s.open == Option.Some(thread_id.clone()) { s.fetch_thread() }; return }
+            for x in mut s.sending { if x.thread_id == thread_id && !x.unsure { x.message_id = message_id.clone() } }
             if s.open != Option.Some(thread_id.clone()) { return }
             let .Some(t) = std.mem.take(mut s.thread) else { return }
             for m in mut t.messages { if m.id.is_empty() { m.id = message_id.clone() } }
             s.thread = .Some(move t)
         }
+        .LookFor { .. } => { if move reply is .Thread { thread, .. } { s.settle_lost(thread) } }
         .Detail { call_id } => { if move reply is .ToolDetail { detail } { s.got_detail(id, call_id, move detail) } }
         .Undo { call_id } => s.undo_done(call_id)
         // Stay put if the user has gone elsewhere in the meantime.
@@ -189,6 +208,8 @@ priv fn State.succeed(mut s: State, id: u64, why: Ask, move reply: protocol.Repl
 priv fn State.fail_ask(mut s: State, id: u64, why: Ask, error: protocol.Error) needs { protocol.Harness } {
     match why {
         .Threads => { if s.fetching_threads == Option.Some(id) { s.fetching_threads = .None; s.release_held() } }
+        // Opening the thread will tell.
+        .LookFor { .. } => return
         .Open { thread_id } => {
             if s.fetching_thread != Option.Some(id) { return }
             s.fetching_thread = .None
@@ -241,13 +262,13 @@ priv fn State.set_new_rules(mut s: State, thread_id: str, said: Packet, rules: p
 
 /// Takes back a message the server refused and returns its text to the message box.
 priv fn State.unsend(mut s: State, thread_id: str) {
-    let .Some(i) = s.sending.find_index({ x => x.thread_id == thread_id }) else { return }
+    let .Some(i) = s.sending.find_index({ x => x.thread_id == thread_id && !x.unsure }) else { return }
     let x = s.sending.remove(i) catch { std.NotFound { .. } => return }
     if s.open == Option.Some(thread_id.clone()) && std.mem.take(mut s.thread) is .Some(t) {
         if t.messages.find_index({ m => m.id.is_empty() }) is .Some(at) { t.messages.truncate(at) }
         s.thread = .Some(move t)
     }
-    s.restore(thread_id, x.said)
+    s.give_back(thread_id, x.said, x.own)
 }
 
 priv fn State.set_threads(mut s: State, move threads: Vec<protocol.ThreadSummary>, seq: u64, reading: bool) needs { protocol.Harness } {
@@ -267,6 +288,7 @@ priv fn State.set_threads(mut s: State, move threads: Vec<protocol.ThreadSummary
     if s.last_seen is .None { s.last_seen = .Some(seq) }
     for n in s.held { if n.seq > seq { s.apply_to_list(n.event) } }
     s.release_held()
+    s.find_lost_new()
 }
 
 priv fn State.set_thread(mut s: State, move thread: protocol.Thread, seq: u64) needs { protocol.Harness } {
@@ -274,11 +296,12 @@ priv fn State.set_thread(mut s: State, move thread: protocol.Thread, seq: u64) n
     s.load_error = .None
     let id = thread.id.clone()
     s.keep_thread_rules(mut thread)
+    s.settle_lost(thread)
     s.thread = .Some(move thread)
     s.thread_seq = seq
     s.follow_view()
-    if s.sending.find_index({ x => x.thread_id == id }) is .Some(i) { s.check_sent(i) }
-    s.check_pending()
+    if s.sending.find({ x => x.thread_id == id }) is .Some(x) { let said = x.said.clone(); s.show_sent(said) }
+    s.drop_late()
     s.follow_calls(true)
     s.follow_thinking(true)
     for n in s.held.clone() { if n.seq > seq { s.apply_to_thread(n.event) } }
@@ -286,24 +309,6 @@ priv fn State.set_thread(mut s: State, move thread: protocol.Thread, seq: u64) n
     s.follow_queue()
     s.reload_cards(false)
     s.files.recount = true
-}
-
-/// Looks for message `i` of `sending` in the fetched open thread.
-priv fn State.check_sent(mut s: State, i: u64) {
-    let .Some(t) = s.thread else { return }
-    let x = s.sending[i].clone()
-    let accepted = !x.message_id.is_empty()
-    let arrived = false
-    for k in 0..t.messages.len() {
-        let m = t.messages[k]
-        // Without an answer there is no ID to look for.
-        if if accepted { m.id == x.message_id } else { x.unsure && k >= x.base && m.role == .User && x.said.is_in(m) } { arrived = true }
-    }
-    if accepted || x.unsure {
-        if x.unsure && !arrived { s.restore(x.thread_id, x.said) }
-        let at: u64 = 0
-        s.sending.retain({ _ => at += 1; at != i + 1 })
-    } else { s.show_sent(x.said) }
 }
 
 priv fn State.release_held(mut s: State) { if s.fetching_threads is .None && s.fetching_thread is .None { s.held.clear() } }
@@ -421,7 +426,7 @@ priv fn State.forget(mut s: State, thread_id: str) {
 
 /// The open thread's messages. Fetches the thread again if an event doesn't fit.
 priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { protocol.Harness } {
-    if event is .QueueChanged { thread_id, queue } { if s.open == Option.Some(thread_id.clone()) { s.show_queue(queue) }; return }
+    if event is .QueueChanged { thread_id, queue } { if s.open == Option.Some(thread_id.clone()) { s.show_queue(queue); s.drop_late() }; return }
     if event is .ThreadHarnessChanged { thread_id, harness } { s.harness_changed(thread_id, harness); return }
     let compacted = match event { .Compacting { thread_id, .. } | .Compacted { thread_id, .. } => thread_id.clone(), _ => "" }
     if !compacted.is_empty() {
@@ -437,6 +442,7 @@ priv fn State.apply_to_thread(mut s: State, event: protocol.Event) needs { proto
     let fits = apply_to_messages(mut t.messages, event)
     s.thread = .Some(move t)
     s.retrying.retain({ x => x != id })
+    s.drop_late()
     if !fits { s.repair_thread() }
     if !(event is .TextAdded { .. }) { s.follow_calls(false); s.files.recount = true }
     s.follow_thinking(false)

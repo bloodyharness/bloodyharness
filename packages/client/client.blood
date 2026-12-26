@@ -33,6 +33,8 @@ priv const STEADY_NS: u64 = 10000000000u64
 pub struct Link {
     priv target: Target
     priv inbox: std.sync.Shared<std.sync.Mutex<Inbox>>
+    /// Who passes on what `ssh` asks. Without one it asks nothing.
+    priv asker: Option<Asker> = .None
 }
 
 /// Prepares a connection without making it.
@@ -47,7 +49,8 @@ pub fn Link.try_now(link: Link) {
 }
 
 pub fn Link.close(move link: Link) {
-    let Link { inbox, .. } = move link
+    let Link { inbox, asker, .. } = move link
+    if move asker is .Some(a) { a.close() }
     std.sync.Shared.release_mutex_with(move inbox, { move b => b.close() })
 }
 
@@ -67,7 +70,8 @@ pub fn Link.stop(link: Link) {
 /// - Every command gets one `Reply` or `Failed`. Nothing is ever sent twice.
 /// - After `Shutdown` is answered, or the server says that someone asked it to stop, the server is started again only when another command is sent.
 /// - A server of another version is given a `Shutdown` that was sent, and nothing else. Once it has gone, ours is started at once.
-/// - `Failed` for a lost connection comes just before the `Lost` it belongs to.
+/// - `Failed` with `Unanswered` comes before the `Lost` it belongs to. What was never given to a server fails with
+///   `Unreachable`, so that wasn't done.
 /// - Everything between `Connected` and `Lost` came from that connection.
 pub layer Connected(link: Link): protocol.Harness {
     fn send(command: protocol.Command) -> u64 { std.sync.Shared.with_mutex(link.inbox, { mut b => b.send(command) }) }
@@ -84,6 +88,8 @@ struct Worker {
     started_well: bool = false
     /// When to stop waiting for answers, once the app wants to close.
     quit_at: Option<u64> = .None
+    /// Of the `ssh` that was started last, or 0.
+    login: u64 = 0
 }
 
 /// Sleeps until `until`, the server sends something, or the app does.
@@ -121,7 +127,7 @@ fn Worker.should_quit(mut w: Worker, link: Link) -> bool needs { std.sys.Clock, 
 
 /// Connects, and reconnects whenever the connection is lost, until [[Link.stop]]. Run it in a task
 /// of its own, once.
-pub fn Link.run(link: Link) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn Link.run(link: Link) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let prepared = try prepare(link)
     let poller = match move prepared {
         .Ok(p) => p
@@ -196,6 +202,8 @@ priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> Ending needs { 
     let greeted = false
     let hello_by = std.sys.Clock.now() + link.target.patience()
     let machines = link.target.machines()
+    // The login of an `ssh`, until it is through.
+    let login = std.mem.replace(mut w.login, 0)
     // Whatever another machine prints before our script runs is not for us, even if it looks like it.
     let is_there = machines.is_empty()
     // How much has arrived that isn't ours.
@@ -225,6 +233,17 @@ priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> Ending needs { 
                 hello_by = std.sys.Clock.now() + HELLO_NS
             }
         }
+        if login > 0 && link.asker is .Some(a) {
+            if is_there { a.succeed(login); login = 0; hello_by = std.sys.Clock.now() + HELLO_NS }
+            else {
+                match a.look(login, wire) {
+                    // The user may take as long as they like. The machine decides how long it waits.
+                    .Asking => hello_by = std.sys.Clock.now() + link.target.patience()
+                    .Ended { problem } => ending = .Some(ending_with("ssh needs an answer", problem))
+                    .Well => ()
+                }
+            }
+        }
         if ending.is_some() { break }
         let usual: protocol.Problem = if greeted { .Dropped } else { .Other }
         if got == .Closed || (written == .Closed && got == .Nothing) { ending = .Some(ending_with("The server closed the connection", usual)) }
@@ -232,7 +251,9 @@ priv fn Link.talk(link: Link, move wire: Wire, mut w: Worker) -> Ending needs { 
         else if !greeted && noise + input.bytes.len() > MAX_NOISE_BYTES { ending = .Some(ending_with("What answers there isn't our server", usual)) }
         else if !greeted && std.sys.Clock.now() >= hello_by { ending = .Some(ending_with("The server didn't answer in time", if machines.is_empty() { .Other } else { .NoAnswer { machine: machines[machines.len() - 1].clone() } })) }
     }
-    wire.close(ending ?? ending_with("", .Other), machines)
+    if login > 0 && link.asker is .Some(a) { a.stop(login) }
+    let end = wire.close(ending ?? ending_with("", .Other), machines)
+    if login > 0 && link.asker is .Some(a) { a.fail_with(login, end) } else { end }
 }
 
 priv fn push_request(mut output: std.bytes.Bytes, request: protocol.Request) {

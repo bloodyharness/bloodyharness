@@ -10,7 +10,7 @@ priv const ADVICE: str = "To see why, run \"bloodyharness-server serve\" on that
 
 /// Ends the program with status 1 and a reason if the server hangs up without a word while there is
 /// still input. That happens when it is ending, or has too many clients.
-pub fn connect(path: str) needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error } {
+pub fn connect(path: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error } {
     std.sys.Process.ignore_sigpipe()
     let fd = reach_server(path)?
     defer { std.sys.Net.close(move fd) ?? () }
@@ -51,9 +51,10 @@ priv fn copy_output(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Stdio } 
 
 /// Connects, starting the server in the background if nothing answers. Two programs may do this at
 /// once: the data folder's lock lets one server win, and both reach that one.
-priv fn reach_server(path: str) -> std.os.Fd needs { std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error } {
+priv fn reach_server(path: str) -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error } {
     let begun = std.sys.Clock.now()
     let started_at: Option<u64> = .None
+    let is_first = true
     let pause = 1i64
     while std.sys.Clock.now().saturating_sub(begun) < START_NS {
         let attempt = try std.sys.Unix.connect(path)
@@ -64,8 +65,11 @@ priv fn reach_server(path: str) -> std.os.Fd needs { std.sys.Env, std.sys.Net, s
         }
         let now = std.sys.Clock.now()
         if started_at.is_none() || (started_at is .Some(t) && now.saturating_sub(t) > RESTART_NS) {
-            start_server()?
-            started_at = .Some(now)
+            start_server(is_first)?
+            is_first = false
+            started_at = .Some(std.sys.Clock.now())
+            // Asking the user's shell may have taken a while, which the server isn't to blame for.
+            begun += std.sys.Clock.now() - now
             pause = 1
         }
         std.tasks.sleep(std.time.millis(pause)) catch { _ => () }
@@ -74,9 +78,13 @@ priv fn reach_server(path: str) -> std.os.Fd needs { std.sys.Env, std.sys.Net, s
     fail error(.Unreachable, "No server could be started. $ADVICE")
 }
 
-/// Starts this same program as a server that outlives us and holds none of our streams.
-priv fn start_server() needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let command = std.sys.Command { program: std.sys.Process.self_path()?, args: ["serve"], cwd: "", env: protocol.server_environment(std.sys.Env.vars_bytes()), stdout: .Null, stderr: .Null, timeout_ns: 0 }
+/// Starts this same program as a server that outlives us and holds none of our streams. Whoever comes through SSH
+/// has only the system's own folders in `PATH`, so it gets those of the user's shell. Only the first attempt goes
+/// through `systemd-run`, in case that doesn't work.
+priv fn start_server(is_first: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let environment = provide { tools.WithPath(tools.full_path()) } { protocol.whole_environment(std.sys.Env.vars_bytes()) }
+    let (program, args) = lasting(std.sys.Process.self_path()?, is_first && may_outlast_logout())
+    let command = std.sys.Command { program, args, cwd: "", env: .Some(environment), stdout: .Null, stderr: .Null, timeout_ns: 0 }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true })?
     let detached = std.sys.IoChild.detach(move child)
     if move detached is .Err(e) {
@@ -84,4 +92,26 @@ priv fn start_server() needs { std.sys.Env, std.sys.Process } fails { std.sys.Io
         std.sys.IoChild.abort(move child)
         fail error
     }
+}
+
+/// Some Linux systems end all programs of a user who logs out, and with a closed connection we are logged out.
+/// `loginctl enable-linger` lets the user's own service manager run without a login, and only what belongs to that
+/// one stays. `client` tells the user when it is needed.
+priv fn may_outlast_logout() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists("/run/systemd/system") ?? false) { return false }
+    let user = std.sys.Env.var("USER") ?? ""
+    if user.is_empty() || user.contains("/") || !(std.sys.Fs.exists("/var/lib/systemd/linger/$user") ?? false) { return false }
+    let asked = try std.sys.Process.run_status(std.sys.Command { args: ["show-user", "-p", "KillUserProcesses"], timeout_ns: RESTART_NS, ..std.sys.command("loginctl") })
+    asked is .Ok(out) && out.stdout.trim() == "KillUserProcesses=yes"
+}
+
+/// The program to start, and what to give it. `systemd-run` becomes the program that it is given, in a place of its
+/// own below the user's service manager.
+priv fn lasting(own: str, through_manager: bool) -> (str, Vec<str>) {
+    if through_manager { ("systemd-run", ["--user", "--scope", "--quiet", "--", own.clone(), "serve"]) } else { (own.clone(), ["serve"]) }
+}
+
+test "a server that has to outlast a logout is started by the user's service manager" {
+    assert lasting("/home/me/x", false) == ("/home/me/x", ["serve"])
+    assert lasting("/home/me/x", true) == ("systemd-run", ["--user", "--scope", "--quiet", "--", "/home/me/x", "serve"])
 }
