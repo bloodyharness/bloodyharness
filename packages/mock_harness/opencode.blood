@@ -1,0 +1,542 @@
+/// `mock-harness opencode`: a pretend `opencode serve`, made after what version 2.6.3 sent on 26 December 2026. It uses
+/// no model, listens only on this computer, and changes no file.
+namespace mock_harness
+
+priv const OPENCODE_HELP: str = "
+Usage: mock-harness opencode [--start HOW] serve --stdio --port 0
+
+It speaks as `opencode serve` does. HOW is `logged-out` (no models and no login), `free` (models, but no login), `mute`
+(it doesn't say where it listens), `far` (it names another computer), `old` (it doesn't know --stdio), `locked` (no
+password is right), `moved` (old conversations belong to another folder), `strict` (it takes no instructions) or
+`restless` (it works on after its reply, and asks something). The first word of a message says what the reply is:
+
+  whole        Only the whole text at the end, no pieces
+  think        Thinks first
+  tools        Commands, a change, a search and a subagent
+  fails        A command that fails
+  ask          Asks before a command
+  write        Asks before a change, and shows it only then
+  both         Asks two questions at once
+  child        A question of a subagent
+  settled      Asks, and then wants no answer any more
+  form         Two questions with answers to choose from
+  oddform      A question that a client may not know
+  background   A subagent that goes on after the reply, which is then answered again
+  retry        An error that it gets over
+  shorten      Shortens the conversation
+  limit        The model refuses
+  login        The login isn't good any more
+  long         The conversation is too long
+  unwanted     The message is refused before anything of it counts
+  crash        Ends in the middle of a reply
+  nonsense     Events that are damaged, unknown or of another conversation, and then a good one
+  cut          The connection breaks in a text, and the reply ends before there is another one
+  cutmid       The connection breaks in a text, which goes on when there is another one
+  cutask       It asks while there is no connection
+  lostsend     The answer to the message gets lost
+  lostanswer   What it says to your answer gets lost
+  unheard      Nobody hears how the reply ends
+  endless      Text without an end, until it is stopped
+  deaf         The same, but it ignores a stop
+  silence      No answer, whatever happens
+  env          The value of the variable named after it
+  about        Its conversation, process ID, settings and instructions
+
+"
+
+fn opencode_help() -> str { OPENCODE_HELP.clone() }
+
+priv const OC_MODEL_NAMES: [(str, str, str); 3] = [("mock", "small", "[]"), ("mock", "deep", "[{\"id\":\"low\"},{\"id\":\"high\"}]"), ("other", "small", "[]")]
+
+bundle ServeNeeds = { Needs, std.sys.Net }
+
+linear struct OcClient {
+    fd: std.os.Fd
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    /// It listens to the events.
+    listens: bool = false
+    /// Nothing more comes after what is waiting.
+    over: bool = false
+}
+
+linear struct OcServer {
+    listener: std.os.Fd
+    clients: Vec<OcClient> = Vec.new_linear<OcClient>()
+    io: State
+    login: str
+    folder: str
+    /// No listener may come before this.
+    closed_until: u64 = 0
+    session: str = ""
+    is_resumed: bool = false
+    model: str = ""
+    variant: str = ""
+    agent: str = "build"
+    instructions: str = ""
+    /// The messages of the conversation, as JSON, and how many of them are the user's.
+    log: Vec<str> = []
+    messages: u64 = 0
+    steps: u64 = 0
+    /// What the answer being written holds so far, as JSON.
+    content: Vec<str> = []
+    texts: u64 = 0
+    next: u64 = 0
+    /// The user's message to answer: its ID, and its text.
+    waiting: Option<(str, str)> = .None
+    /// The last ID that was taken in.
+    taken: str = ""
+    working: bool = false
+    stopped: bool = false
+    is_deaf: bool = false
+    /// Questions and forms, as JSON by their ID.
+    open: Vec<(str, str)> = []
+    answers: Vec<(str, str)> = []
+    /// Its next answer to an answer of the user gets lost.
+    loses: bool = false
+}
+
+// ------------------------------------------------------------------ network
+
+priv fn OcServer.end(move s: OcServer) needs { std.sys.Net } {
+    let OcServer { listener, clients, .. } = move s
+    for c in move clients { let OcClient { fd, .. } = move c; std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Takes in and sends what there is, and then waits for at most `ms`, unless its input ends.
+priv fn OcServer.serve(mut s: OcServer, ms: u64) needs { ServeNeeds } fails { std.sys.IoError } {
+    loop {
+        let next = try std.sys.Net.accept_nonblocking(s.listener)
+        let .Ok(fd) = move next else { break }
+        s.clients.push_linear(OcClient { fd: move fd })
+    }
+    let i = 0u64
+    while i < s.clients.len() {
+        s.clients[i].receive()
+        if !s.clients[i].listens && read_whole(s.clients[i].input) is .Some((head, body)) {
+            s.clients[i].input.clear()
+            s.take_request(i, head, body)?
+        }
+        s.clients[i].send()
+        if s.clients[i].over && s.clients[i].output.is_empty() {
+            if s.clients.try_remove(i) is .Some(c) { let OcClient { fd, .. } = move c; std.sys.Net.close(move fd) ?? () }
+        } else { i += 1 }
+    }
+    let _ = s.io.line(ms)?
+}
+
+/// Serves for `ms`, or until it is stopped.
+priv fn OcServer.pause(mut s: OcServer, ms: u64) needs { ServeNeeds } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + ms * 1000000
+    loop { s.serve(2)?; if std.sys.Clock.now() >= until || s.io.ended || (s.stopped && !s.is_deaf) { return } }
+}
+
+priv fn OcClient.receive(mut c: OcClient) needs { std.sys.Net } {
+    try { if std.sys.Net.recv_upto(c.fd, mut c.input, 65536)? == 0 { c.over = true; c.output.clear() } } catch { e => if e.kind != .WouldBlock { c.over = true; c.output.clear() } }
+}
+
+priv fn OcClient.send(mut c: OcClient) needs { std.sys.Net } {
+    try { while c.sent < c.output.len() { c.sent += std.sys.Net.send_from(c.fd, c.output, c.sent)? } } catch { e => { if e.kind == .WouldBlock { return }; c.over = true } }
+    c.sent = 0
+    c.output.clear()
+}
+
+/// The head and the body of a request that is there as a whole.
+priv fn read_whole(input: std.bytes.Bytes) -> Option<(str, str)> {
+    let text = std.text.from_utf8_lossy(input.view_of())
+    let end = std.text.find(text, "\r\n\r\n") ?? return .None
+    let head = text[0..end].clone()
+    let size: u64 = 0
+    for l in head.split("\r\n") { if std.text.lower(l).starts_with("content-length:") { size = std.num.parse_u64(l[15..l.len()].trim()) ?? 0 } }
+    if text.len() < end + 4 + size { return .None }
+    .Some((head, text[end + 4..end + 4 + size].clone()))
+}
+
+priv fn OcServer.answer(mut s: OcServer, i: u64, status: u64, body: str) {
+    let c = "HTTP/1.1 $status Mock\r\nContent-Type: application/json\r\nConnection: close\r\n${if status == 204 { "" } else { "Content-Length: ${body.len()}\r\n" }}\r\n${if status == 204 { "" } else { body }}"
+    s.clients[i].output.push_str(c)
+    s.clients[i].over = true
+}
+
+/// Breaks the connection without an answer.
+priv fn OcServer.lose(mut s: OcServer, i: u64) { s.clients[i].output.clear(); s.clients[i].over = true }
+
+/// Breaks every connection to the events, and takes none for `ms`.
+priv fn OcServer.cut(mut s: OcServer, ms: u64) needs { std.sys.Clock } {
+    s.closed_until = std.sys.Clock.now() + ms * 1000000
+    for i in 0..s.clients.len() { if s.clients[i].listens { s.clients[i].output.clear(); s.clients[i].over = true } }
+}
+
+/// Sends a line to all that listen.
+priv fn OcServer.raw(mut s: OcServer, line: str) { for i in 0..s.clients.len() { if s.clients[i].listens && !s.clients[i].over { s.clients[i].output.push_str("${hex_of(line.len() + 2)}\r\n$line\n\n\r\n") } } }
+
+priv fn hex_of(n: u64) -> str { let b = std.bytes.Bytes.new(); b.push_hex(n, 8, .Lower); std.text.from_utf8_lossy(b.view_of()) }
+
+priv fn OcServer.event(mut s: OcServer, kind: str, data: str) { s.raw("data: {\"id\":\"evt_1\",\"type\":\"$kind\",\"data\":{$data}}") }
+
+/// One of the conversation itself.
+priv fn OcServer.tell(mut s: OcServer, kind: str, more: str) { let id = s.session.clone(); s.tell_of(id, kind, more) }
+priv fn OcServer.tell_of(mut s: OcServer, session: str, kind: str, more: str) { s.event(kind, "\"sessionID\":\"$session\"${if more.is_empty() { "" } else { ",$more" }}") }
+
+// ----------------------------------------------------------------- requests
+
+priv fn OcServer.new_id(mut s: OcServer, kind: str) -> str needs { std.sys.Process } { s.next += 1; "${kind}_${std.sys.Process.pid()}x${s.next}" }
+
+priv fn fault(name: str, message: str) -> str { "{\"_tag\":\"$name\",\"message\":${quoted(message)}}" }
+
+priv fn OcServer.take_request(mut s: OcServer, i: u64, head: str, body: str) needs { ServeNeeds } fails { std.sys.IoError } {
+    let first = head[0..std.text.find(head, "\r\n") ?? head.len()].clone()
+    let words = [w.clone() for w in first.split(" ")]
+    if words.len() < 2 { s.answer(i, 400, ""); return }
+    let method = words[0].clone()
+    let path = words[1][0..std.text.find(words[1], "?") ?? words[1].len()].clone()
+    let is_known = head.split("\r\n").any({ l => std.text.lower(l).starts_with("authorization:") && l[14..l.len()].trim() == "Basic ${s.login}" })
+    if !is_known || s.io.how == "locked" { s.answer(i, 401, fault("Unauthorized", "Authentication required")); return }
+    let doc = try { std.json.Doc.parse(if body.is_empty() { "{}" } else { body })? } catch { _ => { s.answer(i, 400, ""); return } }
+    let n = doc.root()
+    let list = "{\"data\":["
+    let empty = s.io.how == "logged-out"
+    match "$method $path" {
+        "GET /api/event" => {
+            if std.sys.Clock.now() < s.closed_until { s.lose(i); return }
+            s.clients[i].listens = true
+            s.clients[i].output.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            let line = "data: {\"id\":\"evt_0\",\"type\":\"server.connected\",\"data\":{}}"
+            s.clients[i].output.push_str("${hex_of(line.len() + 2)}\r\n$line\n\n\r\n")
+        }
+        "GET /api/info" => s.answer(i, 200, "{\"version\":\"2.6.3\"}")
+        "GET /api/agent" => {
+            // Empty at first, as the real one is.
+            s.next += 1
+            s.answer(i, 200, if s.next < 3 { "$list]}" } else { "$list{\"id\":\"build\",\"name\":\"Build\",\"mode\":\"primary\"},{\"id\":\"plan\",\"name\":\"Plan\",\"description\":\"Only reads\",\"mode\":\"primary\"},{\"id\":\"general\",\"mode\":\"subagent\"},{\"id\":\"title\",\"mode\":\"primary\",\"hidden\":true}]}" })
+        }
+        "GET /api/model" => s.answer(i, 200, if empty { "$list]}" } else { "$list${std.text.join([("{\"id\":\"$id\",\"providerID\":\"$provider\",\"name\":\"${if id == "deep" { "Deep" } else { "Small" }}\",\"enabled\":true,\"variants\":$variants,\"limit\":{\"context\":1000,\"output\":100}}") for (provider, id, variants) in OC_MODEL_NAMES], ",")}]}" })
+        "GET /api/integration" => s.answer(i, 200, "$list{\"id\":\"mock\",\"name\":\"Mock\",\"connections\":[${if empty || s.io.how == "free" { "" } else { "{\"id\":\"1\"}" }}]}]}")
+        "GET /api/command" => s.answer(i, 200, "$list{\"name\":\"review\",\"description\":\"Looks at the changes\"}]}")
+        "GET /api/session/active" => s.answer(i, 200, "{\"data\":{${if s.working { "\"${s.session}\":{\"type\":\"running\"}" } else { "" }}}}")
+        "GET /api/permission/request" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("per_")], ",")}]}")
+        "GET /api/form" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("frm_")], ",")}]}")
+        "POST /api/session" => { s.session = s.new_id("ses"); let about = s.about(); s.answer(i, 200, about) }
+        _ => s.take_of_session(i, method, path, n)?
+    }
+}
+
+priv fn OcServer.about(s: OcServer) -> str {
+    let model = if s.model.is_empty() { "" } else { let at = std.text.find(s.model, "/") ?? 0; ",\"model\":{\"providerID\":\"${s.model[0..at]}\",\"id\":\"${s.model[at + 1..s.model.len()]}\"${if s.variant.is_empty() { "" } else { ",\"variant\":\"${s.variant}\"" }}}" }
+    "{\"data\":{\"id\":\"${s.session}\",\"projectID\":\"global\",\"location\":{\"directory\":${quoted(if s.io.how == "moved" && s.is_resumed { "/elsewhere" } else { s.folder })}},\"time\":{\"created\":1,\"updated\":1}$model${if s.is_resumed || s.messages > 0 { ",\"agent\":\"${s.agent}\"" } else { "" }}}}"
+}
+
+priv fn OcServer.take_of_session(mut s: OcServer, i: u64, method: str, path: str, n: std.json.DocNode) needs { ServeNeeds } fails { std.sys.IoError } {
+    let base = if path.starts_with("/api/experimental/session/") { "/api/experimental/session/" } else { "/api/session/" }
+    if !path.starts_with(base) { s.answer(i, 404, fault("NotFound", "No route")); return }
+    let tail = path[base.len()..path.len()].clone()
+    let rest = [x.clone() for x in tail.split("/")]
+    let id = rest[0].clone()
+    let what = std.text.join([x.clone() for x in rest[1..rest.len()]], "/")
+    // One from before it was started.
+    if s.session.is_empty() && id.starts_with("ses_") { s.session = id.clone(); s.is_resumed = true }
+    // A subagent has a longer one.
+    if !id.starts_with(s.session) || s.session.is_empty() { s.answer(i, 404, fault("SessionNotFoundError", "Session not found: $id")); return }
+    if what.is_empty() { let about = s.about(); s.answer(i, 200, about); return }
+    if rest.len() == 4 || (rest.len() == 3 && method == "DELETE") { s.take_answer(i, method, rest, n)?; return }
+    match "$method $what" {
+        "GET message" => {
+            // The newest first.
+            let all: Vec<str> = []
+            for k in 0..s.log.len() { all.push(s.log[s.log.len() - 1 - k].clone()) }
+            s.answer(i, 200, "{\"data\":[${std.text.join(all, ",")}]}")
+        }
+        "POST model" => { if n.get("model") is .Some(m) { s.model = "${text_at(m, "providerID")}/${text_at(m, "id")}"; s.variant = text_at(m, "variant") }; s.answer(i, 204, "") }
+        "POST agent" => { s.agent = text_at(n, "agent"); let a = s.agent.clone(); s.tell("session.agent.selected", "\"agent\":\"$a\""); s.answer(i, 204, "") }
+        "POST interrupt" => { s.answer(i, 200, "{\"interrupted\":${s.working}}"); if s.working { s.stopped = true } }
+        "POST command" => { let m = s.new_id("msg"); s.waiting = .Some((m, "command ${text_at(n, "name")} ${text_at(n, "text")}")); s.answer(i, 204, "") }
+        "POST prompt" => {
+            let (m, text) = (text_at(n, "id"), text_at(n, "text"))
+            if !m.starts_with("msg_") { s.answer(i, 400, fault("InvalidRequestError", "Expected a string matching the RegExp ^msg_")); return }
+            if text == "unwanted" { s.answer(i, 400, fault("InvalidRequestError", "not now")); return }
+            let is_new = m != s.taken
+            s.taken = m.clone()
+            if is_new { s.waiting = .Some((m.clone(), text.clone())) }
+            if is_new && text == "lostsend" { s.lose(i); return }
+            s.answer(i, 200, "{\"data\":{\"id\":\"$m\",\"time\":{\"created\":1},\"type\":\"user\",\"delivery\":\"steer\"}}")
+        }
+        _ => s.answer(i, 404, fault("NotFound", "No route"))
+    }
+}
+
+/// `…/permission/ID/reply`, `…/form/ID/reply`, `…/form/ID` and `…/instructions/entries/KEY`.
+priv fn OcServer.take_answer(mut s: OcServer, i: u64, method: str, rest: Vec<str>, n: std.json.DocNode) needs { ServeNeeds } fails { std.sys.IoError } {
+    if rest[1] == "instructions" {
+        if s.io.how == "strict" { s.answer(i, 404, fault("NotFound", "No route")); return }
+        s.instructions = if method == "PUT" { text_at(n, "value") } else { "" }
+        s.answer(i, 204, "")
+        return
+    }
+    let id = rest[2].clone()
+    let is_form = rest[1] == "form"
+    let .Some(at) = s.open.find_index({ o => o.0 == id }) else { s.answer(i, 404, fault(if is_form { "FormNotFoundError" } else { "PermissionNotFoundError" }, "Not found: $id")); return }
+    let _ = s.open.try_remove(at)
+    let words = if method == "DELETE" { "dismissed" } else if is_form { if n.get("answer") is .Some(a) { std.text.from_utf8_lossy(a.raw_bytes()) } else { "" } } else { text_at(n, "decision") }
+    s.answers.push((id.clone(), words))
+    if is_form { s.tell(if method == "DELETE" { "form.cancelled" } else { "form.replied" }, "\"id\":\"$id\"") } else { s.tell("permission.replied", "\"requestID\":\"$id\"") }
+    if std.mem.replace(mut s.loses, false) { s.lose(i) } else { s.answer(i, 204, "") }
+}
+
+// ------------------------------------------------------------------ replies
+
+priv fn OcServer.message(s: OcServer) -> str { "msg_a${s.steps}" }
+
+priv fn OcServer.begin_step(mut s: OcServer) {
+    s.steps += 1
+    s.content.clear()
+    s.texts = 0
+    let (m, a) = (s.message(), s.agent.clone())
+    let model = if s.model.is_empty() { "mock/small".clone() } else { s.model.clone() }
+    let at = std.text.find(model, "/") ?? 0
+    let variant = if s.variant.is_empty() { "default" } else { s.variant.clone() }
+    s.tell("session.step.started", "\"agent\":\"$a\",\"assistantMessageID\":\"$m\",\"model\":{\"providerID\":\"${model[0..at]}\",\"id\":\"${model[at + 1..model.len()]}\",\"variant\":\"$variant\"}")
+}
+
+/// Keeps what was said, as the list of messages shows it.
+priv fn OcServer.end_step(mut s: OcServer, finish: str) {
+    let m = s.message()
+    let used = "\"finish\":\"$finish\",\"tokens\":{\"input\":60,\"output\":15,\"reasoning\":5,\"cache\":{\"read\":30,\"write\":10}},\"cost\":0.25"
+    s.tell("session.step.ended", "\"assistantMessageID\":\"$m\",$used")
+    s.log.push("{\"id\":\"$m\",\"type\":\"assistant\",\"time\":{\"created\":1,\"streamed\":2,\"completed\":2},\"content\":[${std.text.join(s.content, ",")}],$used}")
+    s.content.clear()
+}
+
+/// A text in two pieces, and then as a whole. `kind` is `text` or `reasoning`. With `pause`, it waits after the first.
+priv fn OcServer.say(mut s: OcServer, kind: str, text: str, pieces: bool) {
+    let at = text.floor_char_boundary(text.len() / 2)
+    let which = s.which()
+    s.tell("session.$kind.started", which)
+    if pieces { for piece in [text[0..at].clone(), text[at..text.len()].clone()] { s.tell("session.$kind.delta", "$which,\"delta\":${quoted(piece)}") } }
+    s.tell("session.$kind.ended", "$which,\"text\":${quoted(text)}")
+    s.keep(kind, text)
+}
+
+priv fn OcServer.which(s: OcServer) -> str { "\"assistantMessageID\":\"${s.message()}\",\"ordinal\":${s.texts}" }
+priv fn OcServer.keep(mut s: OcServer, kind: str, text: str) { s.content.push("{\"type\":\"$kind\",\"text\":${quoted(text)}}"); if kind == "text" { s.texts += 1 } }
+
+/// Begins a call, and answers its ID.
+priv fn OcServer.call(mut s: OcServer, session: str, name: str, input: str) -> str needs { std.sys.Process } {
+    let (m, id) = (s.message(), s.new_id("call"))
+    s.tell_of(session, "session.tool.input.started", "\"assistantMessageID\":\"$m\",\"id\":\"$id\",\"name\":\"$name\"")
+    s.tell_of(session, "session.tool.called", "\"assistantMessageID\":\"$m\",\"id\":\"$id\",\"input\":$input,\"executed\":false")
+    id
+}
+
+/// Ends a call. With a `name`, the list of messages has it too.
+priv fn OcServer.done(mut s: OcServer, session: str, id: str, name: str, input: str, output: str, metadata: str) {
+    let m = s.message()
+    let body = "\"content\":[{\"type\":\"text\",\"text\":${quoted(output)}}],\"metadata\":$metadata"
+    s.tell_of(session, "session.tool.success", "\"assistantMessageID\":\"$m\",\"id\":\"$id\",$body")
+    if !name.is_empty() { s.content.push("{\"type\":\"tool\",\"id\":\"$id\",\"name\":\"$name\",\"state\":{\"status\":\"completed\",\"input\":$input,$body}}") }
+}
+
+priv fn OcServer.failed(mut s: OcServer, session: str, id: str, message: str) {
+    let m = s.message()
+    s.tell_of(session, "session.tool.failed", "\"assistantMessageID\":\"$m\",\"id\":\"$id\",\"error\":{\"type\":\"tool.execution\",\"message\":${quoted(message)}}")
+}
+
+/// Asks for a right, for a call.
+priv fn OcServer.ask(mut s: OcServer, session: str, call: str, action: str, resource: str, more: str) -> str needs { std.sys.Process } {
+    let id = s.new_id("per")
+    let body = "\"id\":\"$id\",\"sessionID\":\"$session\",\"action\":\"$action\",\"resources\":[${quoted(resource)}],\"source\":{\"type\":\"tool\",\"messageID\":\"${s.message()}\",\"id\":\"$call\"}$more"
+    s.open.push((id.clone(), "{$body}"))
+    s.event("permission.asked", body)
+    id
+}
+
+/// Waits for the answer. `.None` when it was stopped first.
+priv fn OcServer.answer_to(mut s: OcServer, id: str) -> Option<str> needs { ServeNeeds } fails { std.sys.IoError } {
+    loop {
+        for (x, words) in s.answers { if x == id { return .Some(words.clone()) } }
+        if s.io.ended || s.stopped { return .None }
+        s.pause(5)?
+    }
+}
+
+priv const PATCH: str = "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n"
+priv fn a_change() -> str { "{\"files\":[{\"file\":\"a.txt\",\"patch\":${quoted(PATCH)},\"status\":\"modified\",\"additions\":1,\"deletions\":1}]}" }
+
+/// Answers a message with how the turn ended: `succeeded`, `interrupted`, or `type: message` of an error.
+priv fn OcServer.reply(mut s: OcServer, text: str) -> str needs { ServeNeeds } fails { std.sys.IoError } {
+    let cut = std.text.find(text, " ") ?? text.len()
+    let rest = text[cut..text.len()].trim()
+    let main = s.session.clone()
+    let child = "${main}sub"
+    s.begin_step()
+    match text[0..cut] {
+        "whole" => s.say("text", "All at once.", false)
+        "think" => { s.say("reasoning", "Let me think.", true); s.say("text", "I have thought.", true) }
+        "tools" => {
+            s.say("text", "I'll look.", true)
+            for (name, input, output, metadata) in [
+                ("read", "{\"path\":\"a.txt\"}", "one\n", "{\"truncated\":false}")
+                ("shell", "{\"command\":\"ls\",\"workdir\":\"/tmp\"}", "line 1\nline 2\n", "{\"exit\":0,\"status\":\"completed\"}")
+                ("edit", "{\"path\":\"a.txt\",\"oldString\":\"one\",\"newString\":\"two\"}", "Edited file successfully: a.txt", a_change())
+                ("mcp_find", "{\"thing\":\"it\"}", "Found it", "{}")
+                ("webfetch", "{\"url\":\"https://example.com\"}", "A page", "{}")
+                ("grep", "{\"pattern\":\"one\"}", "a.txt:1", "{}")
+            ] { let id = s.call(main, name, input); s.done(main, id, name, input, output, metadata) }
+            let task = s.call(main, "subagent", "{\"agent\":\"general\",\"description\":\"Look\",\"prompt\":\"ls\"}")
+            s.tell_of(child, "session.created", "\"parentID\":\"$main\",\"title\":\"Look\"")
+            let id = s.call(child, "shell", "{\"command\":\"ls\"}")
+            s.done(child, id, "", "", "a.txt", "{}")
+            s.tell_of(child, "session.step.ended", "\"assistantMessageID\":\"msg_child\",\"finish\":\"stop\",\"tokens\":{\"input\":10,\"output\":1,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}},\"cost\":0.25")
+            s.done(main, task, "subagent", "{\"description\":\"Look\"}", "It has looked", "{\"sessionID\":\"$child\",\"status\":\"completed\"}")
+            s.end_step("tool-calls")
+            s.begin_step()
+            s.say("text", "All done.", true)
+        }
+        "fails" => { let id = s.call(main, "shell", "{\"command\":\"false\"}"); s.failed(main, id, "It didn't work"); s.say("text", "It failed.", true) }
+        "ask" | "write" | "child" | "lostanswer" | "cutask" => {
+            let is_write = text == "write"
+            let from = if text == "child" { child } else { main }
+            if text == "child" { s.tell_of(child, "session.created", "\"parentID\":\"$main\",\"title\":\"Look\"") }
+            let (name, input, action, resource) = if is_write { ("edit", "{\"path\":\"a.txt\"}", "edit", "a.txt") } else { ("shell", "{\"command\":\"rm it\"}", "shell", "rm it") }
+            let id = s.call(from, name, input)
+            if text == "cutask" { s.cut(400); s.pause(100)? }
+            if text == "lostanswer" { s.loses = true }
+            let q = s.ask(from, id, action, resource, ",\"save\":[\"rm *\"]${if is_write { ",\"metadata\":${a_change()}" } else { "" }}")
+            let .Some(words) = s.answer_to(q)? else { return "interrupted" }
+            if words == "reject" { s.failed(from, id, "The user declined this tool call"); return "interrupted" }
+            s.done(from, id, if from == main { name } else { "" }, input, "Done", "{}")
+            s.say("text", "You answered: $words.", true)
+        }
+        "both" => {
+            let (a, b) = (s.call(main, "shell", "{\"command\":\"first\"}"), s.call(main, "shell", "{\"command\":\"second\"}"))
+            let (p, q) = (s.ask(main, a, "shell", "first", ""), s.ask(main, b, "shell", "second", ""))
+            let (.Some(x), .Some(y)) = (s.answer_to(p)?, s.answer_to(q)?) else { return "interrupted" }
+            s.done(main, a, "", "", "", "{}")
+            s.done(main, b, "", "", "", "{}")
+            s.say("text", "You answered: $x, $y.", true)
+        }
+        "settled" => {
+            let q = s.ask(main, "", "shell", "never mind", "")
+            s.pause(100)?
+            s.open.clear()
+            s.tell("permission.replied", "\"requestID\":\"$q\"")
+            s.pause(50)?
+            s.say("text", "Never mind. ${s.answers.len()} answers.", true)
+        }
+        "form" | "oddform" => {
+            let id = s.new_id("frm")
+            let fields = if text == "oddform" { "{\"key\":\"n\",\"type\":\"number\",\"title\":\"How many\"}" } else { "{\"key\":\"q0\",\"title\":\"Colour\",\"description\":\"Which colour?\",\"type\":\"string\",\"options\":[{\"value\":\"r\",\"label\":\"Red\",\"description\":\"Like fire\"},{\"value\":\"b\",\"label\":\"Blue\"}],\"custom\":true},{\"key\":\"q1\",\"description\":\"Which sizes?\",\"type\":\"multiselect\",\"options\":[{\"value\":\"s\",\"label\":\"Small\"},{\"value\":\"l\",\"label\":\"Large\"}],\"custom\":true}" }
+            let body = "{\"id\":\"$id\",\"sessionID\":\"$main\",\"title\":\"Questions\",\"fields\":[$fields]}"
+            s.open.push((id.clone(), body.clone()))
+            s.event("form.created", "\"form\":$body")
+            let .Some(words) = s.answer_to(id)? else { return "interrupted" }
+            if words == "dismissed" { return "interrupted" }
+            s.say("text", "You answered: $words", true)
+        }
+        "background" => {
+            let id = s.call(main, "subagent", "{\"description\":\"Look\"}")
+            s.done(main, id, "subagent", "{\"description\":\"Look\"}", "It works in the background", "{\"sessionID\":\"$child\",\"status\":\"running\"}")
+            s.say("text", "I'll tell you.", true)
+            s.end_step("stop")
+            s.finish("succeeded")
+            s.pause(300)?
+            if s.stopped { return "interrupted" }
+            let m = s.new_id("msg")
+            s.tell("session.inbox.enqueued", "\"inboxID\":\"$m\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":\"done\",\"metadata\":{\"source\":\"subagent\",\"childID\":\"$child\",\"state\":\"completed\"}}}")
+            s.tell("session.execution.started", "")
+            s.tell("session.inbox.delivered", "\"inboxID\":\"$m\"")
+            s.begin_step()
+            s.say("text", "It is done.", true)
+        }
+        "retry" => { let m = s.message(); s.tell("session.retry.scheduled", "\"assistantMessageID\":\"$m\",\"attempt\":1,\"at\":1,\"error\":{\"type\":\"provider.rate-limit\",\"message\":\"Too many\"}"); s.pause(20)?; s.say("text", "Still here.", true) }
+        "shorten" => { s.tell("session.compaction.started", "\"reason\":\"auto\""); s.tell("session.compaction.ended", "\"reason\":\"auto\",\"text\":\"Summary\",\"cost\":0.5"); s.say("text", "Still here.", true) }
+        "limit" => return "provider.invalid-request: The model says no"
+        "login" => return "provider.auth: The key isn't good"
+        "long" => return "provider.context-overflow: Too many tokens"
+        "crash" => { let w = s.which(); s.tell("session.text.started", w); s.tell("session.text.delta", "$w,\"delta\":\"Half a\""); s.pause(50)?; std.sys.Stdio.eprintln("It fell over"); std.sys.Process.exit(3) }
+        "nonsense" => {
+            for line in ["data: {", "data: []", "data: {\"type\":\"session.text.delta\"}", ": heartbeat", "event: odd", "data: {\"type\":\"later.kind\",\"data\":{\"sessionID\":\"$main\"}}", "data: {\"type\":\"session.text.delta\",\"data\":{\"sessionID\":\"ses_other\",\"assistantMessageID\":\"x\",\"ordinal\":0,\"delta\":\"Not for you\"}}", "data: {\"type\":\"session.execution.succeeded\",\"data\":{\"sessionID\":\"ses_other\"}}"] { s.raw(line) }
+            s.say("text", "Still here.", true)
+        }
+        "cut" | "cutmid" => {
+            let whole = "Before the break, and after it."
+            let which = s.which()
+            s.tell("session.text.started", which)
+            s.tell("session.text.delta", "$which,\"delta\":\"Before the break\"")
+            s.pause(100)?
+            s.cut(300)
+            if text == "cutmid" { s.pause(900)?; s.tell("session.text.delta", "$which,\"delta\":\" after\""); s.tell("session.text.delta", "$which,\"delta\":\" it.\"") }
+            s.tell("session.text.ended", "$which,\"text\":${quoted(whole)}")
+            s.keep("text", whole)
+        }
+        "endless" | "deaf" => {
+            s.is_deaf = text == "deaf"
+            let which = s.which()
+            s.tell("session.text.started", which)
+            while !s.io.ended && (s.is_deaf || !s.stopped) { s.tell("session.text.delta", "$which,\"delta\":\"more \""); s.pause(5)? }
+            return "interrupted"
+        }
+        "silence" => { s.is_deaf = true; while !s.io.ended { s.pause(20)? }; return "interrupted" }
+        "env" => s.say("text", "$rest=${std.sys.Env.var(rest) ?? "nothing"}", true)
+        "about" => s.say("text", "session ${s.session}, process ${std.sys.Process.pid()}, message ${s.messages}, ${if s.is_resumed { "resumed" } else { "new" }}, model ${s.model}, variant ${s.variant}, agent ${s.agent}, instructions: ${s.instructions}", true)
+        _ => s.say("text", "You said: $text", true)
+    }
+    s.end_step("stop")
+    "succeeded"
+}
+
+/// Says how the turn ended, and keeps it in the list of messages.
+priv fn OcServer.finish(mut s: OcServer, how: str) needs { std.sys.Process } {
+    let at = std.text.find(how, ": ") ?? how.len()
+    let error = if at < how.len() { "\"error\":{\"type\":\"${how[0..at]}\",\"message\":${quoted(how[at + 2..how.len()].clone())}}" } else { "" }
+    let word = if error.is_empty() { how.clone() } else { "failed" }
+    let id = s.new_id("msg")
+    s.log.push("{\"id\":\"$id\",\"type\":\"idle\",\"outcome\":\"$word\"${if error.is_empty() { "" } else { ",$error" }}}")
+    s.tell("session.execution.$word", error)
+}
+
+priv fn OcServer.run(mut s: OcServer) needs { ServeNeeds } fails { std.sys.IoError } {
+    let has_asked = false
+    while !s.io.ended {
+        s.serve(2)?
+        let .Some((id, text)) = std.mem.replace(mut s.waiting, .None) else {
+            if s.io.how == "restless" && s.messages > 0 && !s.stopped { s.working = true; if !has_asked { has_asked = true; let main = s.session.clone(); let _ = s.ask(main, "", "shell", "more", "") } } else { s.working = false }
+            continue
+        }
+        s.working = true
+        s.stopped = false
+        s.is_deaf = false
+        s.answers.clear()
+        s.open.clear()
+        s.messages += 1
+        s.tell("session.execution.started", "")
+        s.tell("session.inbox.delivered", "\"inboxID\":\"$id\"")
+        s.log.push("{\"id\":\"$id\",\"type\":\"user\",\"text\":${quoted(text)}}")
+        let how = s.reply(text)?
+        if s.io.ended { return }
+        s.open.clear()
+        if text == "unheard" { s.working = false; continue }
+        s.finish(if s.stopped { "interrupted" } else { how })
+        s.working = false
+    }
+}
+
+/// With what is given after `opencode`.
+fn opencode(args: Vec<str>) -> u8 needs { ServeNeeds } {
+    let how = if args.len() > 1 && args[0] == "--start" { args[1].clone() } else { "" }
+    let rest = if how.is_empty() { args.clone() } else { [a.clone() for a in args[2..args.len()]] }
+    if rest != ["serve", "--stdio", "--port", "0"] || how == "old" { std.sys.Stdio.eprintln("mock-opencode: Unknown argument: stdio"); return 1 }
+    let password = std.sys.Env.var("OPENCODE_PASSWORD") ?? ""
+    if password.is_empty() { std.sys.Stdio.eprintln("mock-opencode: no password"); return 1 }
+    let ended = try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+        let s = OcServer { listener: move listener, io: State { how: how.clone(), input: std.bytes.Bytes.new() }, login: std.enc.base64_str(std.bytes.of_str("opencode:$password"), .Standard), folder: provide { std.sys.FsSys } { std.sys.cwd() ?? "/" } }
+        defer s.end()
+        std.sys.Net.set_nonblocking(s.listener, true)?
+        let port = std.sys.Net.local_port(s.listener)?
+        if how == "far" { say("{\"url\":\"http://192.0.2.1:$port\"}")? } else if how == "mute" { say("Ready")? } else { say("{\"url\":\"http://127.0.0.1:$port\"}")? }
+        s.run()?
+    }
+    if ended is .Err(_) { 1 } else { 0 }
+}

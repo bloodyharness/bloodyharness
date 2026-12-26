@@ -1,0 +1,600 @@
+/// The messages of `opencode serve`: events, answers and requests, all JSON over HTTP on this computer. Only their form
+/// is here. The connection is in `opencode_link.blood`, and what to do with them in `opencode_turn.blood`.
+///
+/// Made after what version 2.6.3 sent to `mock-openai` on 26 December 2026, and its https://opencode.ai/openapi.json.
+/// Everything read is data from outside, as in `acp.blood`.
+namespace harnesses
+
+/// What something says of a conversation. `session` is empty for what belongs to none.
+@derive(Eq, Show)
+struct OcSaid { session: str, news: OcNews }
+
+@derive(Eq, Show)
+enum OcNews {
+    /// A subagent's conversation began.
+    Created { parent: str, title: str },
+    /// This message was given to the model.
+    Delivered { message: str },
+    /// The message `message` will tell the model what came of a subagent.
+    Notice { message: str, child: str },
+    Begins,
+    Ends { how: OcEnd },
+    /// It uses this mode now, and this model with this effort. Empty ones aren't said.
+    Uses { mode: str, model: str, effort: str },
+    /// `item` is the same for all pieces of one text. Then more of it is there, or all of it.
+    Starts { item: str },
+    Text { item: str, text: str },
+    WholeText { item: str, text: str },
+    Thinking { item: str, text: str },
+    WholeThinking { item: str, text: str },
+    /// `child` is a subagent that goes on after its call.
+    Call { call: CallChange, child: str },
+    /// A model answered once. `used` is how much of its context that took.
+    Step { message: str, usage: protocol.Usage, used: u64, cost: f64, finish: str },
+    Retry { message: str, number: u64, why: str },
+    Shortens { state: CallStage, cost: f64, why: str },
+    Asks { asked: OcAsked },
+    Form { form: OcForm },
+    /// This question or form is over.
+    Settled { id: str },
+    Other,
+}
+
+/// `kind` and `message` are of an error.
+@derive(Eq, Show)
+struct OcEnd { how: str, kind: str = "", message: str = "" }
+
+/// A question for a right. `call` has what is known besides the call that it is about.
+@derive(Eq, Show)
+struct OcAsked { id: str, action: str, call: CallChange, choices: Vec<protocol.AnswerChoice> }
+
+/// Questions to the user, which are answered together. `is_fit` when we can show all of them.
+@derive(Eq, Show)
+struct OcForm { id: str, fields: Vec<OcField> = [], is_fit: bool = true }
+
+@derive(Eq, Show)
+struct OcField {
+    key: str
+    title: str = ""
+    about: str = ""
+    kind: OcFieldKind
+    /// The value and the name of each.
+    options: Vec<(str, str)> = []
+    /// What is said about them.
+    lines: Vec<str> = []
+    /// Takes any text too.
+    is_free: bool = false
+}
+
+@derive(Copy, Eq, Show)
+enum OcFieldKind { One, Several, YesNo }
+
+@derive(Eq, Show)
+struct OcSession { id: str, folder: str = "", model: str = "", effort: str = "", mode: str = "" }
+
+/// One of its models. `info.id` is `provider/model`.
+@derive(Eq, Show)
+struct OcModel { info: protocol.ModelInfo, context: u64 = 0 }
+
+/// The first line that it prints.
+@derive(Eq, Show)
+enum OcReady { At { address: str }, Elsewhere, No }
+
+/// Its own word for the usual effort.
+const OC_EFFORT: str = "default"
+const OC_ONCE: str = "once"
+const OC_ALWAYS: str = "always"
+const OC_REJECT: str = "reject"
+/// The key under which our instructions are kept in a conversation.
+const OC_OURS: str = "bloodyharness"
+priv const MAX_FIELDS: u64 = 20
+priv const MAX_PRICE: f64 = 1000000.0
+
+// ------------------------------------------------------------------ writing
+
+/// For a part of an address. IDs that came from outside have to pass [[is_oc_id]] instead.
+fn oc_escaped(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' || b == '/' { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Lower) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Nothing that would change an address.
+fn is_oc_id(id: str) -> bool { !id.is_empty() && id.len() <= 200 && std.bytes.of_str(id).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' }) }
+
+fn oc_place(folder: str) -> str { "?location%5Bdirectory%5D=${oc_escaped(folder)}" }
+
+/// `provider/model` as OpenCode takes it. `.None` if it isn't that.
+fn oc_model(model: str, effort: str) -> Option<str> {
+    let at = std.text.find(model, "/") ?? return .None
+    if at == 0 || at + 1 >= model.len() { return .None }
+    let variant = if effort.is_empty() || effort == OC_EFFORT { "" } else { ",\"variant\":${std.json.encode(effort)}" }
+    .Some("{\"providerID\":${std.json.encode(model[0..at].clone())},\"id\":${std.json.encode(model[at + 1..model.len()].clone())}$variant}")
+}
+
+fn oc_new_session(folder: str) -> str { "{\"location\":{\"directory\":${std.json.encode(folder)}}}" }
+/// The same ID counts once, however often it is sent.
+fn oc_prompt(id: str, text: str) -> str { "{\"id\":${std.json.encode(id)},\"text\":${std.json.encode(text)}}" }
+fn oc_command(name: str, text: str) -> str { "{\"name\":${std.json.encode(name)},\"text\":${std.json.encode(text)}}" }
+
+/// What the user's choice for a question is there. Anything but one of its own is a no.
+fn oc_decision(choice: Option<str>) -> str {
+    let word = if choice is .Some(c) && (c == OC_ONCE || c == OC_ALWAYS) { c.clone() } else { OC_REJECT.clone() }
+    "{\"decision\":\"$word\"}"
+}
+
+/// The answer to one field, as JSON. `.None` if `choice` isn't one of ours.
+fn OcField.answer(f: OcField, choice: Option<str>) -> Option<str> {
+    let .Some(c) = choice else { return .None }
+    let i = std.num.parse_u64(c) ?? return .None
+    if f.kind == .YesNo { return if i > 1 { .None } else { .Some(if i == 0 { "true" } else { "false" }) } }
+    if i >= f.options.len() { return .None }
+    let value = std.json.encode(f.options[i].0)
+    .Some(if f.kind == .Several { "[$value]" } else { value })
+}
+
+fn OcField.choices(f: OcField) -> Vec<protocol.AnswerChoice> {
+    let out: Vec<protocol.AnswerChoice> = []
+    if f.kind == .YesNo { out.push(allow("0", "Yes", .AllowOnce)); out.push(allow("1", "No", .AllowOnce)) }
+    for i in 0..f.options.len() { out.push(allow("$i", f.options[i].1, .AllowOnce)) }
+    out.push(allow(OC_REJECT, "Don't answer", .RefuseOnce))
+    out
+}
+
+/// All answers, by their keys.
+fn oc_answers(all: Vec<(str, str)>) -> str { "{\"answer\":{${std.text.join([("${std.json.encode(k)}:$v") for (k, v) in all], ",")}}}" }
+
+/// Tells it that nobody is there to answer. `.None` if a field takes no text.
+fn OcForm.unanswered(f: OcForm) -> Option<str> {
+    if f.fields.is_empty() || !f.is_fit || f.fields.any({ x => !x.is_free }) { return .None }
+    let words = std.json.encode("Nobody answers questions now. Decide by yourself.")
+    .Some(oc_answers([(x.key.clone(), if x.kind == .Several { "[$words]" } else { words.clone() }) for x in f.fields]))
+}
+
+// ------------------------------------------------------------------ reading
+
+/// Only an address of this computer counts, because the password goes there.
+fn read_oc_ready(line: str) -> OcReady {
+    let doc = try { std.json.Doc.parse(line)? } catch { _ => return .No }
+    let address = text_at(doc.root(), "url", 300)
+    if address.is_empty() { return .No }
+    let start = "http://127.0.0.1:"
+    if !address.starts_with(start) { return .Elsewhere }
+    let port = address[start.len()..address.len()].clone()
+    let number = std.num.parse_u64(port) ?? 0
+    if number == 0 || number > 65535 || port != "$number" { return .Elsewhere }
+    .At { address }
+}
+
+/// What an error says, or `other`.
+fn read_oc_error(text: str, other: str) -> str {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return other.clone() }
+    let said = text_at(doc.root(), "message", 4000)
+    if said.trim().is_empty() { other.clone() } else { said }
+}
+
+/// Which of its errors it is, such as `SessionNotFoundError`.
+fn read_oc_fault(text: str) -> str { let doc = try { std.json.Doc.parse(text)? } catch { _ => return "" }; text_at(doc.root(), "_tag", 100) }
+
+fn read_opencode(data: str) -> OcSaid {
+    let nothing = OcSaid { session: "", news: .Other }
+    let doc = try { std.json.Doc.parse(data)? } catch { _ => return nothing }
+    let n = doc.root()
+    let .Some(d) = n.get("data") else { return nothing }
+    if !d.is_object() { return nothing }
+    let kind = text_at(n, "type", 100)
+    if kind == "form.created" { return if d.get("form") is .Some(f) { read_oc_form(f) } else { nothing } }
+    OcSaid { session: text_at(d, "sessionID", MAX_ID), news: read_oc_news(kind, d) }
+}
+
+/// All pieces of one text have the same.
+priv fn oc_item(d: std.json.DocNode, what: str) -> str { "${text_at(d, "assistantMessageID", MAX_ID)}:$what:${count(d.get("ordinal"))}" }
+
+priv fn read_oc_news(kind: str, d: std.json.DocNode) -> OcNews {
+    match kind {
+        "session.created" => { let parent = text_at(d, "parentID", MAX_ID); if parent.is_empty() { .Other } else { .Created { parent, title: line_at(d, "title") } } }
+        "session.inbox.delivered" => .Delivered { message: text_at(d, "inboxID", MAX_ID) }
+        // It will never come.
+        "session.inbox.cancelled" => .Delivered { message: text_at(d, "inboxID", MAX_ID) }
+        "session.inbox.enqueued" => {
+            let child = if d.get("item") is .Some(i) && i.get("payload") is .Some(p) && p.get("metadata") is .Some(m) { text_at(m, "childID", MAX_ID) } else { "" }
+            if child.is_empty() { .Other } else { .Notice { message: text_at(d, "inboxID", MAX_ID), child } }
+        }
+        "session.execution.started" => .Begins
+        "session.execution.succeeded" => .Ends { how: OcEnd { how: "succeeded" } }
+        "session.execution.interrupted" => .Ends { how: OcEnd { how: "interrupted" } }
+        "session.execution.failed" => .Ends { how: oc_end("failed", d) }
+        "session.agent.selected" | "session.step.started" => { let (model, effort) = oc_model_of(d); .Uses { mode: text_at(d, "agent", MAX_ID), model, effort } }
+        "session.text.started" => .Starts { item: oc_item(d, "text") }
+        "session.text.delta" => .Text { item: oc_item(d, "text"), text: whole_text(d, "delta") }
+        "session.text.ended" => .WholeText { item: oc_item(d, "text"), text: whole_text(d, "text") }
+        "session.reasoning.started" => .Starts { item: oc_item(d, "thought") }
+        "session.reasoning.delta" => .Thinking { item: oc_item(d, "thought"), text: whole_text(d, "delta") }
+        "session.reasoning.ended" => .WholeThinking { item: oc_item(d, "thought"), text: whole_text(d, "text") }
+        "session.tool.input.started" => {
+            let call = CallChange { id: text_at(d, "id", MAX_ID), name: .Some(line_at(d, "name")), title: .Some(line_at(d, "name")), kind: .Some(oc_kind(text_at(d, "name", 100))), state: .Some(.Open) }
+            if call.id.is_empty() { .Other } else { .Call { call, child: "" } }
+        }
+        // It doesn't name the tool again. The card has the name already.
+        "session.tool.called" => if d.get("input") is .Some(i) { oc_called(text_at(d, "id", MAX_ID), "", i) } else { .Other }
+        "session.tool.success" | "session.tool.failed" => read_oc_result(text_at(d, "id", MAX_ID), d, kind == "session.tool.failed")
+        "session.step.ended" | "session.step.failed" => read_oc_step(text_at(d, "assistantMessageID", MAX_ID), d)
+        "session.retry.scheduled" => .Retry { message: text_at(d, "assistantMessageID", MAX_ID), number: count(d.get("attempt")), why: if d.get("error") is .Some(e) { text_at(e, "message", 4000) } else { "" } }
+        "session.compaction.started" => .Shortens { state: .Open, cost: 0.0, why: "" }
+        "session.compaction.ended" => .Shortens { state: .Done, cost: oc_cost(d), why: "" }
+        "session.compaction.failed" => .Shortens { state: .Failed, cost: oc_cost(d), why: if d.get("error") is .Some(e) { text_at(e, "message", 4000) } else { "" } }
+        "permission.asked" => if read_oc_question(d) is .Some(asked) { .Asks { asked } } else { .Other }
+        "permission.replied" => .Settled { id: text_at(d, "requestID", MAX_ID) }
+        "form.replied" | "form.cancelled" => .Settled { id: text_at(d, "id", MAX_ID) }
+        _ => .Other
+    }
+}
+
+priv fn oc_end(how: str, d: std.json.DocNode) -> OcEnd {
+    let end = OcEnd { how: how.clone() }
+    if d.get("error") is .Some(e) && e.is_object() { end.kind = text_at(e, "type", 100); end.message = text_at(e, "message", 4000) }
+    end
+}
+
+priv fn oc_cost(d: std.json.DocNode) -> f64 {
+    let cost = if d.get("cost") is .Some(c) { c.as_f64() ?? 0.0 } else { 0.0 }
+    if cost >= 0.0 && cost <= MAX_PRICE { cost } else { 0.0 }
+}
+
+/// Everything is counted beside the rest: what came from the cache, and the thinking.
+priv fn read_oc_step(message: str, d: std.json.DocNode) -> OcNews {
+    let .Some(t) = d.get("tokens") else { return .Other }
+    let (read, write) = if t.get("cache") is .Some(c) { (count(c.get("read")), count(c.get("write"))) } else { (0u64, 0u64) }
+    let thought = count(t.get("reasoning"))
+    let usage = protocol.Usage { input_tokens: count(t.get("input")) + read + write, output_tokens: count(t.get("output")) + thought, cached_tokens: read, cache_write_tokens: write, reasoning_tokens: thought }
+    .Step { message: message.clone(), usage, used: usage.input_tokens + usage.output_tokens, cost: oc_cost(d), finish: text_at(d, "finish", 100) }
+}
+
+// -------------------------------------------------------------------- calls
+
+fn oc_kind(name: str) -> protocol.HarnessToolKind {
+    match name {
+        "read" | "list" => .Read
+        "edit" | "write" | "patch" | "apply_patch" => .Edit
+        "grep" | "glob" | "websearch" => .Search
+        "shell" | "bash" | "execute" => .Run
+        "webfetch" => .Fetch
+        "subagent" | "task" | "skill" | "question" => .Think
+        _ => .Other
+    }
+}
+
+/// The fields that say best what a call does. The first one that is there becomes its title.
+priv const OC_TITLES: Vec<str> = ["command", "path", "pattern", "url", "query", "description", "id", "code"]
+
+/// A call with all that it was made with: in its title, and the rest in its input.
+priv fn oc_called(id: str, name: str, input: std.json.DocNode) -> OcNews {
+    if id.is_empty() { return .Other }
+    let call = CallChange { id: id.clone(), state: .Some(.Open) }
+    if !name.is_empty() { call.name = .Some(one_line(name)); call.kind = .Some(oc_kind(name)); call.title = .Some(one_line(name)) }
+    let r = Rest {}
+    let shown: Vec<str> = []
+    for key in OC_TITLES {
+        let text = whole_text(input, key)
+        if text.trim().is_empty() { continue }
+        let line = one_line(text)
+        call.title = .Some(line.clone())
+        if key == "path" { call.paths = .Some([line.clone()]) }
+        // Longer ones are in the input as they are.
+        if text == line && line.len() <= 200 { shown.push(key.clone()) }
+        break
+    }
+    if input.is_object() { r.fields(input, shown) } else { r.field("input", input) }
+    call.input = .Some(tools.visible(start_and_end(r.text, MAX_INPUT)))
+    call.partial = !r.is_whole || r.text.len() > MAX_INPUT
+    .Call { call, child: "" }
+}
+
+priv fn read_oc_result(id: str, d: std.json.DocNode, has_failed: bool) -> OcNews {
+    if id.is_empty() { return .Other }
+    let call = CallChange { id: id.clone(), state: .Some(if has_failed { .Failed } else { .Done }) }
+    let said = if d.get("error") is .Some(e) { text_at(e, "message", MAX_COMPARED) } else { "" }
+    if d.get("content") is .Some(list) && list.is_array() {
+        let all = list.elems()
+        while said.len() < MAX_COMPARED && all.next(list) is .Some(x) {
+            if !said.is_empty() && !said.ends_with("\n") { said.push("\n") }
+            said.push(if text_at(x, "type", 100) == "text" { whole_text(x, "text") } else { "[${line_at(x, "mime")} that can't be shown here]" })
+        }
+    }
+    call.output = .Some(start_and_end(said, MAX_OUTPUT))
+    let child = ""
+    if d.get("metadata") is .Some(m) && m.is_object() {
+        if text_at(m, "status", 100) == "running" { child = text_at(m, "sessionID", MAX_ID) }
+        read_oc_files(m, mut call)
+    }
+    .Call { call, child }
+}
+
+/// The files of a change, each as a diff.
+priv fn read_oc_files(m: std.json.DocNode, mut call: CallChange) {
+    let .Some(list) = m.get("files") else { return }
+    if !list.is_array() { return }
+    let paths: Vec<str> = []
+    let diff = ""
+    let cut = false
+    let all = list.elems()
+    while all.next(list) is .Some(f) {
+        let file = text_at(f, "file", MAX_ID)
+        let shown = one_line(file)
+        if file.is_empty() || file.len() > MAX_LINE { cut = true }
+        if paths.len() < MAX_LIST { paths.push(shown.clone()) } else { cut = true }
+        if diff.len() >= MAX_DIFF { cut = true; continue }
+        let patch = whole_text(f, "patch")
+        // Before its head there is only the name once more.
+        let from = if patch.starts_with("--- ") { 0u64 } else { (std.text.find(patch, "\n--- ") ?? patch.len()) + 1 }
+        if from >= patch.len() || !patch.contains("\n@@") { cut = true; diff.push("[$shown changes in a way that can't be shown]\n"); continue }
+        if is_true(f.get("more")) || patch.len() - from > MAX_DIFF { cut = true }
+        diff.push(tools.visible(shortened(patch[from..patch.len()].clone(), MAX_DIFF)))
+        if !diff.ends_with("\n") { diff.push("\n") }
+    }
+    if paths.is_empty() { return }
+    call.paths = .Some(paths)
+    call.diff = .Some((diff, cut))
+}
+
+// ---------------------------------------------------------------- questions
+
+/// `.None` for one without an ID, which nobody could answer. Whatever it carries and we don't know is shown as it is.
+fn read_oc_question(d: std.json.DocNode) -> Option<OcAsked> {
+    let id = text_at(d, "id", MAX_ID)
+    if !is_oc_id(id) { return .None }
+    let action = text_at(d, "action", MAX_LINE)
+    let call = CallChange { id: if d.get("source") is .Some(s) { text_at(s, "id", MAX_ID) } else { "" } }
+    let r = Rest {}
+    let said = whole_text(d, "message")
+    if !said.trim().is_empty() { call.text = .Some(said.clone()) }
+    let about = oc_list(d.get("resources"))
+    if action.is_empty() || !about.1 { r.is_whole = false }
+    r.text = "It asks for: ${one_line(action)}${if about.0.is_empty() { "" } else { " (${std.text.join(about.0, ", ")})" }}"
+    let choices: Vec<protocol.AnswerChoice> = [allow(OC_ONCE, "Allow once", .AllowOnce)]
+    let kept = oc_list(d.get("save"))
+    if !kept.0.is_empty() {
+        r.text.push("\n\"Always allow\" also covers: ${std.text.join(kept.0, ", ")}")
+        if !kept.1 { r.is_whole = false }
+        choices.push(allow(OC_ALWAYS, "Always allow", .AllowAlways))
+    }
+    choices.push(allow(OC_REJECT, "Refuse", .RefuseOnce))
+    if d.get("metadata") is .Some(m) && m.is_object() { read_oc_files(m, mut call); r.fields(m, ["files"]) }
+    r.fields(d, ["id", "sessionID", "action", "resources", "save", "metadata", "source", "message"])
+    if said.len() > MAX_ASKED || r.text.len() > MAX_INPUT { r.is_whole = false }
+    call.more = start_and_end(r.text, MAX_INPUT)
+    call.partial = !r.is_whole
+    .Some(OcAsked { id, action, call, choices })
+}
+
+/// Each once, and whether these are all of them as they are.
+priv fn oc_list(list: Option<std.json.DocNode>) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let is_whole = true
+    if list is .Some(l) && l.is_array() {
+        let all = l.elems()
+        while all.next(l) is .Some(x) {
+            let text = x.as_str() ?? ""
+            let line = tools.visible_name(text.replace("\r\n", " ↵ ").replace("\n", " ↵ "))
+            if text.is_empty() || out.len() >= MAX_LIST { is_whole = false } else if !out.contains(line) { out.push(line) }
+        }
+    }
+    (out, is_whole)
+}
+
+fn read_oc_form(f: std.json.DocNode) -> OcSaid {
+    let session = text_at(f, "sessionID", MAX_ID)
+    let form = OcForm { id: text_at(f, "id", MAX_ID) }
+    if !is_oc_id(form.id) { return OcSaid { session, news: .Other } }
+    if f.get("fields") is .Some(list) && list.is_array() {
+        let all = list.elems()
+        while form.fields.len() < MAX_FIELDS && all.next(list) is .Some(x) { if read_oc_field(x) is .Some(field) { form.fields.push(field) } else { form.is_fit = false } }
+        if all.next(list) is .Some(_) { form.is_fit = false }
+    }
+    if form.fields.is_empty() { form.is_fit = false }
+    OcSaid { session, news: .Form { form } }
+}
+
+/// `.None` for one that we can't show, such as one that depends on another, or takes only what is typed.
+priv fn read_oc_field(x: std.json.DocNode) -> Option<OcField> {
+    let f = OcField { key: text_at(x, "key", MAX_ID), title: line_at(x, "title"), about: whole_text(x, "description"), is_free: is_true(x.get("custom")), kind: .One }
+    if f.key.is_empty() || f.about.len() > MAX_ASKED || is_true(x.get("hidden")) || (x.get("when") is .Some(w) && !w.is_null() && w.len() > 0) { return .None }
+    match text_at(x, "type", 100) {
+        "boolean" => { f.kind = .YesNo; return .Some(f) }
+        "string" => ()
+        "multiselect" => { f.kind = .Several; if count(x.get("minItems")) > 1 { return .None } }
+        _ => return .None
+    }
+    let .Some(list) = x.get("options") else { return .None }
+    if !list.is_array() || list.len() == 0 || list.len() >= MAX_ANSWERS { return .None }
+    let all = list.elems()
+    while all.next(list) is .Some(o) {
+        let value = whole_text(o, "value")
+        let name = whole_text(o, "label")
+        if value.is_empty() || name.trim().is_empty() || name.len() > MAX_LINE { return .None }
+        f.options.push((value, one_line(name)))
+        let more = whole_text(o, "description")
+        if !more.trim().is_empty() { f.lines.push("${one_line(name)}: $more") }
+    }
+    .Some(f)
+}
+
+/// For people: the title of its card, and everything else.
+fn OcField.words(f: OcField) -> (str, str) {
+    let asked = one_line(f.about)
+    let title = if asked.is_empty() { f.title.clone() } else { asked.clone() }
+    let more: Vec<str> = []
+    if !asked.is_empty() && f.about != asked { more.push(f.about.clone()) }
+    if !f.title.is_empty() && f.title != title { more.push(f.title.clone()) }
+    for l in f.lines { more.push(l.clone()) }
+    if f.kind == .Several { more.push("You could choose several of these, but BloodyHarness can send only one.") }
+    (if title.is_empty() { "A question" } else { title }, std.text.join(more, "\n"))
+}
+
+// ------------------------------------------------------------ what it has
+
+/// The list in `data`, as JSON.
+priv fn each_oc(text: str, use_one: |std.json.DocNode| -> bool) {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return }
+    let .Some(list) = doc.root().get("data") else { return }
+    if !list.is_array() { return }
+    let all = list.elems()
+    while all.next(list) is .Some(x) { if !use_one(x) { return } }
+}
+
+/// Its agents that a user can talk to. We call them modes.
+fn read_oc_modes(text: str) -> Vec<protocol.HarnessChoice> {
+    let out: Vec<protocol.HarnessChoice> = []
+    each_oc(text, { x =>
+        let id = text_at(x, "id", MAX_ID)
+        if !id.is_empty() && !is_true(x.get("hidden")) && text_at(x, "mode", 100) != "subagent" { out.push(protocol.HarnessChoice { id: id.clone(), name: if line_at(x, "name").is_empty() { one_line(id) } else { line_at(x, "name") }, description: line_at(x, "description") }) }
+        out.len() < MAX_LIST
+    })
+    out
+}
+
+fn read_oc_models(text: str) -> Vec<OcModel> {
+    let out: Vec<OcModel> = []
+    each_oc(text, { x =>
+        let (id, provider) = (text_at(x, "id", MAX_ID), text_at(x, "providerID", MAX_ID))
+        if id.is_empty() || provider.is_empty() || (x.get("enabled") is .Some(e) && e.as_bool() == .Some(false)) || (x.get("type") is .Some(t) && t.is_str() && t.as_str() != .Some("chat")) { return true }
+        let efforts: Vec<str> = []
+        if x.get("variants") is .Some(list) && list.is_array() {
+            let all = list.elems()
+            while efforts.len() < MAX_LIST && all.next(list) is .Some(v) { let name = text_at(v, "id", MAX_ID); if !name.is_empty() && name != OC_EFFORT && !efforts.contains(name) { efforts.push(name) } }
+        }
+        if !efforts.is_empty() { let all: Vec<str> = [OC_EFFORT.clone()]; for e in efforts { all.push(e.clone()) }; efforts = move all }
+        let name = line_at(x, "name")
+        out.push(OcModel { info: protocol.ModelInfo { id: "$provider/$id", name: if name.is_empty() { one_line(id) } else { name }, efforts }, context: if x.get("limit") is .Some(l) { count(l.get("context")) } else { 0 } })
+        out.len() < 5000
+    })
+    // The same model often comes from several providers.
+    let names = [m.info.name.clone() for m in out]
+    for m in mut out {
+        if names.count({ n => n == m.info.name }) > 1 { m.info.name = "${m.info.name} (${one_line(m.info.id[0..std.text.find(m.info.id, "/") ?? 0].clone())})" }
+    }
+    out
+}
+
+fn read_oc_commands(text: str) -> Vec<protocol.HarnessCommand> {
+    let out: Vec<protocol.HarnessCommand> = []
+    each_oc(text, { x =>
+        let name = text_at(x, "name", 200)
+        if !name.is_empty() && !name.contains(" ") && !name.contains("\n") { out.push(protocol.HarnessCommand { name, description: line_at(x, "description") }) }
+        out.len() < MAX_LIST
+    })
+    out
+}
+
+/// The names of the providers that the user is logged in to.
+fn read_oc_logins(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    each_oc(text, { x =>
+        if x.get("connections") is .Some(c) && c.is_array() && c.len() > 0 && !line_at(x, "name").is_empty() { out.push(line_at(x, "name")) }
+        out.len() < MAX_LIST
+    })
+    out
+}
+
+fn read_oc_version(text: str) -> str { let doc = try { std.json.Doc.parse(text)? } catch { _ => return "" }; line_at(doc.root(), "version") }
+
+/// The model that something names, and its effort. The usual effort is empty.
+priv fn oc_model_of(x: std.json.DocNode) -> (str, str) {
+    let .Some(m) = x.get("model") else { return ("", "") }
+    let (provider, model, effort) = (text_at(m, "providerID", MAX_ID), text_at(m, "id", MAX_ID), text_at(m, "variant", MAX_ID))
+    if provider.is_empty() || model.is_empty() { return ("", "") }
+    ("$provider/$model", if effort == OC_EFFORT { "" } else { effort })
+}
+
+priv fn oc_session_of(x: std.json.DocNode) -> Option<OcSession> {
+    let id = text_at(x, "id", MAX_ID)
+    if !is_oc_id(id) { return .None }
+    let s = OcSession { id, mode: text_at(x, "agent", MAX_ID) }
+    if x.get("location") is .Some(l) { s.folder = whole_text(l, "directory") }
+    let (model, effort) = oc_model_of(x)
+    s.model = model
+    s.effort = effort
+    .Some(s)
+}
+
+fn read_oc_session(text: str) -> Option<OcSession> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    if doc.root().get("data") is .Some(x) { oc_session_of(x) } else { .None }
+}
+
+/// Which conversations are at work.
+fn read_oc_active(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return out }
+    let .Some(d) = doc.root().get("data") else { return out }
+    let all = d.fields()
+    while d.is_object() && out.len() < MAX_LIST && all.next(d) is .Some(f) { out.push(f.key_str()) }
+    out
+}
+
+/// The open questions and forms, as `(conversation, news)`.
+fn read_oc_open(questions: str, forms: str) -> Vec<OcSaid> {
+    let out: Vec<OcSaid> = []
+    each_oc(questions, { x => if read_oc_question(x) is .Some(asked) { out.push(OcSaid { session: text_at(x, "sessionID", MAX_ID), news: .Asks { asked } }) }; out.len() < MAX_LIST })
+    each_oc(forms, { x => out.push(read_oc_form(x)); out.len() < MAX_LIST })
+    out
+}
+
+/// What was said after the message `after`, as the news that we may have missed. With an empty one, all of it. The
+/// newest message comes first there. `.None` when `after` isn't among them.
+fn read_oc_missed(text: str, after: str) -> Option<Vec<OcNews>> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    let .Some(list) = doc.root().get("data") else { return .None }
+    if !list.is_array() { return .None }
+    let first = list.len()
+    if !after.is_empty() {
+        let found = false
+        for i in 0..list.len() { if list.at(i) is .Some(m) && text_at(m, "id", MAX_ID) == after { first = i; found = true; break } }
+        if !found { return .None }
+    }
+    let out: Vec<OcNews> = []
+    if !after.is_empty() { out.push(.Delivered { message: after.clone() }) }
+    for back in 0..first { if list.at(first - 1 - back) is .Some(m) { read_oc_message(m, mut out) } }
+    .Some(out)
+}
+
+priv fn read_oc_message(m: std.json.DocNode, mut out: Vec<OcNews>) {
+    let id = text_at(m, "id", MAX_ID)
+    match text_at(m, "type", 100) {
+        "idle" => out.push(.Ends { how: oc_end(text_at(m, "outcome", 100), m) })
+        "synthetic" => {
+            let child = if m.get("metadata") is .Some(x) { text_at(x, "childID", MAX_ID) } else { "" }
+            if !child.is_empty() { out.push(.Notice { message: id.clone(), child }) }
+            out.push(.Begins)
+            out.push(.Delivered { message: id })
+        }
+        "assistant" => {
+            out.push(.Begins)
+            let time = m.get("time")
+            // Before that, a text can still grow.
+            let is_over = m.get("error") is .Some(_) || (time is .Some(t) && (count(t.get("streamed")) > 0 || count(t.get("completed")) > 0))
+            let (texts, thoughts) = (0u64, 0u64)
+            if m.get("content") is .Some(parts) && parts.is_array() {
+                let all = parts.elems()
+                while all.next(parts) is .Some(p) {
+                    match text_at(p, "type", 100) {
+                        "text" => { if is_over { out.push(.WholeText { item: "$id:text:$texts", text: whole_text(p, "text") }) }; texts += 1 }
+                        "reasoning" => { if is_over { out.push(.WholeThinking { item: "$id:thought:$thoughts", text: whole_text(p, "text") }) }; thoughts += 1 }
+                        "tool" => {
+                            let call = text_at(p, "id", MAX_ID)
+                            let .Some(state) = p.get("state") else { continue }
+                            let how = text_at(state, "status", 100)
+                            if how != "streaming" && state.get("input") is .Some(i) { out.push(oc_called(call, text_at(p, "name", MAX_ID), i)) }
+                            if how is "completed" | "error" { out.push(read_oc_result(call, state, how == "error")) }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            if is_over { out.push(read_oc_step(id, m)) }
+        }
+        _ => ()
+    }
+}
