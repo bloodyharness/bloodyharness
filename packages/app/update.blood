@@ -14,7 +14,7 @@ pub fn State.ask(mut s: State, command: protocol.Command, move why: Ask) -> u64 
 
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
     // These happen often and never change the thread list by themselves.
-    let quiet = msg is .Tick | .Panel { .. } | .Files { .. } | .Terminals { .. } | .Compose { .. } | .ScrollTo { .. } | .Pasted { .. } | .Card { .. } | .Roll { .. } | .NeedDetails { .. } | .PointAt { .. } | .FocusRow { .. } | .Select { .. } | .Edit { .. } | .Queue { .. } | .Palette { .. } | .Find { .. } | .Reports { .. } | .Front { .. }
+    let quiet = msg is .Tick | .Panel { .. } | .Files { .. } | .Terminals { .. } | .Compose { .. } | .ScrollTo { .. } | .Pasted { .. } | .Attach { .. } | .Card { .. } | .Roll { .. } | .NeedDetails { .. } | .PointAt { .. } | .FocusRow { .. } | .Select { .. } | .Edit { .. } | .Queue { .. } | .Palette { .. } | .Find { .. } | .Reports { .. } | .Front { .. }
     if !quiet { s.sidebar_rev += 1; s.acts += 1 }
     if s.expanded().is_some() && s.needs_conversation(msg) { s.show_conversation() }
     match move msg {
@@ -111,7 +111,12 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { proto
         .Card { id, act } => s.card(id, move act, mut cmds)
         .OpenCards { ids, to } => s.open_cards(ids, to)
         .Compose { what, rect, top } => { s.composer_rect = rect; s.composer.top = top; s.compose(move what) }
-        .Pasted { text } => { if s.page == Page.Settings { cmds.send(.Settings { msg: .Pasted { text } }) } else if !s.paste_in_file(text) { s.paste(text) } }
+        // Copied files can come without any text. Then nothing that is selected may be replaced by it.
+        .Pasted { text, files } => {
+            if s.page == Page.Settings { if !text.is_empty() { cmds.send(.Settings { msg: .Pasted { text } }) } }
+            else if !s.paste_in_file(text) && (files.is_empty() || !s.paste_files(files)) && !text.is_empty() { s.paste(text) }
+        }
+        .Attach { msg: inner } => s.update_attaching(move inner, mut cmds)
         .ScrollTo { to } => { s.scroll = to }
         .Roll { to, y } => { s.scroll = to; s.pointer = .Some(y) }
         .PointAt { y } => { s.pointer = y }
@@ -128,7 +133,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { proto
         .ClickLink { address } => { s.close_text_menu(mut cmds); if s.opens_links { s.wants.push(.OpenLink { address }) } else { s.copy_text(move address, mut cmds) } }
         .CopyShown { copy } => { if copy == s.copies { s.copied = "" } }
         .DismissNotice => { s.notice = .None; s.saved = .None }
-        .FileSaved { of, path, problem } => match of { .Thread => s.thread_saved(path, problem), .Usage => cmds.send(.Reports { msg: .Saved { path, problem } }) }
+        .FileSaved { of, path, problem } => match of { .Thread | .Attachment => s.thread_saved(path, problem), .Usage => cmds.send(.Reports { msg: .Saved { path, problem } }) }
         .Export { thread_id, format } => s.export_thread(thread_id, format)
         .Projects { msg: inner } => s.update_projects(move inner, mut cmds)
         .Servers { .. } | .At { .. } => ()
@@ -143,6 +148,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { proto
     }
     if s.follow_find() { cmds.after(std.time.millis(1), .Find { msg: .More }) }
     s.follow_palette()
+    s.follow_attaching()
     s.follow_open()
     s.follow_files()
     s.follow_terminals()
@@ -156,7 +162,7 @@ priv fn State.needs_conversation(s: State, msg: Msg) -> bool {
         // The thread that is open already, so the user wants to see it.
         .Open { thread_id } => s.open == .Some(thread_id.clone())
         .StartRename { .. } => !(s.menu is .Thread { .. })
-        .ClickAlert { .. } | .ShowModels | .ShowViews | .Edit { .. } | .Find { msg: .Open } | .Harness { msg: .ShowOptions } | .Projects { msg: .ShowMode } => true
+        .ClickAlert { .. } | .ShowModels | .ShowViews | .Edit { .. } | .Find { msg: .Open } | .Attach { msg: .Choose { .. } } | .Harness { msg: .ShowOptions } | .Projects { msg: .ShowMode } => true
         _ => false
     }
 }
@@ -203,7 +209,7 @@ priv fn State.keep_draft(mut s: State, to: str) {
     let leaving = std.mem.replace(mut s.composer, s.drafts.remove(to) ?? Editor {})
     leaving.dragging = false
     leaving.composing = ""
-    if !leaving.text.is_empty() { s.drafts.insert(from, move leaving) }
+    if !leaving.text.is_empty() || !leaving.files.is_empty() { s.drafts.insert(from, move leaving) }
 }
 
 /// Shows a thread, or the New thread page. Only ever asks the server to read, so it can't affect
@@ -248,41 +254,41 @@ priv fn State.pick_model(mut s: State, move m: ModelRef) needs { protocol.Harnes
 
 /// Sends what is in the message box, or queues it. Which one depends on what is going on.
 priv fn State.send(mut s: State, queue: bool) needs { protocol.Harness } {
-    if s.composer.is_blank() || s.creating || s.blocked() is .Some(_) { return }
+    if !s.composer.has_message() || s.creating || s.blocked() is .Some(_) || s.waits_for_files(s.box()) is .Some(_) { return }
     let .Some(act) = s.act_of(queue) else { return }
     // Not with a place that still has to be filled in. Escape leaves those as text.
     if s.composer.fill_next() { return }
     if act != .Send && s.open.clone() is .Some(id) { s.send_beside(id, act == .SendNow); return }
-    let text = std.mem.replace(mut s.composer, Editor {}).text
+    let said = std.mem.replace(mut s.composer, Editor {}).packet()
     s.notice = .None
     match s.open.clone() {
-        .Some(id) => s.send_to(id, text)
+        .Some(id) => s.send_to(id, said)
         .None => {
             let m = s.current_model()
             s.creating = true
             s.drafting.moved = .Some((s.draft_key(), ""))
             let project_id: Option<str> = if s.current_project() is .Some(p) { .Some(p.id.clone()) } else { .None }
             let rules = std.mem.replace(mut s.projects.new_rules, protocol.Permissions {})
-            let _ = s.ask(.CreateThread { account_id: m.account_id, model: m.model, project_id: project_id.clone() }, .Create { text, project_id, rules })
+            let _ = s.ask(.CreateThread { account_id: m.account_id, model: m.model, project_id: project_id.clone() }, .Create { said, project_id, rules })
         }
     }
 }
 
-pub fn State.send_to(mut s: State, thread_id: str, text: str) needs { protocol.Harness } {
-    let _ = s.ask(.SendMessage { thread_id: thread_id.clone(), text: text.clone() }, .Send { thread_id: thread_id.clone() })
+pub fn State.send_to(mut s: State, thread_id: str, said: Packet) needs { protocol.Harness } {
+    let _ = s.ask(.SendMessage { thread_id: thread_id.clone(), text: said.text.clone(), attachments: said.ids() }, .Send { thread_id: thread_id.clone() })
     let base: u64 = 0
     if s.open == Option.Some(thread_id.clone()) {
         if s.thread is .Some(t) { base = t.messages.len() }
-        s.show_sent(text)
+        s.show_sent(said)
         s.scroll = .Follow
     }
-    s.sending.push(Sending { thread_id: thread_id.clone(), text: text.clone(), base })
+    s.sending.push(Sending { thread_id: thread_id.clone(), said: said.clone(), base })
 }
 
 /// Shows a message we sent before the server has returned it.
-pub fn State.show_sent(mut s: State, text: str) {
+pub fn State.show_sent(mut s: State, said: Packet) {
     let .Some(t) = std.mem.take(mut s.thread) else { return }
-    t.messages.push(protocol.Message { id: "", role: .User, parts: [protocol.text_part(text)] })
+    t.messages.push(protocol.Message { id: "", role: .User, parts: [protocol.text_part(said.text)], attachments: said.files.clone() })
     s.thread = .Some(move t)
 }
 
@@ -314,13 +320,13 @@ priv fn State.compose(mut s: State, move what: Compose) {
     if s.composer.apply(move what) is .Some(want) { s.wants.push(want) }
 }
 
-/// Puts text that could not be sent back in the message box it came from, by [[State.draft_key]], before anything typed since.
-pub fn State.restore(mut s: State, thread_id: str, text: str) {
+/// Puts what could not be sent back in the message box it came from, by [[State.draft_key]], before anything typed since.
+pub fn State.restore(mut s: State, thread_id: str, said: Packet) {
     if s.draft_key() == thread_id {
-        s.composer.put_before(text)
+        s.composer.put_before(said)
         return
     }
     let later = s.drafts.remove(thread_id) ?? Editor {}
-    later.put_before(text)
+    later.put_before(said)
     s.drafts.insert(thread_id.clone(), later)
 }

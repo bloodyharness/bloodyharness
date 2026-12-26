@@ -288,6 +288,18 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] **Settings > General > Terminals**: another shell, fewer lines, and what happens to waiting ones. **Settings > Appearance**: the size of the text.
 - [ ] Look at it in light and dark.
 
+## New: text files in messages
+
+- [ ] Copy a text file in Finder and paste it in the message box. A tile shows its name and size. The paperclip and ⌘U let you choose several.
+- [ ] Write the full path of a text file, such as `~/notes.txt`, and wait a moment. A tile offers it. "Add" takes the path out of the text.
+- [ ] Send it with a question. The tile stands above your message, and a click on it copies or saves the text.
+- [ ] Edit the message, take the file away and send. The version before still has it.
+- [ ] Add a file called `.env`. The tile asks first.
+- [ ] Add a picture. The tile says that only text files work for now.
+- [ ] Add a file, quit without sending and start again. It is still there.
+- [ ] Settings > General > Files in messages has the two limits.
+- [ ] **With a real model:** ask about something that is only in the file.
+
 ## New: a panel over the whole window
 
 - [ ] Open the files and click the button beside ✕, or press ⌘⇧M. They fill everything right of the thread list. Hide the list with ⌘B: they fill the window, and the window's own buttons stay free.
