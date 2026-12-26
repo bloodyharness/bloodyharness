@@ -4,7 +4,7 @@
 # container runs here, with that home. All it was asked is in `calls`, and what it never may be asked fails.
 use strict;
 my $all = $ENV{FAKE_CONTAINERS} or die "no containers\n";
-sub got { my ($id, $what) = @_; open(my $f, '<', "$all/$id/$what") or return ''; local $/; my $t = <$f>; chomp $t; $t }
+sub got { my ($id, $what) = @_; open(my $f, '<', "$all/$id/$what") or return ''; local $/; my $t = <$f> // ""; $t =~ s/\n\z//; $t }
 sub json {
     my ($t) = @_;
     $t =~ s/([\\"])/\\$1/g; $t =~ s/\n/\\n/g;
