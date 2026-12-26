@@ -328,6 +328,19 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Do it once with the files open, once with them expanded, and in a narrow window.
 - [ ] **Settings > Appearance**: make the text of the thread list large and small. The icons follow.
 
+## New: servers with a password or a key file
+
+You need another machine. Tests can't log in with a real password.
+
+- [ ] **Add a server…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
+- [ ] Type a wrong password first. It says so and asks again. **Show** shows what you type.
+- [ ] Click **Add**. Installing the server and connecting ask nothing again.
+- [ ] Turn the network off and on. It connects by itself, without a question.
+- [ ] Close and open the app. The server says "Needs your password", and only **Log in…** asks for it.
+- [ ] A cloud machine with a new `.pem` file: choose it as **Key file**. The app says that others can read it. **Let only me read it** solves that.
+- [ ] A machine that works without anything still does.
+- [ ] If you have them: a code from an app, a security key.
+
 ## Not in this version
 
 Terminals can't search what was printed, open links, or put text into a message by themselves yet.
