@@ -1,6 +1,6 @@
 # Files by name in a message
 
-Status: being built, 2026-12-26.
+Status: built, 2026-12-26.
 
 ## Goal
 
@@ -8,7 +8,7 @@ Typing `@` in the message box offers the files and folders of the project, on wh
 
 ## The list
 
-It stands where the list for `/` does, and works the same: ↑ and ↓, Enter or Tab to choose, a click, Escape to close. While you type, it finds files as the search of the files panel does. A folder ends with `/`. Right after `@`, before any letter, it shows what is at the top of the project.
+It stands where the list for `/` does, and works the same: ↑ and ↓, Enter or Tab to choose, a click, Escape to close. While you type, it finds files as the search of the files panel does, but only those that have the word as a whole or as the beginnings of their parts: `srcpar` finds `src/parser.c`. A looser likeness would make Enter choose a file for somebody who wrote `@Override`. A folder ends with `/`. Right after `@`, before any letter, it shows what is at the top of the project.
 
 **When it opens.** Only when you type `@` yourself, and only:
 
@@ -20,9 +20,11 @@ So `me@example.org`, `types@2` and anything pasted never open it. A space closes
 
 `@Override`, typed outside of backticks, does open it, because nothing tells it from a name. If a file matches, the list is visible, and Escape or a space leaves the word as it is.
 
+The list belongs to the message box. While you change a queued or an earlier message, names that are there stay, but `@` offers nothing.
+
 ## What a name is
 
-The message remembers where in its text each chosen name begins, its path and whether it is a folder: `names: [{ at, path, folder }]` beside `text`. Nothing is guessed from the text later. An `@` that wasn't chosen is only text, for our own models and for how it looks. A change inside a name makes it text again. Drafts, the queue, an edited message, a fork and each version of a conversation keep the names.
+The message remembers where in its text each chosen name begins, its path and whether it is a folder: `names: [{ at, path, folder }]` beside `text`. Nothing is guessed from the text later. An `@` that wasn't chosen is only text, for our own models and for how it looks. A change inside a name makes it text again, and so does a letter right behind it or before its `@`. A full stop behind it doesn't. Drafts, the queue, an edited message, a fork and each version of a conversation keep the names.
 
 A path with a space or another unusual sign is written `@"my notes.txt"`.
 
@@ -40,9 +42,9 @@ The server checks each name: it has to stand in the text at that place, and the 
 
 **Our own models get only the path by default.** They read the file with their own tool, so they get the newest text, only as much as they need, and the usual questions are asked. If you want the content to go along (a setting), the server reads the file when the message is sent and attaches it as in [images and files](attachments.md). So it has the same limits, and the history keeps the text as it was then. A folder, a picture, a file that isn't text or is too large goes by its path.
 
-**A harness does what it does in a terminal.** So Claude Code and OpenCode read a named file right away, and the list says so below the names: "Claude Code reads it right away". A setting turns that off. Then OpenCode gets no `files`, and Claude Code's program gets `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`: from its version 2.1.299, it then takes only the path, with a note to read it. An older version doesn't know the variable.
+**A harness does what it does in a terminal.** So Claude Code and OpenCode read a named file right away, and the list says so below the names: "Claude Code reads it right away". A setting turns that off. Then OpenCode gets no `files`, other harnesses get no link, and Claude Code's program gets `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`: from its version 2.1.299, it then takes only the path, with a note to read it. An older version doesn't know the variable. OpenCode refuses a whole message if one of its files is gone or too large, so ours sends it once more without them.
 
-**Secret files.** The content of a chosen file whose name matches the secret patterns never goes along, whatever the settings say. Claude Code's documentation says that no `PreToolUse` hook runs for a file named with `@`. So a secret file goes to it by its path without `@`, and its own question comes before it is read. The list and the message say so: "asks first". This covers only names that you chose. An `@.env` that was pasted, or typed without choosing it, is Claude Code's to read, as in a terminal.
+**Secret files.** The content of a chosen file whose name matches the secret patterns never goes along, whatever the settings say. Claude Code's documentation says that no `PreToolUse` hook runs for a file named with `@`. So a secret file goes to it by its path without `@`, to OpenCode without `files` and to others without a link, and the harness's own question comes before it is read. The list and the message say so: "asks first". This covers only names that you chose. An `@.env` that was pasted, or typed without choosing it, is Claude Code's to read, as in a terminal.
 
 **From the queue,** a message goes with the files as they are when it is sent, not as they were when it was written. **An edited message** keeps its names, except those inside which something was changed.
 
@@ -54,7 +56,7 @@ In the message box and in the history a name has the colour of a link and no box
 
 The message stays as it is: it is a record of what you wrote. We don't check in advance, and don't mark it.
 
-- A click says in the panel that the file isn't there any more, as for any other file.
+- A click says that the file or folder isn't there any more.
 - A model that reads it is told by its tool.
 - With content, what was sent stays in the thread. If the file is gone before the message is sent, for example from the queue, only its path goes.
 - After a move or a new name, the old path stays. We don't follow it.
@@ -69,7 +71,7 @@ Under "Messages":
 | Our own models get | Only the path. Or: the content too |
 | Harnesses that can, read a named file right away | On |
 
-The first belongs to the app, the others to the server.
+They are kept with the server's settings, like the others on that page.
 
 ## Protocol
 
