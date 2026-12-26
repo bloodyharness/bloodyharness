@@ -21,4 +21,19 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
 // of the time zone while the program runs.
 int32_t bloodyharness_system_utc_offset(int64_t at);
 
+// The system's keychain. 'service' and 'account' name an entry. These may wait for the user, so never call them from
+// the thread that runs the window, nor two at once.
+
+enum { BLOODYHARNESS_KEY_NONE = -1, BLOODYHARNESS_KEY_CLOSED = -2 };
+
+// Writes the secret into 'out' and returns its length, or one of the numbers above. Only with 'asks' may the system
+// ask the user.
+int64_t bloodyharness_system_key_find(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, int32_t asks, uint8_t *out, size_t cap);
+
+// 1 if it was kept, also in place of another one.
+int32_t bloodyharness_system_key_keep(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len);
+
+// 1 if there is none any more.
+int32_t bloodyharness_system_key_forget(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len);
+
 #endif

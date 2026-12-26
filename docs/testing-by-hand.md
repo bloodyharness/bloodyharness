@@ -365,6 +365,10 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Click **Add**. Installing the server and connecting ask nothing again.
 - [ ] Turn the network off and on. It connects by itself, without a question.
 - [ ] Close and open the app. The list says that the machine needs your password, and only a click there asks for it.
+- [ ] Connect again and tick **Remember on this computer** below the password. Close and open the app: it connects without a question. The program Keychain Access shows an entry that starts with "BloodyHarness".
+- [ ] After the next version of the app, connecting by itself may end in "needs your password". Click there: macOS asks whether the app may read the entry. Try Deny once: then the app asks you for the password.
+- [ ] Open the form of that machine: **Forget password** removes the entry. Tick the box again, and then remove the machine: the entry goes too.
+- [ ] Linux: the same with `secret-tool` installed. Without it, there is no box to tick.
 - [ ] Open a folder of that machine as a project, and get a reply there.
 - [ ] Add Claude Code or another harness there in Settings. It is found without its full path if a terminal on that machine finds it. **On another Mac, Claude Code may say that you aren't logged in**, because it keeps its login in the keychain, which stays locked for SSH.
 - [ ] Linux: while a reply runs, close the app for a minute. The reply has gone on. If the app said before installing that the machine ends your programs, run the command that it shows there first.

@@ -156,7 +156,7 @@ The app recognises these by exit status and by the text from `ssh`, which it alw
 
 ### When ssh needs an answer
 
-**Written on 2026-12-26, except for the keychain, and not tested yet.** What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes.
+**Written on 2026-12-26. The keychain has only been tried with pretend ones.** What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes.
 
 #### Three kinds of machines
 
@@ -198,7 +198,7 @@ Before it starts `ssh`, the app looks at the file's permissions and its first 4 
 └──────────────────────────────────────────────┘
 ```
 
-It opens for the server that is shown, after you asked for the connection, or stands in the form while you test. It never opens over something else, or by itself. **Remember on this computer** comes with the keychain.
+It opens for the server that is shown, after you asked for the connection, or stands in the form while you test. It never opens over something else, or by itself. **Remember on this computer** is off each time, and stands there only if there is a keychain.
 
 | `ssh` asks for | What the app offers |
 |---|---|
@@ -223,16 +223,20 @@ After you trust a machine, `ssh` itself notes that in your `known_hosts` file, a
 **Where answers are kept**
 
 - **In memory,** until the app closes. They belong to the address with its jumps and to the exact question. So Test, Install and Connect ask once, and another address never gets them. Only passwords and passphrases are kept. For questions from another machine, that means only those that just say "Password:".
-- **In the keychain,** if you choose it, and only after the login worked. Removing the server, changing its address, or **Forget password** in its form deletes it.
+- **In the keychain,** if you choose it, and only after the login worked and the server is saved. Removing the server, changing its address, or **Forget password** in its form deletes it. So does an answer that was wrong. The passphrase of a key that several servers use goes with the last of them.
 
 | System | How |
 |---|---|
 | macOS | The system's own functions for the keychain. Not the `security` command: it can take a password through its input, but then every program of yours could read it back without a question. That includes commands that a model runs |
 | Linux | `secret-tool`, which reads the password from its input. Without it, or without a keychain service, the choice isn't shown. There, your other programs can read an open keychain |
 
+The app notes in `app/logins.json` for which machines it keeps something, without the passwords. So it finds its entries again, and asks the keychain only for what is there. If the keychain doesn't take or give up something, the app says so.
+
+When the app connects by itself, macOS isn't let ask you anything. If the entry can't be read without that, the server shows "Needs your password", and **Log in…** lets macOS ask. While its question is open, other servers go on. If you close the app meanwhile, it ends once you have answered.
+
 On a Mac, our builds aren't signed yet. So macOS will probably ask again after each new version whether BloodyHarness may use the entry.
 
-**A setting for this computer:** "Ask me here for passwords", on by default. If it is off, `ssh` gets `BatchMode=yes` and asks nothing, as before, and the app forgets what it kept.
+**A setting for this computer:** "Ask me here for passwords", on by default. If it is off, `ssh` gets `BatchMode=yes` and asks nothing, as before, and the app forgets what it kept in memory. What is in the keychain stays there, unused, until you remove it in the server's form.
 
 **Safety**
 
@@ -249,7 +253,8 @@ On a Mac, our builds aren't signed yet. So macOS will probably ask again after e
 | `protocol` | A question and its answer in `Servers`, "Needs your answer" as a problem, forgetting an answer, the setting |
 | `client` | The socket, who may ask, reading what `ssh` asks, memory, attempts with and without you |
 | `server` | Its program as `SSH_ASKPASS`, recognised by the variable. It starts nothing else then |
-| `system` | The keychain |
+| `system`, `client`, `desktop` | The keychain: macOS in C, `secret-tool`, and which of them it is |
+| `store` | `app/logins.json` |
 | `app` | The question on the server's page and in the form, the state in the menu, Forget password |
 
 **Steps:** the way from `ssh` to the app and back, the fingerprint of a new machine and the key file come together. Then the keychain, Mac first.

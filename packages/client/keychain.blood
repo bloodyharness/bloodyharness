@@ -1,0 +1,181 @@
+/// Where a password or passphrase stays when the user wants it remembered. macOS's keychain is in the package `system`,
+/// and Linux's is here: `secret-tool`, which takes and gives a password through its input and output, never in its
+/// arguments, where every program could read it.
+///
+/// Only [[keep_keys]] calls any of this, one after the other and in a task of its own, because the system may ask the
+/// user first.
+namespace client
+
+/// What a password is for. `way` is the machines and the key file that lead there, or empty for a key's passphrase,
+/// and `prompt` is what `ssh` said, word for word.
+@derive(Eq, Show)
+pub struct KeyName { pub way: str, pub prompt: str }
+
+@derive(Eq, Show)
+pub enum KeyFound {
+    Text { text: protocol.Secret },
+    /// There is none.
+    Nothing,
+    /// The system or the user doesn't let us have it now.
+    Closed,
+}
+
+pub shareable service Keychain {
+    /// Whether this computer has one that we can use.
+    fn is_there() -> bool
+    /// Only with `asks` may the system ask the user whether this app may have it. Then this waits for them.
+    fn find(name: KeyName, asks: bool) -> KeyFound
+    /// Also in place of another one. False if it wasn't kept.
+    fn keep(name: KeyName, text: protocol.Secret) -> bool
+    /// False if it may still be there.
+    fn forget(name: KeyName) -> bool
+}
+
+pub layer NoKeychain: Keychain {
+    fn is_there() -> bool { false }
+    fn find(name: KeyName, asks: bool) -> KeyFound { let _ = (name.clone(), asks); .Nothing }
+    fn keep(name: KeyName, text: protocol.Secret) -> bool { let _ = (name.clone(), text.clone()); false }
+    fn forget(name: KeyName) -> bool { let _ = name.clone(); false }
+}
+
+/// What people see in the keychain's own program.
+pub fn KeyName.label(n: KeyName) -> str { "BloodyHarness: ${short(one_line(n.prompt), 200)}" }
+
+// -------------------------------------------------- Linux, through `secret-tool`
+
+/// The user may have to open the keychain first.
+priv const SECRET_NS: u64 = 60000000000
+
+priv fn attributes(name: KeyName) -> Vec<str> { ["app", "bloodyharness", "way", name.way.clone(), "prompt", name.prompt.clone()] }
+
+/// What it printed, if it says that it went well. `.Err` with whether it complained.
+priv fn ask_secret_tool(program: str, what: str, name: KeyName) -> Result<str, bool> needs { std.sys.Process } {
+    let args: Vec<str> = [what.clone()]
+    args.append_move(attributes(name))
+    let ran = try std.sys.Process.run_status(std.sys.Command { args, timeout_ns: SECRET_NS, ..std.sys.command(program) })
+    match ran { .Ok(out) => if out.status is .Code { code: 0 } { .Ok(out.stdout.clone()) } else { .Err(!out.stderr.trim().is_empty()) }, .Err(_) => .Err(true) }
+}
+
+/// It says nothing about something that isn't there, and complains when nobody keeps anything.
+pub fn has_secret_tool(program: str) -> bool needs { std.sys.Process } { !(ask_secret_tool(program, "lookup", KeyName { way: "", prompt: "none" }) is .Err(true)) }
+
+pub fn find_secret(program: str, name: KeyName) -> KeyFound needs { std.sys.Process } {
+    match ask_secret_tool(program, "lookup", name) { .Ok(text) => if text.is_empty() { .Nothing } else { .Text { text: protocol.Secret { value: text.clone() } } }, .Err(complains) => if complains { .Closed } else { .Nothing } }
+}
+
+/// It answers an error also when there was nothing.
+pub fn forget_secret(program: str, name: KeyName) -> bool needs { std.sys.Process } { !(ask_secret_tool(program, "clear", name) is .Err(true)) }
+
+pub fn keep_secret(program: str, name: KeyName, text: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = ["store", "--label", name.label()]
+    args.append_move(attributes(name))
+    let done = try {
+        let child = std.sys.spawn_io(std.sys.Command { args, timeout_ns: SECRET_NS, ..std.sys.command(program) }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        // If it ends early, how it ended says so.
+        child.write_all(std.bytes.of_str(text)) ?? ()
+        child.close_stdin()
+        std.sys.IoChild.wait(move child)?
+    }
+    done is .Ok(.Code { code: 0 })
+}
+
+// ------------------------------------------------------------------ the task
+
+/// What has to be done with the keychain.
+enum KeyJob {
+    Find { search: u64, name: KeyName, asks: bool },
+    /// It was wrong, or is gone.
+    Drop { name: KeyName },
+    /// The user wants the app to forget what it knows for this way.
+    ForgetWay { way: str },
+    /// Puts in what should stay, once its server is saved, and takes out what no saved server needs any more.
+    Settle,
+}
+
+/// Does all that has to do with the keychain, until `jobs` is closed. `base` has the app's own files.
+fn keep_keys(logins: std.sync.Shared<std.sync.Mutex<Logins>>, jobs: std.sync.Channel<KeyJob>, base: str, home: str) needs { Keychain, std.sys.Fs, std.sys.Clock } {
+    let there = Keychain.is_there()
+    std.sync.Shared.with_mutex(logins, { mut l => l.has_chain = there })
+    if there { settle(logins, base, home, true) }
+    loop {
+        let job = jobs.recv() catch { _ => break }
+        if !there { if job is .Find { search, .. } { std.sync.Shared.with_mutex(logins, { mut l => l.found(search, .Closed, std.sys.Clock.now()) }) }; continue }
+        match job {
+            .Find { search, name, asks } => {
+                let found = Keychain.find(name, asks)
+                let now = std.sys.Clock.now()
+                std.sync.Shared.with_mutex(logins, { mut l => l.found(search, found, now) })
+            }
+            .Drop { name } => take_out(logins, base, home, [k.clone() for k in known(logins) if name_of(k) == name])
+            .ForgetWay { way } => take_out(logins, base, home, [k.clone() for k in known(logins) if k.way == way])
+            .Settle => settle(logins, base, home, false)
+        }
+    }
+}
+
+fn name_of(k: store.KeptLogin) -> KeyName { KeyName { way: if k.is_key { "" } else { k.way.clone() }, prompt: k.prompt.clone() } }
+
+/// The ways of all saved servers, with their IDs.
+fn saved_ways(base: str, home: str) -> Vec<(str, str)> needs { std.sys.Fs } { [(way_to(home, s.reach), s.id.clone()) for s in store.load_servers(base).servers if s.reach is .Ssh { .. }] }
+
+/// Tells the app for which servers something is kept.
+priv fn tell_kept(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str, home: str, problem: Option<str>) needs { std.sys.Fs } {
+    let ways = saved_ways(base, home)
+    std.sync.Shared.with_mutex(logins, { mut l =>
+        let ids = [w.1.clone() for w in ways if l.remembered.any({ k => k.way == w.0 })]
+        l.news.push(.Remembers { server_ids: ids, problem: problem.clone() })
+    })
+}
+
+priv fn known(logins: std.sync.Shared<std.sync.Mutex<Logins>>) -> Vec<store.KeptLogin> { std.sync.Shared.with_mutex(logins, { mut l => l.remembered.clone() }) }
+
+/// Changes what we know of the keychain, in memory and on disk. False if it couldn't be saved. Then nothing changed.
+priv fn note_kept(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str, all: Vec<store.KeptLogin>) -> bool needs { std.sys.Fs } {
+    if (try store.save_logins(base, all)) is .Err(_) { return false }
+    std.sync.Shared.with_mutex(logins, { mut l => l.remembered = all.clone() })
+    true
+}
+
+priv fn take_out(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str, home: str, goes: Vec<store.KeptLogin>) needs { Keychain, std.sys.Fs } {
+    if goes.is_empty() { return }
+    let stays = [k.clone() for k in known(logins) if !goes.contains(k)]
+    let problem: Option<str> = .None
+    let gone: Vec<KeyName> = []
+    for k in goes {
+        let name = name_of(k)
+        if gone.contains(name) || stays.any({ s => name_of(s) == name }) { continue }
+        // Otherwise nobody would know of it any more.
+        if Keychain.forget(name) {
+            gone.push(name.clone())
+            // Memory may still have it, for example after the server got another address.
+            std.sync.Shared.with_mutex(logins, { mut l => for i in 0..l.kept.len() { if l.kept[i].way == name.way && l.kept[i].prompt == name.prompt { l.kept[i].in_chain = false; l.kept[i].remember = false } } })
+        } else { stays.push(k.clone()); problem = .Some("A password couldn't be taken out of the keychain.") }
+    }
+    if !note_kept(logins, base, stays) { problem = .Some("The app couldn't note what it took out of the keychain.") }
+    tell_kept(logins, base, home, problem)
+}
+
+priv fn settle(logins: std.sync.Shared<std.sync.Mutex<Logins>>, base: str, home: str, is_first: bool) needs { Keychain, std.sys.Fs } {
+    let ways = saved_ways(base, home)
+    let problem: Option<str> = .None
+    let new = std.sync.Shared.with_mutex(logins, { mut l => [k.clone() for k in l.kept if k.remember && ways.any({ w => w.0 == k.login_way })] })
+    let has_changed = is_first
+    for k in new {
+        let entry = store.KeptLogin { way: k.login_way.clone(), prompt: k.prompt.clone(), is_key: k.way.is_empty() }
+        let all = known(logins)
+        let is_new = !all.contains(entry)
+        if k.in_chain && !is_new { continue }
+        has_changed = true
+        // First the note, so that nothing is ever in the keychain that we don't know of.
+        if is_new { all.push(entry.clone()) }
+        let is_kept = (!is_new || note_kept(logins, base, all)) && (k.in_chain || Keychain.keep(KeyName { way: k.way.clone(), prompt: k.prompt.clone() }, protocol.Secret { value: k.text.clone() }))
+        std.sync.Shared.with_mutex(logins, { mut l => for i in 0..l.kept.len() { if l.kept[i].way == k.way && l.kept[i].prompt == k.prompt { l.kept[i].in_chain = is_kept; l.kept[i].remember = is_kept } } })
+        if !is_kept {
+            problem = .Some("The keychain didn't take the password. The app keeps it only until you close it.")
+            if is_new { all.retain({ x => x != entry }); let _ = note_kept(logins, base, all) }
+        }
+    }
+    let saved = [w.0.clone() for w in ways]
+    take_out(logins, base, home, [k.clone() for k in known(logins) if !saved.contains(k.way)])
+    if has_changed || problem.is_some() { tell_kept(logins, base, home, problem) }
+}

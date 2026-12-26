@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
+#import <Security/Security.h>
 #include "system.h"
 
 int32_t bloodyharness_system_dark(void) {
@@ -53,5 +54,59 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
         if (!(has & kCTFontTraitItalic) || (bold && !(has & kCTFontTraitBold)) || ![font.familyName isEqualToString:name]) return 0;
         size_t len = put([font.fontName dataUsingEncoding:NSUTF8StringEncoding], out, cap);
         return len <= cap ? len : 0;
+    }
+}
+
+// ------------------------------------------------------------------ the keychain
+
+static NSString *text(const uint8_t *bytes, size_t len) { return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding]; }
+
+static NSMutableDictionary *entry(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len) {
+    NSString *s = text(service, service_len), *a = text(account, account_len);
+    if (!s.length || !a.length) return nil;
+    return [@{ (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword, (__bridge id)kSecAttrService: s, (__bridge id)kSecAttrAccount: a } mutableCopy];
+}
+
+int64_t bloodyharness_system_key_find(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, int32_t asks, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSMutableDictionary *query = entry(service, service_len, account, account_len);
+        if (!query) return BLOODYHARNESS_KEY_NONE;
+        query[(__bridge id)kSecReturnData] = @YES;
+        query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+        CFTypeRef found = NULL;
+        // Without this, macOS would ask by itself after an update of the app, while nobody waits for a connection.
+        // The newer way to say it counts only for signed apps.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (!asks && SecKeychainSetUserInteractionAllowed(false) != errSecSuccess) return BLOODYHARNESS_KEY_CLOSED;
+        OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &found);
+        if (!asks) SecKeychainSetUserInteractionAllowed(true);
+#pragma clang diagnostic pop
+        if (status == errSecItemNotFound) return BLOODYHARNESS_KEY_NONE;
+        NSData *data = CFBridgingRelease(found);
+        if (status != errSecSuccess || ![data isKindOfClass:NSData.class] || data.length > cap) return BLOODYHARNESS_KEY_CLOSED;
+        if (data.length) memcpy(out, data.bytes, data.length);
+        return (int64_t)data.length;
+    }
+}
+
+int32_t bloodyharness_system_key_forget(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len) {
+    @autoreleasepool {
+        NSMutableDictionary *query = entry(service, service_len, account, account_len);
+        if (!query) return 0;
+        OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+        return status == errSecSuccess || status == errSecItemNotFound;
+    }
+}
+
+int32_t bloodyharness_system_key_keep(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len) {
+    @autoreleasepool {
+        NSMutableDictionary *query = entry(service, service_len, account, account_len);
+        if (!query) return 0;
+        // A new entry belongs to this version of the app. Changing one of an older version would ask the user.
+        if (!bloodyharness_system_key_forget(service, service_len, account, account_len)) return 0;
+        query[(__bridge id)kSecValueData] = [NSData dataWithBytes:secret length:secret_len];
+        query[(__bridge id)kSecAttrLabel] = text(label, label_len) ?: @"BloodyHarness";
+        return SecItemAdd((__bridge CFDictionaryRef)query, NULL) == errSecSuccess;
     }
 }

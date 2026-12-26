@@ -255,3 +255,19 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
     fc.pattern_destroy(want);
     return len;
 }
+
+// ------------------------------------------------------------------ the keychain
+
+// `client` asks the program `secret-tool` instead.
+int64_t bloodyharness_system_key_find(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, int32_t asks, uint8_t *out, size_t cap) {
+    (void)service, (void)service_len, (void)account, (void)account_len, (void)asks, (void)out, (void)cap;
+    return BLOODYHARNESS_KEY_NONE;
+}
+int32_t bloodyharness_system_key_keep(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len, const uint8_t *label, size_t label_len, const uint8_t *secret, size_t secret_len) {
+    (void)service, (void)service_len, (void)account, (void)account_len, (void)label, (void)label_len, (void)secret, (void)secret_len;
+    return 0;
+}
+int32_t bloodyharness_system_key_forget(const uint8_t *service, size_t service_len, const uint8_t *account, size_t account_len) {
+    (void)service, (void)service_len, (void)account, (void)account_len;
+    return 0;
+}
