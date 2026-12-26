@@ -38,7 +38,7 @@ Tried with Blood's `image` package on this busy Mac: a picture of 5000 × 3000 t
 | What | Default | Setting |
 |---|---|---|
 | Longest side of a picture | 2,000 | 512 to 8,000 |
-| A picture before it is made smaller | 30 MB and 32 million points | No |
+| A picture before it is made smaller | 20 MB and 30 million points | No |
 | A picture as it is sent | 7 MB and 8,000 points a side | No |
 | A PDF | 20 MB | 1 to 50 MB |
 | A text file | 256 KB | 16 KB to 1 MB |
@@ -192,6 +192,9 @@ Before 2, someone with keys should send one small picture to each provider that 
 - **"Keep the original size"** still has the providers' limits. A picture above 7 MB or 8,000 points is made smaller in steps to 70% until it fits, and the tile says "made smaller".
 - A copied picture without a file, such as a part of the screen, is pasted as "Pasted picture.png". If the clipboard has text too, the text is pasted.
 - A file of the files panel goes with the message when it is dragged onto the conversation or by "Add to message" in its menu. The app reads it from this computer, so with a server on another machine, with a harness, and for a folder, only its name goes into the text. A file that was copied with ⌘C in the panel isn't on the clipboard of the computer, so it can only be pasted in the panel.
+
+- **Memory**, measured in a release build with the largest that is allowed (a JPEG of 6,720 × 4,480 points and 20 MB, turned): 75 MB at 2,000 points, and 147 MB with "Keep the original size". A usual photo of 12 million points takes 55 to 83 MB. macOS takes some of it back only later, so several of the largest in a row at their own size reach 180 to 200 MB, and that doesn't grow further. It takes 0.1 to 1 second, and up to 3 when a large one is turned at its own size.
+- When a large JPEG and its smaller copy don't fit in memory together, half the size is taken, even if that is less than asked for. A PNG like that is refused as too large.
 
 **What a model gets**
 
