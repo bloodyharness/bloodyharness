@@ -348,6 +348,7 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 
 You need another machine. Tests can't log in with a real password.
 
+- [ ] Without a machine: in `build/latest/bloodyharness --demo`, add `pass-box` (its password is `tea`), `fresh-box` or `new-logout-box`. They ask as real ones do.
 - [ ] **Add a server…**, type `you@box.local` or an address, and click **Test**. On the first connection the app shows the fingerprint and asks whether to trust it. Then it asks for your password.
 - [ ] Type a wrong password first. It says so and asks again. **Show** shows what you type.
 - [ ] Click **Add**. Installing the server and connecting ask nothing again.
