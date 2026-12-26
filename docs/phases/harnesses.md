@@ -33,9 +33,10 @@ Run other coding harnesses, such as Claude Code and OpenCode, through our server
 
 - **Test** shows each step: program found, version, answers, logged in, models.
 - **Two of one kind** can use different configuration folders, for example for work and private logins, where the harness allows that (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`).
-- **Not installed?** We show the vendor's own install command. We don't install anything by ourselves at first.
-- **Not logged in?** We show the command to run on that machine. Codex can also give a link and a code to show in the app.
-- **Known ACP harnesses** can later be offered from the [public registry](https://github.com/agentclientprotocol/registry), 46 at the moment.
+- **"Add a harness"** names each one that we know. Those that the server finds on its machine come first, and "ACP compatible" is last. Choosing one fills in its name and command, and says which login or plan it needs, and its vendor's rule where there is one.
+- **The server looks** in its `PATH`, and then in the folders that installers use, such as `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, Homebrew's and npm's. A server that an app or `ssh` started often has only the system's own folders. The harness gets the same `PATH`, unless the entry has one of its own.
+- **Not installed?** We show the vendor's own install command, to copy, and its page. We don't run it.
+- **Not logged in?** We show the command to run on that machine, by its name. When it is another machine than the one you sit at, it is the vendor's way without a browser, where there is one (`codex login --device-auth`, `grok login --device-auth`, `agy login --no-browser`). Codex can also give a link and a code to show in the app.
 - An ACP command runs on the server's machine with your rights. So it can come only from your own settings, never from a project, a model or another harness.
 
 A thread then has either a model of a provider, as now, or a harness with one of its models. Changing from one to the other starts a new thread, because each harness keeps its own memory of a conversation.
@@ -231,27 +232,56 @@ Not installed here. Version 0.180.0, Apache 2.0. [Documentation](https://learn.c
 - Its messages can be described by the installed version itself. OpenAI's pages disagree on how stable they are, so each version we support gets tested.
 - `thread/shellCommand` runs outside the sandbox. We never use it.
 
+### How we will connect
+
+Designed on 26 December 2026 from the [documentation](https://learn.chatgpt.com/docs/app-server) and the [schema](https://github.com/openai/codex/tree/main/codex-rs/app-server-protocol/schema/json) that Codex generates from its own code. Nothing of it was tried with the real program yet.
+
+- **One `codex app-server` for each thread,** as with ACP, with JSON lines over its input and output. We say `initialize` as `bloodyharness`, without the experimental parts, so that only what OpenAI calls stable is used.
+- **A conversation** begins with `thread/start` and goes on with `thread/resume` and `excludeTurns`, because we have our own copy. A message is `turn/start` with its text, model and effort. The user's instructions go into `developerInstructions`, which adds to Codex's own instead of replacing them.
+
+| Codex says | We show |
+|---|---|
+| `item/agentMessage/delta`, `item/reasoning/summaryTextDelta` | Text and thinking. A new item starts a new part |
+| Items `commandExecution`, `fileChange`, `mcpToolCall`, `webSearch`, `imageView`, sub-agents | Cards, with the output or the diff |
+| `turn/plan/updated`, `thread/tokenUsage/updated` | Plan, tokens and how full the context is |
+| `turn/completed` | The end: `completed`, `interrupted`, or `failed` with its message. `usageLimitExceeded` and `unauthorized` get words of their own |
+| `error` with `willRetry` | Nothing. The turn goes on |
+
+- **Questions** are requests for a command, for a change, or for more rights. The choices are "Allow", "Allow for this session" and "Refuse", which are `accept`, `acceptForSession` and `decline`. Offers to change Codex's own rules aren't shown, because we never change its configuration. A question about the network shows the host. A change is shown with the diff of its item, and if there is none, nobody can agree to it. Every other request, also a form of an MCP server, is refused, and the card says so.
+- **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
+- **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
+- **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
+- **Later:** steering, forking (`thread/fork`, `lastTurnId`), usage limits, and the login with a link and a code.
+- **Entries of today:** one with `known: "codex"` and the adapter `codex-acp` goes on as it is. Its page offers to change over, once `codex` itself is there. Its old threads keep the adapter, if their sessions can't be taken up by `codex app-server`. That has to be tried.
+
 ## ACP and the others
 
 [ACP](https://agentclientprotocol.com) is an open standard, led by Zed and JetBrains, Apache 2.0. Version 1 is stable and version 2 is a preview, so the part that reads and writes messages is kept separate.
 
 It has live text, thinking, tools, plans, questions, stopping, resuming, and settings such as model and effort. It lacks, in version 1: forking and rewinding, sending during a turn, usage limits, and prices. What an agent supports differs, and it says so at the start.
 
-| Harness | Command | Subscription, and its rule for other programs |
-|---|---|---|
-| Copilot | `copilot --acp` | Copilot plan. The docs name "custom frontends" as a use. A preview |
-| Antigravity, which replaced Gemini CLI for private users | `agy acp` | Google account. Its login must not be used outside its own program |
-| Gemini CLI | `gemini --acp` | Only company plans and paid keys since June 2026 |
-| Cursor | `cursor-agent acp` | Cursor plan. Called "legacy", its successor is Grok Build. Rule unknown |
-| Goose | `goose acp` | Your own providers |
-| Kimi Code | `kimi acp` | Kimi plan, "interactive use only", so nothing automatic |
-| Qwen Code | `qwen --acp` | Qwen plans. Rule unknown |
-| Mistral Vibe | `vibe-acp` | Mistral plan or key. Rule unknown |
-| Cline | `cline --acp` | ChatGPT plan or keys. Its own accounts end in January 2027 |
-| Droid | `droid exec`, exact arguments to be checked | Factory account. Rule unknown |
-| Crush | `crush acp` | Keys or its own plan |
+Read again on 26 December 2026, on the vendors' own pages and in the [registry](https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json) of 46 agents. The app's own table is `packages/harnesses/known.blood`. Only OpenCode's command was seen working on this Mac.
 
-Left out for now: **Pi**, which never asks before it acts, and so waits for our [sandbox](later.md#a-sandbox-for-commands). **Amp**, which can't pass on questions. **Aider**, which has no interface for programs. The commands come from documentation and the registry, and only OpenCode's was seen on this Mac.
+| Harness | Command | Install command that we show | Login or plan | Rule for other programs | Pages |
+|---|---|---|---|---|---|
+| OpenCode | `opencode acp` | `curl -fsSL https://opencode.ai/v2/install \| bash` | Your own providers | None found | [ACP](https://opencode.ai/docs/acp/) |
+| Codex | `codex-acp`, an adapter that brings its own Codex | `npm install -g @agentclientprotocol/codex-acp @openai/codex`, the second one for its login | ChatGPT plan or OpenAI key | See [Codex](#codex). Shown in the app | [Adapter](https://github.com/agentclientprotocol/codex-acp) |
+| Antigravity, which replaced Gemini CLI for private users | `agy acp` | `curl -fsSL https://antigravity.google/cli/install.sh \| bash` | Google account, also a free one | Allowed: "wrapping it with a third-party user interface (e.g., via agent client protocol)". Using its login directly in other software isn't. An answer in Google's forum says no to a commercial plugin | [Terms](https://antigravity.google/terms), [install](https://antigravity.google/docs/cli/install) |
+| Gemini CLI | `gemini --acp` | `npm install -g @google/gemini-cli` | Company plans (Code Assist) and paid keys, since 18 June 2026 | Other software must not use its login by itself. We run the program, and its ACP mode is documented | [ACP](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/acp-mode.md), [terms](https://github.com/google-gemini/gemini-cli/blob/main/docs/resources/tos-privacy.md) |
+| GitHub Copilot | `copilot --acp` | `npm install -g @github/copilot` | Copilot plan. A preview | The docs name "custom frontends" as a use | [ACP](https://docs.github.com/en/copilot/reference/copilot-cli-reference/acp-server) |
+| Grok Build | `grok agent stdio` | `curl -fsSL https://x.ai/cli/unified/install.sh \| bash` | Grok login or xAI key | None found | [Docs](https://docs.grok.com/build/cli/headless-scripting) |
+| Cursor | `cursor-agent acp` | None found. Its pages lead to Grok Build now | Cursor plan | None found | [ACP](https://cursor.com/docs/cli/acp) |
+| Goose | `goose acp` | `curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh \| bash` | Your own providers | Made for apps like ours | [Repository](https://github.com/block/goose) |
+| Qwen Code | `qwen --acp` | `npm install -g @qwen-code/qwen-code@latest` | Qwen plan, Alibaba's Coding Plan, or a key | The Coding Plan is only for interactive use. Shown in the app. The Qwen plan: unknown | [Repository](https://github.com/QwenLM/qwen-code) |
+| Kimi Code | `kimi acp` | `curl -fsSL https://code.kimi.com/kimi-code/install.sh \| bash` | Kimi plan or Moonshot key | Unknown. Its documentation invites any ACP app, and other pages disagree on the plan's use in other tools | [ACP](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/reference/kimi-acp.md) |
+| Mistral Vibe | `vibe-acp` | `curl -LsSf https://mistral.ai/vibe/install.sh \| bash` | Mistral account or key | Unknown. Its documentation calls ACP the supported way | [In other editors](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides) |
+| Cline | `cline --acp` | `npm install -g cline` | Cline account, ChatGPT plan or keys. We noted earlier that its own accounts end in January 2027 | None found | [ACP](https://docs.cline.bot/cline-cli/acp-editor-integrations) |
+| Droid | `droid exec --output-format acp` | `curl -fsSL https://app.factory.ai/cli \| sh` | Factory account or key | None found | [Docs](https://docs.factory.com/cli/droid-exec/overview) |
+| Crush | `crush acp` | `npm install -g @charmland/crush` | Keys or its own plan | None found | [Repository](https://github.com/charmbracelet/crush) |
+
+**To add one:** an entry in `known.blood` and a line here. An entry in Settings remembers its `known` ID, so that a better way to speak to it can replace ACP later, after telling the user. Entries made before have none.
+
+Left out for now: **Pi**, which never asks before it acts, and so waits for our [sandbox](later.md#a-sandbox-for-commands). **Amp**, which can't pass on questions. **Aider**, which has no interface for programs.
 
 ## Testing without using up a subscription
 
@@ -267,7 +297,8 @@ Left out for now: **Pi**, which never asks before it acts, and so waits for our 
 - [ ] **2. Claude Code.** Built, with our server program as its permission hook, and tested with a pretend one. Missing: an independent review, and [the first real try](#the-first-real-try).
 - [ ] **3. OpenCode** through its own server, with steering, undo and versions.
 - [ ] **4. Codex.** Needs its installation on this Mac.
-- [ ] **5. The others,** one after the other, as far as the user has them.
+- [x] **The others by name,** through ACP, in "Add a harness". Codex needs an adapter from npm until step 4 is done.
+- [ ] **5. The others,** tested with the real programs, one after the other, as far as the user has them.
 - [ ] An independent review of permissions and of what a hostile harness or project can do, before release.
 
 Before this starts, these should be released: search and tidying, the user's own instructions, and the screens for remote servers. Harness threads use them all.

@@ -222,6 +222,8 @@ You need a machine that `ssh` reaches from a terminal without asking for a passw
 
 `build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
 
+- [ ] **Settings > Harnesses > Add harness** lists OpenCode, Codex, Gemini CLI and others by name. Those on this computer come first. Choose OpenCode and add it: you type nothing, and the test runs by itself.
+- [ ] Choose one that isn't installed. It shows a command to copy and the vendor's page, and what login or plan it needs.
 - [ ] In **Settings > Harnesses**, add an **ACP compatible** one with the full path of `build/latest/mock-harness`. **Test** shows five steps with a check mark.
 - [ ] Start a thread in a project and choose it in the list of models. Type `/`: it offers `review` and `init`.
 - [ ] Send `think`, `plan` and `tools`. Thinking, the plan and the cards look right.
