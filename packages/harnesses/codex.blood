@@ -2,7 +2,8 @@
 /// form is here. What to do with them is in `codex_turn.blood`.
 ///
 /// Made after `codex-rs/app-server-protocol/schema/json` of github.com/openai/codex and
-/// https://learn.chatgpt.com/docs/app-server, read on 26 December 2026. Nothing was tried with the real program.
+/// https://learn.chatgpt.com/docs/app-server, read on 26 December 2026, and tried with version 0.180.0 of the program
+/// (`packages/e2e/codex_real_tests.blood`).
 /// Everything read is data from outside, as in `acp.blood`.
 namespace harnesses
 
@@ -70,10 +71,19 @@ struct CodexThread {
     id: str
     model: str = ""
     effort: str = ""
-    /// What it asks and may do by its own settings, as JSON. `sandbox` is a `SandboxPolicy`.
+    /// What it asks, whom, and what it may do, as JSON. `sandbox` is a `SandboxPolicy`.
     approval: str = ""
+    reviewer: str = ""
     sandbox: str = ""
+    /// The permission profile of the user's settings, if there is one. `sandbox` leaves out what only a profile can say.
+    profile: str = ""
 }
+
+fn CodexThread.has_rights_of(a: CodexThread, b: CodexThread) -> bool { a.approval == b.approval && a.reviewer == b.reviewer && a.sandbox == b.sandbox && a.profile == b.profile }
+
+/// Whether everything that it may do can be sent back to it. A profile that the user wrote can forbid more than the
+/// sandbox says, and Codex names those of its own with a colon.
+priv fn CodexThread.can_be_given_back(own: CodexThread) -> bool { !own.approval.is_empty() && !own.sandbox.is_empty() && (own.profile.is_empty() || own.profile.starts_with(":")) }
 
 // ------------------------------------------------------------------ writing
 
@@ -127,14 +137,15 @@ fn codex_modes() -> Vec<protocol.HarnessChoice> {
 /// The fields of `turn/start` for a mode. `.None` for one that we don't know, or can't give back. They count until another turn says
 /// something else, so "Default" has to give back what was there before.
 fn codex_rights(mode: str, own: CodexThread) -> Option<str> {
-    let (approval, sandbox) = match mode {
-        "default" => { if own.approval.is_empty() || own.sandbox.is_empty() { return .None }; (own.approval.clone(), own.sandbox.clone()) }
-        "read-only" => ("\"on-request\"", "{\"type\":\"readOnly\"}")
-        "work" => ("\"on-request\"", "{\"type\":\"workspaceWrite\"}")
-        "full" => ("\"never\"", "{\"type\":\"dangerFullAccess\"}")
+    // Its settings can have another model answer its questions. Modes that say they ask have to ask the user.
+    let (approval, reviewer, sandbox) = match mode {
+        "default" => { if !own.can_be_given_back() { return .None }; (own.approval.clone(), own.reviewer.clone(), own.sandbox.clone()) }
+        "read-only" => ("\"on-request\"", "\"user\"", "{\"type\":\"readOnly\"}")
+        "work" => ("\"on-request\"", "\"user\"", "{\"type\":\"workspaceWrite\"}")
+        "full" => ("\"never\"", "\"user\"", "{\"type\":\"dangerFullAccess\"}")
         _ => return .None
     }
-    .Some(",\"approvalPolicy\":$approval,\"sandboxPolicy\":$sandbox")
+    .Some(",\"approvalPolicy\":$approval${if reviewer.is_empty() { "" } else { ",\"approvalsReviewer\":$reviewer" }},\"sandboxPolicy\":$sandbox")
 }
 
 /// `choice` is one of ours. `.None` refuses. With `stops`, it is told that the turn ends too.
@@ -207,7 +218,7 @@ priv fn read_codex_end(t: std.json.DocNode) -> CodexNews {
     let message = ""
     let reason = ""
     if t.get("error") is .Some(e) && e.is_object() {
-        message = text_at(e, "message", 4000)
+        message = plain_error(text_at(e, "message", 4000))
         let more = line_at(e, "additionalDetails")
         if !more.is_empty() { message = "$message $more" }
         if e.get("codexErrorInfo") is .Some(i) {
@@ -216,6 +227,15 @@ priv fn read_codex_end(t: std.json.DocNode) -> CodexNews {
         }
     }
     .Ends { turn: text_at(t, "id", MAX_ID), status: text_at(t, "status", 100), message, reason: shortened(reason, 100) }
+}
+
+/// What a provider answered comes as it is, so take the words out of its JSON.
+priv fn plain_error(text: str) -> str {
+    if !text.starts_with("{") { return text.clone() }
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return text.clone() }
+    let n = doc.root()
+    let said = text_at(n.get("error") ?? n, "message", 4000)
+    if said.is_empty() { text.clone() } else { said }
 }
 
 /// An item that began or is complete.
@@ -286,8 +306,41 @@ priv fn read_mcp_content(c: std.json.DocNode) -> str {
     start_and_end(out, MAX_OUTPUT)
 }
 
+priv fn is_plain(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || std.text.is_ascii_digit(b) || (b >= '+' && b <= '/') || b == '_' || b == ':' || b == '=' || b == '@' || b == '%' }
+
+/// `ls -a` out of `/bin/zsh -lc 'ls -a'`, which is how Codex runs everything. Whatever isn't exactly that stays as it is.
+fn without_shell(command: str) -> str {
+    let at = std.text.find(command, " -lc ") ?? return command.clone()
+    let shell = command[0..at].clone()
+    if !(shell is "/bin/zsh" | "/bin/bash" | "/bin/sh" | "/usr/bin/zsh" | "/usr/bin/bash" | "/usr/bin/sh" | "zsh" | "bash" | "sh") { return command.clone() }
+    let out = std.bytes.Bytes.new()
+    let quote = 0u8
+    let i = at + 5
+    while i < command.len() {
+        let b = command.byte(i)
+        i += 1
+        if quote == '\'' { if b == '\'' { quote = 0 } else { out.push_byte(b) }; continue }
+        if b == '\\' {
+            if i >= command.len() { return command.clone() }
+            let next = command.byte(i)
+            i += 1
+            if next == '\n' { return command.clone() }
+            // Between double quotes, the others keep it.
+            if quote == '"' && !(next == '"' || next == '\\' || next == '$' || next == '`') { out.push_byte(b) }
+            out.push_byte(next)
+        } else if b == '"' { quote = if quote == '"' { 0 } else { '"' } }
+        else if quote == '"' { if b == '$' || b == '`' { return command.clone() }; out.push_byte(b) }
+        else if b == '\'' { quote = b }
+        // A second word, or something that the first shell would change.
+        else if is_plain(b) { out.push_byte(b) }
+        else { return command.clone() }
+    }
+    if quote != 0 || out.is_empty() { command.clone() } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
 /// A title has one line, and less room than a command.
-priv fn put_command(mut call: CallChange, command: str) {
+priv fn put_command(mut call: CallChange, whole: str) {
+    let command = without_shell(whole)
     call.title = .Some(one_line(command))
     if command.contains("\n") || command.len() > 200 { call.input = .Some(tools.visible(start_and_end(command, MAX_INPUT))) }
 }
@@ -387,7 +440,10 @@ priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Op
     match method {
         "item/commandExecution/requestApproval" => {
             // How it could change its own rules is left out, because we never do that.
-            for k in ["command", "cwd", "commandActions", "approvalId", "kind", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"] { common.push(k.clone()) }
+            for k in ["command", "cwd", "commandActions", "approvalId", "kind", "networkApprovalContext", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments", "environmentId"] { common.push(k.clone()) }
+            // It lists only what its own window offers. The program takes "for this session" too, for this very command.
+            common.push("availableDecisions")
+            put_environment(p, mut r)
             let command = whole_text(p, "command")
             let kind = text_at(p, "kind", 100)
             call.kind = .Some(.Run)
@@ -416,7 +472,8 @@ priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Op
         "item/permissions/requestApproval" => {
             let .Some(rights) = p.get("permissions") else { return .None }
             if !rights.is_object() { return .None }
-            for k in ["permissions", "cwd"] { common.push(k.clone()) }
+            for k in ["permissions", "cwd", "environmentId"] { common.push(k.clone()) }
+            put_environment(p, mut r)
             call.title = .Some("More rights")
             call.kind = .Some(.Other)
             r.field("Rights", rights)
@@ -436,6 +493,9 @@ priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Op
     .Some(asked)
 }
 
+/// Where it would happen, unless that is this machine.
+priv fn put_environment(p: std.json.DocNode, mut r: Rest) { if p.get("environmentId") is .Some(e) && !e.is_null() && e.as_str() != .Some("local") { r.field("environmentId", e) } }
+
 // ------------------------------------------------------ results of our requests
 
 /// The version out of "bloodyharness/0.120.0 (Mac OS 26.5; arm64) …".
@@ -454,7 +514,7 @@ fn read_codex_thread(result: str) -> Option<CodexThread> {
     let .Some(t) = n.get("thread") else { return .None }
     let id = text_at(t, "id", MAX_ID)
     if id.is_empty() { return .None }
-    .Some(CodexThread { id, model: text_at(n, "model", MAX_ID), effort: text_at(n, "reasoningEffort", 100), approval: json_at(n, "approvalPolicy"), sandbox: json_at(n, "sandbox") })
+    .Some(CodexThread { id, model: text_at(n, "model", MAX_ID), effort: text_at(n, "reasoningEffort", 100), approval: json_at(n, "approvalPolicy"), reviewer: json_at(n, "approvalsReviewer"), sandbox: json_at(n, "sandbox"), profile: if n.get("activePermissionProfile") is .Some(p) && !p.is_null() { text_at(p, "id", MAX_ID) } else { "" } })
 }
 
 /// What is there as JSON, to send it back as it is.
