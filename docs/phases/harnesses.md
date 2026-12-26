@@ -389,7 +389,7 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 **MCP servers, tried with a server of our own:**
 
 - A tool that isn't marked as read-only asks through `mcpServer/elicitation/request`, with `codex_approval_kind` in `_meta`. We offer "Allow", "Allow for this session" and "Refuse". "Always" would change Codex's own settings, so we leave it out.
-- A form of the server itself comes the same way. The user answers it field by field, with choices. What has to be typed can't be asked yet: a form that needs it gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
+- A form of the server itself comes the same way. The user answers it field by field, with a choice or [a text](#typed-answers). A form with a field that we can't show gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
 - "Work in the project" together with Codex's own "never" refuses such a tool without a question.
 - A server that doesn't start is reported again with each message. We show one card for it.
 
@@ -427,6 +427,19 @@ Codex says how much of the user's plan is used in some hours and in a week, in p
 
 **Not tried with a real login:** made after the schema, and tested with the pretend Codex only.
 
+### Typed answers
+
+Forms of OpenCode and of MCP servers (Codex, Claude Code) can ask for a text, a number or a whole number.
+
+- The card has a field, with what the harness says about it and what it takes: "How many files (a whole number from 1 to 9)". What the harness suggests stands there already. Enter or **Send** sends it.
+- The app and the server both check the length, the smallest and largest number, and whether it is a number. If something is wrong, the card says what, and the question stays open. A pattern or a format, such as an e-mail address, is only shown: the harness checks it.
+- A question with choices that also takes a text has the field as well.
+- A question that needs no answer has "Leave it out".
+- An app from before this version can't answer such a question, only refuse it. It says so.
+- Under "Never asks", nobody types anything. The form gets a no, and OpenCode is told that nobody is there.
+
+In the protocol, `AnswerChoice.typed` says what a choice takes, and `Answer.Typed` carries the text.
+
 ### What else Codex offers
 
 Not used yet, the most useful first:
@@ -434,7 +447,6 @@ Not used yet, the most useful first:
 | What | Cost |
 |---|---|
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
-| Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |
 | Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
 | Login with a link and a code | Medium, and it needs a real login to try |
 | Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
