@@ -70,6 +70,8 @@ test "each problem on the way is told apart, with the machine it is at" {
             defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
             provide { client.AllServers(fleet) } {
                 let desk = Desk {}
+                // Or it would ask about the unknown one.
+                let _ = desk.ask(.SetAsking { on: false })?
                 for (name, steps) in [("unknown", 1u64), ("changed", 1u64), ("refused", 1u64), ("noname", 0u64), ("dead", 0u64)] {
                     let machine = name.clone()
                     let wanted: protocol.Problem = match name { "unknown" => .UnknownHost { machine }, "changed" => .ChangedHost { machine }, "refused" => .LoginRefused { machine }, "noname" => .NameNotFound { machine }, _ => .ConnectionRefused { machine } }
@@ -307,6 +309,110 @@ test "this computer and two others work at once without mixing anything up" {
                         assert apps[i].ask(.ListThreads)? is .Threads { threads: found, .. } && found.len() == 1 && found[0].id == threads[i]
                     }
                 }
+            }
+        }
+    }
+}
+
+priv const PASSPHRASE: str = "open sesame"
+
+/// Starts a test of a server and waits for what `ssh` asks.
+priv fn Desk.test_until_asked(mut d: Desk, server: protocol.SavedServer) -> (u64, protocol.ServerQuestion) needs { Asking } fails { protocol.Error } {
+    let number = protocol.Servers.ask(.Test { server })
+    let .Asks { question } = d.wait(number, { n => n is .Asks { .. } | .Testing { state: protocol.TestState { finished: true, .. }, .. } })? else { fail problem("It asked nothing") }
+    (number, question.clone())
+}
+priv fn Desk.answer(mut d: Desk, q: protocol.ServerQuestion, answer: protocol.LoginAnswer) needs { Asking } fails { protocol.Error } { let _ = d.ask(.AnswerLogin { question: q.id, answer })? }
+priv fn typed_text(text: str) -> protocol.LoginAnswer { .Text { text: protocol.Secret { value: text.clone() } } }
+
+@tag("e2e")
+test "ssh asks for a passphrase through the app, at the machine and on the way" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        let .Some(m) = Machines.open()? else { return }
+        defer m.close()
+        let fleet = m.fleet()?
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.AllServers(fleet) } {
+                let desk = Desk {}
+                let (first, q) = desk.test_until_asked(ssh_to("locked", []))?
+                assert q.wants is .Passphrase { path } && path.ends_with("/ssh/locked") && !q.is_again
+                desk.answer(q, typed_text("wrong"))?
+                let .Asks { question: again } = desk.wait(first, { n => n is .Asks { question } && question.is_again })? else { assert false; return }
+                desk.answer(again, typed_text(PASSPHRASE))?
+                // Nothing of ours is installed there, so it gets as far as that.
+                assert problem_of(desk.wait(first, { n => is_last(n) })?) is .NoProgram { .. }
+                // Now it is known, also for a machine in between and as a key file of the user's.
+                for server in [ssh_to("locked", []), ssh_to("m3", ["locked"]), ssh_to("locked", ["m1", "m2"])] {
+                    let last = desk.ask(.Test { server })?
+                    std.test.assert_eq("$server", problem_of(last), protocol.Problem.NoProgram { system: if problem_of(last) is .NoProgram { system } { system } else { .LinuxArm } })
+                }
+                // Switched off, it is forgotten, and nothing is asked.
+                let _ = desk.ask(.SetAsking { on: false })?
+                assert problem_of(desk.ask(.Test { server: ssh_to("locked", []) })?) is .LoginRefused { .. }
+                let _ = desk.ask(.SetAsking { on: true })?
+                let (jump, on_the_way) = desk.test_until_asked(ssh_to("m3", ["locked"]))?
+                desk.answer(on_the_way, .Cancel)?
+                assert problem_of(desk.wait(jump, { n => is_last(n) })?) is .NeedsAnswer { wants: .Passphrase { .. }, late: false, .. }
+                // No `ssh` waits any more, and no asking program.
+                assert m.run("sleep 0.5; pgrep -f \"$$0/ssh/config\" | wc -l | tr -d ' \\n'", "")?.stdout == "0"
+                // Without anyone who waits, it isn't asked at all.
+                let id = desk.add("locked", [])?
+                assert desk.ask(.Connect { server_id: id.clone() })? is .Done { .. }
+                provide { protocol.At(id) } {
+                    let app = App {}
+                    let from = std.sys.Clock.now()
+                    let told = false
+                    while !told && std.sys.Clock.now() - from < PATIENCE {
+                        for i in protocol.Harness.poll() { if i is .Connection { state: .Lost { trouble: .Some(t), .. } } && t.problem is .NeedsAnswer { .. } { told = true } }
+                        desk.news.append_move(protocol.Servers.poll())
+                        std.tasks.sleep(std.time.millis(5))?
+                    }
+                    assert told && app.connections() == 0
+                }
+                assert !desk.news.any({ n => n is .Asks { question } && !question.server_id.is_empty() })
+                // The passphrase is in no file.
+                assert m.run("grep -rl \"$$1\" \"$$0\" 2>/dev/null | wc -l | tr -d ' \\n'", PASSPHRASE)?.stdout == "0"
+            }
+        }
+    }
+}
+
+@tag("e2e")
+test "a machine that nobody knows is only trusted after a yes, and a key file of the user's is used" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls } {
+        let .Some(m) = Machines.open()? else { return }
+        defer m.close()
+        let known = m.run("cat \"$$0/ssh/known\"", "")?.stdout
+        let fleet = m.fleet()?
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.AllServers(fleet) } {
+                let desk = Desk {}
+                let (first, q) = desk.test_until_asked(ssh_to("unknown", []))?
+                assert q.wants is .Trust && q.text.contains("SHA256:") && !q.text.contains("yes/no")
+                desk.answer(q, .Cancel)?
+                assert problem_of(desk.wait(first, { n => is_last(n) })?) is .UnknownHost { .. }
+                assert m.run("cat \"$$0/ssh/known\"", "")?.stdout == known
+                let (second, again) = desk.test_until_asked(ssh_to("m3", ["unknown"]))?
+                desk.answer(again, .Trust)?
+                assert problem_of(desk.wait(second, { n => is_last(n) })?) is .NoProgram { .. }
+                assert m.run("cat \"$$0/ssh/known\"", "")?.stdout.len() > known.len()
+                assert problem_of(desk.ask(.Test { server: ssh_to("unknown", []) })?) is .NoProgram { .. }
+
+                // `refused` has only a wrong key in its config.
+                let key = "${m.home.path}/ssh/key"
+                let with_key = protocol.SavedServer { name: "Box", reach: .Ssh { host: "refused", key: key.clone() } }
+                assert problem_of(desk.ask(.Test { server: ssh_to("refused", []) })?) is .LoginRefused { .. }
+                assert problem_of(desk.ask(.Test { server: with_key })?) is .NoProgram { .. }
+                let _ = m.run("chmod 644 \"$$0/ssh/key\"", "")?
+                assert problem_of(desk.ask(.Test { server: with_key })?) is .BadKey { why: .Open, .. }
+                assert desk.ask(.ProtectKey { path: key })? is .Done { .. }
+                assert problem_of(desk.ask(.Test { server: with_key })?) is .NoProgram { .. }
             }
         }
     }

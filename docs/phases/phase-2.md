@@ -66,13 +66,13 @@ ssh -T -a -x -e none
 
 | Part | Why |
 |---|---|
-| `BatchMode=yes` | Never waits for an answer nobody can give |
+| `BatchMode=yes` | Never waits for an answer nobody can give. Left out when [the app can ask](#when-ssh-needs-an-answer) |
 | `ServerAlive...` | Notices a dead connection after about 45 seconds. This replaces the advice to set it yourself |
 | `-a -x` | Doesn't lend your SSH agent or screen to the other machine |
 | `--`, and refusing names that start with `-` or contain spaces or commas | A name can't become an option |
 | Nothing about host keys | Your own settings decide |
 
-`ssh` must start in a new session, without a terminal, and with `SSH_ASKPASS_REQUIRE=never`. These options don't apply to jumps, so a jump could otherwise ask a question in the terminal that the app was started from.
+`ssh` must start in a new session, without a terminal, and with `SSH_ASKPASS_REQUIRE=never` unless the app can ask. These options don't apply to jumps, so a jump could otherwise ask a question in the terminal that the app was started from.
 
 The start script runs through `/bin/sh -c`, because the login shell may be another one. It starts `~/.bloodyharness/bin/bloodyharness-server connect`, or prints a marker with the system and processor type if the program isn't there. The full path matters, since SSH commands often get a short `PATH`.
 
@@ -140,9 +140,11 @@ An idle server still exits after 10 minutes. The next connection starts it again
 
 | Cause | What you see |
 |---|---|
-| Unknown host key | "Your computer doesn't know this machine yet. Run `ssh build-box` in a terminal, check the fingerprint, then try again." With **Copy command** |
+| Unknown host key | The app [asks](#when-ssh-needs-an-answer) whether this is the right machine. If you say no, or nobody was there to ask, it says how to check the fingerprint |
 | Changed host key | "This machine's identity has changed. That can be a reinstall or an attack." No way around it in the app |
-| Login needs a password, passphrase or code | How to use an SSH key and agent. An open `ControlMaster` connection from a terminal should also work, if your SSH config has one |
+| Login needs a password, passphrase or code | The app [asks for it](#when-ssh-needs-an-answer) |
+| Login refused | That neither key nor password worked, and that cloud machines often want another user name, such as `ubuntu` or `ec2-user` |
+| A key file that can't be used | [What is wrong with it](#three-kinds-of-machines) and what to do |
 | Name not found, refused or timed out | Which machine, and the last lines from `ssh` |
 | No server program | The install question |
 | No program for this system | Which system it is, and which ones we support |
@@ -152,9 +154,33 @@ The app recognises these by exit status and by the text from `ssh`, which it alw
 
 ### When ssh needs an answer
 
-**Planned on 2026-12-26, not built yet.** Until then, the table above holds: the app says how to set up a key. What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes, not tried.
+**Written on 2026-12-26, except for the keychain, and not tested yet.** What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes.
 
-**How it works.** `ssh` can start another program to ask for it (`SSH_ASKPASS`, with `SSH_ASKPASS_REQUIRE=force`). That is our server program on this computer. It passes the question to the app through a socket and prints the answer for `ssh`. Each `ssh` on the way inherits this, so it works with any number of jumps.
+#### Three kinds of machines
+
+| The machine | What you fill in |
+|---|---|
+| Works by itself, through your SSH config or agent | Nothing more, as before |
+| Wants a certain key, such as a `.pem` file | **Key file**, with **Choose…** or a typed path. `~` is allowed |
+| Wants a password, as many at home do | Nothing. The app asks when it is needed |
+
+You don't have to know which kind it is. **Test** finds out, asks for what is missing, and says what is wrong.
+
+**The key file.** The app saves only its path. `ssh` gets it with `-i` and `IdentitiesOnly=yes`, so other keys in your agent aren't tried before it. It is for the machine itself. For jumps, `ssh` takes no key on its command line, so those use your SSH config, your agent or a password. The path can't contain `%`, `$` or quotes, because `ssh` gives these a meaning.
+
+Before it starts `ssh`, the app looks at the file's permissions and its first 4 KB:
+
+| Problem | What the app says |
+|---|---|
+| Not there, or can't be read | So, with the name |
+| Others can read it, as with most fresh downloads | `ssh` refuses such a key. **Let only me read it** changes that, and the app tries again |
+| From PuTTY (`.ppk`) | How to export it with PuTTYgen |
+| The public half (`.pub`) | To choose the private one |
+| Something else | That it isn't a private key |
+
+#### How it works
+
+`ssh` can start another program to ask for it (`SSH_ASKPASS`, with `SSH_ASKPASS_REQUIRE=force`). That is our server program on this computer. It passes the question to the app through a socket and prints the answer for `ssh`. Each `ssh` on the way inherits this, so it works with any number of jumps.
 
 - We leave out `BatchMode=yes`. Keys and agents are still tried first.
 - **It needs OpenSSH 8.5 or newer on this computer.** From that version on, `ssh` puts `(user@machine)` before each question that comes from another machine. Without that, a jump could ask for another machine's password and get it. With an older `ssh`, everything stays as it is today.
@@ -164,26 +190,23 @@ The app recognises these by exit status and by the text from `ssh`, which it alw
 
 ```
 ┌──────────────────────────────────────────────┐
-│ build-box needs your password                │
-│                                              │
-│ SSH asks: me@build-box's password:           │
-│ [••••••••••••                         ] Show │
-│ [ ] Remember on this computer                │
+│ Password for me@build-box                    │
+│ [••••••••••••                              ] │
 │                       [Cancel]  [Continue]   │
 └──────────────────────────────────────────────┘
 ```
 
-This stands on the page of that server, or in the form while you test. It never opens over something else.
+It opens for the server that is shown, after you asked for the connection, or stands in the form while you test. It never opens over something else, or by itself. **Remember on this computer** comes with the keychain.
 
 | `ssh` asks for | What the app offers |
 |---|---|
 | A password | The field, and "Remember on this computer" |
-| The passphrase of a key | The same, and **Skip this key**, because `ssh` then tries the next one |
+| The passphrase of a key | The same, and **Go on without this key**, because `ssh` then tries the next one |
 | Anything else, such as a code | The field only. A code works once, so it is never kept |
 | Whether to trust a new machine | `ssh`'s own text with the fingerprint, and **Don't connect** or **Trust this machine**. Enter means no |
 | Touching a security key | A note without a field. It goes away when `ssh` has what it needs |
 
-A question from another machine is shown as plain text, with at most 1,000 characters, and with the machine's name from `ssh`. What the machines said before, such as "Enter the code from your app", stands below it.
+A question from another machine is shown as plain text, with at most 1,000 characters, and with the machine's name from `ssh`. What the machines said before, such as "Enter the code from your app", stands above it.
 
 After you trust a machine, `ssh` itself notes that in your `known_hosts` file, as in a terminal. A changed key is still refused.
 
@@ -207,12 +230,12 @@ After you trust a machine, `ssh` itself notes that in your `known_hosts` file, a
 
 On a Mac, our builds aren't signed yet. So macOS will probably ask again after each new version whether BloodyHarness may use the entry.
 
-**A setting for this computer:** "When SSH needs an answer", with "Ask in the app" (the default) and "Never", which is how it works today.
+**A setting for this computer:** "Ask me here for passwords", on by default. If it is off, `ssh` gets `BatchMode=yes` and asks nothing, as before, and the app forgets what it kept.
 
 **Safety**
 
 - The answer goes from the app through the socket to `ssh`, and nowhere else. The type that holds it can't be printed, so it can't get into a log or an error by accident. Only the path of the socket is in a variable.
-- Each attempt has its own socket, in a folder that only you can open. It is gone when the login is over. It only answers programs that were started by our `ssh`, as with [the questions of harnesses](harnesses.md).
+- There is one socket for as long as the app runs, in a folder in `/tmp` that only you can open. The app removes it when it closes, or at the next start if it was killed. It only answers programs that were started by our `ssh`, as with [the questions of harnesses](harnesses.md).
 - That is a hurdle and not a boundary. A program with your rights can also watch your keys or replace `ssh`.
 - We overwrite the password in memory where we can. Copies in the text field and in the system's own code may stay until the app closes.
 
@@ -226,7 +249,7 @@ On a Mac, our builds aren't signed yet. So macOS will probably ask again after e
 | `system` | The keychain |
 | `app` | The question on the server's page and in the form, the state in the menu, Forget password |
 
-**Steps:** first the way from `ssh` to the app and back, with memory. That already covers what the user asked. Then the new machine's fingerprint. Then the keychain, Mac first.
+**Steps:** the way from `ssh` to the app and back, the fingerprint of a new machine and the key file come together. Then the keychain, Mac first.
 
 **Tests**
 
