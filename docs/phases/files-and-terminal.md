@@ -232,7 +232,7 @@ Built on 2026-12-26 in `packages/app/terminals`.
 
 Built on 2026-12-26 in `packages/app/dividers.blood`, for files and terminals. A button beside the one that hides the panel, ⌘⇧M (Ctrl+Shift+M on Linux), and ⌘K.
 
-- **The panel takes the conversation's place:** everything right of the thread list, and with the list hidden the whole window. The conversation is hidden, not closed: its message, its place and its reply stay. The same button, the key, Escape or the line at the panel's top bring it back, at the old width.
+- **The panel takes the conversation's place:** everything right of the thread list, and with the list hidden the whole window. The conversation is hidden, not closed: its message, its place and its reply stay. The same button, the key, Escape or the line at the panel's top bring it back, at the old width. The line leads to the message box. The button and the key leave the keyboard in the terminal that had it.
 - **Escape** first does what it does nearer: it empties the search, or goes to the program in a terminal.
 - **The line at the top** names the thread and says "Waits for your answer", "The reply is running", "The reply is finished" or "The reply failed". A reply that ends meanwhile counts as unread, also in the thread list, and is notified like one of another thread.
 - **What needs the conversation brings it back:** adding a file or lines to the message, a new thread, finding in the thread, choosing the model or permissions, a notification, and choosing the open thread in the list. Opening the other panel does too.
