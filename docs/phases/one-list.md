@@ -1,6 +1,6 @@
 # One list for all machines
 
-Status: agreed, 2026-12-26. Steps 1 and 2 are written. Updating our server by itself (step 3) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
+Status: agreed, 2026-12-26. Steps 1 and 2 are built. Updating our server by itself (step 3) isn't. It changes how [remote servers](phase-2.md) look, not how they are reached.
 
 ## What became different while building
 
@@ -200,7 +200,7 @@ To be measured with five machines and 2,000 threads each, before the first step 
 | A frame while a reply streams on a machine that isn't shown | No new layout of the list, except when a thread's state changes |
 | Choosing a thread on another machine | As fast as another thread on the same one |
 | Memory of the app, compared with one machine and 2,000 threads | Under 30 MB more |
-| Processor while nothing happens, five connections | Under 1 % of a core. Phase 2 noted 50 wake-ups a second for each remote connection, never measured |
+| Processor while nothing happens, five connections | Under 1 % of a core. Not measured with the whole app. The 50 wake-ups a second for each remote connection were real, and are gone |
 
 - The rows are made from the threads in memory only when one of the lists has changed, and only visible rows are drawn, as today. The number that says "changed" must cover all machines.
 - Each machine keeps its open thread in memory, but only the shown one keeps its pictures and its layout.

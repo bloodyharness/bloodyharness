@@ -334,7 +334,7 @@ The menu for switching servers is gone since there is [one list for all machines
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
 | The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
-| Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
+| Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. A quiet connection wakes every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
 
