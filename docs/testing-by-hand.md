@@ -468,6 +468,13 @@ You need another machine. Tests can't log in with a real password.
 - [ ] **Once a day**: a dot stands beside Settings when something new is there, until you open the page.
 - [ ] **Harnesses > Edit > Command that updates it** takes a command of your own.
 
+## New: questions that wait across a restart
+
+- [ ] Ask one of your own models for a command, and don't answer. **Settings > General > Stop the server… > Stop now**, then connect again. The thread shows at once that it waits for you, and the card asks again. **Allow** runs the command once.
+- [ ] The same with an edit, and change the file yourself while no server runs. Nothing is asked then: the model hears that the file has changed, reads it again and goes on. That needs no yes, but it does ask before the next edit.
+- [ ] The same with Claude Code, Codex or OpenCode. The reply says that the server was ended before you answered. **Continue** goes on in the same conversation. Look whether it asks again: the pretend ones can't tell us that.
+- [ ] Leave a question until the next day. The card says when it was asked.
+
 ## New: icons on Linux
 
 - [ ] Every sign is there: the arrows of the menus in the header, ⋯ and + in the thread list, the crosses that close something, the arrows of folders, the ticks in Settings and the stars of models. No empty boxes.

@@ -1,0 +1,283 @@
+/// Questions that wait across a restart. See docs/phases/waiting-questions.md.
+///
+/// The record of a call has `waits` from before the user can see its question until before anything of it begins, and
+/// [[Active.asked]] says the same in memory. After a restart, that alone says that nothing had begun. Then the call gets
+/// a new ID, so that no answer to the old question can reach it, and it is judged from the start. Neither an old plan
+/// nor an old answer is ever used.
+///
+/// Whoever changes `waits` of a record holds `Core.questions`, which is taken after everything but `state`. So it can't
+/// come back once it is gone.
+namespace server
+
+/// After this many servers that ended soon after they took a question up, no other one does.
+priv const MOST_STARTS: u64 = 3
+/// One that is still there after this long didn't end because of it.
+priv const CALM_NS: u64 = 60000000000u64
+/// For the user, in a reply of a harness.
+priv const NOT_ANSWERED: str = "The server was ended before you answered, so nothing was done of what was asked. With Continue it goes on, and asks again if it still needs to."
+/// For the harness, when such a reply goes on.
+const ASK_AGAIN: str = "Continue. What you asked permission for last was never answered, because the connection was lost, so it wasn't done. Ask again if it is still needed."
+
+/// A question that the user has seen or is about to see, and of whose call nothing has begun.
+struct Asked { call: str, waits: protocol.Waits }
+
+/// Notes that a call is about to ask. The question may be shown only after this.
+fn Core.begin_wait(core: Core, reply_id: str, thread_id: str, call_id: str, detail: protocol.ToolDetail, judged_by: Option<Levels>) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
+    core.questions.acquire(1)
+    defer core.questions.release(1)
+    let now = std.sys.Clock.now()
+    let waits = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let before = s.active[i].asked.find({ a => a.call == call_id })
+        s.active[i].asked.retain({ a => a.call != call_id })
+        let w = protocol.Waits {}
+        if judged_by is .Some(l) {
+            let base = s.active[i].base
+            w = protocol.Waits {
+                steps: s.active[i].steps, stats: s.active[i].clock.stats(0, now), settings: base.settings.clone(), info: base.info.clone(), tools: base.tools.clone()
+                asks: detail.asks.clone(), thread: l.thread.clone(), project: l.project.permissions.clone(), everywhere: l.tools.permissions.clone()
+            }
+            // What counts is when it asked first, or a second update could allow what a first one has left.
+            if before is .Some(old) && old.waits.again {
+                w.again = true
+                w.starts = old.waits.starts
+                w.thread = old.waits.thread.clone()
+                w.project = old.waits.project.clone()
+                w.everywhere = old.waits.everywhere.clone()
+                for name in old.waits.asks { if !w.asks.contains(name) { w.asks.push(name) } }
+            }
+        }
+        s.active[i].asked.push(Asked { call: call_id.clone(), waits: w.clone() })
+        Option.Some(w)
+    })
+    let .Some(waits) = waits else { fail error(.Busy, "The reply had ended") }
+    protocol.Store.save_tool_record(thread_id, call_id, protocol.ToolRecord { detail: detail.clone(), waits: .Some(waits) })?
+}
+
+/// Has a call that asked count as begun, or as over. Nothing of it may begin if this fails.
+fn Core.end_wait(core: Core, reply_id: str, thread_id: str, call_id: str) needs { protocol.Store } fails { protocol.Error } {
+    if !core.has_asked(reply_id, call_id) { return }
+    core.drop_waits(thread_id, call_id)?
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].asked.retain({ a => a.call != call_id }) } })
+}
+
+fn Core.has_asked(core: Core, reply_id: str, call_id: str) -> bool {
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].asked.any({ a => a.call == call_id }) } else { false } })
+}
+
+/// The question that this call asked in an earlier server, with its record as it is.
+fn Core.asked_before(core: Core, reply_id: str, thread_id: str, call_id: str) -> Option<(protocol.Waits, protocol.ToolDetail)> needs { protocol.Store } {
+    let found = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].asked.find({ a => a.call == call_id && a.waits.again }) } else { Option.None } })
+    let .Some(asked) = found else { return .None }
+    let record = (try protocol.Store.tool_record(thread_id, call_id)).ok() ?? protocol.ToolRecord {}
+    .Some((asked.waits, record.detail))
+}
+
+/// Whether the user has set something since the question was asked first that lets this run now. All rules that asked
+/// must be allowed by that alone: what the user had set before goes through the same rules as they are now, and must
+/// still ask.
+fn allowed_since(w: protocol.Waits, thread: protocol.Permissions, project: protocol.Permissions, everywhere: protocol.Permissions, action: protocol.Action) -> bool {
+    for name in w.asks {
+        let (before, now) = if name == .Run && action is .Command { .. } {
+            (protocol.decide(w.thread, w.project, w.everywhere, action, false).rule, protocol.decide(thread, project, everywhere, action, false).rule)
+        } else { (protocol.rule_for(w.thread, w.project, w.everywhere, name).rule, protocol.rule_for(thread, project, everywhere, name).rule) }
+        if before == .Allow || now != .Allow { return false }
+    }
+    !w.asks.is_empty()
+}
+
+priv fn Core.drop_waits(core: Core, thread_id: str, call_id: str) needs { protocol.Store } fails { protocol.Error } {
+    core.questions.acquire(1)
+    defer core.questions.release(1)
+    let record = protocol.Store.tool_record(thread_id, call_id)?
+    if record.waits.is_none() { return }
+    record.waits = .None
+    protocol.Store.save_tool_record(thread_id, call_id, record)?
+}
+
+/// The same once their thread says how they ended. Then a later start sees that too, so this may fail.
+fn Core.forget_waits(core: Core, thread_id: str, calls: Vec<str>) needs { protocol.Store } { for call in calls { let _ = try core.drop_waits(thread_id, call) } }
+
+/// Sets how often a question was taken up, unless it was answered in the meantime.
+priv fn Core.note_starts(core: Core, thread_id: str, call_id: str, starts: u64) needs { protocol.Store } fails { protocol.Error } {
+    core.questions.acquire(1)
+    defer core.questions.release(1)
+    let record = protocol.Store.tool_record(thread_id, call_id)?
+    let .Some(waits) = record.waits else { return }
+    record.waits = .Some(protocol.Waits { starts, ..waits })
+    protocol.Store.save_tool_record(thread_id, call_id, record)?
+}
+
+/// The server has lived long enough after its start.
+fn Core.note_calm(core: Core) needs { protocol.Store } {
+    let calls = core.state.with({ mut s =>
+        let found: Vec<(str, str)> = []
+        for i in 0..s.active.len() { for k in 0..s.active[i].asked.len() {
+            if s.active[i].asked[k].waits.starts == 0 { continue }
+            s.active[i].asked[k].waits.starts = 0
+            found.push((s.active[i].thread.id.clone(), s.active[i].asked[k].call.clone()))
+        } }
+        found
+    })
+    for (thread_id, call_id) in calls { let _ = try core.note_starts(thread_id, call_id, 0) }
+}
+
+// -------------------------------------------------------------- at the end
+
+/// Leaves a reply that waits for the user as it is, for the next server. False when there is none: then it ends in the
+/// usual way. The caller holds the thread, after [[Core.stop]].
+fn Core.leave_waiting(core: Core, thread_id: str) -> bool needs { protocol.Store } {
+    let left = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return Option.None }
+        if s.active[i].by_harness || s.active[i].halted || s.active[i].ended || s.active[i].stage == .Working { return Option.None }
+        let last = s.active[i].reply()
+        let .Some(call) = first_open_call(s.active[i].thread.messages[last].parts) else { return Option.None }
+        let .Some(asked) = s.active[i].asked.find({ a => a.call == call.id }) else { return Option.None }
+        // It has no task, so nothing else saves it now.
+        s.active[i].ended = true
+        let thread = s.active[i].thread.clone()
+        set_state(mut thread.messages[last], call.id, .Waiting)
+        Option.Some((thread, asked))
+    })
+    let .Some((thread, asked)) = left else { return false }
+    // What it had when it asked is on the disk already.
+    let _ = try protocol.Store.save_thread(thread)
+    if asked.waits.starts > 0 { let _ = try core.note_starts(thread_id, asked.call, 0) }
+    core.state.with({ mut s => if s.find(thread_id) is .Some(i) { if s.active.try_remove(i) is .Some(a) { a.close() } } })
+    true
+}
+
+/// How a harness's reply ends when the server does while it waits for the user. The caller holds the thread.
+fn Core.end_harness_waiting(core: Core, thread_id: str) -> bool needs { protocol.Store, std.sys.Clock } {
+    let waiting = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return Option.None }
+        if s.active[i].by_harness && s.active[i].stage == .Waiting && !s.active[i].halted { Option.Some(s.active[i].thread.messages[s.active[i].reply()].id.clone()) } else { Option.None }
+    })
+    let .Some(reply_id) = waiting else { return false }
+    core.end_reply(reply_id, .Failed, .Some(.StepLimit), .Some(error(.Internal, NOT_ANSWERED)), false).is_some()
+}
+
+// ------------------------------------------------------------ at the start
+
+/// Holds the threads whose reply waited when the last server ended, before anyone can ask for them. [[Core.take_up]]
+/// must follow.
+fn State.hold_waiting(mut s: State, calls: Vec<protocol.WaitingCall>) {
+    for c in calls {
+        if s.taking_up.contains(c.thread_id) { continue }
+        s.taking_up.push(c.thread_id.clone())
+        s.locks.push_linear(ThreadLock { id: c.thread_id.clone(), gate: std.sync.Shared.new(std.sync.Semaphore.new(0)) })
+    }
+    if !calls.is_empty() { s.add_job(.TakeUp { calls: calls.clone() }) }
+}
+
+/// Has the replies that waited go on: ours ask again, and those of a harness say that they can.
+fn Core.take_up(core: Core, calls: Vec<protocol.WaitingCall>) needs { Services } {
+    let threads = core.state.with({ mut s => s.taking_up.clone() })
+    for id in threads {
+        // A thread that can't be read or saved now stays as it is. Whoever opens it finds the reply stopped.
+        if !core.is_stopping() { let _ = try core.take_up_one(id, [c.call_id.clone() for c in calls if c.thread_id == id]) }
+        core.state.with({ mut s =>
+            s.taking_up.retain({ t => t != id })
+            if protocol.Store.thread_summary(id) is .Some(t) { let now = s.current(t); s.emit(.ThreadChanged { thread: now }) }
+        })
+        core.let_go(id)
+    }
+    let now = std.sys.Clock.now()
+    core.state.with({ mut s => s.start_ready(); s.calm_at = .Some(now + CALM_NS) })
+    core.waker.wake()
+}
+
+/// The caller holds the thread.
+priv fn Core.take_up_one(core: Core, id: str, calls: Vec<str>) needs { Services } fails { protocol.Error } {
+    let thread = protocol.Store.thread(id)?
+    let last = thread.messages.len()
+    let open: Vec<(str, protocol.ToolState)> = if last == 0 || thread.messages[last - 1].role != .Assistant { [] } else { open_calls(thread.messages[last - 1].parts) }
+    let waiting = [call.clone() for call in calls if open.any({ o => o.0 == call })]
+    // Its reply has ended since, or an older copy of the thread is all that is left.
+    if waiting.is_empty() { core.forget_waits(id, calls); return }
+    last -= 1
+    let may_have_run = open[0].0 != waiting[0]
+    let end = protocol.Message { id: "", role: .Assistant }
+    if thread.harness.is_some() {
+        end.status = .Failed
+        end.finish = .Some(.StepLimit)
+        end.error = .Some(error(.Internal, NOT_ANSWERED))
+    } else {
+        let why = ""
+        if may_have_run { why = "it had begun with another one" } else {
+            let went_on = core.go_on_asking(thread, waiting[0])?
+            if went_on is .Some(problem) { why = problem } else { core.forget_waits(id, [c.clone() for c in calls if c != waiting[0]]); return }
+        }
+        end.status = .Stopped
+        push_stopped(mut thread.messages[last], waiting[0], "Nothing was done. The server was ended before the user answered whether this may run, and it can't ask again: $why.")
+    }
+    close_left_open(mut thread.messages[last], may_have_run)
+    thread.messages[last].status = end.status
+    thread.messages[last].finish = end.finish
+    thread.messages[last].error = end.error
+    if !thread.queue.messages.is_empty() { thread.queue.paused = true }
+    protocol.Store.save_thread(thread)?
+    core.forget_waits(id, calls)
+}
+
+/// Has one of our own replies go on at the call that asked. Answers with the reason if it can't. Fails when something
+/// couldn't be read or saved, and then a later start can try again.
+priv fn Core.go_on_asking(core: Core, thread: protocol.Thread, call: str) -> Option<str> needs { Services } fails { protocol.Error } {
+    let record = protocol.Store.tool_record(thread.id, call)?
+    let .Some(waits) = record.waits.clone() else { return .Some("its details are lost") }
+    // Before anything else, in case that is what ends the server.
+    if waits.starts >= MOST_STARTS { return .Some("the server ended $MOST_STARTS times soon after it did") }
+    waits.again = true
+    waits.starts += 1
+    core.note_starts(thread.id, call, waits.starts)?
+    if project_of(thread).is_none() { return .Some("this thread's project was removed") }
+    let last = thread.messages.len() - 1
+    let reply = thread.messages[last]
+    let (account, key) = try { core.usable_account(reply.account_id)? } catch { e => if e.kind == .Storage { fail e } else { return .Some(first_small(e.message)) } }
+    if setup_of(account, reply.model, waits.settings, waits.tools, providers.asks_for_thinking(waits.info)) != reply.setup { return .Some("the account was changed") }
+
+    // The new ID is in the record before it is in the thread, so a server that ends here leaves the old question.
+    let fresh = new_id("c")?
+    let next = thread.clone()
+    next.messages[last].status = .Streaming
+    for p in mut next.messages[last].parts { if p.body is .ToolCall { id, tool, arguments, .. } && id == call { p.body = .ToolCall { id: fresh.clone(), tool: tool.clone(), arguments: arguments.clone(), state: .Waiting } } }
+    // What it showed was worked out from files as they were. Nobody is to see that again.
+    let detail = protocol.ToolDetail { reason: record.detail.reason.clone(), asks: record.detail.asks.clone(), asked_at: record.detail.asked_at }
+    protocol.Store.save_tool_record(thread.id, fresh, protocol.ToolRecord { detail, waits: .Some(waits.clone()) })?
+    protocol.Store.save_thread(next)?
+    let _ = try protocol.Store.save_tool_record(thread.id, call, protocol.ToolRecord {})
+
+    // Until it has been judged, there is nothing to answer.
+    set_state(mut next.messages[last], fresh, .Running)
+    let size = 0u64
+    for p in next.messages[last].parts { size += part_size(p) }
+    let now = std.sys.Clock.now()
+    let stats = waits.stats
+    core.state.with({ mut s =>
+        // The next server finds it as it is.
+        if s.stopping { return }
+        s.active.push_linear(Active {
+            thread: next.clone(), cancel: std.tasks.CancelSource.new(), saving: std.sync.Shared.new(std.sync.Semaphore.new(1)), size, stage: .Ready, steps: waits.steps, unsaved: true
+            base: protocol.ChatRequest { account: account.clone(), key: if key is .Some(value) { .Some(protocol.Secret { value: value.clone() }) } else { .None }, model: reply.model.clone(), settings: waits.settings.clone(), info: waits.info.clone(), messages: [], tools: waits.tools.clone(), setup: reply.setup.clone() }
+            clock: ReplyClock { began: now, piece_at: now, before: stats, usage: stats.usage, context: stats.context_tokens, cost: stats.cost }
+            asked: [Asked { call: fresh.clone(), waits: waits.clone() }], unjudged: true
+        })
+    })
+    .None
+}
+
+priv fn first_small(text: str) -> str { if text.is_empty() { "the account can't be used" } else { "${std.text.lower(text[0..text.floor_char_boundary(1)])}${text[text.floor_char_boundary(1)..text.len()]}" } }
+
+/// It has been judged: it asks, or it goes on.
+fn Core.note_judged(core: Core, reply_id: str) {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        if !s.active[i].unjudged { return }
+        s.active[i].unjudged = false
+        let thread = s.active[i].summary()
+        s.emit(.ThreadChanged { thread })
+    })
+}
+
+/// The last call of a harness's reply was left without an answer when the server ended.
+fn was_left_waiting(m: protocol.Message) -> bool { m.parts.len() > 0 && m.parts[m.parts.len() - 1].body is .ToolResult { outcome: .Stopped, .. } }

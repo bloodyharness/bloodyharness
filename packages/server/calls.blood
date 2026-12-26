@@ -67,9 +67,18 @@ fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks
         } else { .Run { plan: asked.plan.clone(), detail: asked.detail.clone() } }
         .None => core.judge(reply_id, call)
     }
+    core.note_judged(reply_id)
     match judgement {
         .Leave => false
-        .Tell { output, outcome } => core.add_result(reply_id, call.id, output, outcome, [])
+        .Tell { output, outcome } => {
+            let asked = core.has_asked(reply_id, call.id)
+            let goes_on = core.add_result(reply_id, call.id, output, outcome, [])
+            // So that a refusal is kept if the server ends now. If it can't be, the user is asked again.
+            if asked && goes_on {
+                if (try core.save_reply(reply_id)) is .Ok(_) && core.thread_of(reply_id) is .Some(t) { let _ = try core.end_wait(reply_id, t.id, call.id) }
+            }
+            goes_on
+        }
         .Run { plan, detail } => core.run_plan(reply_id, call, plan, detail, cancel)
     }
 }
@@ -119,12 +128,19 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
         if now is .Err(e) { break .Tell { output: e.message.clone(), outcome: .Failed } }
         let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
         let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut }
-        break match decision.rule {
+        let earlier = core.asked_before(reply_id, thread.id, call.id)
+        let must_ask = decision.rule == .Allow && earlier is .Some((waits, _)) && !allowed_since(waits, before.thread, before.project.permissions, before.tools.permissions, plan.action)
+        break match if must_ask { protocol.Rule.Ask } else { decision.rule } {
             .Allow => .Run { plan, detail }
             .Never => .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused }
             .Ask => {
                 detail.reason = if plan.notice.is_empty() { reason_for(decision) } else { "${reason_for(decision)} ${plan.notice}." }
                 detail.asks = rules_that_ask(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
+                detail.asked_at = wall_ms()
+                if earlier is .Some((_, old)) {
+                    if old.asked_at > 0 { detail.asked_at = old.asked_at }
+                    if must_ask { detail.reason = old.reason.clone() }
+                }
                 let asked = core.ask(reply_id, thread, call, plan, detail, before)
                 if asked is .Some(j) { j } else { continue }
             }
@@ -136,8 +152,8 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
 /// `.None`. The caller holds the thread, so that no answer and no change of the thread comes between deciding and
 /// waiting.
 priv fn Core.ask(core: Core, reply_id: str, thread: protocol.Thread, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail, judged_by: Levels) -> Option<Judgement> needs { protocol.Store, std.sys.Clock } {
-    // Before anyone can see that it waits, so that they find what to answer.
-    try { protocol.Store.save_tool_record(thread.id, call.id, protocol.ToolRecord { detail: detail.clone() })? } catch {
+    // Before anyone can see that it waits, so that they find what to answer, and the next server finds what was asked.
+    try { core.begin_wait(reply_id, thread.id, call.id, detail, .Some(judged_by.clone()))?; core.save_reply(reply_id)? } catch {
         e => return .Some(.Tell { output: "Nothing was done, because the question for the user couldn't be stored: ${e.message}", outcome: .Failed })
     }
     let now = std.sys.Clock.now()
@@ -304,6 +320,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             let .Some(a) = s.active[i].asking.clone() else { continue }
             let .Some(p) = projects.find({ p => thread.project_id == .Some(p.id.clone()) }) else { continue }
             if protocol.decide(s.active[i].thread.permissions, p.permissions, settings, a.plan.action, a.plan.outside).rule != .Allow { continue }
+            if s.active[i].asked.any({ q => q.call == a.call && q.waits.again && !allowed_since(q.waits, s.active[i].thread.permissions, p.permissions, settings, a.plan.action) }) { continue }
             s.active[i].asking = .None
             s.go_on(i, a.call, now)
         }
@@ -383,6 +400,7 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
     let record = protocol.ToolRecord { detail: detail.clone() }
     try {
         core.save_reply(reply_id)?
+        core.end_wait(reply_id, thread.id, call.id)?
         if changes { protocol.Store.save_tool_record(thread.id, call.id, record)? }
     } catch { e => {
         // After a crash nobody could tell what had happened, so it doesn't run.
@@ -490,6 +508,16 @@ fn State.set_call(mut s: State, i: u64, call_id: str, state: protocol.ToolState)
     s.emit(event)
 }
 
+fn set_state(mut m: protocol.Message, call_id: str, to: protocol.ToolState) {
+    for p in mut m.parts { if p.body is .ToolCall { id, .. } && id == call_id { let _ = p.set_state(to) } }
+}
+
+/// Gives a call of a message that nobody works on a result.
+fn push_stopped(mut m: protocol.Message, call_id: str, output: str) {
+    set_state(mut m, call_id, .Finished)
+    m.parts.push(protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome: .Stopped, cut: false } })
+}
+
 /// False when nothing changes.
 priv fn protocol.Part.set_state(mut p: protocol.Part, to: protocol.ToolState) -> bool {
     let .ToolCall { id, tool, arguments, state } = p.body.clone() else { return false }
@@ -513,14 +541,14 @@ fn State.close_calls(mut s: State, i: u64, why: str) {
     s.active[i].asking = .None
 }
 
-/// The same for a message of a server that was killed. Only the first open call can have been running.
-fn close_left_open(mut m: protocol.Message) {
-    let first = true
+/// The same for a message of a server that was killed. Only the first open call can have been running, unless we know
+/// that nothing was.
+fn close_left_open(mut m: protocol.Message, may_have_run: bool = true) {
+    let first = may_have_run
     for (id, state) in open_calls(m.parts) {
         let is_foreign = m.parts.any({ p => p.body is .ToolCall { id: i, tool, .. } && i == id && tool == protocol.HARNESS_TOOL })
         let output = if (first || is_foreign) && state != .Waiting { "The server was ended while this call was open. It may have been done, or done partly." } else { unfinished_text(state, "the server was ended") }
-        for p in mut m.parts { if p.body is .ToolCall { id: i, .. } && i == id { let _ = p.set_state(.Finished) } }
-        m.parts.push(protocol.Part { body: .ToolResult { id: id.clone(), output, outcome: .Stopped, cut: false } })
+        push_stopped(mut m, id, output)
         first = false
     }
 }
@@ -592,8 +620,7 @@ priv fn Core.tell_left(core: Core, c: protocol.RunningCall, text: str) needs { p
     for m in mut thread.messages {
         if open_calls(m.parts).any({ open => open.0 == c.call_id }) {
             is_open = true
-            for p in mut m.parts { if p.body is .ToolCall { id, .. } && id == c.call_id { let _ = p.set_state(.Finished) } }
-            m.parts.push(protocol.Part { body: .ToolResult { id: c.call_id.clone(), output: text.clone(), outcome: .Stopped, cut: false } })
+            push_stopped(mut m, c.call_id, text)
         }
         close_left_open(mut m)
     }
