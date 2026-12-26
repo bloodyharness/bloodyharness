@@ -17,8 +17,8 @@ pub enum Target {
     /// The server at `socket`. If nothing answers, `server` is started in the background.
     Local { socket: str, server: std.sys.Command },
     /// A program whose input and output lead to a server. `machines` are those that `ssh` passes, the last one
-    /// being the server's, and empty for another program.
-    Through { command: std.sys.Command, machines: Vec<str> },
+    /// being the server's, and empty for another program. `key` is a key file that it needs, or empty.
+    Through { command: std.sys.Command, machines: Vec<str>, key: str = "" },
 }
 
 /// This user's server for the current folders. `project` is used only when `BLOODYHARNESS_DEV=1`,
@@ -46,7 +46,7 @@ fn Target.patience(t: Target) -> u64 {
 fn Target.to_copy(t: Target) -> Target {
     match t {
         .Local { socket, server } => .Local { socket: socket.clone(), server: server.clone() }
-        .Through { command, machines } => .Through { command: command.clone(), machines: machines.clone() }
+        .Through { command, machines, key } => .Through { command: command.clone(), machines: machines.clone(), key: key.clone() }
     }
 }
 
@@ -59,6 +59,9 @@ fn Target.is_same(a: Target, b: Target) -> bool {
 }
 
 fn Target.machines(t: Target) -> Vec<str> { if t is .Through { machines, .. } { machines.clone() } else { [] } }
+
+/// Tells one way to log in from another.
+fn Target.way(t: Target) -> str { if t is .Through { machines, key, .. } { "${std.text.join(machines, ",")} $key" } else { "" } }
 
 priv fn command(program: str, args: Vec<str>, cwd: str) -> std.sys.Command {
     std.sys.Command { program: program.clone(), args: args.clone(), cwd: cwd.clone(), stdout: .Null, stderr: .Null, timeout_ns: 0 }
@@ -77,23 +80,63 @@ priv fn server_program() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process
 }
 
 /// Opens a connection, or says why it can't.
-fn Worker.dial(mut w: Worker, link: Link) -> Result<Wire, Ending> needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+fn Worker.dial(mut w: Worker, link: Link) -> Result<Wire, Ending> needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     match link.target {
         .Local { socket, server } => {
             let dialled = w.dial_socket(link, socket, server)
             match move dialled { .Ok(wire) => .Ok(move wire), .Err(why) => .Err(ending_with(why, .Other)) }
         }
-        .Through { command, .. } => {
-            let started = start_program(command)
-            match move started { .Ok(child) => .Ok(Wire.of_program(move child, command.program)), .Err(why) => .Err(move why) }
+        .Through { command, key, .. } => {
+            if bad_key(key) is .Some(why) { return .Err(move why) }
+            // Only the first attempt after the user wanted one may ask them.
+            let may_ask = std.sync.Shared.with_mutex(link.inbox, { mut b => std.mem.replace(mut b.asks, false) })
+            let pipe = w.open_pipe()
+            let (fd, path) = match move pipe { .Some(p) => { let Pipe { fd, path } = move p; (Option.Some(move fd), path) }, .None => (Option<std.os.Fd>.None, "") }
+            let (started, login) = if link.asker is .Some(a) { a.start(link.target, may_ask, path) } else { (start_program(command, path), 0u64) }
+            w.login = login
+            // Both ends are open, so nobody needs its name any more.
+            if !path.is_empty() { std.sys.Fs.remove_tree(std.path.parent(path) ?? path) ?? () }
+            match move started {
+                .Ok(child) => .Ok(Wire.of_program(move child, command.program, move fd))
+                .Err(why) => { if move fd is .Some(f) { std.sys.Net.close(move f) ?? () }; .Err(move why) }
+            }
         }
     }
 }
 
+/// A named pipe, and our end of it.
+priv linear struct Pipe { fd: std.os.Fd, path: str }
+
+/// Prepares a pipe for a program's output, which the poller watches together with what the app wants. Where that
+/// isn't possible, waiting for a program costs 50 looks a second.
+priv fn Worker.open_pipe(mut w: Worker) -> Option<Pipe> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
+    let folder = try { make_login_folder()? } catch { _ => return .None }
+    let path = "$folder/o"
+    let opened = try {
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["-m", "600", path.clone()], timeout_ns: PIPE_NS, ..std.sys.command("mkfifo") })?
+        std.sys.Fs.open(path, .ReadNonBlock)?
+    }
+    let fd: std.os.Fd = match move opened { .Ok(f) => move f, .Err(_) => { std.sys.Fs.remove_tree(folder) ?? (); return .None } }
+    if (try std.sys.Poll.register_fd(mut w.poller, fd.borrow(), SERVER, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.sys.Net.close(move fd) ?? ()
+        std.sys.Fs.remove_tree(folder) ?? ()
+        return .None
+    }
+    .Some(Pipe { fd: move fd, path })
+}
+priv const PIPE_NS: u64 = 2000000000u64
+
+/// Why we don't even start `ssh`. It would go on without the key, and then say that the machine refused us.
+fn bad_key(key: str) -> Option<Ending> needs { std.sys.Fs } {
+    if key.is_empty() { return .None }
+    let .Some(why) = key_fault(key) else { return .None }
+    .Some(ending_with("The key file can't be used", .BadKey { path: key.clone(), why }))
+}
+
 /// Starts a program that leads to another machine. It gets no terminal, so it can't ask anything in one that
-/// the app was started from.
-fn start_program(command: std.sys.Command) -> Result<std.sys.IoChild, Ending> needs { std.sys.Process } {
-    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })
+/// the app was started from. Its output goes to the named pipe `out`, if there is one.
+fn start_program(command: std.sys.Command, out: str = "") -> Result<std.sys.IoChild, Ending> needs { std.sys.Process } {
+    let started = try std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: if out.is_empty() { .Capture } else { .File { path: out.clone(), append: true } }, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: true })
     match move started {
         .Ok(child) => .Ok(move child)
         .Err(e) => .Err(ending_with("Can't run ${command.program}: ${e.kind.message()}", .NoSuchCommand { program: one_line(command.program) }))

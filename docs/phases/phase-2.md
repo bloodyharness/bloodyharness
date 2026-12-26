@@ -15,13 +15,13 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 - Install the server program on the remote machine and update it, from the app.
 - Clear status, and reconnecting after sleep or a network change.
 - Remote machines with Linux on x86-64 and 64-bit ARM, and Macs.
+- Passwords, passphrases and codes that `ssh` asks for. [Built](#when-ssh-needs-an-answer), except for keeping them in the keychain.
 
 **Out**
 
-- Asking for SSH passwords, passphrases or codes inside the app.
 - Any network port of our own.
 - Windows machines, 32-bit devices and starting at login.
-- Copying threads or keys between servers, and one list with the threads of all servers.
+- Copying threads or keys between servers, and one list with the threads of all servers. The list is planned in [one list for all machines](one-list.md). Keys stay where they are.
 
 ## Done when
 
@@ -66,15 +66,17 @@ ssh -T -a -x -e none
 
 | Part | Why |
 |---|---|
-| `BatchMode=yes` | Never waits for an answer nobody can give |
+| `BatchMode=yes` | Never waits for an answer nobody can give. Left out when [the app can ask](#when-ssh-needs-an-answer) |
 | `ServerAlive...` | Notices a dead connection after about 45 seconds. This replaces the advice to set it yourself |
 | `-a -x` | Doesn't lend your SSH agent or screen to the other machine |
 | `--`, and refusing names that start with `-` or contain spaces or commas | A name can't become an option |
 | Nothing about host keys | Your own settings decide |
 
-`ssh` must start in a new session, without a terminal, and with `SSH_ASKPASS_REQUIRE=never`. These options don't apply to jumps, so a jump could otherwise ask a question in the terminal that the app was started from.
+`ssh` must start in a new session, without a terminal, and with `SSH_ASKPASS_REQUIRE=never` unless the app can ask. These options don't apply to jumps, so a jump could otherwise ask a question in the terminal that the app was started from.
 
 The start script runs through `/bin/sh -c`, because the login shell may be another one. It starts `~/.bloodyharness/bin/bloodyharness-server connect`, or prints a marker with the system and processor type if the program isn't there. The full path matters, since SSH commands often get a short `PATH`.
+
+For the same reason, `connect` asks your login shell there for the full `PATH` when it starts the server, as the [app does on this computer](../architecture/client-server.md#what-the-client-promises-the-app). Without that, the server wouldn't find `claude`, `node` or anything else that you installed for yourself.
 
 Some machines print a greeting first. The client ignores up to 64 KB of lines before our start script runs, even if they look like our messages.
 
@@ -82,7 +84,7 @@ This path was [tested over real SSH](../reference/experiments.md#the-bridge-over
 
 ### Several servers at once
 
-The app connects to the local server and the last one you used. A server you open stays connected until you disconnect it or quit, so its unread marks keep working.
+The app connects to every saved machine at the start, except those you switched off in **Machines**. At the start it never asks anything by itself: a machine that needs an answer from you gets a row in the list. All threads stand in [one list](one-list.md).
 
 Each server gets its own `client.Link` and its own `app.State`. IDs and event numbers are only unique per server, so nothing is shared between them. `protocol.Harness` stays as it is: the layer `protocol.At(id)` leads to one server. `app.servers.State` holds the list, one set of screens for each server, and which one is shown.
 
@@ -140,15 +142,131 @@ An idle server still exits after 10 minutes. The next connection starts it again
 
 | Cause | What you see |
 |---|---|
-| Unknown host key | "Your computer doesn't know this machine yet. Run `ssh build-box` in a terminal, check the fingerprint, then try again." With **Copy command** |
+| Unknown host key | The app [asks](#when-ssh-needs-an-answer) whether this is the right machine. If you say no, or nobody was there to ask, it says how to check the fingerprint |
 | Changed host key | "This machine's identity has changed. That can be a reinstall or an attack." No way around it in the app |
-| Login needs a password, passphrase or code | How to use an SSH key and agent. An open `ControlMaster` connection from a terminal should also work, if your SSH config has one |
+| Login needs a password, passphrase or code | The app [asks for it](#when-ssh-needs-an-answer) |
+| Login refused | That neither key nor password worked, and that cloud machines often want another user name, such as `ubuntu` or `ec2-user` |
+| A key file that can't be used | [What is wrong with it](#three-kinds-of-machines) and what to do |
 | Name not found, refused or timed out | Which machine, and the last lines from `ssh` |
 | No server program | The install question |
 | No program for this system | Which system it is, and which ones we support |
 | Program can't run | For example, a home folder that forbids programs |
 
 The app recognises these by exit status and by the text from `ssh`, which it always shows as well. It runs `ssh` with `LC_ALL=C` so that the text doesn't depend on your language.
+
+### When ssh needs an answer
+
+**Written on 2026-12-26, except for the keychain, and not tested yet.** What `ssh` does was read in the source of OpenSSH 10.2 and in its release notes.
+
+#### Three kinds of machines
+
+| The machine | What you fill in |
+|---|---|
+| Works by itself, through your SSH config or agent | Nothing more, as before |
+| Wants a certain key, such as a `.pem` file | **Key file**, with **Choose…** or a typed path. `~` is allowed |
+| Wants a password, as many at home do | Nothing. The app asks when it is needed |
+
+You don't have to know which kind it is. **Test** finds out, asks for what is missing, and says what is wrong.
+
+**The key file.** The app saves only its path. `ssh` gets it with `-i` and `IdentitiesOnly=yes`, so other keys in your agent aren't tried before it. It is for the machine itself. For jumps, `ssh` takes no key on its command line, so those use your SSH config, your agent or a password. The path can't contain `%`, `$` or quotes, because `ssh` gives these a meaning.
+
+Before it starts `ssh`, the app looks at the file's permissions and its first 4 KB:
+
+| Problem | What the app says |
+|---|---|
+| Not there, or can't be read | So, with the name |
+| Others can read it, as with most fresh downloads | `ssh` refuses such a key. **Let only me read it** changes that, and the app tries again |
+| From PuTTY (`.ppk`) | How to export it with PuTTYgen |
+| The public half (`.pub`) | To choose the private one |
+| Something else | That it isn't a private key |
+
+#### How it works
+
+`ssh` can start another program to ask for it (`SSH_ASKPASS`, with `SSH_ASKPASS_REQUIRE=force`). That is our server program on this computer. It passes the question to the app through a socket and prints the answer for `ssh`. Each `ssh` on the way inherits this, so it works with any number of jumps.
+
+- We leave out `BatchMode=yes`. Keys and agents are still tried first.
+- **It needs OpenSSH 8.5 or newer on this computer.** From that version on, `ssh` puts `(user@machine)` before each question that comes from another machine. Without that, a jump could ask for another machine's password and get it. With an older `ssh`, everything stays as it is today.
+- The time to connect doesn't run while a question is open. The other machine has its own limit, often 2 minutes. When that is over, the app says so, and you try again.
+
+**What you see**
+
+```
+┌──────────────────────────────────────────────┐
+│ Password for me@build-box                    │
+│ [••••••••••••                              ] │
+│ Show                  [Cancel]  [Continue]   │
+└──────────────────────────────────────────────┘
+```
+
+It opens for the server that is shown, after you asked for the connection, or stands in the form while you test. It never opens over something else, or by itself. **Remember on this computer** comes with the keychain.
+
+| `ssh` asks for | What the app offers |
+|---|---|
+| A password | The field, and "Remember on this computer" |
+| The passphrase of a key | The same, and **Go on without this key**, because `ssh` then tries the next one |
+| Anything else, such as a code | The field only. A code works once, so it is never kept |
+| Whether to trust a new machine | `ssh`'s own text with the fingerprint, and **Don't connect** or **Trust this machine**. Enter means no |
+| Touching a security key | A note without a field. It goes away when `ssh` has what it needs |
+
+A question from another machine is shown as plain text, with at most 1,000 characters, and with the machine's name from `ssh`. What the machines said before, such as "Enter the code from your app", stands above it.
+
+After you trust a machine, `ssh` itself notes that in your `known_hosts` file, as in a terminal. A changed key is still refused.
+
+**When it asks**
+
+- Only in an attempt that you started: Connect, Try now, Test or Install. Opening the app doesn't count.
+- When the connection is lost, the app connects again with the answers it has in memory. If something is missing, it ends that attempt, shows "Needs your password" on that server, and doesn't try again by itself.
+- A kept answer is given once in each attempt. If it was wrong, the app forgets it and asks you.
+- `ssh` asks for a password three times. Then the attempt is over, and only you can start another. So the app can't lock an account by itself.
+- **Cancel ends `ssh`.** Closing only the question isn't enough: `ssh` would send an empty password, which counts as a failed login.
+
+**Where answers are kept**
+
+- **In memory,** until the app closes. They belong to the address with its jumps and to the exact question. So Test, Install and Connect ask once, and another address never gets them. Only passwords and passphrases are kept. For questions from another machine, that means only those that just say "Password:".
+- **In the keychain,** if you choose it, and only after the login worked. Removing the server, changing its address, or **Forget password** in its form deletes it.
+
+| System | How |
+|---|---|
+| macOS | The system's own functions for the keychain. Not the `security` command: it can take a password through its input, but then every program of yours could read it back without a question. That includes commands that a model runs |
+| Linux | `secret-tool`, which reads the password from its input. Without it, or without a keychain service, the choice isn't shown. There, your other programs can read an open keychain |
+
+On a Mac, our builds aren't signed yet. So macOS will probably ask again after each new version whether BloodyHarness may use the entry.
+
+**A setting for this computer:** "Ask me here for passwords", on by default. If it is off, `ssh` gets `BatchMode=yes` and asks nothing, as before, and the app forgets what it kept.
+
+**Safety**
+
+- The answer goes from the app through the socket to `ssh`, and nowhere else. The type that holds it can't be printed, so it can't get into a log or an error by accident. Only the path of the socket is in a variable.
+- There is one socket for as long as the app runs, in a folder in `/tmp` that only you can open. It answers only while a login is under way. Whoever asks must know the secret of that login, which is new for each `ssh` and ends with it. The system must also say that it was started by that same `ssh`. A program that only claims so is refused, also when a process number was used again.
+- A kept password is given once for each login, and only for a question with exactly the same words. A passphrase is given once to each `ssh` of the login, since several may need the same key.
+- What this can't stop is in [decision 0012](../decisions/0012-system-ssh.md).
+- The password isn't overwritten in memory after use. Copies may stay there until the app closes.
+
+**What needs changes**
+
+| Where | What |
+|---|---|
+| `protocol` | A question and its answer in `Servers`, "Needs your answer" as a problem, forgetting an answer, the setting |
+| `client` | The socket, who may ask, reading what `ssh` asks, memory, attempts with and without you |
+| `server` | Its program as `SSH_ASKPASS`, recognised by the variable. It starts nothing else then |
+| `system` | The keychain |
+| `app` | The question on the server's page and in the form, the state in the menu, Forget password |
+
+**Steps:** the way from `ssh` to the app and back, the fingerprint of a new machine and the key file come together. Then the keychain, Mac first.
+
+**Tests**
+
+| With | What |
+|---|---|
+| Real `ssh` and `sshd` on this computer | A key with a passphrase, at the last machine and at a jump: right, wrong, skipped, cancelled. A new host key: yes and no, with a `known_hosts` file of the test |
+| A pretend `ssh` in front of a real one | The whole first connection in the app's screens: an address, the fingerprint, a wrong and a right password, installing, a folder there, a reply, a harness that only the login shell finds. Then a restart with **Log in…** |
+| A pretend `ssh` that starts the real asking program | Passwords, codes, three wrong ones, a jump that pretends to be another machine, long and strange texts, a time limit, an old version |
+| A pretend keychain | Keeping, forgetting, a no from the system. `secret-tool` as a pretend program |
+| All of them | The password is in no file, argument, variable, log or error |
+
+`sshd` can only check a password as administrator, so these are for you to try: a real password login, a real one-time code, the Mac's keychain with its question after an update, a Linux keychain, and a security key.
+
+**Left out for now:** one shared connection for Test, Install and Connect. Without it, a machine that wants a code asks for one each time, about three or four times until the first thread. OpenSSH can share a connection (`ControlMaster`), but then we must look after that process. Worth it if you have such machines.
 
 ### Accounts and keys
 
@@ -160,18 +278,9 @@ Each server has its own accounts, models and keys, in its own files. Settings al
 
 ### What the user sees
 
-```
-┌────────────────┐
-│ build-box    ▾ │   ● This Mac
-│ ● Connected    │   ● build-box
-├────────────────┤   ○ pi          reconnecting
-│ + New thread   │   ─────────────
-│ Thread A  ●    │   + Add server…
-```
+The menu for switching servers is gone since there is [one list for all machines](one-list.md). **Machines**, at the bottom of the sidebar and in ⌘K, lists them all, with their settings, reports and address.
 
-With only this computer there is no menu, just **Add a server…** at the bottom of the sidebar. With more servers, the name of the shown one stands above **New thread**, or in the top strip while the sidebar is hidden. ⌘K has an entry for the servers too.
-
-The menu marks servers with unread threads. **Add a server…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
+**Add a machine…** asks for a name, a host and optional jumps, with **Test** showing each step: reached, logged in, program found, versions match. Hosts from your SSH config aren't listed yet.
 
 ## Security
 
@@ -183,7 +292,7 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 ## Left out for now
 
-- **Add my accounts from...**
+- **Add my accounts from...** The user decided on 2026-12-26 that [no key is copied](one-list.md#who-answers-on-a-new-machine).
 - The quiet offer of a newer build when the protocol version is the same. An update is offered only when the server is too old to talk to.
 - Hosts from your SSH config as suggestions.
 
@@ -223,13 +332,13 @@ The menu marks servers with unread threads. **Add a server…** asks for a name,
 
 | Risk | Plan |
 |---|---|
-| Some Linux systems end all of a user's programs at logout, including our server | Test on common systems. If it happens, explain `loginctl enable-linger`. Starting at login solves it properly |
+| Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
 | The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
-| Waiting for a program wakes the app 50 times a second for each remote server | Measure the power use. Blood offers no way to wait for both a program and the app |
+| Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. A quiet connection wakes every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |
 
 ## Questions for you
 
-1. **Is it fine that you must trust a new machine once in a terminal,** rather than in the app? Recommended: yes. It keeps that decision with `ssh`.
-2. **Which small devices matter to you?** Recommended: 64-bit only.
+1. **Which small devices matter to you?** Recommended: 64-bit only.
+2. **Do you have machines that ask for one-time codes?** If so, we should add the shared connection early.

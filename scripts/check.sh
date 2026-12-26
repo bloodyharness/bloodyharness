@@ -29,7 +29,7 @@ blood check >"$work/check.log" 2>&1
 report check $?
 
 # These don't affect each other. The end-to-end tests need the build.
-blood test --skip-tag e2e --skip-tag real --skip-tag explore >"$work/tests.log" 2>&1 &
+blood test --skip-tag e2e --skip-tag alone --skip-tag real --skip-tag explore >"$work/tests.log" 2>&1 &
 tests=$!
 { scripts/build.sh && blood build packages/mock_harness --release -o build/mock-harness; } >"$work/build.log" 2>&1
 built=$?
@@ -44,6 +44,10 @@ if [ $built -eq 0 ]; then
 fi
 wait $tests; report tests $?
 if [ $built -eq 0 ]; then
+    # These measure time. Beside the tests above they would measure how busy this computer is.
+    BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
+        blood test --tag alone --show-output --timeout 120 >"$work/alone.log" 2>&1
+    report alone $?
     # Programs of others, such as OpenCode, if they are installed. They need much of the computer to start, so they
     # have it to themselves.
     BLOODYHARNESS_SERVER="$work/bloodyharness-server" BLOOD_NO_VERDICT_CACHE=1 \

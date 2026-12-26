@@ -6,10 +6,11 @@ priv const READ_BYTES: u64 = 65536u64
 priv const ERROR_BYTES: u64 = 2048u64
 /// How long to wait for a program's last words, and for it to end by itself.
 priv const LAST_WORDS_NS: u64 = 200000000u64
-/// How often a waiting connection to a program looks for commands to send. std offers nothing that
-/// waits for a program's output and for us at once. While waiting for a program it wakes this
-/// often anyway.
+/// How often a waiting connection to a program looks around while that can't wait: during the login, and while the
+/// program isn't ready for more input. Without a named pipe, always.
 priv const PROGRAM_TURN_NS: u64 = 20000000u64
+/// How often it empties the program's error output otherwise. Nothing else needs it to wake up.
+priv const QUIET_TURN_NS: u64 = 5000000000u64
 
 /// Holds either a socket or a program.
 struct Wire {
@@ -18,6 +19,9 @@ struct Wire {
     awaits_room: bool = false
     /// At most one. It is a list because what an `Option` holds can't be changed in place.
     program: Vec<std.sys.IoChild>
+    /// The program's output, if it goes through a named pipe that the poller watches. std can't wait for the output of
+    /// an `IoChild` and for the app at once.
+    output: Option<std.os.Fd> = .None
     name: str = ""
     /// The end of the program's error output.
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -25,10 +29,10 @@ struct Wire {
 
 fn Wire.of_socket(move fd: std.os.Fd) -> Wire { Wire { socket: .Some(move fd), program: Vec.new_linear<std.sys.IoChild>() } }
 
-fn Wire.of_program(move child: std.sys.IoChild, name: str) -> Wire {
+fn Wire.of_program(move child: std.sys.IoChild, name: str, move output: Option<std.os.Fd> = .None) -> Wire {
     let program = Vec.new_linear<std.sys.IoChild>()
     program.push_linear(move child)
-    Wire { socket: .None, program: move program, name: name.clone() }
+    Wire { socket: .None, program: move program, output: move output, name: name.clone() }
 }
 
 @derive(Copy, Eq)
@@ -55,9 +59,9 @@ fn Wire.write(mut w: Wire, mut output: std.bytes.Bytes) -> Moved needs { std.sys
 }
 
 /// Reads what has arrived, waiting for it if there is none. The wait ends early when the link wants
-/// attention, `until` passes, or there is room to write again.
-fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes, mut worker: Worker, until: Option<u64>, awaits_room: bool) -> Moved
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+/// attention, `until` passes, or there is room to write again. `in_login` while `ssh` may have something to ask.
+fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes, mut worker: Worker, until: Option<u64>, awaits_room: bool, in_login: bool) -> Moved
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     if w.socket is .Some(fd) {
         let first = receive(fd, mut into)
         if first != .Nothing { return first }
@@ -70,14 +74,25 @@ fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes, mut worker: Worker, until: 
         worker.wait(until)
         return receive(fd, mut into)
     }
-    let time = std.num.min(worker.time_left(until) ?? PROGRAM_TURN_NS, PROGRAM_TURN_NS)
-    let result = moved(try w.program[0].read_stdout_within(mut into, time))
+    let result: Moved = if w.output is .Some(fd) {
+        let first = receive_piped(fd, mut into)
+        if first == .Nothing {
+            let turn = std.sys.Clock.now() + (if in_login || awaits_room { PROGRAM_TURN_NS } else { QUIET_TURN_NS })
+            worker.wait(.Some(std.num.min(until ?? turn, turn)))
+            first = receive_piped(fd, mut into)
+        }
+        first
+    } else {
+        moved(try w.program[0].read_stdout_within(mut into, std.num.min(worker.time_left(until) ?? PROGRAM_TURN_NS, PROGRAM_TURN_NS)))
+    }
     let _ = w.program[0].read_stderr_within(mut w.errors, 0) ?? 0
     w.keep_end()
     result
 }
 
 priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Net } { moved(try std.sys.Net.recv_upto(fd, mut into, READ_BYTES)) }
+
+priv fn receive_piped(fd: std.os.Fd, mut into: std.bytes.Bytes) -> Moved needs { std.sys.Fs } { moved(try std.sys.Fs.read_some(fd, mut into)) }
 
 fn moved(result: Result<u64, std.sys.IoError>) -> Moved {
     match result {
@@ -104,7 +119,8 @@ fn Wire.close(move w: Wire, move why: Ending, machines: Vec<str>) -> Ending need
         }
         exit = w.program[0].wait_within(until.saturating_sub(std.sys.Clock.now())) ?? .None
     }
-    let Wire { socket, program, name, errors, .. } = move w
+    let Wire { socket, program, output, name, errors, .. } = move w
+    if move output is .Some(fd) { std.sys.Net.close(move fd) ?? () }
     for child in move program { std.sys.IoChild.abort(move child) }
     if move socket is .Some(fd) { std.sys.Net.close(move fd) ?? (); return why }
     let how = match exit {
