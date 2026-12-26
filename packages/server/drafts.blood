@@ -36,8 +36,8 @@ fn Core.set_draft(core: Core, work: Work, id: str, draft: protocol.Draft, writer
 /// For a thread that doesn't exist yet.
 fn Core.set_new_draft(core: Core, work: Work, project_id: Option<str>, draft: protocol.Draft, writer: str) needs { protocol.Store, std.sys.Clock } fails { protocol.Error } {
     core.check_draft(draft)?
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.projects.acquire(1)
+    defer core.projects.release(1)
     if project_id is .Some(id) { let _ = find_project(id)? }
     let now = std.sys.Clock.now()
     core.state.with({ mut s =>
@@ -60,49 +60,54 @@ fn State.shown(s: State, t: protocol.Thread) -> protocol.Thread {
     thread
 }
 
+/// Writes what changed. With `again`, whatever couldn't be written is tried again later.
 fn Core.save_drafts(core: Core, again: bool) needs { protocol.Store, std.sys.Clock } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
-    core.save_drafts_held(again)
-}
-
-/// Writes what changed. With `again`, whatever couldn't be written is tried again later. The caller holds
-/// `editing`.
-fn Core.save_drafts_held(core: Core, again: bool) needs { protocol.Store, std.sys.Clock } {
-    let new: Option<Vec<protocol.NewDraft>> = .None
-    let drafts = core.state.with({ mut s =>
-        if s.new_drafts_unsaved { new = .Some(s.new_drafts.clone()); s.new_drafts_unsaved = false }
-        std.mem.replace(mut s.drafts, Map.new<str, protocol.Draft>())
-    })
-    let late = Map.new<str, protocol.Draft>()
-    for id in drafts.keys() { if drafts.lookup(id) is .Some(d) && !core.save_draft(id, d) { late.insert(id.clone(), d.clone()) } }
-    let new_failed = if new is .Some(list) { (try protocol.Store.save_new_drafts(list)).is_err() } else { false }
-    if !again || (late.is_empty() && !new_failed) { return }
+    let late = false
+    for id in core.state.with({ mut s => [id.clone() for id in s.drafts.keys()] }) { late = !core.save_draft(id) || late }
+    late = !core.save_new_drafts() || late
+    if !again || !late { return }
     let now = std.sys.Clock.now()
-    core.state.with({ mut s =>
-        // One that was typed meanwhile is newer.
-        for id in late.keys() { if late.lookup(id) is .Some(d) && !s.drafts.contains(id) { s.drafts.insert(id.clone(), d.clone()) } }
-        if new_failed { s.new_drafts_unsaved = true }
-        s.drafts_due(now, DRAFT_RETRY_NS)
-    })
+    core.state.with({ mut s => s.drafts_due(now, DRAFT_RETRY_NS) })
     core.waker.wake()
 }
 
-/// False when it is worth trying again.
-priv fn Core.save_draft(core: Core, id: str, d: protocol.Draft) -> bool needs { protocol.Store } {
-    let active = core.state.with({ mut s =>
-        let .Some(i) = s.find(id) else { return false }
+/// False when that failed.
+priv fn Core.save_new_drafts(core: Core) -> bool needs { protocol.Store } {
+    core.projects.acquire(1)
+    defer core.projects.release(1)
+    let new = core.state.with({ mut s => if std.mem.replace(mut s.new_drafts_unsaved, false) { Option.Some(s.new_drafts.clone()) } else { Option.None } })
+    let .Some(list) = new else { return true }
+    if (try protocol.Store.save_new_drafts(list)).is_ok() { return true }
+    core.state.with({ mut s => s.new_drafts_unsaved = true })
+    false
+}
+
+/// False when it is worth trying again. Holding the thread, so that whoever opens it finds the draft in memory or in
+/// the file.
+priv fn Core.save_draft(core: Core, id: str) -> bool needs { protocol.Store } {
+    core.hold(id)
+    defer core.let_go(id)
+    let (draft, active) = core.state.with({ mut s =>
+        let .Some(d) = s.drafts.lookup(id) else { return (Option<protocol.Draft>.None, false) }
+        let _ = s.drafts.remove(id)
+        let .Some(i) = s.find(id) else { return (Option.Some(d), false) }
         if s.active[i].thread.draft != d.text || s.active[i].thread.draft_places != d.places { s.active[i].thread.draft = d.text.clone(); s.active[i].thread.draft_places = d.places.clone(); s.active[i].unsaved = true }
-        true
+        (Option.Some(d), true)
     })
+    let .Some(d) = draft else { return true }
     // Otherwise the reply saves it.
     if active { core.save_waiting(id); return true }
-    try {
+    let saved = try {
         let thread = load_thread(id)?
-        if thread.draft == d.text && thread.draft_places == d.places { return true }
-        thread.draft = d.text.clone()
-        thread.draft_places = d.places.clone()
-        protocol.Store.save_thread(thread)?
-        true
-    } catch { e => e.kind == .NotFound }
+        if thread.draft != d.text || thread.draft_places != d.places {
+            thread.draft = d.text.clone()
+            thread.draft_places = d.places.clone()
+            protocol.Store.save_thread(thread)?
+        }
+    }
+    let .Err(e) = saved else { return true }
+    if e.kind == .NotFound { return true }
+    // One that was typed meanwhile is newer.
+    core.state.with({ mut s => if !s.drafts.contains(id) { s.drafts.insert(id.clone(), d.clone()) } })
+    false
 }

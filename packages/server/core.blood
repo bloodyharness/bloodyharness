@@ -1,9 +1,10 @@
 /// Everything the server does, without sockets: clients' commands go in through [[Core.begin]] and
 /// [[Core.run_next]], answers and events come out through [[Core.take]].
 ///
-/// Three locks, always taken in this order:
-/// - `editing` is held across file work by anything that changes accounts, or changes which replies
-///   are active. So whoever holds it sees files and memory agree.
+/// These locks, always taken in this order. docs/architecture/concurrency.md says who needs which.
+/// - Each thread has its own, held across file work by whatever changes it or starts or ends its reply. See
+///   [[Core.hold]].
+/// - `Core.accounts`, and then `Core.projects`, for what those say.
 /// - `Active.saving` is held while one working thread's file is written.
 /// - `state` is held only for moments, never during file or network work. Events are numbered and
 ///   queued under it, so a snapshot taken under it matches its event number exactly.
@@ -97,6 +98,8 @@ struct Active {
     saving: std.sync.Shared<std.sync.Semaphore>
     /// Its last save has begun. Nothing may change it any more.
     ended: bool = false
+    /// It is being stopped, so its task adds nothing more. See [[Core.halt]].
+    halted: bool = false
     /// What every step sends, apart from the messages.
     base: protocol.ChatRequest
     /// Requests made since the user last sent, retried or continued.
@@ -191,6 +194,9 @@ struct State {
     active: Vec<Active> = Vec.new_linear<Active>()
     /// Threads that are compacted without a reply.
     idle: Vec<Idle> = Vec.new_linear<Idle>()
+    locks: Vec<ThreadLock> = Vec.new_linear<ThreadLock>()
+    /// Threads on which a reply is about to start. See [[Core.take_place]].
+    starting: Vec<str> = []
     outboxes: Vec<Outbox> = []
     jobs: Vec<Job> = []
     /// How many of `jobs` have no task yet.
@@ -247,7 +253,12 @@ struct State {
 
 pub struct Core {
     state: std.sync.Mutex<State>
+    /// From before threads had locks of their own. Taken before all others, by parts that still need to move.
     editing: std.sync.Semaphore
+    /// Held across file work by whatever changes accounts, their keys and models, or harness entries.
+    accounts: std.sync.Semaphore
+    /// Held across file work by whatever changes projects, settings, saved prompts or the drafts of new threads.
+    projects: std.sync.Semaphore
     /// Held while the list of terminals is written, so that an old one never lands on a newer one.
     noting_terminals: std.sync.Semaphore
     /// Wakes the connection loop after anything it should look at.
@@ -276,6 +287,8 @@ pub fn Core.new(move waker: std.sys.Waker, folders: Folders) -> Core needs { pro
         folders: folders.clone()
         state: std.sync.Mutex.new(move state)
         editing: std.sync.Semaphore.new(1)
+        accounts: std.sync.Semaphore.new(1)
+        projects: std.sync.Semaphore.new(1)
         noting_terminals: std.sync.Semaphore.new(1)
         names: std.sync.Mutex.new(.None)
         waker: move waker
@@ -288,9 +301,10 @@ pub fn Core.release(move core: Core) {
     let Core { state, waker, slow_cancel, names, .. } = move core
     let _ = std.sync.Mutex.into_inner(move names)
     slow_cancel.close()
-    let State { active, idle, terminals: open, .. } = std.sync.Mutex.into_inner(move state)
+    let State { active, idle, locks, terminals: open, .. } = std.sync.Mutex.into_inner(move state)
     active.drain_with({ move a => a.close() })
     idle.drain_with({ move i => i.close() })
+    locks.drain_with({ move l => l.close() })
     open.drain_with({ move t => t.close() })
     waker.release()
 }
@@ -548,8 +562,8 @@ pub fn Core.settings(core: Core) -> protocol.Settings { core.state.with({ mut s 
 
 priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) needs { protocol.Store } fails { protocol.Error } {
     if settings.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
-    core.editing.acquire(1)
-    defer core.editing.release(1)
+    core.projects.acquire(1)
+    defer core.projects.release(1)
     check_instructions(settings.instructions ?? "")?
     if settings.terminal is .Some(t) { check_terminal_settings(t)? }
     let new = settings.clone()
@@ -567,12 +581,17 @@ priv fn Core.shown_settings(core: Core) -> protocol.Reply needs { protocol.Store
 }
 
 /// The good copy was in use already, so only the list of problems changes. The store refuses any path
-/// that isn't on it.
+/// that isn't on it, and lets nothing else write the file meanwhile.
 priv fn Core.restore_file(core: Core, work: Work, path: str) needs { protocol.Store } fails { protocol.Error } {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
     protocol.Store.restore(path)?
     core.answer(work, core.shown_settings())
+}
+
+/// Does something short while no project and no setting changes.
+fn Core.with_projects<R>(core: Core, act: || -> R) -> R {
+    core.projects.acquire(1)
+    defer core.projects.release(1)
+    act()
 }
 
 /// Refuses new replies, and cancels the active ones and everything else that waits on a provider.
@@ -590,18 +609,14 @@ pub fn Core.stop(core: Core, reason: protocol.StopReason) {
     core.waker.wake()
 }
 
-/// Lets the active replies finish first. `editing` keeps a reply that is just starting from being
-/// overlooked.
+/// Lets the active replies finish first, also those that are just starting.
 priv fn Core.stop_when_quiet(core: Core, work: Work) {
-    core.editing.acquire(1)
-    defer core.editing.release(1)
     core.state.with({ mut s => s.quiet = true })
     core.answer(work, .Done)
     core.stop_if_quiet()
 }
 
-/// A reply that waits for the user doesn't hold it up, because that could take forever. The caller holds
-/// `editing`.
+/// A reply that waits for the user doesn't hold it up, because that could take forever.
 fn Core.stop_if_quiet(core: Core) { if core.state.with({ mut s => s.quiet && s.busy() == 0 }) { core.stop(.Asked) } }
 
 priv fn welcome_reply() -> protocol.Reply { .Welcome { version: protocol.VERSION, server: "bloodyharness-server $VERSION", features: [protocol.CAN_PROJECTS, protocol.CAN_VERSIONS, protocol.CAN_VIEW, protocol.CAN_QUEUE, protocol.CAN_USAGE, protocol.CAN_ARCHIVE, protocol.CAN_SEARCH, protocol.CAN_EXPORT, protocol.CAN_DRAFTS, protocol.CAN_INSTRUCTIONS, protocol.CAN_COMPACT, protocol.CAN_HARNESSES, protocol.CAN_FILES, protocol.CAN_PROMPTS, protocol.CAN_TITLES, protocol.CAN_TERMINAL] } }
@@ -631,11 +646,14 @@ fn State.outbox(s: State, client: u64) -> Option<u64> { s.outboxes.find_index({ 
 
 fn State.find(s: State, thread_id: str) -> Option<u64> { s.active.find_index({ a => a.thread.id == thread_id }) }
 
-/// The replies that work, or will as soon as there is room.
-fn State.busy(s: State) -> u64 { s.active.count({ a => a.stage != .Waiting }) + s.idle.len() }
+/// The replies that work, are about to start, or will go on as soon as there is room.
+fn State.busy(s: State) -> u64 { s.active.count({ a => a.stage != .Waiting }) + s.idle.len() + s.starting.len() }
 
-/// The active reply with this message ID, unless it has ended.
-fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }
+/// The active reply with this message ID, unless it has ended or is being stopped.
+fn State.find_reply(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && !a.halted && a.thread.messages[a.reply()].id == reply_id }) }
+
+/// The same, also when it is being stopped: for saving and ending it.
+fn State.find_unended(s: State, reply_id: str) -> Option<u64> { s.active.find_index({ a => !a.ended && a.thread.messages[a.reply()].id == reply_id }) }
 
 fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work, .Reply { id: work.id, reply: reply.clone() }) }
 

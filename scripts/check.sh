@@ -11,6 +11,10 @@ end_servers() { pkill -9 -f "$work/" 2>/dev/null; }
 trap 'end_servers; rm -rf "$work"' EXIT
 trap 'exit 1' INT TERM HUP
 
+# What is checked: the committed files and the compiler. Empty if something isn't committed.
+subject() { [ -z "$(git status --porcelain)" ] && echo "$(git rev-parse 'HEAD^{tree}') $(blood --version)"; }
+before=$(subject)
+
 failed=""
 # Prints one part's output, then notes whether it failed. $1: name, $2: exit status.
 report() {
@@ -57,4 +61,6 @@ if [ -n "$failed" ]; then
     echo "FAIL:$failed"
     exit 1
 fi
+# So that exactly the same needn't be checked again before it is published. See update-latest.sh.
+if [ -n "$before" ] && [ "$(subject)" = "$before" ]; then echo "$before" >"$(git rev-parse --git-common-dir)/bloodyharness-checked"; fi
 echo "PASS"

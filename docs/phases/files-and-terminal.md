@@ -15,6 +15,10 @@ See and change a project's files, and use a real terminal, in the app. Both work
 - [ ] **What the model changed** is marked in the tree, with its difference, and can be undone as in the cards.
 - [ ] **From file to message:** put a file or some lines into the message box, and open a file from a tool card at the right line.
 - [ ] Changes from outside appear by themselves.
+- [ ] **Preview** (asked for on 2026-12-26): Markdown as a page, with a switch to its text; pictures; the pages of a PDF. What can't be shown says so and can be opened in another app.
+- [ ] **Expand the panel** (asked for on 2026-12-26) over the conversation and back, by a button and a key, so that a project's files can be managed with room.
+
+Every button, menu entry and key has a test that uses the mouse or keyboard where it is drawn. The first release of the panel had four buttons under another layer that took their clicks, and tests that sent the messages directly didn't notice.
 
 ## Terminal
 
