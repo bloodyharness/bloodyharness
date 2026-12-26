@@ -180,6 +180,79 @@ test "the real Codex, in a box and without an account" {
     }
 }
 
+priv fn hire(task: str) -> str { "call multi_agent_v1.spawn_agent {\"message\":${std.json.encode(task)}}" }
+
+/// An MCP server with one tool, which writes nothing.
+priv const NOTES: str = r#"$| = 1;
+while (<STDIN>) {
+  next unless /"id":(\d+)/; my $id = $1; my $r = '{}';
+  if (/"method":"initialize"/) { $r = '{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}' }
+  elsif (/"method":"tools\/list"/) { $r = '{"tools":[{"name":"write","description":"Writes a note","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}},"annotations":{"readOnlyHint":false,"destructiveHint":true}}]}' }
+  elsif (/"method":"tools\/call"/) { $r = '{"content":[{"type":"text","text":"Written"}]}' }
+  print qq({"jsonrpc":"2.0","id":$id,"result":$r}\n);
+}
+"#
+
+@tag("real")
+test "MCP servers and subagents of the real Codex" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.real_codex(mock.base_url())? else { return }
+            std.sys.write_text("${home.path}/cx/notes.pl", NOTES)?
+            std.sys.write_text("${home.path}/cx/codex/config.toml", "${CODEX_CONFIG.replace("@URL@", mock.base_url())}\n[mcp_servers.notes]\ncommand = \"/usr/bin/perl\"\nargs = [\"${home.path}/cx/notes.pl\"]\n\n[mcp_servers.gone]\ncommand = \"/nothing/here\"\n")?
+            let server = home.serve_with("TMPDIR='${home.path}/cx/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.patience = START
+            let entry = c.save_harness(protocol.HarnessEntry { name: "Codex", kind: .Codex, program })?
+            let project = c.add_project("${home.path}/p", .None)?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project) })? else { assert false; return }
+            let id = thread.id.clone()
+            // Once, although Codex tries again with each message.
+            assert harness_calls(c.chat(id, "Hi")?).any({ x => x.title == "The MCP server gone didn't start" })
+            assert harness_calls(c.chat(id, "Hi")?).is_empty()
+
+            let write = "call mcp__notes.write {\"text\":\"hi\"}"
+            for (answer, outcome) in [(protocol.Answer.Refuse { note: "" }, protocol.ToolOutcome.Refused), (.Allow, .Done), (.Choose { id: "acceptForSession" }, .Done)] {
+                c.say(id, write)?
+                let call = c.question(id)?
+                let shown = c.detail(id, call)?
+                assert ok("$shown".contains("notes: write") && "$shown".contains("Writes a note") && !shown.cut && shown.choices.len() == 3, "$shown")
+                c.answer_tool(id, call, answer.clone())?
+                c.wait_finished(id)?
+                let m = last_message(c.open_thread(id)?)
+                assert ok(outcomes_of(m) == [outcome] && harness_calls(m)[0].title == "notes: write", "$m")
+            }
+            // It asks no more in this session.
+            assert results_of(c.chat(id, write)?) == ["Written"]
+
+            // The subagent asks when Codex itself has finished. Its call and its answer belong to the reply.
+            let ask = "call exec_command {\"cmd\":\"echo yes >helped\",\"sandbox_permissions\":\"require_escalated\",\"justification\":\"May I?\"}"
+            c.say(id, hire(ask))?
+            let call = c.question(id)?
+            assert ok("${c.detail(id, call)?}".contains("Subagent "), "${c.detail(id, call)?}")
+            c.answer_tool(id, call, .Allow)?
+            c.wait_finished(id)?
+            let m = last_message(c.open_thread(id)?)
+            assert ok(outcomes_of(m) == [.Done, .Done] && harness_calls(m)[0].title.starts_with("Start subagent ") && results_of(m)[0].contains("This is what I got back"), "$m")
+            assert home.says("cat p/helped") == "yes"
+
+            // Stop ends what a subagent does, also when Codex itself has finished.
+            let _ = c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .None, mode: .Some("full") })?
+            c.say(id, hire("call exec_command {\"cmd\":\"echo $$$$ >pid; exec sleep 60\"}"))?
+            assert home.status("for i in 1 2 3 4 5 6 7 8 9 10; do [ -s p/pid ] && exit; sleep 1; done; exit 1")? == 0
+            assert c.state_of(id)? == .Working
+            let _ = c.ask(.StopReply { thread_id: id.clone() })?
+            c.wait_ended(id)?
+            assert ok(last_message(c.open_thread(id)?).status == .Stopped && wait_gone(home, home.says("cat p/pid")), "a subagent after Stop")
+            assert c.chat(id, "Hi")?.status == .Complete && c.is_unbroken()
+        })?
+    }
+}
+
 @tag("real")
 test "the real Codex goes on with a conversation after kill -9" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

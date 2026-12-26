@@ -15,6 +15,8 @@ enum CodexLine {
     Refusal { id: u64, message: str },
     /// `id` is JSON, and goes back as it came.
     MayI { id: str, thread: str, asked: CodexAsked },
+    /// An MCP server wants to know something.
+    Form { id: str, thread: str, form: CodexForm },
     /// A request that we don't know, or can't read.
     Unknown { id: str, method: str },
     News { thread: str, news: CodexNews },
@@ -36,6 +38,12 @@ enum CodexNews {
     WholeText { item: str, text: str },
     WholeThinking { item: str, text: str },
     Call { call: CallChange },
+    /// A call that has to do with subagents.
+    Team { call: CallChange, act: TeamAct, members: Vec<CodexMember> },
+    /// A conversation isn't in use any more.
+    Gone,
+    /// An MCP server is ready, when `trouble` is empty, or didn't start.
+    Server { name: str, trouble: str },
     Plan { steps: Vec<protocol.PlanStep> },
     /// `last` is that of one request to the model, and `total` counts all tokens of the conversation.
     Usage { turn: str, last: protocol.Usage, total: u64, context: Option<protocol.ContextUse> },
@@ -44,12 +52,35 @@ enum CodexNews {
     Other,
 }
 
+/// What a call does with subagents. The first two give them work.
+@derive(Copy, Eq, Show)
+enum TeamAct { Start, Write, Resume, Wait, Stop, End, List }
+
+/// A subagent, by its conversation. `name` is empty when it isn't said.
+@derive(Eq, Show)
+struct CodexMember { thread: str, name: str = "" }
+
+/// What an MCP server asks. A page to open has an address instead of fields.
+@derive(Eq, Show)
+struct CodexForm {
+    server: str
+    text: str
+    page: str = ""
+    fields: Vec<FormField> = []
+    /// What it asks besides, and does without.
+    left_out: Vec<str> = []
+    /// Why it can't be answered here, or nothing.
+    trouble: str = ""
+}
+
 /// What an answer has to look like.
 @derive(Eq, Show)
 enum CodexAnswer {
     Decision,
     /// The rights that it asks for, as JSON.
     Rights { asked: str },
+    /// To let an MCP server's tool run.
+    Permit,
 }
 
 /// A question.
@@ -58,6 +89,8 @@ struct CodexAsked {
     /// What it says about its call. For a change of files, that is only in the call.
     call: CallChange
     is_change: bool = false
+    /// The MCP server and its tool that it is about, as in the title of their call.
+    tool: str = ""
     answer: CodexAnswer = .Decision
     choices: Vec<protocol.AnswerChoice>
 }
@@ -155,9 +188,20 @@ fn codex_answer(id: str, kind: CodexAnswer, choice: Option<str>, stops: bool) ->
         .Decision => "{\"decision\":\"${if !chosen.is_empty() { chosen } else if stops { CANCEL.clone() } else { DECLINE.clone() }}\"}"
         // No rights are a no.
         .Rights { asked } => if chosen.is_empty() { "{\"permissions\":{},\"scope\":\"turn\"}" } else { "{\"permissions\":$asked,\"scope\":\"${if chosen == ACCEPT_SESSION { "session" } else { "turn" }}\"}" }
+        // It could be remembered for ever too, but that would change the user's own Codex settings.
+        .Permit => if chosen.is_empty() { "{\"action\":\"${if stops { CANCEL } else { DECLINE }}\"}" } else { "{\"action\":\"accept\"${if chosen == ACCEPT_SESSION { ",\"_meta\":{\"persist\":\"session\"}" } else { "" }}}" }
     }
     "{\"id\":$id,\"result\":$result}\n"
 }
+
+/// The answers to all fields of a form, by their names. `.None` gives none.
+fn codex_form_answer(id: str, answers: Option<Vec<(str, str)>>, stops: bool) -> str {
+    let result = if answers is .Some(all) { "{\"action\":\"accept\",\"content\":{${std.text.join([("${std.json.encode(k)}:$v") for (k, v) in all], ",")}}}" } else { "{\"action\":\"${if stops { CANCEL } else { DECLINE }}\"}" }
+    "{\"id\":$id,\"result\":$result}\n"
+}
+
+/// For what Codex knows of a conversation, such as the name of a subagent.
+fn codex_read_params(thread: str) -> str { "{\"threadId\":${std.json.encode(thread)},\"includeTurns\":false}" }
 
 fn codex_refusal(id: str) -> str { "{\"id\":$id,\"error\":{\"code\":$NO_SUCH_METHOD,\"message\":\"BloodyHarness can't do this\"}}\n" }
 
@@ -181,8 +225,10 @@ fn read_codex(bytes: [u8], folder: str) -> CodexLine {
         if !is_fit_id(i) { return .Other }
         let raw = std.text.from_utf8_lossy(i.raw_bytes())
         let .Some(params) = n.get("params") else { return .Unknown { id: raw, method } }
+        let thread = text_at(params, "threadId", MAX_ID)
+        if method == "mcpServer/elicitation/request" && !is_permit(params) { return if read_codex_form(params) is .Some(form) { .Form { id: raw, thread, form } } else { .Unknown { id: raw, method } } }
         let .Some(asked) = read_codex_question(method, params, folder) else { return .Unknown { id: raw, method } }
-        return .MayI { id: raw, thread: text_at(params, "threadId", MAX_ID), asked }
+        return .MayI { id: raw, thread, asked }
     }
     let .Some(params) = n.get("params") else { return .Other }
     .News { thread: text_at(params, "threadId", MAX_ID), news: read_codex_news(method, params) }
@@ -196,6 +242,22 @@ priv fn read_codex_news(method: str, p: std.json.DocNode) -> CodexNews {
         "item/reasoning/summaryTextDelta" => .Thinking { item: text_at(p, "itemId", MAX_ID), text: whole_text(p, "delta") }
         // A new part of the same thoughts.
         "item/reasoning/summaryPartAdded" => .Thinking { item: text_at(p, "itemId", MAX_ID), text: if count(p.get("summaryIndex")) > 0 { "\n\n" } else { "" } }
+        "item/mcpToolCall/progress" => { let said = whole_text(p, "message"); if said.is_empty() { .Other } else { .Output { item: text_at(p, "itemId", MAX_ID), text: "$said\n" } } }
+        "mcpServer/startupStatus/updated" => {
+            let name = line_at(p, "name")
+            if name.is_empty() { return .Other }
+            match text_at(p, "status", 100) {
+                "ready" => .Server { name, trouble: "" }
+                "failed" => {
+                    let trouble = text_at(p, "error", 4000)
+                    let reason = line_at(p, "failureReason")
+                    .Server { name, trouble: if trouble.is_empty() { "It didn't say why. $reason" } else if reason.is_empty() { trouble } else { "$trouble ($reason)" } }
+                }
+                _ => .Other
+            }
+        }
+        "thread/closed" => .Gone
+        "thread/status/changed" => if p.get("status") is .Some(s) && text_at(s, "type", 100) is "notLoaded" | "systemError" { .Gone } else { .Other }
         "item/commandExecution/outputDelta" => .Output { item: text_at(p, "itemId", MAX_ID), text: whole_text(p, "delta") }
         "item/started" => if p.get("item") is .Some(i) { read_codex_item(i, false) } else { .Other }
         "item/completed" => if p.get("item") is .Some(i) { read_codex_item(i, true) } else { .Other }
@@ -277,21 +339,44 @@ priv fn read_codex_item(i: std.json.DocNode, is_done: bool) -> CodexNews {
         }
         "webSearch" => {
             let query = line_at(i, "query")
-            let page = if i.get("action") is .Some(a) { line_at(a, "url") } else { "" }
-            call.title = .Some(if !page.is_empty() { "Open $page" } else if query.is_empty() { "Search the web" } else { "Search the web for $query" })
             call.kind = .Some(.Fetch)
+            call.title = .Some(if query.is_empty() { "Search the web" } else { "Search the web for $query" })
+            if i.get("action") is .Some(a) {
+                let page = line_at(a, "url")
+                let words = line_at(a, "pattern")
+                if !words.is_empty() { call.title = .Some("Look for $words${if page.is_empty() { "" } else { " in $page" }}") } else if !page.is_empty() { call.title = .Some("Open $page") }
+                // It can ask several things at once.
+                if a.get("queries") is .Some(list) && list.is_array() && list.len() > 1 { call.input = .Some(std.text.join(read_lines(list), "\n")) }
+            }
         }
         "imageView" => { call.title = .Some("Look at a picture"); call.kind = .Some(.Read); call.paths = .Some([line_at(i, "path")]) }
         "collabAgentToolCall" => {
-            call.title = .Some(match text_at(i, "tool", 100) { "spawnAgent" => "Start a subagent", "wait" => "Wait for subagents", "closeAgent" => "End a subagent", "interruptAgent" => "Stop a subagent", "listAgents" => "List its subagents", "resumeAgent" => "Go on with a subagent", _ => "Write to a subagent" })
             call.kind = .Some(.Think)
             if i.get("prompt") is .Some(p) && p.is_str() { call.input = .Some(tools.visible(raw_text(p, MAX_INPUT))) }
+            let act: TeamAct = match text_at(i, "tool", 100) { "spawnAgent" => .Start, "wait" => .Wait, "closeAgent" => .End, "interruptAgent" => .Stop, "listAgents" => .List, "resumeAgent" => .Resume, _ => .Write }
+            let members = if i.get("receiverThreadIds") is .Some(list) { [CodexMember { thread: t.clone() } for t in read_lines(list) if !t.is_empty()] } else { [] }
+            return .Team { call, act, members }
+        }
+        "subAgentActivity" => {
+            let act: TeamAct = match text_at(i, "kind", 100) { "started" => .Start, "interacted" => .Write, "interrupted" => .Stop, _ => return .Other }
+            let path = line_at(i, "agentPath")
+            let thread = text_at(i, "agentThreadId", MAX_ID)
+            if thread.is_empty() { return .Other }
+            call.kind = .Some(.Think)
+            return .Team { call, act, members: [CodexMember { thread, name: path[(if (try std.text.rfind(path, "/")) is .Ok(at) { at + 1 } else { 0 })..path.len()].clone() }] }
         }
         "contextCompaction" => { call.title = .Some("Shorten the conversation"); call.kind = .Some(.Think) }
         // Such as our own message.
         _ => return .Other
     }
     .Call { call }
+}
+
+priv fn read_lines(list: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = list.elems()
+    while out.len() < MAX_LIST && all.next(list) is .Some(x) { out.push(one_line(x.as_str() ?? "")) }
+    out
 }
 
 /// The text of what an MCP server answered.
@@ -482,6 +567,26 @@ priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Op
             asked.answer = .Rights { asked: std.text.from_utf8_lossy(rights.raw_bytes()) }
             asked.choices = [allow(ACCEPT, "Allow for this reply", .AllowOnce), allow(ACCEPT_SESSION, "Allow for this session", .AllowAlways), allow(DECLINE, "Refuse", .RefuseOnce)]
         }
+        "mcpServer/elicitation/request" => {
+            for k in ["serverName", "mode", "message", "_meta", "requestedSchema"] { common.push(k.clone()) }
+            let .Some(m) = p.get("_meta") else { return .None }
+            let server = line_at(p, "serverName")
+            let tool = line_at(m, "tool_name")
+            if server.is_empty() || tool.is_empty() { return .None }
+            asked.tool = "$server: $tool"
+            asked.answer = .Permit
+            asked.choices = codex_choices(m.get("persist") is .Some(w) && (w.as_str() == .Some("session") || read_lines(w).contains("session")))
+            call.title = .Some(asked.tool.clone())
+            call.name = .Some(tool)
+            call.kind = .Some(.Other)
+            call.input = .Some(if m.get("tool_params") is .Some(a) && !a.is_null() { if a.raw_bytes().len() > MAX_INPUT { r.is_whole = false }; tools.visible(raw_text(a, MAX_INPUT)) } else { "" })
+            text = whole_text(p, "message")
+            let about = whole_text(m, "tool_description")
+            if !about.trim().is_empty() { text.push("\n\nIts server says what it does: $about") }
+            if m.get("tool_annotations") is .Some(a) && is_true(a.get("destructiveHint")) { text.push("\n\nIts server says that it can delete or overwrite things.") }
+            // The arguments come once more, made for people.
+            r.fields(m, ["codex_approval_kind", "persist", "tool_name", "tool_description", "tool_params", "tool_params_display", "tool_annotations"])
+        }
         _ => return .None
     }
     r.fields(p, common)
@@ -491,6 +596,74 @@ priv fn read_codex_question(method: str, p: std.json.DocNode, folder: str) -> Op
     call.partial = !r.is_whole
     asked.call = call
     .Some(asked)
+}
+
+/// Codex uses the same request to ask whether a tool may run, and then it wants nothing else.
+priv fn is_permit(p: std.json.DocNode) -> bool {
+    if p.get("requestedSchema") is .Some(s) && s.get("properties") is .Some(f) && f.is_object() { let all = f.fields(); if all.next(f) is .Some(_) { return false } }
+    p.get("_meta") is .Some(m) && text_at(m, "codex_approval_kind", 100) == "mcp_tool_call"
+}
+
+/// `.None` if it isn't one at all.
+priv fn read_codex_form(p: std.json.DocNode) -> Option<CodexForm> {
+    let form = CodexForm { server: line_at(p, "serverName"), text: whole_text(p, "message") }
+    if form.server.is_empty() { return .None }
+    if form.text.len() > MAX_ASKED { form.trouble = "Its text is too long to show." }
+    match text_at(p, "mode", 100) {
+        "url" => { form.page = text_at(p, "url", MAX_INPUT); return if form.page.is_empty() { .None } else { .Some(form) } }
+        "form" => ()
+        _ => { form.trouble = "It asks in a way that BloodyHarness doesn't know."; return .Some(form) }
+    }
+    let .Some(schema) = p.get("requestedSchema") else { return .None }
+    let needed: Vec<str> = if schema.get("required") is .Some(list) && list.is_array() { read_lines(list) } else { [] }
+    let .Some(list) = schema.get("properties") else { return .Some(form) }
+    let all = list.fields()
+    while list.is_object() && all.next(list) is .Some(f) {
+        let key = f.key_str()
+        let known: Option<FormField> = if form.fields.len() < MAX_FIELDS { read_schema_field(key, f.value) } else { .None }
+        if known is .Some(field) { form.fields.push(field.clone()) } else {
+            let name = line_at(f.value, "title")
+            if name.is_empty() { name = one_line(key) }
+            if needed.contains(one_line(key)) { form.trouble = "It wants something that has to be typed: $name. BloodyHarness can only send a choice." } else if form.left_out.len() < MAX_FIELDS { form.left_out.push(name) }
+        }
+    }
+    .Some(form)
+}
+
+/// One that is answered by a choice, out of a JSON schema as MCP has them. `.None` for any other.
+priv fn read_schema_field(key: str, x: std.json.DocNode) -> Option<FormField> {
+    let f = FormField { key: key.clone(), title: line_at(x, "title"), about: whole_text(x, "description"), kind: .One }
+    if f.title.is_empty() { f.title = one_line(key) }
+    if f.about.len() > MAX_ASKED { return .None }
+    let from = x
+    match text_at(x, "type", 100) {
+        "boolean" => { f.kind = .YesNo; return .Some(f) }
+        "string" => ()
+        "array" => { f.kind = .Several; if count(x.get("minItems")) > 1 { return .None }; from = x.get("items") ?? return .None }
+        _ => return .None
+    }
+    if from.get("enum") is .Some(values) {
+        let names = from.get("enumNames")
+        let n = values.len()
+        if !values.is_array() || n == 0 || n >= MAX_ANSWERS { return .None }
+        for i in 0..n {
+            let value = if values.at(i) is .Some(v) { v.as_str() ?? "" } else { "" }
+            let name = if names is .Some(all) && all.at(i) is .Some(v) { v.as_str() ?? "" } else { "" }
+            if value.is_empty() || value.len() > MAX_LINE || name.len() > MAX_LINE { return .None }
+            f.options.push((value.clone(), one_line(if name.trim().is_empty() { value } else { name })))
+        }
+        return .Some(f)
+    }
+    let .Some(list) = (if from.get("oneOf") is .Some(l) { Option.Some(l) } else { from.get("anyOf") }) else { return .None }
+    if !list.is_array() || list.len() == 0 || list.len() >= MAX_ANSWERS { return .None }
+    let all = list.elems()
+    while all.next(list) is .Some(o) {
+        let value = whole_text(o, "const")
+        let name = whole_text(o, "title")
+        if value.is_empty() || name.trim().is_empty() || name.len() > MAX_LINE { return .None }
+        f.options.push((value, one_line(name)))
+    }
+    .Some(f)
 }
 
 /// Where it would happen, unless that is this machine.
@@ -524,6 +697,12 @@ priv fn json_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(v
 fn read_codex_turn(result: str) -> str {
     let doc = try { std.json.Doc.parse(result)? } catch { _ => return "" }
     if doc.root().get("turn") is .Some(t) { text_at(t, "id", MAX_ID) } else { "" }
+}
+
+/// The name that Codex gave to a subagent, for people.
+fn read_codex_name(result: str) -> str {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return "" }
+    if doc.root().get("thread") is .Some(t) { line_at(t, "agentNickname") } else { "" }
 }
 
 /// The login, and how it is logged in, for people. The rest of the answer is about the account, and none of our business.
