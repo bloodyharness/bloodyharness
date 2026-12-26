@@ -4,19 +4,20 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-1. **[Compacting](phases/compacting.md)** is built. What is left: trying it with a real model and a real Ollama.
-2. **[Small features](phases/small-features.md)** the user missed when testing. Group 1 is released. Pinning, archiving, finding, drafts, export and the macOS app and your own instructions are released.
-3. **[Remote servers](phases/phase-2.md)** are built. They need tests with real machines, and [some parts were left out](phases/phase-2.md#left-out-for-now). [One list for all machines](phases/one-list.md) is built, except for words in some messages and "For: …" in Settings.
-4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
-5. **[Other coding harnesses](phases/harnesses.md)**, once the features now being built are released.
-6. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF is next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
-7. **[Files and terminal](phases/files-and-terminal.md):** seeing files can be built beside the harnesses. The server can run terminals. The app's side comes next.
-8. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
+As of 2026-12-26, in the evening. Released today: one list for all machines, Codex, OpenCode through its own server and going back in it, the Updates page, previews of Markdown and PDF, passwords in the keychain, icons that need no font, and the [Changes tab](phases/changes.md).
+
+1. **The app on Linux:** "Open folder", "keyring", and text that isn't cut off when it is large. Being tested.
+2. **[Other coding harnesses](phases/harnesses.md):** MCP tools, subagents and web search of Codex and Claude Code are being tested. Then undo with files for OpenCode, and "Add to this reply" for a message in the queue.
+3. **[Undo this file](phases/changes.md#undo-this-file)** in the Changes tab. Being built.
+4. **A question that waits across a restart** is asked again. Today the reply ends as stopped. It needs changes in how the store loads unfinished replies, in the shutdown and in the thread list.
+5. **Files by name in a message:** typing `@` offers the project's files, for our own models and for harnesses, on every machine.
+6. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
+7. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
+8. **To be tried with the real thing:** [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
 
 - **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
-- **A test is slow:** "whatever the text size, a long command can be allowed only once its last line was on screen" once took longer than its 30 seconds on a busy computer.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **A crash loses the usage record** of the request that was under way.
 - **A data folder with a long path** (seen with a socket path of 110 characters) leaves the server running without its socket, and it says nothing. The app only reports that no server answers. macOS allows about 103 characters. The server should end with a clear message, or keep its socket somewhere shorter.
@@ -26,7 +27,7 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Never tried
 
-Real provider accounts, Linux, SSH over a real network, and tools used by hand in the real window.
+Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, and Codex and OpenCode with the user's own login.
 
 ## Good to know
 
