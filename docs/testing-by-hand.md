@@ -264,7 +264,7 @@ Try this in a folder that you can lose.
 - [ ] Moving with the arrows, ⌥ and ⌘, selecting with ⇧, Tab and Enter feel like in your editor.
 - [ ] Accents and Nepali input work, and the input popup is at the caret.
 - [ ] Type something, don't save, and quit after two seconds. Start again: the text is there, still unsaved, and the panel lists it under **Unsaved**.
-- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back.
+- [ ] Type something, then change the same file in another editor. Your text stays and a line says "This file changed on disk." **Take the one on disk** and then ⌘Z brings yours back. **Compare** shows what differs, red for the one on disk and green for yours. Escape or **Back to text** goes back, with your text as it was.
 - [ ] Type something into a file such as `.env` and close the window without saving. It asks first.
 - [ ] Let a model change a file with unsaved text of yours, in a project that asks. The question says "You have unsaved changes in this file."
 - [ ] **Settings > General > On this computer > Change…** says how much isn't saved and where it is kept.
@@ -295,6 +295,25 @@ Try this in a folder that you can lose.
 - [ ] Make the panel wider, or expand it: you stay at the same place, and the pages are sharp again after a moment.
 - [ ] A PDF with a password, and a file that only has the name of one, say why they can't be shown. **Show in Finder** leads to the file, from where another app can open it.
 - [ ] A PDF of a project on another machine looks the same.
+
+## New: PDFs in the files panel (Linux)
+
+Not tried on Linux yet: the parts were only tested with programs that stand in for the real ones.
+
+**Without the packages**
+
+- [ ] `which bwrap pdftoppm pdfinfo` says which are there. While `bwrap` or `pdftoppm` is missing, open a PDF: the panel says which package to install, and **Show its folder** opens the file manager. No page is drawn.
+- [ ] Install them, then open the PDF again. The app needs no restart.
+    - Debian, Ubuntu: `sudo apt install poppler-utils bubblewrap`
+    - Fedora: `sudo dnf install poppler-utils bubblewrap`
+    - Arch: `sudo pacman -S poppler bubblewrap`
+
+**With them**
+
+- [ ] The five steps for macOS above, with **Show its folder** in place of Show in Finder.
+- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer, and leave the system's settings as they are.
+- [ ] While you scroll through a long PDF, `ps -ef | grep pdftoppm` shows now and then one that was started by `bwrap`. After closing the file there is none.
+- [ ] From the source: `blood test packages/system --tag real` draws a page with the real programs.
 
 ## New: terminals
 
