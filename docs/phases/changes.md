@@ -61,21 +61,6 @@ When every file has a new time, as after copying a folder, all have to be read: 
 
 The server grew by 0.46 MB on an Apple Silicon Mac.
 
-**A file is never called changed only because we don't run Git's filters.** Git turns some files into something else before it stores them. A file whose size and times are still those in the index is unchanged, and nothing else is asked. For the others, `.gitattributes` and Git's settings decide:
-
-| The file | What we do |
-|---|---|
-| Kept by Git LFS | The commit has only a pointer, with the SHA-256 and size of the real file. We compare those, so the answer is exact. If it has changed, it is listed as "Kept by Git LFS", without a difference |
-| Another `filter`, `ident` or `working-tree-encoding` | Listed apart as "Can't be compared", not as changed |
-| Differs only in line ends, and `text`, `eol` or `core.autocrlf` says that Git converts them | Unchanged |
-| Differs only in line ends, and nothing converts them | Changed, "only line ends" |
-| Differs only in line ends, and the settings can't be read whole, for example because they include another file | "Can't be compared" |
-| Only the right to be run differs, and `core.fileMode` is off | Unchanged |
-
-The tests compare our list with real `git status --porcelain` on repositories that they make. On a copy of this project with six changed files it was the same, too. One difference is on purpose: `git status` lists a file whose size has changed even if only line ends differ that Git converts. `git diff` shows nothing for it, and we don't list it.
-
-Not known yet: how fast the package is and what it adds to the server's size. Step 1 measures both before anything is built on it.
-
 ## Staying up to date
 
 Nothing is looked at while the tab is hidden. While it shows, the server looks again
