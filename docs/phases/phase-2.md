@@ -49,7 +49,7 @@ pub enum Reach {
 }
 ```
 
-Saved in `.bloodyharness/app/servers.json` on the machine with the app. The local server never reads or writes that folder, which keeps one writer per file. `client` owns the code, with the same care for broken files as `store`.
+Saved in `.bloodyharness/app/servers.json` on the machine with the app. The local server never reads or writes that folder, which keeps one writer per file. `client` owns the code, with the same care for broken files as `store`. An entry of a kind that only a newer app knows isn't shown, but stays in the file.
 
 If your SSH config already has the jumps (`ProxyJump`), leave them empty. Logging in from machine to machine, where each holds the key for the next, is possible with `Command`. The machines in the middle can then read the traffic, so the form doesn't offer it.
 
