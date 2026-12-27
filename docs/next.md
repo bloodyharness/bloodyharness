@@ -1,18 +1,17 @@
 # Where we stopped
 
-Work goes on since the evening of 2026-12-25. This page holds the open problems.
+**Parked in the evening of 2026-12-27,** with everything that is finished in `main` and in `build/latest`. This page holds what comes next and the open problems.
 
 ## Next, in this order
 
-As of 2026-12-27, in the late afternoon. Joined for the next release: "Add to this reply" with OpenCode and Codex and a question before they and ACP harnesses run what a project names ([harnesses](phases/harnesses.md)), a Stop that counts only when the harness has stopped, the repairs from two more looks at the [sandbox](phases/sandbox.md), a start that no longer waits for the login shell, repairs for [Linux](phases/linux.md), and the first improvements from a [first look at the app](phases/first-look.md).
+1. **[MCP](phases/mcp.md)** for our own models, step 1: built, on the branch `wave31/mcp-repairs`, not in `main`. A second look found many holes. In the last round, seven ways to name a project's file in a server's command started a changed file without a question (`npm --prefix`, `cd … && npm start`, a folder, `uv --directory`, `make -C`, a space in a path, a variable). The tests are on `wave31/mcp-look`. It joins `main` only after somebody who didn't write it says yes. The branch's own page says where it stopped.
+2. **A smaller server:** begun on `wave30/smaller`, which builds on MCP. With MCP the Linux server had 9.65 of the 10 MB that the user allows, and 8.83 MB there with `--lto full`. Not all tests ran with that.
+3. **Settings in four pages,** and adding files on Linux ([first look](phases/first-look.md), items 2 and 7).
+4. **One OpenCode program for each machine** ([harnesses](phases/harnesses.md)), as a setting that is off at first. Measured: it saves about 300 MB with 3 threads and 1.1 GB with 8.
+5. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.
+6. **To be tried with the real thing:** a Stop in the middle of a real OpenCode or Codex reply, the settings without Save in a real window, the app on a real Linux, a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
-1. **One rule for what a project brings,** Claude Code too, with a setting for each machine: ask, use without asking, or leave out. Being built.
-2. **[MCP](phases/mcp.md)** for our own models, step 1: tools with text and pictures. Built. A second look found holes that are repaired first. Questions from a server and signing in with a browser follow.
-3. **The order of Settings** ([first look](phases/first-look.md)): four pages, everything counts at once, "Limits…", the same switches, and adding files on Linux.
-4. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.
-5. **A smaller server:** with MCP it has 9.65 of 10 MB.
-6. **One OpenCode program for each machine**, as a setting that is off at first, if measuring shows that it saves enough.
-7. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+**Waits for the user's word:** a test that compares the old and the new way of removing a command's temporary folder. It makes and deletes folders of its own in the Mac's temporary folder. Until then the [sandbox](phases/sandbox.md) says "not measured" there.
 
 ## Open problems
 
