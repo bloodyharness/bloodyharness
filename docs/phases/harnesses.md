@@ -349,24 +349,42 @@ The code is `packages/harnesses/opencode_files.blood` (reading the list), `packa
 **Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
 
 - The message stays in the queue as `adding` until the harness says that the model has it. Then it moves into the reply, as a part of its own (`Added`) at that place, and the app shows it there as the user's. Meanwhile it can only be moved, because changing or sending it could make it count twice.
+- If the harness refuses it, the row says so, with its reason: "OpenCode didn't take it. It's sent after this reply", and below it "It said: …".
 - Messages with files, attached or named with `@`, and the harness's commands (`/name`) can't be added. They wait as before.
 
 - OpenCode takes it into the running reply between two steps, also while a question is open.
 - If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
 - With OpenCode the reply then ends at the added message, so going back to what follows keeps it, and going back before the reply leaves both out.
 - Codex has the same with `turn/steer`. Our ID goes along as `clientUserMessageId` and comes back as `clientId` with the item `userMessage`, when the model gets it. Codex refuses it when the turn is over. While a thread is being compacted, nothing is sent into it: a message waits.
-- After a Stop, what the model didn't have yet stays in the queue. If the harness had taken it in just that moment, it is there too, and it is up to the user to remove it.
+- After a Stop, what the model didn't have yet stays in the queue. What it took in just that moment goes into the stopped reply, because that ends only with the harness's turn. If the harness had to be ended without a word about it, the message stays in the queue.
 - When a failed reply is retried, what was added to it goes back to the front of the queue, because the reply is written anew without it. Another version of a reply leaves it in the old one.
 
-**One program for all threads,** not built. It will be a setting, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
+**One program for all threads,** planned, not built. It will be a setting of the harness's entry, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
 
-| Threads | One program for each | One program for all |
-|---|---|---|
-| 1 | 186 MB | 186 MB |
-| 3 | 180 + 185 + 183, about 547 MB | 192 to 206 MB |
-| 6 | Not measured | Not measured |
+| Threads | One program for each | One program for all | First answer, one each | First answer, one for all |
+|---|---|---|---|---|
+| 1 | 166 to 180 MB | the same | the same | the same |
+| 3 | 523 MB | 221 MB | 0.7 to 1.3 s | 0.25 to 0.33 s |
+| 8 | 1,378 to 1,396 MB | 293 to 295 MB | 0.7 to 2.4 s | 0.3 to 0.6 s |
 
-So sharing saves about 340 MB with three threads. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
+Each thread had a project of its own and one reply from a pretend model, and then rested. The second message takes up to 0.45 s either way. So sharing saves about 300 MB with three threads and 1.1 GB with eight. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
+
+Tried with the real OpenCode 2.6.3 and a pretend model, with one program for several projects, with and without git:
+
+- Each command ran in its own thread's folder. The `opencode.json` of one project didn't affect another. An answer "always" counted only in the same project. Stopping one thread left another's question open.
+- The program was started in `/`, and doesn't load that as a project.
+- It listens only on 127.0.0.1. Without its password it answers 401. The password isn't in its command line (`opencode serve --stdio --port 0`). According to its source, commands that it runs don't see the password.
+
+The plan:
+
+- **Who may share:** threads of the same entry, started in the same way (program, arguments, variables, what it loads). [What a project can make them run](#what-a-project-can-make-them-run) also decides: leaving that out is an environment variable of the whole program, so such threads share only among themselves. A plugin of one project could reach the conversations of another, so a project whose own commands you allowed keeps a program of its own. The program remembers what each folder brought when it loaded it. If that has changed, the thread needs another program. `is_same_start` compares the folder too, so sharing needs a comparison of its own. Each project is still asked about before the first request that names its folder.
+- **Who holds it:** a shared hub (`Shared<Mutex<…>>`) with the program, its address and password, its users and running turns. The first thread starts it, the others wait until it is ready. Each notes the program for itself, so a killed server leaves nothing behind.
+- **What a thread sees:** only news and questions of its own conversation and of the subagents that come from it (`parentID`). Never those of another thread's main conversation.
+- **Stop:** ends only the thread's own conversation. If OpenCode doesn't confirm that, or on a second Stop, the program is ended today. Shared, that would end the replies of all its threads, so each must say why. This still has to be decided: perhaps the hub takes no new threads and ends when its other replies are done.
+- **A crash:** all its threads say what happened. The next message starts a new program.
+- **Leaving:** a thread that rests too long, is closed or gets another entry first stops what it still does. The last one ends the program. When the setting or the entry changes, running replies end first.
+- **The setting:** `HarnessEntry.shares`, unset by older apps, which must not reset it. A switch in the entry's form, only for OpenCode. Testing an entry always uses a program of its own.
+- **Tests:** the pretend OpenCode serves one conversation at a time, so it needs a way to serve several. Then one test with the real one.
 
 ## Codex
 
@@ -513,7 +531,7 @@ Summaries of its thinking and its plan are shown already.
 
 Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and ask for Claude Code is in [its own part](#how-we-connect).
 
-**One setting for each machine,** on the page Permissions: "When a project brings programs for harnesses". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
+**One setting for each machine,** on the page Permissions: "When a project brings programs". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
 
 | Choice | What happens |
 |---|---|
