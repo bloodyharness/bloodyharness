@@ -3,7 +3,7 @@
 #
 # On a Mac: build/BloodyHarness.app, with the server program inside, and with the programs for other
 # machines if scripts/build-servers.sh has made them. It is signed only for this computer, without an account.
-# On Linux: build/BloodyHarness/, with both programs, an icon and a menu entry. The last line says where to put it.
+# On Linux, start scripts/app-on-linux.sh, which calls this: build/BloodyHarness/, with both programs, an icon and a menu entry. The last line says where to put it.
 #
 # Started this way it keeps its data in ~/.bloodyharness. For a trial with other data, run the program
 # inside from another folder with BLOODYHARNESS_DEV=1.
@@ -25,6 +25,8 @@ if [ "$(uname -s)" != Darwin ]; then
     mkdir build/BloodyHarness.new
     cp build/bloodyharness build/bloodyharness-server build/BloodyHarness.new/
     if [ -d build/servers ]; then cp -R build/servers build/BloodyHarness.new/; fi
+    # What draws the window, see scripts/app-on-linux.sh
+    if [ -f build/wgpu-native/lib/libwgpu_native.so ]; then cp build/wgpu-native/lib/libwgpu_native.so build/BloodyHarness.new/; fi
     copy_licences build/BloodyHarness.new/licences
     cp scripts/app/icon.svg build/BloodyHarness.new/bloodyharness.svg
     sed "s|FOLDER|$PWD/build/BloodyHarness|" scripts/app/bloodyharness.desktop >build/BloodyHarness.new/bloodyharness.desktop

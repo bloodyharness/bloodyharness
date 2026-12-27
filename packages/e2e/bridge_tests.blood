@@ -76,3 +76,128 @@ test "a bridge ends when its server is killed, and the next one starts another" 
         assert home.servers()?.len() == 1
     }
 }
+
+/// The user's shell, which answers no sooner than there is a file `go`, and not at all while there is a file `broken`.
+/// Only it knows the folder `tools`. It ends by itself, should nobody end it.
+const SLOW_SHELL: str = r#"mkdir tools; cat >shell <<'END'
+#!/bin/sh
+echo x >>asked
+[ -e broken ] && exit 3
+i=0; while [ ! -e go ] && [ $i -lt 1000 ]; do sleep 0.02; i=$((i+1)); done
+echo "PATH=$PWD/tools"
+END
+chmod +x shell"#
+
+/// By the order of what happens, so that a slow computer changes nothing: the shell is let go only after the answers.
+/// Would they wait for it, they came when its time is over, and without what only it knows.
+@tag("e2e")
+test "nobody who only wants to see their threads waits for the user's shell" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let _ = home.status("$SLOW_SHELL; printf '#!/bin/sh\n' >tools/qwen; chmod +x tools/qwen")?
+        let c = home.bridge(r#"SHELL="$PWD/shell" exec "$0" connect"#)?
+        defer c.close()
+        c.hello()?
+        assert c.threads()?.is_empty() && !std.sys.Fs.exists("${home.path}/asked")?
+        let known = c.send(.ListHarnesses { again: false })
+        assert c.threads()?.is_empty() && c.ask(.ListProjects)? is .Projects { .. }
+        std.sys.Fs.write("${home.path}/go", [])?
+        assert c.answer(known)? is .Harnesses { known, .. } && known.any({ k => k.program == "qwen" && k.installed })
+        // Once is enough.
+        let _ = c.ask(.ListHarnesses { again: false })?
+        assert std.sys.Fs.read_text("${home.path}/asked")? == "x\n"
+    }
+}
+
+@tag("e2e")
+test "a harness that only the user's shell can find answers a message sent at once, and after a shell that failed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let mock = mock_program()
+        if mock.is_empty() { return }
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let _ = home.status("$SLOW_SHELL; touch go; ln '$mock' tools/mine || cp '$mock' tools/mine")?
+        let start = r#"SHELL="$PWD/shell" exec "$0" connect"#
+        let id = {
+            let c = home.bridge(start)?
+            defer c.close()
+            c.hello()?
+            let entry = c.save_harness(protocol.HarnessEntry { name: "Mine", program: "mine" })?
+            let project = c.add_project(home.make_folder()?, .None)?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project) })? else { fail told("Not a thread") }
+            thread.id.clone()
+        }
+        home.end_servers()?
+
+        // The message is there before the shell has answered.
+        let _ = home.status("rm -f go asked")?
+        {
+            let c = home.bridge(start)?
+            defer c.close()
+            c.hello()?
+            c.say(id, "Hello")?
+            std.sys.Fs.write("${home.path}/go", [])?
+            c.wait_finished(id)?
+            assert said(last_message(c.open_thread(id)?)) == "You said: Hello"
+            assert std.sys.Fs.read_text("${home.path}/asked")? == "x\n"
+        }
+        home.end_servers()?
+
+        let _ = home.status("touch broken")?
+        let c = home.bridge(start)?
+        defer c.close()
+        c.hello()?
+        let m = c.chat(id, "Hello again")?
+        assert m.error is .Some(e) && e.message == "There is no program mine in the folders where the server looks. Install it, or enter its full path. The shell on the server's machine didn't say where your programs are: it ended without an answer. It is asked again the next time."
+        assert c.ask(.ListHarnesses { again: true })? is .Harnesses { unsure: true, .. }
+        let _ = home.status("rm broken")?
+        // Listing them doesn't have it asked again. Missing one does, for the next try.
+        assert c.ask(.ListHarnesses { again: false })? is .Harnesses { unsure: true, .. }
+        assert c.chat(id, "Hello again")?.error is .Some(_)
+        assert said(c.chat(id, "Hello again")?) == "You said: Hello again"
+        assert c.ask(.ListHarnesses { again: false })? is .Harnesses { unsure: false, .. }
+    }
+}
+
+/// The best of some rounds, because a busy computer only makes things slower. Starting takes some 15 ms, so any wait
+/// in long steps, or for another program, would show.
+priv const AT_ONCE: u64 = 45000000
+
+@tag("alone")
+test "a server that has to be started answers at once, to a bridge and to the app" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let (bridge, direct) = (SECOND, SECOND)
+        for _ in 0..8 {
+            let from = std.sys.Clock.now()
+            {
+                let c = home.bridge(r#"SHELL=/bin/zsh exec "$0" connect"#)?
+                defer c.close()
+                c.hello()?
+                bridge = std.num.min(bridge, std.sys.Clock.now() - from)
+            }
+            home.end_servers()?
+            let link = client.Link.new(home.local()?)
+            defer link.close()
+            let again = std.sys.Clock.now()
+            scope {
+                let work = fork { link.run() }
+                defer { link.stop(); std.tasks.Task.join_ok(move work) }
+                provide { client.Connected(link) } {
+                    let app = App {}
+                    app.wait({ a => a.states.any({ s => s is .Connected { .. } }) })?
+                    direct = std.num.min(direct, std.sys.Clock.now() - again)
+                }
+            }
+            home.end_servers()?
+        }
+        std.sys.Stdio.eprintln("until it answers: ${bridge / 1000} µs through a bridge, ${direct / 1000} µs for the app")
+        assert bridge < AT_ONCE && direct < AT_ONCE
+    }
+}
+
+priv fn Home.end_servers(h: Home) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = h.status(r#"while pkill -TERM -f "$0 serve"; do sleep 0.01; done"#)?
+}

@@ -352,7 +352,7 @@ Not tried on Linux yet: the parts were only tested with programs that stand in f
 **With them**
 
 - [ ] The five steps for macOS above, with **Show its folder** in place of Show in Finder.
-- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer, and leave the system's settings as they are.
+- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer. On Ubuntu 24.04, [three commands](phases/linux.md#what-each-needs-on-ubuntu) allow Bubblewrap alone, if you want to.
 - [ ] While you scroll through a long PDF, `ps -ef | grep pdftoppm` shows now and then one that was started by `bwrap`. After closing the file there is none.
 - [ ] From the source: `blood test packages/system --tag real` draws a page with the real programs.
 
@@ -597,7 +597,18 @@ The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
-This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
+**The app.** It has never been started on Linux. What we expect of each part is in [Linux](phases/linux.md#what-we-know).
+
+- [ ] `scripts/app-on-linux.sh` says what is missing, with the line that installs it. Run that, then the script again. It ends with where to copy the menu entry. *Send me what it prints if it fails.*
+- [ ] Start `build/BloodyHarness/bloodyharness` in a terminal. A window opens, with a title bar that moves and closes it. *Wrong: it ends at once. Then the terminal says why.*
+- [ ] On GNOME, quit and start it with `BLOODYHARNESS_WAYLAND=1` in front. Which of the two looks sharper, and has it a title bar?
+- [ ] Copy the menu entry and start the app from the menu. It has our icon there and in the dock. Ask a model for a command that only your shell's setup finds, such as `node` from nvm. *Wrong: "command not found".*
+- [ ] Click a link in a reply: the browser opens. "Show its folder" on a file opens the file manager.
+- [ ] Type a letter with an accent, copy text out of the app and into it, and change the desktop between dark and light.
+- [ ] Settings > Appearance lists your fonts.
+- [ ] Open a terminal in a project, run `top` and `vim`, and make the panel wider.
+
+**The server.** This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
 
 1. On the Mac, make one file with the whole project and its history: `git bundle create bloodyharness.bundle main`. It doesn't contain `.bloodyharness/`, so none of your keys.
 2. Copy it to the Linux machine and run `git clone -b main bloodyharness.bundle bloodyharness`.

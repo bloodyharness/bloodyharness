@@ -8,18 +8,14 @@ How it was looked at: pictures of 46 screens from the pretend servers, set up as
 
 ## Waits for a decision
 
-The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14, 16–18) is repaired, below. What waits:
+The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14, 16–18) and hash two's first part (4, 9) are repaired, below. What waits:
 
 2. **General is a store room.** It has replies, prompts, terminals, titles, instructions, files, prices, the server and the data folder, about three screens long. "On this computer" behind it is as long again, and has notifications, Git changes, the editor, SSH and more.
    *Proposal:* four pages instead of the two: **General** (replies, new threads, instructions, prompts, titles, long threads), **Files** (files in messages, `@`, the files panel, changes, editor, unsaved text), **Machines** (SSH, remembered lists, terminals), **Server** (when it stops, data folder, prices, damaged files). Notifications go to General.
 3. **Some settings count at once and others need Save, on the same page.** On Terminals, "Ask before pasting" counts at once, while the fields above it wait for Save. Appearance and "On this computer" have no Save at all.
    *Proposal:* everything counts at once, and a field when it is left. Save stays only on forms that make something new, such as an account.
-4. **Tools shows 14 numbers to everybody.** Most are limits that nobody changes, and "Folders looked through before an edit" means nothing to a user.
-   *Proposal:* keep steps, times and secrets. The sizes go behind "Limits…", a page of its own, with one button for the defaults.
 7. **On Linux there is no button to add a file to a message.** The app hides it there, because it has no dialog to choose files.
    *Proposal:* open our own folder list, which "Add a project" already has, with files in it. Goes into hash two if it fits, else a third.
-9. **Three looks for on and off.** Accounts have a switch, "On this computer" has Yes and No as two buttons, and Machines has a tick beside a sentence that changes its words.
-   *Proposal:* the switch everywhere, on the right of the line. That also makes the long pages about a third shorter.
 15. **Seven tabs, and nothing to search.** A setting that one has seen once is hard to find again. **Later**, noted in `docs/next.md`.
     *Proposal:* a search field that finds the lines of all pages. The palette (Ctrl+K) could offer them too.
 
@@ -53,6 +49,8 @@ The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14,
 | (16) "Older" stood under every group, even alone | Left out when even the first thread of the list is already older |
 | (17) A saved prompt showed `<newline>` in the list | A space in the preview, while the stored text keeps its guard |
 | (18) Reports said 0 tokens when the provider counted none | "Tokens not known" and "–", as the speed beside it already said |
+| (4) Tools showed 14 numbers to everybody | Steps, times and secrets stay; the sizes moved behind "Limits…", a page of its own with one button for the usual values |
+| (9) Three looks for on and off (a switch, Yes/No buttons, a changing tick) | One switch on the right of the line everywhere: "On this computer", the Machines list and accounts. Named lists of several alternatives stay as buttons |
 
 ## What was fine
 
