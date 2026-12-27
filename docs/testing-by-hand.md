@@ -242,6 +242,7 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
 - [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
+- [ ] **Going back with the files:** in a folder with a Git repository, let OpenCode change one file, make another and delete a third. Change one of them yourself. Point at your message and choose the arrow, "Go back to here with the files". The list has all three, and yours isn't ticked. Put the others back: the app says what came of each, and the new file is in the Trash. Then **Bring back replaced files** in the thread's menu. In a folder without Git it says that there is nothing to put back.
 - [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
 
 ## New: the project's files
@@ -538,6 +539,16 @@ docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
 ```sh
 docker rm -f bh-debian bh-alpine && docker volume rm bh-data
 ```
+
+## New: a sandbox for commands (macOS)
+
+Settings > Permissions > Sandbox. It is off at first.
+
+- [ ] "In the project" shows three more choices. Ask a model in a project to run `touch ~/bh-test`. The question says "in the sandbox". After "Allow", it fails, and the model says that it ran in a sandbox. *Wrong: the file is there.*
+- [ ] Again, with "Run outside of the sandbox". The file is there. Remove it.
+- [ ] Let the model build and test a project of yours, commit, and `git fetch` over SSH. *Wrong: something fails that you think should work. Please say which program.*
+- [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
+- [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
 
 ## Not in this version
 

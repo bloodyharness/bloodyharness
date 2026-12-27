@@ -1,0 +1,150 @@
+/// The sandbox for commands on macOS. `docs/phases/sandbox.md` says what was tried and what it can't stop.
+///
+/// The shell that waits becomes `sandbox-exec`, and that becomes the shell with the command. So it stays the same
+/// process, and stopping and finding it again work as without. Nobody inside can leave it or make it wider.
+namespace tools
+
+priv const SANDBOX_PROGRAM: str = "/usr/bin/sandbox-exec"
+
+/// Everything is allowed that nothing here closes. The last rule that fits counts. Paths only ever come in as
+/// parameters, so nothing in them can be taken for a rule.
+///
+/// - Sockets are doors to programs that aren't in the sandbox, such as Docker or a terminal's server, so only those
+///   in the project and in the temporary folder are open.
+/// - Git runs programs that its configuration names, and so would the user's next `git log`. The folder itself is
+///   closed too, or it could be renamed, changed and put back. What is in it stays open, for commits.
+/// - `ps` belongs to root and changes the user, which can't be done in here. Outside it only shows what commands can
+///   find out anyway.
+priv const RULES: str = r#"(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write* (subpath (param "PROJECT")) (subpath (param "TEMPORARY")) (subpath (param "CACHE"))
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (literal "/dev/dtracehelper") (subpath "/dev/fd"))
+(deny file-write* (literal (string-append (param "PROJECT") "/.git"))
+  (require-all (subpath (string-append (param "PROJECT") "/.git"))
+    (regex #"/\.[gG][iI][tT]/(.*/)?([cC][oO][nN][fF][iI][gG][^/]*|[cC][oO][mM][mM][oO][nN][dD][iI][rR]|[hH][oO][oO][kK][sS](/.*)?)$")
+    (require-not (regex #"/\.[gG][iI][tT]/(refs|logs|objects|rr-cache)/"))))
+(deny signal)
+(allow signal (target same-sandbox))
+(deny mach-priv-task-port)
+(allow mach-priv-task-port (target same-sandbox))
+(deny lsopen appleevent-send user-preference-write)
+(allow process-exec* (literal "/bin/ps") (with no-sandbox))
+"#
+
+priv const SOCKETS: str = r#"(allow network-outbound (remote unix-socket (subpath (param "PROJECT"))) (remote unix-socket (subpath (param "TEMPORARY"))))
+"#
+
+/// The one that looks up names. It isn't open where only this computer can be reached, because a name can carry
+/// something out.
+priv const NAME_SERVICE: str = r#"(allow network-outbound (remote unix-socket (literal "/private/var/run/mDNSResponder")))
+"#
+
+/// `ssh` can't connect without these, and none of them is a key.
+priv const SSH_FACTS: str = r#"(allow file-read* (require-all (subpath (param "SSH")) (regex #"/(known_hosts[^/]*|config|config\.d(/[^/]+)?|[^/]+\.pub)$")))
+"#
+
+/// How to start the shell of a command: the program, with all that comes before `-c`.
+@derive(Eq, Show)
+struct Launch {
+    program: Vec<str> = ["/bin/sh"]
+    /// Where its temporary files go, if that isn't left to the user's environment.
+    temporary: str = ""
+}
+
+/// Fails with a sentence for people and the model. A command that should be in the sandbox never runs without it.
+priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sys.EnvEntryBytes>) -> Launch needs { SystemCalls, std.sys.Fs } fails { protocol.Error } {
+    let .Some((temporary, cache)) = system_folders() else { fail no_sandbox("this server's system has none") }
+    if !(std.sys.Fs.exists(SANDBOX_PROGRAM) ?? false) { fail no_sandbox("macOS has no $SANDBOX_PROGRAM any more") }
+    let given: Vec<(str, str)> = [("PROJECT", root.clone()), ("TEMPORARY", temporary.clone()), ("CACHE", cache)]
+    let rules = RULES.clone()
+    match s.reach {
+        .Nothing => rules.push("(deny network*)\n")
+        .Network => {
+            rules.push("(deny network-outbound (remote unix-socket))\n$SOCKETS$NAME_SERVICE")
+            // It signs for the user without giving away a key.
+            let agent = value_of(variables, "SSH_AUTH_SOCK")
+            if agent.starts_with("/") {
+                rules.push("(allow network-outbound (remote unix-socket (literal (param \"AGENT\"))))\n")
+                given.push(("AGENT", real_path(agent)))
+            }
+        }
+        .ThisComputer => rules.push("(deny network-outbound)\n(allow network-outbound (remote ip \"localhost:*\"))\n$SOCKETS(deny mach-lookup (global-name \"com.apple.nsurlsessiond\"))\n")
+    }
+    let home = value_of(variables, "HOME")
+    if home.starts_with("/") {
+        for i in 0..s.unreadable.len() { close(mut rules, mut given, "SECRET$i", real_path(std.path.join(home, s.unreadable[i]))) }
+        if s.unreadable.contains(".ssh") { rules.push(SSH_FACTS); given.push(("SSH", real_path(std.path.join(home, ".ssh")))) }
+    }
+    // After everything else, so that nothing opens them again.
+    for i in 0..s.own.len() { close(mut rules, mut given, "OWN$i", real_path(s.own[i])) }
+    let program: Vec<str> = [SANDBOX_PROGRAM.clone()]
+    for (name, value) in given { program.push("-D"); program.push("$name=$value") }
+    program.push("-p")
+    program.push(rules)
+    program.push("/bin/sh")
+    Launch { program, temporary }
+}
+
+/// Neither its text nor its sockets. Not being able to read a socket's folder doesn't keep anyone from the socket.
+/// The rules go by paths, so no folder around it can be renamed either. That matters where the project holds it.
+priv fn close(mut rules: str, mut given: Vec<(str, str)>, name: str, path: str) {
+    rules.push("(deny file-read* file-write* (subpath (param \"$name\")))\n(deny network-outbound (remote unix-socket (subpath (param \"$name\"))))\n")
+    given.push((name.clone(), path.clone()))
+    let around = path.clone()
+    while (try std.path.parent(around)) is .Ok(next) && next.len() > 1 && next.len() < around.len() {
+        around = next
+        if given.any({ g => g.1 == around && g.0.starts_with("AROUND") }) { break }
+        let key = "AROUND${given.len()}"
+        rules.push("(deny file-write-unlink (literal (param \"$key\")))\n")
+        given.push((key, around.clone()))
+    }
+}
+
+fn no_sandbox(why: str) -> protocol.Error {
+    protocol.Error { kind: .Invalid, message: "Nothing was done. Commands have to run in the sandbox here, and that isn't possible: $why. The user can choose something else in the permissions." }
+}
+
+/// The rules go by where something really is. What isn't there yet is where its folder is.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(real) { return real }
+    let .Ok(around) = try std.path.parent(path) else { return path.clone() }
+    if around == path || around.is_empty() { return path.clone() }
+    std.path.join(real_path(around), std.path.file_name(path) ?? "")
+}
+
+/// The user's own folders for temporary files and for caches, whatever the environment says. Compilers use them
+/// without asking it.
+priv fn system_folders() -> Option<(str, str)> needs { SystemCalls, std.sys.Fs } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let found: Vec<str> = []
+    // _CS_DARWIN_USER_TEMP_DIR and _CS_DARWIN_USER_CACHE_DIR.
+    for name in [65537i32, 65538] {
+        let into = [0u8; 1024].to_vec()
+        let size = SystemCalls.confstr(name, mut into, 1024)
+        if size < 2 || size > into.len() { return .None }
+        let path = std.bytes.to_str(into[0..size - 1]) ?? return .None
+        if !path.starts_with("/") { return .None }
+        found.push(real_path(path))
+    }
+    .Some((found[0].clone(), found[1].clone()))
+}
+
+/// Why `sandbox-exec` itself failed, so that the command never began. It then ends with one of these numbers.
+priv fn refused_launch(outcome: Outcome, output: str) -> Option<str> {
+    let is_its = outcome is .Exited { code } && (code == 64 || code == 65 || code == 66 || code == 71 || code == 126 || code == 127)
+    if !is_its || !(output.starts_with("sandbox-exec: ") || output.starts_with("/bin/sh: $SANDBOX_PROGRAM: ")) { return .None }
+    .Some(if output.contains("sandbox_apply") { "this server is in a sandbox itself" } else { visible_name(shortened(output[0..output.find("\n") ?? output.len()].clone(), 200)) })
+}
+
+/// What the model should know when something was refused. It names what isn't allowed, because programs guess: npm says
+/// that the user should run `sudo chown`.
+priv fn sandbox_note(s: protocol.ToolSandbox, output: str) -> Option<str> {
+    let said = std.text.lower(output)
+    let is_closed = ["operation not permitted", "eperm", "permission denied", "sandbox", "read-only file system"].any({ w => said.contains(w) })
+    let is_cut_off = s.reach != .Network && ["could not resolve", "couldn't resolve", "enotfound", "eai_again", "name or service not known", "nodename nor servname", "network is unreachable", "couldn't connect", "failed to connect", "failed to lookup address", "name resolution"].any({ w => said.contains(w) })
+    if !is_closed && !is_cut_off { return .None }
+    let net = match s.reach { .Network => "", .ThisComputer => ", and reach nothing but this computer", .Nothing => ", and it has no network" }
+    let logins = if s.unreadable.is_empty() { "" } else { ", or read the user's logins, such as private keys" }
+    .Some("This ran in a sandbox. It can only write in the project and in $$TMPDIR$net. It can't change .git/config or Git's hooks$logins. If that is why it failed, sudo, chown and chmod won't help. ${if s.alone { "Nothing runs outside of it here. Go on without it, and say at the end what the user should run" } else { "If it has to run outside, call run again with \"outside\", which asks the user" }}")
+}
