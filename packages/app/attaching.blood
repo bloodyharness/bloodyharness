@@ -39,9 +39,13 @@ pub struct AddedFile {
     step: AddStep = .Waiting
     /// All of it, once it was read. Kept until the server has it, to go on after a lost connection.
     content: Vec<u8> = []
-    /// Of a picture that is ready.
+    /// Of a picture or a PDF that is ready.
     media_type: str = ""
     is_smaller: bool = false
+    /// Of a PDF, as far as the platform could look.
+    pages: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
     /// The server's ID for it, and how much of it is there.
     id: str = ""
     have: u64 = 0
@@ -69,6 +73,7 @@ pub struct Attaching {
     /// All tiles are shown, not only the first rows.
     show_all: bool = false
     fetching: Option<Fetching> = .None
+    reading: Option<ReadingPdf> = .None
 }
 
 pub enum AttachMsg {
@@ -78,6 +83,11 @@ pub enum AttachMsg {
     Read { at: u64, content: Vec<u8> }
     Unread { at: u64, why: str }
     Prepared { at: u64, content: Vec<u8>, media_type: str, is_smaller: bool }
+    /// `w` and `h` are the size of the first page. All are 0 if this computer can't look into PDFs.
+    Counted { at: u64, content: Vec<u8>, pages: u64, w: u64, h: u64 }
+    /// Send its text instead of the PDF.
+    UseText { into: Into, id: str }
+    PdfText { id: str, pages: Vec<str>, problem: str }
     /// A picture from the clipboard, as PNG.
     PastedPicture { png: Vec<u8> }
     Picture { msg: PictureMsg }
@@ -102,7 +112,7 @@ priv const LONGEST_PATH: u64 = 1024
 pub fn State.box(s: State) -> Into { .Box { key: s.draft_key() } }
 
 /// A harness gets the next message.
-priv fn State.is_with_harness(s: State) -> bool { (s.thread is .Some(t) && t.harness.is_some()) || s.harness_of(s.current_model().account_id).is_some() }
+fn State.is_with_harness(s: State) -> bool { (s.thread is .Some(t) && t.harness.is_some()) || s.harness_of(s.current_model().account_id).is_some() }
 
 /// Why the message can't take files at all, if it can't.
 fn State.no_files(s: State) -> Option<str> {
@@ -113,7 +123,7 @@ fn State.no_files(s: State) -> Option<str> {
 pub fn State.takes_files(s: State) -> bool { s.no_files().is_none() }
 pub fn State.takes_pictures(s: State) -> bool { s.takes_files() && s.can(protocol.CAN_PICTURES) }
 /// What the button to choose files says.
-pub fn State.adding_words(s: State) -> str { if s.can(protocol.CAN_PICTURES) { "Add pictures or text files" } else { "Add text files" } }
+pub fn State.adding_words(s: State) -> str { if s.can(protocol.CAN_PDFS) { "Add pictures, PDFs or text files" } else if s.can(protocol.CAN_PICTURES) { "Add pictures or text files" } else { "Add text files" } }
 
 /// What starts like a picture that this program can read.
 pub fn is_like_picture(start: [u8]) -> bool {
@@ -121,8 +131,8 @@ pub fn is_like_picture(start: [u8]) -> bool {
     (n >= 8 && std.bytes.eq(start[0..8], b"\x89PNG\r\n\x1a\n")) || (n >= 3 && start[0] == 0xFF && start[1] == 0xD8 && start[2] == 0xFF)
         || (n >= 4 && std.bytes.eq(start[0..4], b"GIF8")) || (n >= 12 && std.bytes.eq(start[0..4], b"RIFF") && std.bytes.eq(start[8..12], b"WEBP"))
 }
-/// The usual photos of an iPhone, which nothing here can read.
-priv fn is_heic(start: [u8]) -> bool {
+/// The usual photos of an iPhone, which only macOS can read.
+pub fn is_heic(start: [u8]) -> bool {
     if start.len() < 12 || !std.bytes.eq(start[4..8], b"ftyp") { return false }
     for kind in [b"heic", b"heix", b"hevc", b"mif1", b"msf1"] { if std.bytes.eq(start[8..12], kind) { return true } }
     false
@@ -141,6 +151,9 @@ pub fn State.waits_for_files(s: State, into: Into) -> Option<str> {
     if !files.is_empty() && s.no_files() is .Some(why) { return .Some("$why. Take the files away first.") }
     if files.any({ f => f.is_picture() }) && s.is_with_harness() && s.harness_can().pictures == .Some(false) { return .Some("${s.harness_name() ?? "This harness"} doesn't take pictures. Take them away.") }
     if files.any({ f => f.is_picture() }) && s.sees() == Option.Some(false) { return .Some("This model can't see pictures. Choose another one, or take them away.") }
+    if files.any({ f => f.is_pdf() }) && s.is_with_harness() { return .Some("${s.harness_name() ?? "This harness"} can't be sent PDFs yet. Use their text, or take them away.") }
+    if files.any({ f => f.is_pdf() }) && s.reads_pdf() == Option.Some(false) { return .Some("This model can't read PDFs. Choose another one, use their text, or take them away.") }
+    if s.attaching.reading is .Some(r) && r.into == into { return .Some("The text of a PDF is being read") }
     for a in s.attaching.all {
         if a.into != into { continue }
         return .Some(match a.step {
@@ -155,7 +168,7 @@ pub fn State.waits_for_files(s: State, into: Into) -> Option<str> {
 /// An answer of the server is still to come. The others wait for the user, the platform or one before them.
 pub fn Attaching.is_moving(t: Attaching) -> bool { t.fetching.is_some() || t.all.any({ a => a.step is .Preparing | .Starting | .Moving | .Ending }) }
 
-priv fn State.change_files(mut s: State, into: Into, files: Vec<protocol.Attachment>) {
+fn State.change_files(mut s: State, into: Into, files: Vec<protocol.Attachment>) {
     match into {
         .Box { key } => {
             if key == s.draft_key() { s.composer.files = files.clone(); return }
@@ -237,8 +250,18 @@ pub fn State.update_attaching(mut s: State, move msg: AttachMsg, mut cmds: ui.Cm
                 s.prepare(i, move content, if side == 0 { protocol.MOST_PICTURE_SIDE } else { side })
                 return
             }
-            if can && is_heic(content) { s.fail_adding(at, "Save it as JPEG first"); return }
-            if !protocol.is_plain_text(content) { s.fail_adding(at, if can { "Not a picture or a text" } else { "Only text files, for now" }); return }
+            if can && is_heic(content) {
+                if s.is_mac { let side = s.prefs.attaching().picture_side; s.prepare(i, move content, if side == 0 { protocol.MOST_PICTURE_SIDE } else { side }); return }
+                s.fail_adding(at, "Linux can't read HEIC")
+                s.notice = .Some("Photos of the kind HEIC can't be sent from Linux, because nothing here can read them. Save it as JPEG first, for example on the phone.")
+                return
+            }
+            if s.can(protocol.CAN_PDFS) && protocol.is_pdf_file(content) {
+                s.wants.push(.CountPages { at, data: move content })
+                s.attaching.all[i].step = .Preparing
+                return
+            }
+            if !protocol.is_plain_text(content) { s.fail_adding(at, if s.can(protocol.CAN_PDFS) { "No picture, PDF or text" } else if can { "Not a picture or a text" } else { "Only text files, for now" }); return }
             s.attaching.all[i].content = move content
             s.attaching.all[i].step = .Waiting
         }
@@ -257,6 +280,13 @@ pub fn State.update_attaching(mut s: State, move msg: AttachMsg, mut cmds: ui.Cm
             s.attaching.all[i].media_type = media_type
             s.attaching.all[i].step = .Waiting
         }
+        .Counted { at, content, pages, w, h } => {
+            let i = s.attaching.all.find_index({ a => a.at == at }) ?? return
+            let a = s.attaching.all[i].clone()
+            s.attaching.all[i] = AddedFile { content: move content, media_type: protocol.PDF, pages, w, h, step: .Waiting, ..a }
+        }
+        .UseText { into, id } => { s.ask_pdf_text(into, id); s.focus_typing(mut cmds) }
+        .PdfText { id, pages, problem } => s.pdf_text_came(id, pages, problem)
         .PastedPicture { png } => {
             if s.page != Page.Chat || s.is_in_file() || !s.takes_pictures() || (s.queue.edit is .Some(e) && e.focused) { return }
             let known = s.attaching.count
@@ -295,7 +325,7 @@ pub fn State.update_attaching(mut s: State, move msg: AttachMsg, mut cmds: ui.Cm
             s.focus_typing(mut cmds)
         }
         .ShowAll => { s.attaching.show_all = !s.attaching.show_all; s.focus_typing(mut cmds) }
-        .OpenMenu { id, x, y } => { s.menu_x = x; s.menu_y = y; s.menu = .Attached { id }; cmds.focus(menu_item_id("copy file")) }
+        .OpenMenu { id, x, y } => { s.menu_x = x; s.menu_y = y; s.menu = .Attached { id }; cmds.focus(menu_item_id(if s.file_menu().len() == 1 { "save file" } else { "copy file" })) }
         .Fetch { id, save } => { s.menu = .None; s.fetch_file(id, save); cmds.focus(composer_id()) }
     }
 }
@@ -316,10 +346,10 @@ pub fn State.follow_attaching(mut s: State) needs { protocol.Harness } {
         begun.push(a.into.clone())
         if a.step != .Waiting { continue }
         if a.content.is_empty() {
-            s.wants.push(.ReadFile { at: a.at, path: a.path.clone(), most: s.prefs.attaching().text_kb * 1024, pictures: s.can(protocol.CAN_PICTURES) })
+            s.wants.push(.ReadFile { at: a.at, path: a.path.clone(), most: s.prefs.attaching().text_kb * 1024, pictures: s.can(protocol.CAN_PICTURES), pdf: if s.can(protocol.CAN_PDFS) { s.prefs.attaching().pdf_mb * 1048576 } else { 0 } })
             s.attaching.all[i].step = .Reading
         } else {
-            let _ = s.ask(.StartAttachment { path: a.path.clone(), bytes: a.content.len(), hash: protocol.attachment_hash(a.content), writer: s.writer.clone(), media_type: a.media_type.clone(), is_smaller: a.is_smaller }, .Attach { at: a.at })
+            let _ = s.ask(.StartAttachment { path: a.path.clone(), bytes: a.content.len(), hash: protocol.attachment_hash(a.content), writer: s.writer.clone(), media_type: a.media_type.clone(), is_smaller: a.is_smaller, pages: a.pages, w: a.w, h: a.h }, .Attach { at: a.at })
             s.attaching.all[i].step = .Starting
         }
     }
@@ -455,6 +485,7 @@ pub fn State.attachment_came(mut s: State, id: u64, move reply: protocol.Reply) 
         s.attaching.fetching = .Some(move f)
         return
     }
+    if f.file.is_pdf() { s.wants.push(.SavePicture { name: picture_file(f.file), data: move f.content }); return }
     let text = std.text.from_utf8(f.content) ?? { s.notice = .Some(bad); return }
     if f.save { s.wants.push(.SaveFile { name: name_of_file(f.file.name), text, of: .Attachment }); return }
     s.wants.push(.WriteClipboard { text })
@@ -463,8 +494,10 @@ pub fn State.attachment_came(mut s: State, id: u64, move reply: protocol.Reply) 
 
 pub fn State.file_menu(s: State) -> Vec<MenuItem> {
     let .Attached { id } = s.menu else { return [] }
+    let save = MenuItem { key: "save file", label: "Save as…", msg: .Attach { msg: .Fetch { id: id.clone(), save: true } } }
+    if s.thread is .Some(t) && t.messages.any({ m => m.attachments.any({ f => f.id == id && f.is_pdf() }) }) { return [move save] }
     [
         MenuItem { key: "copy file", label: "Copy its text", msg: .Attach { msg: .Fetch { id: id.clone(), save: false } } }
-        MenuItem { key: "save file", label: "Save as…", msg: .Attach { msg: .Fetch { id: id.clone(), save: true } } }
+        move save
     ]
 }

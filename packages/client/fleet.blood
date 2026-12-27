@@ -58,6 +58,7 @@ priv enum What {
     Connect { server_id: str, target: Target },
     Test { target: Target },
     Plan { server: protocol.SavedServer },
+    List { machine: str, engine: str, args: Vec<str> },
     Install { server: protocol.SavedServer, stop_replies: bool, unasked: bool },
 }
 
@@ -176,7 +177,7 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
         loop {
             let ask = fleet.asks.recv() catch { _ => break }
             let number = ask.number
-            if !is_prepared && ask.request is .Connect { .. } | .Test { .. } | .PlanInstall { .. } | .Install { .. } {
+            if !is_prepared && ask.request is .Connect { .. } | .Test { .. } | .PlanInstall { .. } | .Install { .. } | .ListContainers { .. } {
                 is_prepared = true
                 if fleet.prepare_logins() { answering.push_linear(fork { fleet.answer_logins() }) }
             }
@@ -207,6 +208,7 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
                     .Ok(server) => { fleet.begin_plan(number); fleet.hand_over(number, .Plan { server: server.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
                     .Err(message) => fleet.refuse(number, message)
                 }
+                .ListContainers { machine, engine, args } => { fleet.begin_plan(number); fleet.hand_over(number, .List { machine: machine.clone(), engine: engine.clone(), args: args.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
                 .Install { server_id, stop_replies, unasked } => match fleet.server(server_id) {
                     .Ok(server) => {
                         if !fleet.begin_install(number, server_id, stop_replies) { continue }
@@ -273,7 +275,26 @@ fn Fleet.set_asking(fleet: Fleet, number: u64, on: bool) {
     fleet.tell(.Done { request: number })
 }
 
-priv fn way_of(reach: protocol.Reach) -> Option<Way> { if reach is .Ssh { host, jumps, key } { .Some(Way { host: host.clone(), jumps: jumps.clone(), key: key.clone() }) } else { .None } }
+/// How our scripts get there. `.None` for a server that isn't reached by one, and for a container without its machine.
+fn Fleet.way_of(fleet: Fleet, reach: protocol.Reach) -> Option<Way> needs { std.sys.Fs } {
+    match reach {
+        .Ssh { host, jumps, key } => .Some(Way { host: host.clone(), jumps: jumps.clone(), key: key.clone() })
+        .Container { machine, engine, args, which, user, folder } => {
+            let around = fleet.way_to_machine(machine) ?? return .None
+            around.inside = .Some(Inside { engine: engine.clone(), args: args.clone(), which: which.clone(), user: user.clone(), folder: folder.clone() })
+            .Some(around)
+        }
+        .Here | .Command { .. } => .None
+    }
+}
+
+/// To a machine that containers can be on.
+priv fn Fleet.way_to_machine(fleet: Fleet, id: str) -> Option<Way> needs { std.sys.Fs } {
+    if id == protocol.HERE_ID { return .Some(Way { host: "" }) }
+    if fleet.server(id) is .Ok(s) && s.reach is .Ssh { .. } { fleet.way_of(s.reach) } else { .None }
+}
+priv const NO_MACHINE: str = "The machine that this container runs on isn't in your list any more."
+
 
 priv fn Running.join(move r: Running) needs { std.tasks.Tasks } {
     let Running { task, .. } = move r
@@ -285,6 +306,7 @@ fn Fleet.hand_over(fleet: Fleet, number: u64, what: What) {
         .Connect { server_id, target } => .Connect { server_id: server_id.clone(), target: target.to_copy() }
         .Test { target } => .Test { target: target.to_copy() }
         .Plan { server } => .Plan { server: server.clone() }
+        .List { machine, engine, args } => .List { machine: machine.clone(), engine: engine.clone(), args: args.clone() }
         .Install { server, stop_replies, unasked } => .Install { server: server.clone(), stop_replies, unasked }
     }
     let one: Option<Work> = .Some(Work { number, what: copy })
@@ -304,6 +326,7 @@ fn Fleet.do_work(fleet: Fleet, number: u64) needs { Machine, std.tasks.Tasks } {
             if move link is .Some(l) { run_link(move l) }
         }
         .Plan { server } => fleet.plan(number, server)
+        .List { machine, engine, args } => fleet.list_containers(number, machine, engine, args)
         .Install { server, stop_replies, unasked } => fleet.install(number, server, stop_replies, unasked)
     }
 }
@@ -367,11 +390,14 @@ fn Fleet.target(fleet: Fleet, id: str) -> Result<Target, str> needs { std.sys.Fs
     match fleet.server(id) { .Ok(server) => fleet.reach(server), .Err(why) => .Err(why) }
 }
 
-fn Fleet.reach(fleet: Fleet, server: protocol.SavedServer) -> Result<Target, str> {
+fn Fleet.reach(fleet: Fleet, server: protocol.SavedServer) -> Result<Target, str> needs { std.sys.Fs } {
     if protocol.mistake_in(server) is .Some(why) { return .Err(why) }
     match server.reach {
         .Here => .Ok(fleet.here.to_copy())
-        .Ssh { host, jumps, key } => try { .Ok(through_ssh(fleet.settings(), Way { host: host.clone(), jumps: jumps.clone(), key: key.clone() })?) } catch { e => .Err(e.message) }
+        .Ssh { .. } | .Container { .. } => {
+            let way = fleet.way_of(server.reach) ?? return .Err(NO_MACHINE.clone())
+            try { .Ok(through_ssh(fleet.settings(), way)?) } catch { e => .Err(e.message) }
+        }
         .Command { program, args } => .Ok(through(program, args))
     }
 }
@@ -525,6 +551,7 @@ priv fn steps_before(problem: protocol.Problem) -> u64 {
         .NameNotFound { .. } | .NoNetwork { .. } | .ConnectionRefused { .. } | .NoAnswer { .. } | .NoSuchCommand { .. } | .BadKey { .. } | .Other | .Dropped => 0
         .UnknownHost { .. } | .ChangedHost { .. } | .LoginRefused { .. } | .NeedsAnswer { .. } => 1
         .NoProgram { .. } | .NoProgramFor { .. } | .CantRun | .NotInstalled { .. } => 2
+        .NoEngine { .. } | .EngineFailed | .NoContainer | .ContainerStopped { .. } | .ManyContainers | .NoShell => 2
         .ServerIsOlder | .ServerIsNewer => 3
     }
 }
@@ -583,7 +610,7 @@ fn Fleet.has_stopped(fleet: Fleet, number: u64) -> bool { let (stopped, _) = fle
 fn Fleet.begin_plan(fleet: Fleet, number: u64) { std.sync.Shared.with_mutex(fleet.state, { mut s => s.installs.push(Job { number, server_id: "" }) }) }
 
 fn Fleet.plan(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let .Some(way) = way_of(server.reach) else { fleet.end_install(number, .Refused { request: number, message: only_ssh(server) }); return }
+    let .Some(way) = fleet.way_of(server.reach) else { fleet.end_install(number, .Refused { request: number, message: only_ssh(server) }); return }
     let asker = fleet.asker("", number)
     defer asker.close()
     let found = look_there(fleet.settings(), way, asker, { => fleet.has_stopped(number) })
@@ -594,8 +621,19 @@ fn Fleet.plan(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { s
     fleet.end_install(number, news)
 }
 
+fn Fleet.list_containers(fleet: Fleet, number: u64, machine: str, engine: str, args: Vec<str>) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(way) = fleet.way_to_machine(machine) else { fleet.end_install(number, .Refused { request: number, message: "This machine can't be asked for its containers. The app needs SSH for that." }); return }
+    let asker = fleet.asker("", number)
+    defer asker.close()
+    let news: protocol.ServerNews = match list_there(fleet.settings(), way, engine, args, asker, { => fleet.has_stopped(number) }) {
+        .Ok(found) => .Containers { request: number, found }
+        .Err(t) => .NoContainers { request: number, trouble: t.clone() }
+    }
+    fleet.end_install(number, news)
+}
+
 priv fn only_ssh(server: protocol.SavedServer) -> str {
-    if server.reach is .Here { "The server on this computer comes with the app." } else { "The app can only install through SSH. Update this server the way you installed it." }
+    if server.reach is .Here { "The server on this computer comes with the app." } else if server.reach is .Container { .. } { NO_MACHINE.clone() } else { "The app can only install through SSH. Update this server the way you installed it." }
 }
 
 fn Fleet.end_install(fleet: Fleet, number: u64, news: protocol.ServerNews) {
@@ -617,7 +655,7 @@ fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_r
 
 fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
     if server.reach is .Here { return fleet.put_here(number, server, stop_replies, unasked) }
-    let .Some(way) = way_of(server.reach) else { return .Err(not_installed(only_ssh(server))) }
+    let .Some(way) = fleet.way_of(server.reach) else { return .Err(not_installed(only_ssh(server))) }
     let settings = fleet.settings()
     let asker = fleet.asker("", number, unasked)
     defer asker.close()

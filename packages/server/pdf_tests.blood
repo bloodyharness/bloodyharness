@@ -1,0 +1,104 @@
+/// PDFs in messages: what arrives, what each provider's limits are, and what a model gets.
+namespace server
+
+fn a_pdf(more: str = "") -> Vec<u8> { std.bytes.of_str("%PDF-1.7\n1 0 obj <<>> endobj $more\n%%EOF").clone() }
+
+fn Tester.attach_pdf(mut t: Tester, b: Bench, name: str, bytes: Vec<u8>, pages: u64 = 0) -> protocol.Attachment needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let begun = t.ask(b, .StartAttachment { path: name.clone(), media_type: protocol.PDF, bytes: bytes.len(), hash: protocol.attachment_hash(bytes), writer: "w", pages, w: 600, h: 800 })
+    let id = if begun is .Reply { reply: .AttachmentStarted { attachment_id, .. }, .. } { attachment_id.clone() } else { return protocol.Attachment { id: "none", name: message_of(begun) } }
+    let _ = t.ask(b, .AttachmentPiece { attachment_id: id.clone(), at: 0, data: std.enc.base64_str(bytes, .Standard) })
+    let o = t.ask(b, .EndAttachment { attachment_id: id })
+    if o is .Reply { reply: .AttachmentReady { attachment }, .. } { attachment.clone() } else { protocol.Attachment { id: "none", name: message_of(o) } }
+}
+
+test "a PDF arrives with its pages, and one that is damaged or too large is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, _account, _log =>
+            let a = t.attach_pdf(b, "/a/report.pdf", a_pdf(), 12)
+            assert a == protocol.Attachment { id: a.id.clone(), name: "report.pdf", media_type: protocol.PDF, bytes: a_pdf().len(), tokens: 12 * 4600, w: 600, h: 800, pages: 12 }
+            // Nobody counted the pages, so the size has to do.
+            assert t.attach_pdf(b, "a.pdf", a_pdf(std.text.repeat("x", 120000))).tokens == 3 * 4600
+            assert t.attach_pdf(b, "a.pdf", a_pdf("/Encrypt 9 0 R")).is_locked && !a.is_locked
+            assert t.attach_pdf(b, "a.pdf", a_pdf(), 99999999).pages == 10000
+            assert t.attach_pdf(b, "a.pdf", std.bytes.of_str("only text").clone()).name.starts_with("This PDF is damaged")
+            assert t.ask(b, .StartAttachment { path: "a.pdf", media_type: protocol.PDF, bytes: 20971521, hash: "1", writer: "w" }) is .Failed { error, .. } && error.message.contains("A PDF can have 20 MB")
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { attachments: .Some(protocol.AttachmentSettings { pdf_mb: 45 }) } }))
+            assert t.ask(b, .StartAttachment { path: "a.pdf", media_type: protocol.PDF, bytes: 20971521, hash: "1", writer: "w" }) is .Reply { .. }
+        }?
+    }
+}
+
+test "a model that reads PDFs gets it in its place, and another one a line instead" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, account, log =>
+            // OpenAI draws the pages, so whoever sees reads PDFs.
+            let id = t.thread(b, account, "eyes")
+            let pdf = t.attach_pdf(b, "report.pdf", a_pdf(), 1)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "sum it up", attachments: [pdf.id.clone()] }, id)
+            let words = "[The user attached the PDF \"report.pdf\", 1 page. It follows.]<application/pdf 48>sum it up"
+            assert last_look(log) == (words.clone(), 1)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "more" }, id)
+            assert last_look(log).0.starts_with(words)
+
+            assert t.ask(b, .SetThreadModel { thread_id: id.clone(), account_id: account.clone(), model: "blind" }) is .Reply { .. }
+            let kept = t.told(b, .SendMessage { thread_id: id.clone(), text: "still there?" }, id)
+            assert last_look(log).1 == 0 && last_look(log).0.contains("PDF \"report.pdf\", 1 page, but you can't read PDFs") && kept.messages[0].attachments.len() == 1
+            let other = t.attach_pdf(b, "b.pdf", a_pdf("b"))
+            for command in [protocol.Command.SendMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }, .QueueMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }] {
+                assert t.ask(b, command) is .Failed { error, .. } && error.kind == .Invalid && error.no_pdf && !error.is_blind && error.message.starts_with("blind can't read PDFs. Choose another model")
+            }
+            // The user knows better.
+            assert t.ask(b, .SaveAccount { account: protocol.Account { id: account.clone(), label: "Work", api: .OpenAI, overrides: [protocol.ModelOverride { model: "blind", settings: protocol.ModelSettings { reads_pdf: .Some(true) } }] } }) is .Reply { .. }
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "", attachments: [other.id.clone()] }, id)
+            assert last_look(log).1 == 2
+            assert t.ask(b, .ExportThread { thread_id: id.clone(), format: .Markdown, from: "" }) is .Reply { reply: .Exported { text, .. }, .. } && text.contains("- PDF: `report.pdf`\n")
+        }?
+    }
+}
+
+/// A question with these PDFs, and `pictures` small pictures.
+priv fn read_thread(pdfs: Vec<protocol.Attachment>, pictures: u64 = 0) -> protocol.Thread {
+    let files = pdfs.clone()
+    for i in 0..pictures { files.push(protocol.Attachment { id: "p$i", name: "$i.png", media_type: protocol.PNG, bytes: 100, tokens: 64, w: 9, h: 9 }) }
+    protocol.Thread { id: "t", messages: [protocol.Message { id: "1", role: .User, parts: [protocol.text_part("read")], attachments: files }] }
+}
+priv fn some_pdf(pages: u64, bytes: u64 = 1000, is_locked: bool = false) -> protocol.Attachment { protocol.Attachment { id: "f$pages", name: "a.pdf", media_type: protocol.PDF, pages, bytes, tokens: weight_of_pdf(pages, bytes), is_locked } }
+
+priv fn pdf_problem(api: protocol.ApiType, t: protocol.Thread, limit: u64) -> str {
+    let r = protocol.ChatRequest { account: protocol.Account { label: "x", api }, key: .None, model: "m", messages: [], info: .Some(protocol.ModelInfo { id: "m", context_tokens: .Some(limit) }) }
+    try { check_request(r, t, protocol.Settings { attachments: .Some(protocol.AttachmentSettings { request_mb: 100 }) })?; "" } catch { e => e.message }
+}
+
+priv fn ten_pages(api: protocol.ApiType) -> protocol.ChatRequest { protocol.ChatRequest { account: protocol.Account { label: "x", api }, key: .None, model: "m", messages: history_of(read_thread([some_pdf(10)])) } }
+
+test "what each provider says about PDFs is kept to before sending" {
+    // Pages and pictures count together at Anthropic, and more of them for a model with a large window.
+    assert pdf_problem(.Anthropic, read_thread([some_pdf(99)], 1), 200000) == "" && pdf_problem(.Anthropic, read_thread([some_pdf(99)], 2), 200000).contains("99 pages in PDFs and 2 pictures, and the provider takes 100")
+    assert pdf_problem(.Anthropic, read_thread([some_pdf(600)]), 1000000) == "" && pdf_problem(.Anthropic, read_thread([some_pdf(601)]), 1000000).contains("takes 600")
+    assert pdf_problem(.Anthropic, read_thread([some_pdf(1, 1000, true)]), 200000).contains("a.pdf is encrypted") && pdf_problem(.Google, read_thread([some_pdf(1, 1000, true)]), 200000) == ""
+    assert pdf_problem(.Google, read_thread([some_pdf(1000)]), 1000000) == "" && pdf_problem(.Google, read_thread([some_pdf(1001)]), 1000000).contains("1001 pages, and the provider takes 1000")
+    assert pdf_problem(.OpenAI, read_thread([some_pdf(1, 49999999)]), 200000) == "" && pdf_problem(.OpenAI, read_thread([some_pdf(1, 25000000), some_pdf(2, 25000000)]), 200000).contains("less than 50 MB")
+    // It gets none of them.
+    assert pdf_problem(.Ollama, read_thread([some_pdf(5000, 90000000)]), 200000) == ""
+}
+
+test "a PDF weighs its pages, less at Google, and only its name where nobody reads it" {
+    let bare = weight_of_request(ten_pages(.Ollama))
+    assert weight_of_request(ten_pages(.Anthropic)) == bare + 46000 && weight_of_request(ten_pages(.Google)) == bare + 11200 && weight_of_pictures(ten_pages(.Google)) == 11200
+    assert weight_of_pdf(0, 10) == 4600 && weight_of_pdf(0, 50000) == 9200
+}
+
+test "a summary gets the name of a PDF" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_eyes { b, mut t, account, log =>
+            let id = t.thread(b, account, "eyes")
+            let pdf = t.attach_pdf(b, "report.pdf", a_pdf(), 3)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "look", attachments: [pdf.id] }, id)
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: std.text.repeat("more ", 2000) }, id)
+            let _ = t.ask(b, .CompactNow { thread_id: id.clone(), hint: "" })
+            assert t.wait(b, { o => o is .Event { notice } && notice.event is .Compacted { .. } })
+            let all = std.sync.Shared.with_mutex(log, { mut all => [l.words.clone() for l in all if l.is_summary] })
+            assert all.len() == 1 && all[0].contains("{\"from\":\"user, attaching a PDF\",\"text\":\"report.pdf, 3 pages\"}")
+        }?
+    }
+}

@@ -4,6 +4,9 @@
 /// Only what was asked for last is drawn: scrolling on drops the pages that are no longer in sight.
 namespace desktop
 
+/// So long the text of a whole PDF may take.
+priv const TEXT_MS: u32 = 30000
+
 pub struct PageAsk { pub page: u64, pub w: u64, pub h: u64 }
 
 /// Of one PDF: how large its pages are, or one page. `why` is for when there is nothing.
@@ -16,10 +19,12 @@ pub struct FinishedPage {
     pub w: u64 = 0
     pub h: u64 = 0
     pub pixels: Vec<u8> = []
+    /// Of each page, if the text was asked for.
+    pub text: Vec<str> = []
     pub why: Option<system.PdfProblem> = .None
 }
 
-priv struct OpenPdf { key: str, version: str, data: Vec<u8>, asks: Vec<PageAsk> = [], needs_sizes: bool = true }
+priv struct OpenPdf { key: str, version: str, data: Vec<u8>, asks: Vec<PageAsk> = [], needs_sizes: bool = true, needs_text: bool = false }
 
 priv struct PagesWork {
     open: Vec<OpenPdf> = []
@@ -38,6 +43,13 @@ pub fn Pages.new(program: str) -> Pages { Pages { work: std.sync.Mutex.new(Pages
 /// Takes in a PDF, in place of an older one with the same key, and finds out about its pages.
 pub fn Pages.open(p: Pages, key: str, version: str, data: Vec<u8>) needs { system.Pdf } {
     let new = OpenPdf { key: key.clone(), version: version.clone(), data: data.clone() }
+    p.work.with({ mut w => w.forget(key); w.open.push(move new) })
+    p.news.release(1)
+}
+
+/// Takes in a PDF for its text. That can take longer than a page.
+pub fn Pages.read_text(p: Pages, key: str, data: Vec<u8>) needs { system.Pdf } {
+    let new = OpenPdf { key: key.clone(), version: "", data: data.clone(), needs_sizes: false, needs_text: true }
     p.work.with({ mut w => w.forget(key); w.open.push(move new) })
     p.news.release(1)
 }
@@ -84,18 +96,20 @@ priv fn PagesWork.forget(mut w: PagesWork, key: str) needs { system.Pdf } {
     if w.now is .Some((k, _, _)) && k == key { system.Pdf.cancel(w.job) }
 }
 
-priv struct PageJob { key: str, version: str, data: Vec<u8>, page: u64, w: u64, h: u64, job: u32 }
+priv struct PageJob { key: str, version: str, data: Vec<u8>, page: u64, w: u64, h: u64, job: u32, for_text: bool }
 
 /// The next thing to do, with the PDF itself, which is given back afterwards. Nothing more is drawn until what
 /// is done was taken, since each page is some megabytes.
 priv fn PagesWork.next(mut w: PagesWork) -> Option<PageJob> {
     if w.is_closed || !w.finished.is_empty() { return .None }
-    let .Some(i) = w.open.find_index({ x => x.needs_sizes || !x.asks.is_empty() }) else { return .None }
+    let .Some(i) = w.open.find_index({ x => x.needs_sizes || x.needs_text || !x.asks.is_empty() }) else { return .None }
     let ask = PageAsk { page: 0, w: 0, h: 0 }
-    if w.open[i].needs_sizes { w.open[i].needs_sizes = false } else if w.open[i].asks.try_remove(0) is .Some(first) { ask = move first }
+    let for_text = w.open[i].needs_text
+    w.open[i].needs_text = false
+    if for_text { } else if w.open[i].needs_sizes { w.open[i].needs_sizes = false } else if w.open[i].asks.try_remove(0) is .Some(first) { ask = move first }
     w.job += 1
     w.now = .Some((w.open[i].key.clone(), w.open[i].version.clone(), ask.page))
-    .Some(PageJob { key: w.open[i].key.clone(), version: w.open[i].version.clone(), data: std.mem.replace<Vec<u8>>(mut w.open[i].data, []), page: ask.page, w: ask.w, h: ask.h, job: w.job })
+    .Some(PageJob { key: w.open[i].key.clone(), version: w.open[i].version.clone(), data: std.mem.replace<Vec<u8>>(mut w.open[i].data, []), page: ask.page, w: ask.w, h: ask.h, job: w.job, for_text })
 }
 
 /// Works until [[Pages.stop]]. Runs in a task.
@@ -123,7 +137,8 @@ pub fn Pages.run(p: Pages) needs { system.Pdf } {
 priv fn draw_job(program: str, job: PageJob) -> FinishedPage needs { system.Pdf } {
     let out = FinishedPage { key: job.key.clone(), version: job.version.clone(), page: job.page, w: job.w, h: job.h }
     try {
-        if job.page == 0 { out.sizes = system.pdf_sizes(program, job.data, job.job, system.PdfLimits {})? }
+        if job.for_text { out.text = system.pdf_text(program, job.data, job.job, system.PdfLimits { ms: TEXT_MS })? }
+        else if job.page == 0 { out.sizes = system.pdf_sizes(program, job.data, job.job, system.PdfLimits {})? }
         else { out.pixels = system.pdf_page(program, job.data, job.page, job.w, job.h, job.job, system.PdfLimits {})? }
     } catch { e => out.why = .Some(e) }
     out
@@ -168,9 +183,9 @@ fn Binder.forget(mut b: Binder, pages: Pages, server: str, project_id: str) need
 }
 
 /// Uploads what is ready, and answers what to tell the app of which server.
-fn Binder.take(b: Binder, pages: Pages, mut r: ui.app.Runner<Win, app.Msg>) -> Vec<(str, app.FilesMsg)> needs { ui.WindowHost } {
+fn Binder.take(b: Binder, move done: Vec<FinishedPage>, mut r: ui.app.Runner<Win, app.Msg>) -> Vec<(str, app.FilesMsg)> needs { ui.WindowHost } {
     let out: Vec<(str, app.FilesMsg)> = []
-    for p in move pages.take() {
+    for p in move done {
         let .Some((server, project_id, path, version)) = b.asked.find({ x => binder_key(x.0, x.1) == p.key && x.3 == p.version }) else { continue }
         let problem = if p.why is .Some(why) { page_words(why) } else { "" }
         if p.page == 0 { out.push((server.clone(), .PdfReady { project_id: project_id.clone(), path: path.clone(), version: version.clone(), pages: p.sizes.clone(), problem })); continue }

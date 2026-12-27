@@ -22,11 +22,17 @@
 extern int sandbox_init(const char *profile, uint64_t flags, char **error);
 
 // Nothing but the system's own files, for its fonts and libraries, and what it says about the processor.
-static const char LOCK[] =
-    "(version 1)(deny default)(allow sysctl-read)"
-    "(allow file-read* (subpath \"/System\") (subpath \"/usr/lib\") (subpath \"/usr/share\") (subpath \"/Library/Fonts\")"
-    " (literal \"/\") (literal \"/dev/urandom\") (literal \"/dev/null\"))"
-    "(allow file-map-executable (subpath \"/System\") (subpath \"/usr/lib\"))";
+#define LOCK \
+    "(version 1)(deny default)(allow sysctl-read)" \
+    "(allow file-read* (subpath \"/System\") (subpath \"/usr/lib\") (subpath \"/usr/share\") (subpath \"/Library/Fonts\")" \
+    " (literal \"/\") (literal \"/dev/urandom\") (literal \"/dev/null\"))" \
+    "(allow file-map-executable (subpath \"/System\") (subpath \"/usr/lib\"))"
+
+// A photo is decoded by a service of the system, which has a lock of its own, and comes back in memory that both
+// share. Without these two the picture is just empty.
+#define PHOTO_LOCK \
+    LOCK "(allow mach-lookup (global-name \"com.apple.coremedia.videodecoder\"))" \
+    "(allow iokit-open (iokit-user-client-class \"IOSurfaceRootUserClient\"))"
 
 // ---------------------------------------------------------------- drawing
 
@@ -115,7 +121,10 @@ int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t n
 
 int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) {
     char *error = NULL;
-    if (sandbox_init(LOCK, 0, &error)) return PDF_NO_LOCK;
+    bool photo = number == PHOTO_SIZE || number == PHOTO_DRAW;
+    // The system looks into the app's own bundle to read a photo or a text, and couldn't any more.
+    if (number < 0) CFBundleGetInfoDictionary(CFBundleGetMainBundle());
+    if (sandbox_init(photo ? PHOTO_LOCK : LOCK, 0, &error)) return PDF_NO_LOCK;
     // Only to be sure that the lock is one. Everyone may read this file.
     int other = open("/etc/hosts", O_RDONLY);
     if (other >= 0) return PDF_NO_LOCK;
@@ -137,11 +146,20 @@ int32_t bloodyharness_system_pdf_helper(int32_t number, int32_t w, int32_t h) {
         data = more;
         cap *= 2;
     }
-    if (number > 0 && (w < 1 || h < 1 || w > PDF_SIDE || h > PDF_SIDE)) return PDF_TOO_LARGE;
-    size_t room = number > 0 ? (size_t)w * (size_t)h * 4 : PDF_PAGES * 8;
+    int32_t side = photo ? PHOTO_SIDE : PDF_SIDE;
+    bool draws = number > 0 || number == PHOTO_DRAW;
+    if (number < PDF_TEXT || (draws && (w < 1 || h < 1 || w > side || h > side))) return PDF_TOO_LARGE;
+    size_t room = draws ? (size_t)w * (size_t)h * 4 : number == PDF_TEXT ? PDF_TEXT_ROOM : PDF_PAGES * 8;
     uint8_t *out = calloc(1, room);
     if (!out) return PDF_MEMORY;
-    int64_t used = number > 0 ? bloodyharness_system_pdf_draw(data, len, number, w, h, out, room) : bloodyharness_system_pdf_sizes(data, len, out, room);
+    int64_t used;
+    switch (number) {
+        case 0: used = bloodyharness_system_pdf_sizes(data, len, out, room); break;
+        case PHOTO_SIZE: used = bloodyharness_system_photo_size(data, len, out, room); break;
+        case PHOTO_DRAW: used = bloodyharness_system_photo_draw(data, len, w, h, out, room); break;
+        case PDF_TEXT: used = bloodyharness_system_pdf_text(data, len, out, room); break;
+        default: used = bloodyharness_system_pdf_draw(data, len, number, w, h, out, room);
+    }
     if (used < 0) return (int32_t)-used;
     for (size_t done = 0; done < (size_t)used;) {
         ssize_t n = write(STDOUT_FILENO, out + done, (size_t)used - done);
