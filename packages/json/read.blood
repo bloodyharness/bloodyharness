@@ -1,0 +1,275 @@
+/// Reads JSON into our types with little code. `@derive(std.Json)` writes a whole parser into each type: 8 KB for
+/// three texts, 1.3 MB for all of ours. Here each type only says which fields it has, and all of them share the
+/// functions below. What is accepted, and what a failure says, is the same. See `docs/architecture/json.md`.
+///
+///     @derive(std.Json, json.Read)
+///     pub struct Place { path: str, line: u64 = 1 }
+///
+///     json.decode<Place>(text)?
+///
+/// `std.Json` stays for writing, which is small.
+namespace json
+
+/// What `@json.Read(..)` can say about a field.
+pub struct Attrs {
+    /// Like `@std.Json(raw)`: the field is a `str` with one JSON value as it is written.
+    pub raw: bool = false,
+}
+
+@deriver(derive_read, attrs: Attrs, uses: [std.json.Bad, std.Option, Members, first, next, in_field, all_there, variant, close, raw])
+pub trait Read {
+    /// The value at `at`, which moves behind it. `depth` lists and objects are around it.
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Self from {} fails { std.json.Bad }
+    /// Any value, to be replaced. A field that is missing and has no default never keeps it.
+    fn empty() -> Self from {}
+}
+
+pub fn decode<T: Read>(text: str) -> T fails { std.json.Bad } { decode_bytes<T>(text)? }
+
+pub fn decode_bytes<T: Read>(bytes: [u8]) -> T fails { std.json.Bad } {
+    let at: u64 = 0
+    let x: T = Read.read<T>(bytes, mut at, 0)?
+    at_end(bytes, at)?
+    x
+}
+
+@inline(never)
+priv fn at_end(bytes: [u8], at: u64) fails { std.json.Bad } {
+    let end = std.json.skip_ws(bytes, at)
+    if end < bytes.len { let after = end; fail bad(end, "the end of the input", std.json.lex(bytes, mut after)) }
+}
+
+/// The token at `at`. Fails when there is none.
+priv fn token(bytes: [u8], mut at: u64) -> std.json.Token fails { std.json.Bad } { std.Json.from_json_at<std.json.Token>(bytes, mut at, 0)? }
+
+/// Where the reading of an object is.
+@derive(Copy)
+pub struct Members {
+    /// Of the type's names.
+    pub seen: u64 = 0,
+    /// The field whose value is being read, or [[NONE]].
+    pub now: u64 = NONE,
+    /// Where the name after the last one begins, because most objects are written in our order.
+    pub from: u64 = 0,
+    pub nth: u64 = 0,
+    pub is_first: bool = true,
+}
+
+pub const NONE: u64 = 1000u64
+
+@cold
+priv fn bad(at: u64, expected: str, found: std.json.Token) -> std.json.Bad { std.json.Bad { at, field: .None, expected: expected.clone(), found } }
+
+@cold
+priv fn too_deep(at: u64, found: std.json.Token) -> std.json.Bad { bad(at, "at most ${std.json.MAX_DEPTH} levels of nesting", found) }
+
+/// Steps into the object at `at`. `name` is the type's.
+@inline(never)
+pub fn first(bytes: [u8], mut at: u64, depth: u64, name: str) -> Members fails { std.json.Bad } {
+    let start = at
+    let p = std.json.skip_ws(bytes, at)
+    if p < bytes.len && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH { fail too_deep(p, .Open) }
+        at = p + 1
+        return Members {}
+    }
+    fail bad(start, name, token(bytes, mut at)?)
+}
+
+/// Steps to the value of the next field that is in `names`, and says which it is: [[NONE]] behind the end of the
+/// object. `names` has each name with a line break behind it. `depth` counts the object too.
+@inline(never)
+pub fn next(bytes: [u8], mut at: u64, depth: u64, mut m: Members, names: str) -> u64 fails { std.json.Bad } {
+    m.now = NONE
+    loop {
+        let start = at
+        let p = std.json.skip_ws(bytes, at)
+        let c: u8 = if p < bytes.len { bytes[p] } else { 0u8 }
+        if c == '}' { at = p + 1; return NONE }
+        if c == ',' && !m.is_first { at = p + 1 } else if c == '"' && m.is_first { at = p } else {
+            let found = std.json.lex(bytes, mut at)
+            if found is .End | .Other { fail bad(p, "a JSON value", found) }
+            fail bad(start, "a key or `}`", found)
+        }
+        m.is_first = false
+        let ks = std.json.skip_ws(bytes, at)
+        let k = key(bytes, mut at, ks, mut m, names)?
+        colon(bytes, mut at)?
+        if k == NONE { std.json.skip_value_at(bytes, mut at, depth)?; continue }
+        let bit = 1u64 << k
+        if (m.seen & bit) != 0 { fail std.json.Bad { field: .Some(name_at(names, k)), ..bad(ks, "a unique field", .Str) } }
+        m.seen = m.seen | bit
+        m.now = k
+        return k
+    }
+}
+
+priv fn colon(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    if at < bytes.len && bytes[at] == ':' { at += 1; return }
+    let start = at
+    let found = token(bytes, mut at)?
+    if !(found is .Colon) { fail bad(start, "`:`", found) }
+}
+
+/// Which name the key at `ks` is.
+priv fn key(bytes: [u8], mut at: u64, ks: u64, mut m: Members, names: str) -> u64 fails { std.json.Bad } {
+    if ks < bytes.len && bytes[ks] == '"' {
+        let stop = std.json.stop_at(bytes, ks + 1)
+        if stop < bytes.len && bytes[stop] == '"' { at = stop + 1; return place_of(names, bytes[ks + 1..stop], mut m) }
+    }
+    let found = std.json.lex(bytes, mut at)
+    if !(found is .Str) { fail bad(ks, "str", found) }
+    at = ks
+    let text = std.json.get_str(bytes, mut at)?
+    place_of(names, text, mut m)
+}
+
+/// Looks from the last one on, and once around.
+priv fn place_of(names: str, name: [u8], mut m: Members) -> u64 {
+    let all: [u8] = names
+    if name.len == 0 { return NONE }
+    let (at, nth) = (m.from, m.nth)
+    for round in 0u64..2 {
+        let stop = if round == 0 { all.len } else { m.from }
+        while at < stop {
+            let end = at + name.len
+            if end < all.len && all[end] == '\n' && all[at] == name[0] && all[at..end] == name { m.from = end + 1; m.nth = nth + 1; return nth }
+            at = std.bytes.find_byte(all, at, all.len, '\n') + 1
+            nth += 1
+        }
+        at = 0
+        nth = 0
+    }
+    NONE
+}
+
+priv fn name_at(names: str, nth: u64) -> str { names.split("\n").get(nth) ?? "" }
+
+/// Says in which field it went wrong, if nothing within has said so.
+@cold
+pub fn in_field(e: std.json.Bad, m: Members, names: str) -> std.json.Bad {
+    if m.now == NONE || e.field.is_some() { return e.clone() }
+    std.json.Bad { field: .Some(name_at(names, m.now)), ..e.clone() }
+}
+
+/// Fails for the first of the fields in `needed` that isn't there. `types` has their types like `names`.
+@inline(never)
+pub fn all_there(m: Members, start: u64, needed: u64, names: str, types: str) fails { std.json.Bad } {
+    let missing = needed & (m.seen ^ std.u64.MAX)
+    if missing == 0 { return }
+    let nth = 0u64
+    while (missing >> nth) & 1 == 0 { nth += 1 }
+    fail std.json.Bad { at: start, field: .Some(name_at(names, nth)), expected: name_at(types, nth), found: .Missing }
+}
+
+/// Which of `names` stands at `at`: `"Name"`, or `{"Name":` with its payload next, and then `wrapped`. Behind it all
+/// for one of the `bare`, which have no fields.
+@inline(never)
+pub fn variant(bytes: [u8], mut at: u64, depth: u64, name: str, names: str, bare: u64, mut wrapped: bool) -> u64 fails { std.json.Bad } {
+    let start = at
+    let p = std.json.skip_ws(bytes, at)
+    if p < bytes.len && bytes[p] == '{' {
+        if depth >= std.json.MAX_DEPTH { fail too_deep(p, .Open) }
+        wrapped = true
+        at = p + 1
+    } else if !(p < bytes.len && bytes[p] == '"') {
+        let found = token(bytes, mut at)?
+        if !(found is .Str) { fail bad(start, name, found) }
+        at = start
+    } else { let _ = token(bytes, mut at)?; at = start }
+    let text = std.json.get_str(bytes, mut at)?
+    if wrapped { colon(bytes, mut at)? }
+    let m = Members {}
+    let k = place_of(names, text, mut m)
+    if k == NONE { fail bad(start, name, .Str) }
+    if wrapped && (bare >> k) & 1 == 1 { std.json.skip_unit_variant(bytes, mut at, depth, name)? }
+    k
+}
+
+/// The `}` behind a payload.
+@inline(never)
+pub fn close(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    let start = at
+    let found = token(bytes, mut at)?
+    if !(found is .Close) { fail bad(start, "`}`", found) }
+}
+
+/// One value as it is written.
+@inline(never)
+pub fn raw(bytes: [u8], mut at: u64, depth: u64) -> str fails { std.json.Bad } { std.json.raw_value_at(bytes, mut at, depth)? }
+
+impl Read for str {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> str fails { std.json.Bad } { std.json.get_str(bytes, mut at)? }
+    fn empty() -> str { "" }
+}
+impl Read for bool {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> bool fails { std.json.Bad } { std.Json.from_json<bool>(bytes, mut at)? }
+    fn empty() -> bool { false }
+}
+impl Read for u64 {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> u64 fails { std.json.Bad } { std.Json.from_json<u64>(bytes, mut at)? }
+    fn empty() -> u64 { 0 }
+}
+impl Read for u32 {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> u32 fails { std.json.Bad } { std.Json.from_json<u32>(bytes, mut at)? }
+    fn empty() -> u32 { 0 }
+}
+impl Read for i64 {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> i64 fails { std.json.Bad } { std.Json.from_json<i64>(bytes, mut at)? }
+    fn empty() -> i64 { 0 }
+}
+impl Read for f64 {
+    @inline(never)
+    fn read(bytes: [u8], mut at: u64, _depth: u64) -> f64 fails { std.json.Bad } { std.Json.from_json<f64>(bytes, mut at)? }
+    fn empty() -> f64 { 0.0 }
+}
+
+/// Moves behind `null` if that is what stands at `at`, else to where the value begins.
+@inline(never)
+pub fn is_null(bytes: [u8], mut at: u64) -> bool {
+    let p = std.json.skip_ws(bytes, at)
+    at = p
+    if p + 4 <= bytes.len && bytes[p] == 'n' {
+        let after = p
+        if std.json.lex(bytes, mut after) is .Null { at = after; return true }
+    }
+    false
+}
+
+impl<T: Read> Read for Option<T> {
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Option<T> fails { std.json.Bad } {
+        if is_null(bytes, mut at) { .None } else { .Some(Read.read<T>(bytes, mut at, depth)?) }
+    }
+    fn empty() -> Option<T> { .None }
+}
+
+/// Steps to the next element of the list at `at`. False behind its end.
+@inline(never)
+pub fn next_element(bytes: [u8], mut at: u64, depth: u64, is_first: bool) -> bool fails { std.json.Bad } {
+    let p = std.json.skip_ws(bytes, at)
+    if is_first {
+        if p >= bytes.len || bytes[p] != '[' { at = p; fail bad(p, "a list", std.json.lex(bytes, mut at)) }
+        if depth >= std.json.MAX_DEPTH { fail too_deep(p, .OpenList) }
+        at = std.json.skip_ws(bytes, p + 1)
+        if at < bytes.len && bytes[at] == ']' { at += 1; return false }
+        return true
+    }
+    if p < bytes.len && bytes[p] == ',' { at = p + 1; return true }
+    if p < bytes.len && bytes[p] == ']' { at = p + 1; return false }
+    at = p
+    fail bad(p, "`,` or `]`", std.json.lex(bytes, mut at))
+}
+
+impl<T: Read> Read for Vec<T> {
+    fn read(bytes: [u8], mut at: u64, depth: u64) -> Vec<T> fails { std.json.Bad } {
+        let out: Vec<T> = []
+        while next_element(bytes, mut at, depth, out.is_empty())? { out.push(Read.read<T>(bytes, mut at, depth + 1)?) }
+        out
+    }
+    fn empty() -> Vec<T> { [] }
+}
