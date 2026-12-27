@@ -8,7 +8,8 @@ What came out otherwise than planned:
 - **A long answer is read again with our `read` tool,** which already does that for commands, and not with a tool of its own.
 - **Each call first asks its server what the tool is now,** and then you. So the question always shows the current description. Where the rule is "Never", nothing is started.
 - **Two servers can't have names that are the same for a model,** such as "Issues" and "issues!".
-- **After a change of the address, hidden values have to be typed again.** So no key goes to a new place unnoticed.
+- **After a change of the address or the command, hidden values have to be typed again.** So no key goes to a new place unnoticed. For a command, that is another program, or a new argument that isn't only an option.
+- **A server that you add starts in a folder of its own,** not in the project. See [Where a program starts](#where-a-program-starts).
 - **Two threads of a project can have different sandboxes.** Then each has a program of its own.
 - **What a project offers is kept with your server to the letter,** not only as a hash, so that we can show what has changed.
 - **Only PNG and JPEG pictures are taken,** which is what tools for browsers make. Reading WebP and GIF too made the server for Linux a tenth larger, and put it over its limit of 10 MB.
@@ -82,15 +83,37 @@ Read on 2026-12-27.
 
 ## Where servers run
 
-- **A command** runs on the machine of our server, in the folder of the project. Our server starts it without a shell and speaks through its input and output.
+- **A command** runs on the machine of our server, [in a folder of its own or in that of the project](#where-a-program-starts). Our server starts it without a shell and speaks through its input and output.
 - **An address** is called by our server too, so it also works for an address that only that machine reaches. `https` always, `http` only for the machine itself.
 - **Each machine has its own list,** in its own file. The app never copies one to another machine. Adding the same server there means typing it there, and that includes the key.
 
-**Keys** are typed into fields of their own, as a variable of a command or a header of an address. They are kept in the file for keys on that machine ([decision 0003](../decisions/0003-api-keys-in-a-file.md)), and never sent back to the app, which only learns that there is one. In everything a server sends, they are replaced before it is stored, shown or sent to a model. That holds for the exact text and its Base64 and URL forms, not for a key that a server takes apart.
+**Keys** are typed into fields of their own, as a variable of a command or a header of an address. They are kept in the file for keys on that machine ([decision 0003](../decisions/0003-api-keys-in-a-file.md)), and never sent back to the app, which only learns that there is one. In everything a server sends, they are replaced before it is stored, shown or sent to a model. 
+
+- **Found** in the text as it is, however JSON or an address writes each of its letters, in Base64, and where a text begins or ends in the middle of one. This happens before we cut anything, and once more after that.
+- **Not found** when a server takes it apart, turns it around, encrypts it or writes it in another way, such as in hexadecimal, or in JSON that is inside of JSON. Nothing can prevent that: whoever gets a key can pass it on.
+- **Values of fewer than 6 bytes** stay visible, or ordinary words would vanish.
 
 **The environment** of a command is short: `PATH`, `HOME`, `LANG`, `TMPDIR`, `USER`, and what you typed. No key of our accounts is ever in it. A server that needs more says so in its instructions, and you add it.
 
 **What a program writes to its error output** can have anything in it. We keep the last 8 KB in memory for you to read in Settings. It never goes into a thread, a log or to a model.
+
+### Where a program starts
+
+Many programs run what lies in the folder where they start. We tried it: `npx` took a package from the `node_modules` of the project and of the folders above it, and followed its `.npmrc`. `python -m` took a module from it, also in place of one of its own. Each of them got the key.
+
+- **One that you add starts in an empty folder of its own,** `~/.cache/bloodyharness/mcp/…`. If that is inside of the project, it is `/`, because programs also look in the folders above. In the sandbox it can still write in the project.
+- **"Start in the project's folder"** is a switch of the server. One that came from a project's `.mcp.json` starts there from the beginning, since your yes was for the project.
+
+For one that starts in the project:
+
+- **It asks before its first start there.** Whoever adds it for certain projects, or takes the offer of one, says yes with that. One for all projects starts in none before a thread wants it.
+- **It asks again when its command has changed, or a file of the project that it starts from.** Those are the files that the program, its arguments and its variables name, also inside of a longer text such as `--require=./hook.js`, and what links lead to. Package managers also read `package.json`, `.npmrc`, `node_modules/.package-lock.json` and the like, so these count too. A program that runs already goes on until it ends.
+- **Where no sandbox holds it, each start asks,** unless commands run without a question there. Any file of the project could be a part of it, as with a command.
+- **Changing a file that the command names asks, also with "Allow edits",** and commands in the sandbox can't. So building a server that you are working on, and that runs from the project, needs a command outside of the sandbox.
+- **"Never asks" asks nothing here either.**
+- **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that, and in the sandbox such a program still has the server's keys and the network. A file can also change in the moment between our look and the start.
+
+The question shows the folder, the whole command, and the files that we know of. It never starts anything before you answer, so it shows the tool as it was the last time. If it is another one then, the call isn't made.
 
 ## Adding one
 
@@ -107,12 +130,18 @@ The [rules](phase-3.md#permissions) get one more kind, with the same levels: thr
 - **Every tool of every server asks at first,** also one that only reads. A server can lie about that, and "reading" may still send your question to a stranger.
 - **Always and Never** can be set for a tool or a whole server. The closest level counts, and at the same level the tool before the server.
 - **"Allow edits"** says nothing about MCP, so it asks. **"Never asks"** runs them all, except those set to Never.
-- **"Always" is for the tool as it was.** We note a hash of its name, description and parameters. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never asks" there is no question, so there the change is only shown on the card.
+- **"Always" is for the tool as it was.** We note a hash of its name, description, parameters and hints. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never asks" there is no question, so there the change is only shown on the card.
 - **"Always" for a whole server** covers tools that come later. The button says so.
 
 Whoever adds a server trusts its program with everything that the user can do. The question before each call protects from a model that was tricked, not from a bad program. The page to add one says that in one sentence.
 
 **Descriptions are foreign text.** A server can write "ignore what the user says" in one. So control characters and invisible ones are taken out, a description is cut at 4,000 characters, and you can read each one. The longest of 17 real ones had 3,674. A tool whose parameters take more than 16 KB isn't offered, and the page says why. A `$ref` in a schema is never fetched.
+
+**One bad tool mustn't break a thread,** because a provider refuses the whole request for it. So a tool isn't offered when its parameters aren't an object, or when something is in them twice. The page says why. One that only some providers refuse, such as with `anyOf` at the outside or a sign in a parameter's name, never goes to a model directly, but is found and called through our two tools.
+
+**What a server says never looks like ours.** Its answers and its errors are named as its own for the model, and a line in them that begins as ours do, such as `[From this app:`, gets a `>` in front.
+
+**Limits, after which a server counts as broken:** 1 MB of answers to its own questions that it hasn't read, 16 MB for a message, 1,000 tools, and 4 MB for all that it says about them. If that is still too long for the settings, they show only the beginning of the descriptions or only the names.
 
 ## A list that never changes
 
@@ -196,12 +225,12 @@ Each provider has its own way: Anthropic, Responses and Google take them inside 
 [The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So **it holds for local servers too,** with the same setting and the same rules:
 
 - **On:** each program starts in the sandbox of its project: writing only there and in two folders of its own for temporary files and caches, which go with it, our folder and your logins closed, the network as you set it. That works because each project has its own program.
-- **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. `npx` can't start without `~/.npm` unless what it needs is there already.
+- **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. Your home, the folders around it, those of the system and ours can't be added, or the sandbox would hold nothing. `npx` can't start without `~/.npm` unless what it needs is there already.
 - **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered and it isn't started, as nothing gets out there.
 - **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside. One on this computer only does when commands reach nothing at all.
 - **Off,** as at first: they run as commands do, but our own folder is closed to them even then, with a sandbox that closes nothing else. That keeps the keys and our socket from a program that nobody has read, and takes about 15 ms for each start.
 - **Never with less:** if macOS can't do that, such as when our server is in a sandbox itself, the program isn't started and the settings say why.
-- **Without a project,** such as when you add one for all projects, a program in the sandbox runs in its own folder for temporary files, so that it can't write in your home.
+- **Without a project,** such as when you add one for all projects, a program in the sandbox writes only in its own folders, not in your home.
 
 **What doesn't work in ours is a program with a sandbox of its own,** also when commands have none: macOS doesn't let one start inside of another. Browsers have one. They need a switch that turns it off, such as `--no-sandbox`.
 
