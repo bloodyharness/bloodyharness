@@ -4,16 +4,13 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-As of 2026-12-26, in the evening. Released today: one list for all machines, Codex, OpenCode through its own server and going back in it, the Updates page, previews of Markdown and PDF, passwords in the keychain, icons that need no font, and the [Changes tab](phases/changes.md).
+As of 2026-12-27, before noon. Joined for the next release: PDF and HEIC in [messages](phases/attachments.md), [containers as machines](phases/containers.md) as a trial, going back with the files in [OpenCode](phases/harnesses.md), and a question that a harness takes back.
 
-1. **The app on Linux:** "Open folder", "keyring", and text that isn't cut off when it is large. Being tested.
-2. **[Other coding harnesses](phases/harnesses.md):** MCP tools, subagents and web search of Codex and Claude Code are being tested. Then undo with files for OpenCode, and "Add to this reply" for a message in the queue.
-3. **[Undo this file](phases/changes.md#undo-this-file)** in the Changes tab. Being built.
-4. **Files by name in a message:** typing `@` offers the project's files, for our own models and for harnesses, on every machine.
-5. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
-6. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
-7. **[Containers as machines](phases/containers.md):** the design is agreed. Being built.
-8. **To be tried with the real thing:** [a question that waits across a restart](phases/waiting-questions.md) in each harness, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+1. **[Files by name in a message](phases/names-in-messages.md):** typing `@` offers the project's files, for our own models and for harnesses, on every machine. Being tested.
+2. **[Other coding harnesses](phases/harnesses.md):** for Codex, the limits of the plan, typed answers in forms and its own compacting, and pictures and files in messages for all harnesses, are being tested. Then "Add to this reply" for a message in the queue, and going back in Codex.
+3. **[Containers as machines](phases/containers.md):** a review with a hostile container found 11 faults, which are being repaired. Then containers that were made anew, stopped or are gone, and "Start…". Tried with a pretend Docker only.
+4. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands)** on macOS: tried out, and being built as a setting that is off at first.
+5. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
 
@@ -26,7 +23,7 @@ As of 2026-12-26, in the evening. Released today: one list for all machines, Cod
 
 ## Never tried
 
-Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, and Codex and OpenCode with the user's own login.
+Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, a PDF or a picture with a real provider, and Codex and OpenCode with the user's own login.
 
 ## Good to know
 

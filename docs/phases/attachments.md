@@ -1,6 +1,6 @@
 # Images and files in messages
 
-Status: designed 2026-12-26. Steps 1 and 2 are built: [text files](#text-files-as-built) and [pictures](#pictures-as-built). The rest is a plan. For the [questions](#questions) we go by defaults until you answer.
+Status: designed 2026-12-26. Steps 1 to 3 are built: [text files](#text-files-as-built), [pictures](#pictures-as-built) and [PDFs](#pdfs-as-built). The rest is a plan. For the [questions](#questions) we go by defaults until you answer.
 
 ## What it does
 
@@ -12,7 +12,7 @@ For a file of the project, naming it with `@` will be better: the model reads it
 
 `data/files/<thread>/<id>.<ending>`, beside the thread and never inside it. The thread only has an entry in `Message.attachments`:
 
-`Attachment { id, name, media_type, bytes, tokens }`, and for a picture `w`, `h` and `is_smaller`. PDFs will add their pages.
+`Attachment { id, name, media_type, bytes, tokens }`, for a picture `w`, `h` and `is_smaller`, and for a PDF `pages`, `is_locked`, and `w` and `h` of its first page.
 
 - **A new field of the message, not a new kind of part.** An app or server from before can't read an unknown kind of part and would lose the thread. It skips an unknown field.
 - **A file never changes once it is sent.** What was sent stays as it was ([0011](../decisions/0011-history-only-grows.md)), so each picture is made ready once, before it is first sent, and that version is the one kept.
@@ -40,7 +40,7 @@ Tried with Blood's `image` package on this busy Mac: a picture of 5000 × 3000 t
 | Longest side of a picture | 2,000 | 512 to 8,000 |
 | A picture before it is made smaller | 20 MB and 30 million points | No |
 | A picture as it is sent | 7 MB and 8,000 points a side | No |
-| A PDF | 20 MB | 1 to 50 MB |
+| A PDF | 20 MB | 1 to 45 MB |
 | A text file | 256 KB | 16 KB to 1 MB |
 | Files in one message | 20 | No |
 | All files in one request | 20 MB, 27 MB as base64 | Yes |
@@ -54,12 +54,12 @@ Read on 2026-12-26. Nothing here was tried with a real provider.
 | | Pictures | PDF | Limits | Tells what a model can see |
 |---|---|---|---|---|
 | **Anthropic** | `{"type":"image","source":{"type":"base64","media_type","data"}}`. JPEG, PNG, GIF, WebP | The same as `"document"` | Request 128 MB, picture 10 MB as base64, 8,000 points, 100 or 600 pictures, 100 or 600 PDF pages. Bedrock: request 20 MB, picture 5 MB. Google Cloud: 30 MB. Foundry: 32 MB | `capabilities.image_input` and `pdf_input` in the model list |
-| **OpenAI, Responses** | `{"type":"input_image","image_url":"data:…","detail"}`. PNG, JPEG, WebP, still GIF | `{"type":"input_file","filename","file_data":"data:…"}` | Request 512 MB, 1,500 pictures. Files under 50 MB, together too | No |
+| **OpenAI, Responses** | `{"type":"input_image","image_url":"data:…","detail"}`. PNG, JPEG, WebP, still GIF | `{"type":"input_file","filename","file_data":"data:…"}` | Request 512 MB, 1,500 pictures. Files under 50 MB, together too. No limit of pages is stated | No |
 | **OpenAI, Chat Completions** | `{"type":"image_url","image_url":{"url":"data:…","detail"}}` | `{"type":"file","file":{"filename","file_data"}}`, only PDF | As above. Tool results can only be text | No |
-| **Azure OpenAI** | As OpenAI | As OpenAI, not checked | Picture 20 MB | No |
+| **Azure OpenAI** | As OpenAI | Responses: as OpenAI. For Chat Completions its page says nothing about files | Picture 20 MB | No |
 | **Google, Interactions** | `{"type":"image","data","mime_type"}`. PNG, JPEG, WebP, HEIC, HEIF | `{"type":"document","data","mime_type"}` | Request 100 MB, though the page on pictures still says 20. PDF 50 MB and 1,000 pages | Not found |
 | **Ollama** | `"images":["<base64>"]` in `/api/chat`. Through the Chat Completions address that we use: as OpenAI, to try | No | Not written down | `"vision"` in `capabilities` of `/api/show` |
-| **OpenRouter and other compatible ones** | As Chat Completions | Differs | Differs | OpenRouter: `architecture.input_modalities` |
+| **OpenRouter and other compatible ones** | As Chat Completions | OpenRouter: as Chat Completions, for every model. Others differ | Differs | OpenRouter: `architecture.input_modalities` |
 
 Pages: Anthropic [vision](https://platform.claude.com/docs/en/build-with-claude/vision), [image sizes](https://platform.claude.com/docs/en/build-with-claude/vision-coordinates), [PDF](https://platform.claude.com/docs/en/build-with-claude/pdf-support), [request sizes](https://platform.claude.com/docs/en/api/overview) and [model list](https://platform.claude.com/docs/en/api/models/list). OpenAI [images](https://developers.openai.com/api/docs/guides/images-vision), [files](https://developers.openai.com/api/docs/guides/file-inputs) and [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create). [Azure](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/gpt-with-vision). Google [images](https://aistudio.google.com/docs/image-understanding), [documents](https://aistudio.google.com/docs/document-processing) and [sending files](https://aistudio.google.com/docs/file-input-methods). Ollama [vision](https://docs.ollama.com/capabilities/vision) and [API](https://raw.githubusercontent.com/ollama/ollama/main/docs/api.md). OpenRouter [models](https://openrouter.ai/docs/guides/overview/models).
 
@@ -118,7 +118,7 @@ A message is at most 16 MB of JSON, so files travel in pieces of **1 MB**, as ba
 The estimate can't know a picture's size from its text, so it needs a number that is safe for all:
 
 - **Picture:** the larger of `⌈w/28⌉ × ⌈h/28⌉` and 1.2 × `⌈w/32⌉ × ⌈h/32⌉`, so at most about 5,200 tokens at 2,000 × 2,000. Models that scale it down take less. A few old OpenAI models count in tiles, and `gpt-4o-mini` counts far more, 25,500 tokens for a square picture and up to 48,200 for a long one. So for it, and for each model that surprises us, the correction from the last request helps only afterwards. The path for "too long" stays the safety net.
-- **PDF:** for each page, 3,000 tokens for its text and 1,600 for its picture, or 4,800 for Claude 4.7 and later. These are the largest numbers on Anthropic's pages, which don't say how large a page is drawn. Google says at most 1,120, and OpenAI gives no number. The server counts the pages. If it can't, it takes the size: a page for each 50 KB, and at least one.
+- **PDF:** for each page 4,600 tokens: 3,000 for its text and 1,568 for its picture, the largest numbers on Anthropic's page. Google says at most 1,120, so that counts there. OpenAI gives no number. The app says how many pages there are. If it can't, the size counts: a page for each 50 KB, and at least one.
 - **The correction** learns from text only. A request with pictures would teach it a wrong ratio, so their estimate is taken away before it is compared.
 
 **The summary:** the writer of the summary gets the pictures if it can see them, otherwise their names. After the mark, pictures from before it are no longer sent, and the summary says what mattered in them. Your newest messages keep theirs. The files themselves stay, so you still see everything.
@@ -137,7 +137,7 @@ A harness that can take none of it in a useful way gets the same refusal as a mo
 
 - **A file is data from anywhere.** Size and points are checked before anything is decoded, against pictures that are small as a file and huge when opened. Decoding fails with an error and never ends the program.
 - The server decodes nothing. It reads the header for the size, and compares it with what the app said.
-- A PDF is passed on and never opened by us, apart from counting its pages.
+- The server never opens a PDF. It looks for `%PDF-` at the start and for `/Encrypt`. The app opens it only in the [locked-in helper](files-and-terminal.md#pdf-the-design).
 - Text in a picture can try to steer the model. Permissions don't change by that: questions are asked as before.
 - `config.json`, logs and reports never hold names or content of files.
 
@@ -148,7 +148,7 @@ Read in version 0.0.22. Only reading and writing pictures was tried, on macOS:
 | | macOS | Linux |
 |---|---|---|
 | Read PNG, JPEG, GIF, make smaller, write PNG and JPEG (`image`) | Yes. WebP not tried | Same code, not tried |
-| HEIC, the usual format of iPhone photos | **No.** `sips`, a program of macOS, can change it to JPEG | No |
+| HEIC, the usual format of iPhone photos | Not in Blood. ImageIO of macOS reads it, in our locked-in helper | No |
 | Choose files (`ui.desktop.open_files`) | Yes | **No** |
 | Paste a picture or files (`clipboard_read_png`, `clipboard_read_files`) | Yes | **No**, only text |
 | **Drop files on the window** | **No.** The window library reports no such event | **No** |
@@ -162,7 +162,7 @@ Each can be released by itself.
 
 1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export. **Built.**
 2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary. **Built.**
-3. **PDF.**
+3. **PDF:** the providers, the first page, the text for models that take none. And HEIC on macOS. **Built.**
 4. **Harnesses**, once the first real one runs.
 5. **Dropping**, once Blood has it.
 
@@ -187,7 +187,8 @@ Before 2, someone with keys should send one small picture to each provider that 
 
 **On the way in**
 
-- PNG, JPEG, GIF and WebP are read, and PNG or JPEG is sent. Of a moving GIF it is the first picture. HEIC says "Save it as JPEG first".
+- PNG, JPEG, GIF and WebP are read, and PNG or JPEG is sent. Of a moving GIF it is the first picture.
+- **HEIC**, on macOS only: the system reads it in the locked-in helper that also draws PDFs, already turned and at most as large as it is needed, and the app writes it as JPEG. That lock is a little wider than for a PDF, because the system decodes HEIC in a process of its own. On Linux the tile says that it can't be read, and a message says to save it as JPEG first.
 - The desktop program decodes, turns, makes smaller and writes anew in a task of its own, one picture at a time, with the same helper that shows pictures in the files panel (`packages/desktop/pictures.blood`). The `app` package only says which side is allowed.
 - **"Keep the original size"** still has the providers' limits. A picture above 7 MB or 8,000 points is made smaller in steps to 70% until it fits, and the tile says "made smaller".
 - A copied picture without a file, such as a part of the screen, is pasted as "Pasted picture.png". If the clipboard has text too, the text is pasted.
@@ -210,6 +211,25 @@ Before 2, someone with keys should send one small picture to each provider that 
 - The app keeps up to 40 small copies and 32 MB of files. The rest is fetched again.
 - A click shows it large, with **Save as…**, and **Copy** for a PNG. The clipboard of `ui.desktop` takes only PNG.
 - On Linux only a written path adds a picture, since `ui.desktop` can't choose or paste files there.
+
+## PDFs as built
+
+**On the way in**
+
+- The app asks the locked-in helper how many pages a PDF has and how large the first is. One with a password, or a damaged one, is refused at once. If nothing here can look (Linux without `pdftoppm` and `bwrap`), it is sent without the number, and the tile shows none.
+- **The first page** is the picture of the PDF in the tile and in the message. A click shows it large, with **Save as…** for the whole file. With a server on another machine, a PDF over 8 MB is fetched only when you click.
+
+**What a model gets**
+
+- The PDF itself, in the form of each API above, before the words. A line in front says its name and pages. Nothing is uploaded to a provider's store.
+- **Whether a model takes PDFs** comes from your setting for the model, then from the provider's list, then from what is known of the API: an OpenAI model takes them if it sees pictures, and Ollama takes none. The price list can only say yes. "Unknown" sends it, and if the provider refuses, the reply offers **Try without the PDFs**, which sets the model to "No".
+- **For a model that takes none**, Send is refused with the reason, and the tile offers **Use text**. Then the text goes as a text file in place of the PDF, with the limit for text files. It says at its start that pictures and layout are missing, and names each page whose text can't be read: an empty one, or one where over 1 in 20 characters is no real letter, which happens when a PDF doesn't say which letters its signs are. You are told how many. If no page has text, as in a scan, the app says so and sends nothing. We read no text out of pictures.
+- **Limits checked before sending:** for Anthropic no PDF with a password, and at most 600 pages and pictures together, or 100 if the model takes less than 1 million tokens. Google: 1,000 pages for each PDF. OpenAI: below 50 MB together. The limit for all files of a conversation (20 MB) usually comes first, so a PDF above that needs both settings.
+- **The summary** gets the name and the pages of a PDF, never the PDF. The search doesn't look into PDFs.
+
+**Know this about OpenRouter:** for a model that doesn't take PDFs itself, OpenRouter reads the PDF with a service of its own, by default for $2 per 1,000 pages. Its list says which models do, and our "Ask the provider" goes by that. Only your own "Yes" for such a model can lead to that charge.
+
+**Not built, or not tried:** no real provider has got a PDF from us. The text on Linux was tried only with a stand-in for `pdftotext`. Harnesses get no PDFs. The number of pages is the word of the app, since the server doesn't open the file.
 
 ## Questions
 
