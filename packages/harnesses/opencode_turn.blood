@@ -9,6 +9,8 @@ priv const OC_START_NS: u64 = 60 * SECOND
 priv const OC_READY_NS: u64 = 15 * SECOND
 /// How long it may take to stop a turn.
 priv const OC_STOP_NS: u64 = 5 * SECOND
+/// How long one request may take for that.
+priv const OC_STOP_MS: u64 = 1500
 /// How long to try to get a lost connection back.
 priv const OC_LOST_NS: u64 = 30 * SECOND
 /// After so long without a word we ask whether it still works, because the word may have been lost.
@@ -357,7 +359,16 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
         let done = std.tasks.CancelSource.new()
         let result = scope {
             let reader = fork { follow_oc(door, feed, done.token()) }
-            let ending = try c.run(turn, feed, cancel, answers, adds, note, on_event)
+            let g = OcTurn {}
+            let ending = try c.run(mut g, turn, feed, cancel, answers, adds, note, on_event)
+            // A Stop cuts off whatever request is under way, so it can come at any place of the turn. After a failure it
+            // may work on too. Without a conversation, or when it is broken, the program is ended.
+            if ending is .Err(.Stopped) | .Err(.Refused { .. }) && !c.session.is_empty() {
+                c.door.most_ms = OC_STOP_MS
+                let stopped = try c.end_stopped(mut g, feed, note, on_event)
+                c.door.most_ms = 0
+                ending = if stopped is .Err(_) { .Err(.Broken { message: if ending is .Err(.Refused { message, .. }) { message.clone() } else { "It went on after it was stopped" } }) } else if ending is .Err(.Stopped) { stopped.clone() } else { ending.clone() }
+            }
             done.cancel()
             std.tasks.Task.join_ok(move reader)
             ending
@@ -368,7 +379,20 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
     }
 }
 
-priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
+/// Ends what works there, and takes back what the user added. Otherwise it would go on unseen, and the next message
+/// would wait for it. Fails when it doesn't confirm that.
+priv fn OpenCode.end_stopped(mut c: OpenCode, mut g: OcTurn, feed: std.sync.Mutex<OcFeed>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
+    c.stop()?
+    for h in take_heard(feed) { if h is .Said { said } && said.news is .Step { .. } { c.count_step(mut g, said) } }
+    c.settle_added(mut g, on_event)?
+    c.tell(mut g, on_event)
+    c.note_others(note)
+    c.tended_at = 0
+    c.worked = false
+    protocol.HarnessEnding { finish: .Cancelled, usage: g.usage, estimate: if g.cost > 0.0 { .Some(g.cost) } else { .None } }
+}
+
+priv fn OpenCode.run(mut c: OpenCode, mut g: OcTurn, turn: protocol.HarnessTurn, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
     // Otherwise we would miss how it begins.
     while feed.with({ mut f => f.lost.is_some() }) {
         if is_stopped(cancel) { fail .Stopped }
@@ -392,7 +416,6 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
     let _ = take_heard(feed)
     on_event(c.offers())
     if c.context is .Some(context) { on_event(.Context { context }) }
-    let g = OcTurn {}
     c.send_text(mut g, turn, cancel)?
     if !g.ours.is_empty() { on_event(.Placed { message_id: g.ours.clone() }) }
     let sent_at = std.sys.Clock.now()
@@ -400,11 +423,7 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
     let noted_at = sent_at
     let asked_at = sent_at
     let end: OcEnd = loop {
-        if is_stopped(cancel) {
-            c.stop()?
-            for h in take_heard(feed) { if h is .Said { said } && said.news is .Step { .. } { c.count_step(mut g, said) } }
-            break OcEnd { how: "interrupted" }
-        }
+        if is_stopped(cancel) { fail .Stopped }
         let now = std.sys.Clock.now()
         for (question, choice) in answers(0) {
             let .Some(i) = g.t.questions.find_index({ q => q.id == question }) else { continue }
@@ -508,9 +527,16 @@ priv fn OpenCode.settle_added(mut c: OpenCode, mut g: OcTurn, on_event: |protoco
     defer std.tasks.CancelSource.close(move never)
     for (id, message) in g.adding.clone() {
         let (status, _) = c.ask(.Delete, c.at("/inbox/$message"), "", 3, never.token())?
-        if status < 300 { on_event(.NotAdded { id: id.clone() }) } else { c.take_added(mut g, message, on_event) }
+        // It isn't waiting there. Either the model has it, or it never arrived.
+        if status >= 300 && c.has_message(message, never.token())? { c.take_added(mut g, message, on_event) } else { on_event(.NotAdded { id: id.clone() }) }
     }
     g.adding.clear()
+}
+
+/// Whether the user's newest messages have this one.
+priv fn OpenCode.has_message(mut c: OpenCode, message: str, cancel: std.tasks.CancelToken) -> bool needs { OcNeeds } fails { Trouble } {
+    let .Some((ids, _)) = read_oc_ids(c.get(c.at("/message?type=user&limit=200&order=desc"), cancel)?) else { fail .Broken { message: "Its list of messages can't be read" } }
+    ids.contains(message)
 }
 
 /// Ends all that works there. Fails when something goes on, so that the program is ended.
