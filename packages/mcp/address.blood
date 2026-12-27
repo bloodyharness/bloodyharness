@@ -1,0 +1,104 @@
+/// Servers behind an address. Each request is one of its own, answered as JSON or as a stream. A redirect is never
+/// followed, because it would take the user's key to somebody else.
+namespace mcp
+
+bundle Calls = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+
+/// Of an error that isn't JSON.
+priv const MOST_REFUSAL: u64 = 65536
+
+/// The host in an address, and whether it is encrypted. Fails with a sentence for people.
+pub fn check_address(url: str, open_way: bool) fails { protocol.Error } {
+    let parts = try { http.parse_url(url)? } catch { _ => fail problem(.Invalid, "This isn't an address. It has to look like https://example.com/mcp") }
+    if has_login(url) { fail problem(.Invalid, "Put the login into a header of its own, not into the address") }
+    if std.text.lower(url).starts_with("https://") { return }
+    if !std.text.lower(url).starts_with("http://") { fail problem(.Invalid, "The address has to begin with https://") }
+    if is_this_computer(parts.host) || open_way { return }
+    fail problem(.Invalid, "This address isn't encrypted. Everyone on the way could read all that is sent, also the key, and change the answers. Use https://, or allow it for this server")
+}
+
+/// `https://user:key@host`: a key there would show up wherever the address does.
+priv fn has_login(url: str) -> bool {
+    let from = (url.find("://") ?? return false) + 3
+    let to = url.find_from("/", from) ?? url.len()
+    url[from..to].contains("@")
+}
+
+/// By what is written, not by what a name leads to.
+pub fn is_this_computer(host: str) -> bool {
+    let name = std.text.lower(host).replace("[", "").replace("]", "")
+    name == "localhost" || name == "::1" || (name.starts_with("127.") && std.bytes.of_str(name).all({ b => b == '.' || (b >= '0' && b <= '9') }))
+}
+
+/// Sends one request and waits for its answer.
+fn ask_address(s: protocol.McpServer, session: str, speaks: str, is_new: bool, id: u64, method: str, more: str, headers: Vec<(str, str)>, name: str, patience: Patience, cancel: std.tasks.CancelToken, mut given: str) -> Got needs { Calls } {
+    // A stream may be silent for as long as a call may. Any sign of life begins that anew.
+    let times = http.ClientTimeout { connect_ms: 10000, headers_ms: patience.silent_ns / MS, total_ms: patience.most_ns / MS, idle_ms: patience.silent_ns / MS }
+    let request = http.ClientRequest.new(.Post, s.url).with_timeout(times).with_json_body(request_text(id, method, params_of(is_new, more, if method == "tools/call" { .Some(id) } else { .None })))
+    let all: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
+    if !speaks.is_empty() { all.push(("MCP-Protocol-Version", speaks.clone())) }
+    if is_new { all.push(("Mcp-Method", method.clone())); if !name.is_empty() { all.push(("Mcp-Name", header_text(name))) } }
+    if !session.is_empty() { all.push(("Mcp-Session-Id", session.clone())) }
+    for h in headers { all.push(h.clone()) }
+    for v in s.variables { if value_of(v) is .Some(text) { all.push((v.name.clone(), text.clone())) } }
+    // The error would quote the header, so it isn't passed on.
+    for (key, value) in all { request = request.with_header(key, value) ?? return .Gone { why: "The value for the header $key has characters that a header can't have" } }
+    let config = http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MOST_MESSAGE) }
+    let stream = try { http.HttpStream.open_with_cancel(request, config, cancel)? } catch { e => return lost(e, cancel) }
+    defer http.HttpStream.close(move stream)
+    let status = stream.status().to_u64()
+    given = stream.header("mcp-session-id") ?? ""
+    if status == 401 || status == 403 { return .Login { status } }
+    if status == 404 && !session.is_empty() { return .NoSession }
+    if status >= 300 && status < 400 { return .Gone { why: "It sends us on to ${tools.visible_name(short(stream.header("location") ?? "another address", 300))}. Enter that address instead, if you trust it" } }
+    if status == 202 { return .Result { json: "{}" } }
+    let kind = std.text.lower(stream.header("content-type") ?? "")
+    if !kind.starts_with("text/event-stream") {
+        let text = try { stream.read_all_text_with_cancel(cancel)? } catch { e => return lost(e, cancel) }
+        // Some give an error no number, or that of nothing.
+        return match hear(std.bytes.of_str(text)) {
+            .Answer { id: of, got } => if of == id || got is .Refused { .. } { got } else { .Gone { why: "It answered something else than what was asked" } }
+            _ => if status >= 400 { refusal_in(text, status) } else { .Gone { why: "It didn't answer with a message of this protocol" } }
+        }
+    }
+    let parser = http.SseParser.new()
+    loop {
+        let next = try { stream.next_sse_with_cancel(mut parser, cancel)? } catch { e => return lost(e, cancel) }
+        let .Some(event) = next else { return .Gone { why: "It ended its answer too early" } }
+        if hear(std.bytes.of_str(event.data)) is .Answer { id: of, got } && of == id { return got }
+    }
+}
+
+/// Tells it something that has no answer.
+fn tell_address(s: protocol.McpServer, session: str, speaks: str, text: str, cancel: std.tasks.CancelToken) needs { Calls } {
+    let request = http.ClientRequest.new(.Post, s.url).with_timeout(http.ClientTimeout { connect_ms: 10000, headers_ms: 10000, total_ms: 10000, idle_ms: 10000 }).with_json_body(text)
+    let all: Vec<(str, str)> = [("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", speaks.clone())]
+    if !session.is_empty() { all.push(("Mcp-Session-Id", session.clone())) }
+    for v in s.variables { if value_of(v) is .Some(text) { all.push((v.name.clone(), text.clone())) } }
+    for (key, value) in all { request = request.with_header(key, value) ?? return }
+    let stream = try { http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(MOST_MESSAGE) }, cancel)? } catch { _ => return }
+    http.HttpStream.close(move stream)
+}
+
+fn header_text(value: str) -> str { header_value("{\"v\":${std.json.encode(value)}}", "v") ?? "" }
+
+/// An error without a number, or a page of some other server.
+priv fn refusal_in(text: str, status: u64) -> Got {
+    let doc = std.json.Doc.parse(if text.len() > MOST_REFUSAL { "" } else { text }) catch { _ => return .Refused { code: 0, message: "HTTP $status" } }
+    let .Some(e) = doc.root().get("error") else { return .Refused { code: 0, message: "HTTP $status" } }
+    let said = text_at(e, "message")
+    .Refused { code: if e.get("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }, message: if said.is_empty() { "HTTP $status" } else { short(said, 500) } }
+}
+
+/// Leaves out the details, which may quote the request.
+priv fn lost(e: http.ClientError, cancel: std.tasks.CancelToken) -> Got needs { std.tasks.Tasks } {
+    if cancel.is_cancelled() { return .Stopped }
+    let kind = match e { .Request { kind, .. } => kind.clone(), .Response { .. } => return .Gone { why: "Its answer wasn't valid HTTP, or was too long" } }
+    match kind {
+        .Timeout { .. } => .Late
+        .Dns { .. } => .Gone { why: "Its address wasn't found" }
+        .Tls { .. } => .Gone { why: "No secure connection to it was possible" }
+        .BodyRead { .. } | .Transport { .. } => .Gone { why: "The connection broke" }
+        _ => .Gone { why: "It can't be reached" }
+    }
+}

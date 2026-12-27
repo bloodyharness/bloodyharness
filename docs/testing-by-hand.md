@@ -218,6 +218,25 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
+## New: MCP servers for your own models
+
+They work in threads that belong to a project, with models of an account. `build/latest/mock-harness mcp` is a pretend server. It changes nothing, except with its tool `write`.
+
+- [ ] **Settings > Tools > MCP servers > Add server**: the full path of `build/latest/mock-harness` as the program, and `mcp` as its argument. After **Add server** it says "Works" and 23 tools.
+- [ ] **Tools** lists what it says about each. Set `echo` to Never, and `where` to Allow.
+- [ ] Add a second one with the arguments `mcp`, `--start` and `gone`. It says why it doesn't work. After three tries it stays off until you press **Start again**.
+- [ ] Add a hidden variable, save, and edit it again: it says "A value is saved." and never shows it.
+
+**How well do models find tools?** Please try this with a small model and a large one, because only you can judge it, and it uses your account. Give the pretend server the arguments `mcp`, `--tools` and `200`: that is too much to send with every message, so the model has to look with `find_tools`. In a new thread for each model:
+
+- [ ] "Which folder does the practice server run in?" It should look, find `where` and use it, in two or three steps.
+- [ ] "Look up the name Miller with the practice server." Many tools fit. Does it choose one, or ask again and again?
+- [ ] "What is 17 times 23?" It shouldn't look for a tool at all.
+- [ ] "Send a letter to my bank." No tool fits. Does it say so, or claim that it did it?
+- [ ] After ten other messages, ask the first question again. Does it still know the tool, or look again?
+
+Write down the model, the number of steps, and what went wrong. If small models don't look by themselves, mark the most important tools with **Always give it to the model**, and try once more.
+
 ## New: other coding harnesses
 
 `build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.

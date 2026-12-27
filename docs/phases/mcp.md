@@ -1,6 +1,14 @@
 # MCP servers for our own models
 
-Status: a plan with a [trial](#the-trial), 2026-12-27. Nothing of it is in the product yet.
+Status, 2026-12-27: the first half of step 1 is built: both versions, programs and addresses, keys, permissions, texts as answers, and the settings. Still to come in step 1: `.mcp.json` as an offer, pictures, and the sandbox. Until then a program of a server isn't started where commands run in the sandbox, and the model is told so.
+
+What came out otherwise than planned:
+
+- **A server is asked for its tools when you save it,** so the first message never has to wait for that.
+- **A long answer is read again with our `read` tool,** which already does that for commands, and not with a tool of its own.
+- **Each call first asks its server what the tool is now,** and then you. So the question always shows the current description. Where the rule is "Never", nothing is started.
+- **Two servers can't have names that are the same for a model,** such as "Issues" and "issues!".
+- **After a change of the address, hidden values have to be typed again.** So no key goes to a new place unnoticed.
 
 [MCP](https://modelcontextprotocol.io/specification/2026-07-28) lets a program that others wrote offer tools: an issue tracker, a browser, a database. This page is about the models that we talk to ourselves. [Harnesses](harnesses.md) keep their own MCP servers, and we only show those, as today.
 

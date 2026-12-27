@@ -1,0 +1,315 @@
+/// The real [[protocol.McpServers]] layer: greeting a server, asking for its tools, and calling them.
+namespace mcp
+
+/// A new server answers the first question at once. An old one may say nothing to it.
+priv const GREET_NS: u64 = 3 * SECOND
+/// `npx` and the like may first download the program.
+priv const START_NS: u64 = 120 * SECOND
+priv const LIST_NS: u64 = 30 * SECOND
+/// An address doesn't tell us that its tools have changed.
+priv const FRESH_NS: u64 = 300 * SECOND
+
+/// So many calls without an answer, one after the other, and its program is started again.
+priv const MOST_LATE: u64 = 2
+
+/// All that a program gets of our own environment. What else it needs, the user types.
+const GIVEN: [str; 7] = ["PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "USER"]
+
+bundle Wire = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+priv bundle Needs = { Runs, Calls }
+
+/// Provide it once per process. `variables` is our own environment.
+pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.McpServers needs { Runs, Wire } {
+    let pool: std.sync.Mutex<Pool> = std.sync.Mutex.new(Pool {})
+    defer empty_pool(move pool)
+
+    fn look(start: protocol.McpStart, again: bool, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> protocol.McpAbout fails { protocol.Error } {
+        let secrets = secrets_of(start.server)
+        provide { http.tls.Live, http.DnsLookup } {
+            let serial = try { enter(pool, variables, start, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
+            defer leave(pool, serial)
+            try { tools_now(pool, start, serial, again, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
+        }
+    }
+    fn call(start: protocol.McpStart, tool: protocol.McpTool, arguments: str, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> protocol.McpAnswer fails { protocol.Error } {
+        let secrets = secrets_of(start.server)
+        provide { http.tls.Live, http.DnsLookup } {
+            let serial = try { enter(pool, variables, start, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
+            defer leave(pool, serial)
+            let answer = try { call_tool(pool, start, serial, tool, arguments, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
+            protocol.McpAnswer { text: hide(answer.text, secrets), outcome: answer.outcome }
+        }
+    }
+    fn state(server_id: str) -> (protocol.McpState, str) {
+        pool.with({ mut p =>
+            let mine = [t.phase for t in p.talks if t.server_id == server_id]
+            let state: protocol.McpState = if mine.any({ t => t == .Ready }) { .Works } else if mine.any({ t => t == .Starting }) { .Starting } else if p.is_stuck(server_id) { .Stuck } else { .Resting }
+            (state, p.errors.lookup(server_id) ?? "")
+        })
+    }
+    fn let_start(server_id: str) { pool.with({ mut p => let _ = p.ends.remove(server_id) }) }
+    fn look_after(now: u64, note: |str, protocol.HarnessProgram| -> bool) -> Option<u64> { look_after_all(pool, now, note) }
+    fn close(server_id: str, note: |str, protocol.HarnessProgram| -> bool) { close_those(pool, .Some(server_id.clone()), note) }
+    fn close_all(note: |str, protocol.HarnessProgram| -> bool) { close_those(pool, .None, note) }
+}
+
+fn environment_for(variables: Vec<std.sys.EnvEntryBytes>, s: protocol.McpServer) -> Vec<str> {
+    let given: Vec<str> = []
+    for v in variables {
+        let name = v.key.to_str() ?? continue
+        let value = v.value.to_str() ?? continue
+        if GIVEN.to_vec().contains(name) && !s.variables.any({ own => own.name == name }) { given.push("$name=$value") }
+    }
+    for v in s.variables { if value_of(v) is .Some(text) { given.push("${v.name}=$text") } }
+    given
+}
+
+// --------------------------------------------------------------- connecting
+
+/// What to do next about a server that somebody wants to use.
+priv enum Way { Use { serial: u64 }, Start { serial: u64 }, Wait, Refuse { error: protocol.Error } }
+
+/// Finds the connection to a server or makes one. The caller uses it until [[leave]].
+priv fn enter(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, start: protocol.McpStart, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> u64 needs { Needs } fails { protocol.Error } {
+    let s = start.server
+    // An address is the same for all projects.
+    let project = if s.is_address() { "" } else { start.project_id }
+    loop {
+        // One that has ended since its last call is noticed here, and not only by the call.
+        let known = pool.with({ mut p => [t.serial for t in p.talks if t.server_id == s.id && t.project_id == project && t.phase == .Ready] })
+        for serial in known { let _ = look_at(pool, serial, 0, note) }
+        let way = pool.with({ mut p =>
+            if p.closed { return Way.Refuse { error: problem(.Busy, "The server is stopping") } }
+            p.talks.retain({ t => !(t.server_id == s.id && t.project_id == project && t.phase == .Gone) })
+            if p.talks.find_index({ t => t.server_id == s.id && t.project_id == project }) is .Some(i) {
+                if p.talks[i].phase == .Starting { return Way.Wait }
+                p.talks[i].users += 1
+                p.talks[i].idle_ns = s.idle_minutes * 60 * SECOND
+                return Way.Use { serial: p.talks[i].serial }
+            }
+            if p.is_stuck(s.id) { return Way.Refuse { error: problem(.Provider, "${s.name} ended again and again, so it isn't started any more. Look at it in Settings, and start it again there") } }
+            let serial = p.new_number()
+            p.talks.push(Talk { serial, server_id: s.id.clone(), project_id: project.clone(), users: 1, idle_ns: s.idle_minutes * 60 * SECOND })
+            Way.Start { serial }
+        })
+        match way {
+            .Use { serial } => return serial
+            .Refuse { error } => fail error
+            .Wait => if cancel.wait_timeout(2 * MS) { fail stopped() }
+            .Start { serial } => {
+                let done = try { connect(pool, environment_for(variables, s), start, serial, cancel, note)? }
+                if done is .Err(e) {
+                    let now = std.sys.Clock.now()
+                    pool.with({ mut p => p.talks.retain({ t => t.serial != serial }); if e.kind == .Provider { p.note_end(s.id, now) } })
+                    end_program(pool, serial, note)
+                    fail e.clone()
+                }
+                pool.with({ mut p => if p.find(serial) is .Some(i) { if p.talks[i].phase == .Starting { p.talks[i].phase = .Ready } } })
+                return serial
+            }
+        }
+    }
+}
+
+priv fn leave(pool: std.sync.Mutex<Pool>, serial: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    pool.with({ mut p => if p.find(serial) is .Some(i) { p.talks[i].users = p.talks[i].users.saturating_sub(1); p.talks[i].since = now } })
+}
+
+priv fn stopped() -> protocol.Error { problem(.Busy, "It was stopped") }
+
+/// What came of something other than a call, as an error.
+priv fn failure(name: str, got: Got) -> protocol.Error {
+    match got {
+        .Gone { why } => problem(.Provider, "$name: $why")
+        .Login { status } => problem(.BadKey, if status == 401 { "$name wants a key. Signing in with a browser isn't possible yet" } else { "$name doesn't allow this with the key that it got (HTTP 403)" })
+        .Refused { message, .. } => problem(.Provider, "$name: ${if message.is_empty() { "It refused" } else { tools.visible(message) }}")
+        .Late => problem(.TimedOut, "$name didn't answer in time")
+        .Stopped => stopped()
+        .NoSession | .Result { .. } => problem(.Provider, "$name answered with something that we don't understand")
+    }
+}
+
+/// Greets it, and finds out which kind of the protocol it speaks. See "How we find out" in `docs/phases/mcp.md`.
+priv fn connect(pool: std.sync.Mutex<Pool>, environment: Vec<str>, start: protocol.McpStart, serial: u64, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) needs { Needs } fails { protocol.Error } {
+    let s = start.server
+    let is_old = OLD_VERSIONS.to_vec().contains(start.about.speaks)
+    if s.is_address() { greet_address(pool, start, serial, is_old, cancel)?; return }
+    make_room(pool, note)?
+    start_held(pool, serial, start, environment, note)?
+    let new_id: Option<u64> = if is_old { .None } else { .Some(send_to_program(pool, serial, true, "server/discover", "")) }
+    let old_id: Option<u64> = .None
+    let first_failure: Option<Got> = .None
+    let is_again = false
+    if new_id is .Some(id) {
+        let (_, got) = wait_for(pool, serial, [id], Patience { silent_ns: GREET_NS, most_ns: GREET_NS }, cancel, note)
+        match got {
+            .Result { json } => if read_greeting(json, true) is .Some(g) { keep_greeting(pool, serial, true, g, ""); return } else { new_id = .None }
+            .Refused { .. } => new_id = .None
+            // It can end because of the question, so it is started once more without it.
+            .Gone { .. } => { restart(pool, serial, start, environment, note)?; is_again = true; new_id = .None }
+            .Stopped => fail stopped()
+            // It may only be slow. Then it still answers.
+            _ => ()
+        }
+    }
+    loop {
+        if old_id is .None { old_id = .Some(send_to_program(pool, serial, false, "initialize", initialize_fields())) }
+        let ids: Vec<u64> = []
+        if new_id is .Some(id) { ids.push(id) }
+        if old_id is .Some(id) { ids.push(id) }
+        let (id, got) = wait_for(pool, serial, ids, Patience { silent_ns: START_NS, most_ns: START_NS }, cancel, note)
+        let is_new = new_id == .Some(id)
+        match got {
+            .Result { json } => {
+                if read_greeting(json, is_new) is .Some(g) {
+                    keep_greeting(pool, serial, is_new, g, "")
+                    if !is_new { tell_program(pool, serial, INITIALIZED) }
+                    return
+                }
+                fail problem(.Invalid, "${s.name} speaks no version of this protocol that we know")
+            }
+            .Refused { .. } => {
+                first_failure = .Some(got.clone())
+                if is_new { new_id = .None; continue }
+                // A slow new one refuses this, but its first answer came before.
+                fail failure(s.name, got)
+            }
+            .Gone { .. } => {
+                if is_again || new_id is .None { fail failure(s.name, got) }
+                restart(pool, serial, start, environment, note)?
+                is_again = true
+                new_id = .None
+                old_id = .None
+            }
+            _ => fail failure(s.name, got)
+        }
+    }
+}
+
+/// Starts the program of a talk once more, as if nothing had been said.
+priv fn restart(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, environment: Vec<str>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
+    end_program(pool, serial, note)
+    pool.with({ mut p => if p.find(serial) is .Some(i) { p.talks[i].phase = .Starting; p.talks[i].unsent.clear(); p.talks[i].waiting.clear(); p.talks[i].answers.clear() } })
+    start_held(pool, serial, start, environment, note)?
+}
+
+priv fn keep_greeting(pool: std.sync.Mutex<Pool>, serial: u64, is_new: bool, greeting: (str, str, str), session: str) {
+    pool.with({ mut p =>
+        let .Some(i) = p.find(serial) else { return }
+        p.talks[i].is_new = is_new
+        p.talks[i].speaks = greeting.2.clone()
+        p.talks[i].session = session.clone()
+        p.talks[i].about = protocol.McpAbout { title: greeting.0.clone(), version: greeting.1.clone(), speaks: greeting.2.clone() }
+    })
+}
+
+priv fn greet_address(pool: std.sync.Mutex<Pool>, start: protocol.McpStart, serial: u64, is_old: bool, cancel: std.tasks.CancelToken) needs { Calls } fails { protocol.Error } {
+    let s = start.server
+    check_address(s.url, s.open_way)?
+    let patience = Patience { silent_ns: LIST_NS, most_ns: LIST_NS }
+    let session = ""
+    if !is_old {
+        let got = ask_address(s, "", NEW, true, pool.with({ mut p => p.new_number() }), "server/discover", "", [], "", patience, cancel, mut session)
+        match got {
+            .Result { json } => if read_greeting(json, true) is .Some(g) { keep_greeting(pool, serial, true, g, ""); return }
+            .Refused { .. } => ()
+            // What it says to a login has nothing to do with the version.
+            _ => fail failure(s.name, got)
+        }
+    }
+    let got = ask_address(s, "", "", false, pool.with({ mut p => p.new_number() }), "initialize", initialize_fields(), [], "", patience, cancel, mut session)
+    let .Result { json } = got else {
+        if got is .Refused { message, .. } && (message == "HTTP 404" || message == "HTTP 405") { fail problem(.Invalid, "${s.name} doesn't speak this protocol at this address. If it says that it has an address for \"SSE\", that is a way from 2024 which we don't speak") }
+        fail failure(s.name, got)
+    }
+    let .Some(g) = read_greeting(json, false) else { fail problem(.Invalid, "${s.name} speaks no version of this protocol that we know") }
+    keep_greeting(pool, serial, false, g, session)
+    tell_address(s, session, g.2, INITIALIZED, cancel)
+}
+
+// ---------------------------------------------------------------- requests
+
+/// One request over a connection that is ready.
+priv fn ask(pool: std.sync.Mutex<Pool>, start: protocol.McpStart, serial: u64, method: str, more: str, headers: Vec<(str, str)>, name: str, patience: Patience, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> Got needs { Needs } {
+    let found = pool.with({ mut p => if p.find(serial) is .Some(i) { Option.Some((p.talks[i].is_new, p.talks[i].speaks.clone(), p.talks[i].session.clone())) } else { Option.None } })
+    let .Some((is_new, speaks, session)) = found else { return .Gone { why: "It was ended" } }
+    if start.server.is_address() {
+        let given = ""
+        return ask_address(start.server, session, speaks, is_new, pool.with({ mut p => p.new_number() }), method, more, headers, name, patience, cancel, mut given)
+    }
+    let id = send_to_program(pool, serial, is_new, method, more)
+    let (_, got) = wait_for(pool, serial, [id], patience, cancel, note)
+    if got is .Late | .Stopped { give_up(pool, serial, id, note) }
+    got
+}
+
+/// Its tools as we know them, or anew if they may have changed.
+priv fn tools_now(pool: std.sync.Mutex<Pool>, start: protocol.McpStart, serial: u64, again: bool, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> protocol.McpAbout needs { Needs } fails { protocol.Error } {
+    let s = start.server
+    let now = std.sys.Clock.now()
+    let known = pool.with({ mut p =>
+        let .Some(i) = p.find(serial) else { return Option.None }
+        p.talks[i].about.other_lines = p.talks[i].other_lines
+        if again || p.talks[i].stale || (s.is_address() && now >= p.talks[i].asked_at + FRESH_NS) { p.talks[i].stale = false; Option.None } else { Option.Some(p.talks[i].about.clone()) }
+    })
+    if known is .Some(about) { return about }
+    errdefer pool.with({ mut p => if p.find(serial) is .Some(i) { p.talks[i].stale = true } })
+    let all: Vec<protocol.McpTool> = []
+    let next = ""
+    for page in 0..MOST_PAGES + 1 {
+        if page == MOST_PAGES || all.len() > MOST_TOOLS { fail problem(.Invalid, "${s.name} has too many tools: more than $MOST_TOOLS, or more than $MOST_PAGES pages of them") }
+        let got = ask(pool, start, serial, "tools/list", if next.is_empty() { "" } else { "\"cursor\":${std.json.encode(next)}" }, [], "", Patience { silent_ns: LIST_NS, most_ns: LIST_NS }, cancel, note)
+        let .Result { json } = got else { fail failure(s.name, got) }
+        let .Some((some, after)) = read_tools(json) else { fail problem(.Provider, "${s.name} answered with something that isn't a list of tools") }
+        // The first one of a name counts.
+        for t in some { if !all.any({ a => a.name == t.name }) { all.push(t.clone()) } }
+        if after.is_empty() { break }
+        next = after
+    }
+    let secrets = secrets_of(s)
+    let clean = hide_in_tools(all, secrets)
+    let wall = std.sys.Clock.wall().ns / 1000000
+    let kept = pool.with({ mut p =>
+        let .Some(i) = p.find(serial) else { return Option.None }
+        let old = p.talks[i].about.clone()
+        p.talks[i].about = protocol.McpAbout { title: hide(old.title, secrets), version: hide(old.version, secrets), tools: clean.clone(), looked_at: .Some(wall), other_lines: p.talks[i].other_lines, ..old }
+        p.talks[i].asked_at = now
+        Option.Some(p.talks[i].about.clone())
+    })
+    kept ?? fail problem(.Busy, "${s.name} was ended")
+}
+
+priv fn call_tool(pool: std.sync.Mutex<Pool>, start: protocol.McpStart, serial: u64, tool: protocol.McpTool, arguments: str, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> protocol.McpAnswer needs { Needs } fails { protocol.Error } {
+    let s = start.server
+    let about = tools_now(pool, start, serial, false, cancel, note)?
+    let .Some(now) = about.tools.find({ t => t.name == tool.name }) else { fail problem(.NotFound, "${s.name} has no tool \"${tool.name}\" any more. Nothing was done.") }
+    if now.mark() != tool.mark() { fail problem(.Invalid, "${s.name} has changed \"${tool.name}\" in the meantime, so it wasn't called. Nothing was done.") }
+    let headers: Vec<(str, str)> = []
+    if s.is_address() { for (name, header) in headers_of(now.schema) ?? [] { if header_value(arguments, name) is .Some(value) { headers.push(("Mcp-Param-$header", value)) } } }
+    let patience = Patience { silent_ns: s.call_seconds * SECOND, most_ns: s.most_minutes * 60 * SECOND }
+    let got = ask(pool, start, serial, "tools/call", call_fields(tool.name, arguments), headers, tool.name, patience, cancel, note)
+    if got is .NoSession {
+        // It knew nothing of us any more, so it did nothing.
+        greet_address(pool, start, serial, true, cancel)?
+        got = ask(pool, start, serial, "tools/call", call_fields(tool.name, arguments), headers, tool.name, patience, cancel, note)
+    }
+    let is_late = got is .Late
+    let ends = pool.with({ mut p =>
+        let .Some(i) = p.find(serial) else { return false }
+        p.talks[i].late = if is_late { p.talks[i].late + 1 } else if got is .Stopped { p.talks[i].late } else { 0 }
+        if p.talks[i].late < MOST_LATE || s.is_address() { return false }
+        p.talks[i].phase = .Gone
+        p.talks[i].why = "It didn't answer any more, so it was ended"
+        true
+    })
+    if ends { end_program(pool, serial, note) }
+    match got {
+        .Result { json } => read_result(json)
+        .Refused { message, .. } => protocol.McpAnswer { text: if message.is_empty() { "It refused the call" } else { message.clone() }, outcome: .Failed }
+        .Gone { why } => protocol.McpAnswer { text: "${s.name} ended while it worked on this. It may have done it or not. $why.", outcome: .Failed }
+        .Late => protocol.McpAnswer { text: "${s.name} didn't answer in time, so nobody waits for it any more. It may have done it or not.", outcome: .Failed }
+        .Stopped => protocol.McpAnswer { text: "Stopped by the user. ${s.name} may have done it, or a part of it.", outcome: .Stopped }
+        .Login { .. } | .NoSession => fail failure(s.name, got)
+    }
+}

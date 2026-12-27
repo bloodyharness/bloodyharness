@@ -1,0 +1,318 @@
+/// The servers that we talk to: one program for each server and project, and what was said to and by each. Nobody owns
+/// a program. Whoever waits for an answer looks after it for a moment, so many calls can go on at once.
+namespace mcp
+
+const MS: u64 = 1000000
+const SECOND: u64 = 1000000000
+/// How long a program may take to end by itself.
+const END_NS: u64 = 500 * MS
+/// How long one look at a program waits for something new.
+priv const LOOK_NS: u64 = 5 * MS
+/// So many programs run at once.
+priv const MOST_PROGRAMS: u64 = 16
+/// So many ends in so much time, and it isn't started any more.
+priv const MOST_ENDS: u64 = 3
+priv const ENDS_WITHIN: u64 = 60 * SECOND
+/// How often to note what a program has started.
+priv const NOTE_NS: u64 = 5 * SECOND
+
+bundle Runs = { tools.SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+
+@derive(Copy, Eq)
+enum Phase { Starting, Ready, Gone }
+
+/// One connection, over a program or to an address.
+struct Talk {
+    serial: u64
+    server_id: str
+    project_id: str
+    phase: Phase = .Starting
+    /// Why it is gone, for people and the model.
+    why: str = ""
+    is_new: bool = true
+    speaks: str = ""
+    /// Of an old one over HTTP.
+    session: str = ""
+    about: protocol.McpAbout = protocol.McpAbout {}
+    /// It has to be asked for its tools before the next call.
+    stale: bool = true
+    asked_at: u64 = 0
+    unsent: Vec<str> = []
+    waiting: Set<u64> = Set.new()
+    answers: Map<u64, Got> = Map.new()
+    /// How often a call has reported progress.
+    moved: Map<u64, u64> = Map.new()
+    /// Who uses it now, and since when nobody does.
+    users: u64 = 0
+    since: u64 = 0
+    idle_ns: u64 = 0
+    /// Calls in a row that got no answer.
+    late: u64 = 0
+    other_lines: u64 = 0
+}
+
+linear struct Held {
+    serial: u64
+    server_id: str
+    /// Never shown, also not when the program itself says them.
+    secrets: Vec<str>
+    program: tools.Program
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    noted_at: u64 = 0
+}
+
+struct Pool {
+    talks: Vec<Talk> = []
+    programs: Vec<Held> = Vec.new_linear<Held>()
+    /// Programs that somebody looks after or ends right now.
+    out: Vec<(u64, str)> = []
+    /// Our server ends. Nothing starts any more.
+    closed: bool = false
+    next: u64 = 1
+    /// When programs ended by themselves, by their server.
+    ends: Map<str, Vec<u64>> = Map.new()
+    /// The end of their error output, by their server.
+    errors: Map<str, str> = Map.new()
+}
+
+/// Names for the numbers of programs, for whoever notes them.
+fn owner_of(serial: u64) -> str { "mcp$serial" }
+
+fn Pool.find(p: Pool, serial: u64) -> Option<u64> { p.talks.find_index({ t => t.serial == serial }) }
+fn Pool.new_number(mut p: Pool) -> u64 { p.next += 1; p.next }
+
+fn problem(kind: protocol.ErrorKind, message: str) -> protocol.Error { protocol.Error { kind, message: message.clone() } }
+
+fn program_after(left: Option<protocol.CommandRecord>) -> protocol.HarnessProgram { if left is .Some(record) { .Left { record: record.clone() } } else { .Gone } }
+
+// ----------------------------------------------------------- the programs
+
+/// Puts a program in the pool, for a talk that is starting. The user's command never goes through a shell.
+fn start_held(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, environment: Vec<str>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
+    let s = start.server
+    let path = tools.find_program(s.program, environment)?
+    let owner = owner_of(serial)
+    let started = try { tools.start_program(path, s.args, start.folder, environment, { record => note(owner, .Runs { record: record.clone() }) })? } catch { e => fail problem(.Provider, "${s.name} can't be started: ${e.kind.message()}") }
+    let .Some(program) = move started else { fail problem(.Storage, "${s.name} wasn't started, because our server couldn't note it") }
+    let held = Held { serial, server_id: s.id.clone(), secrets: secrets_of(s), program: move program, noted_at: std.sys.Clock.now() }
+    pool.with({ mut p => p.programs.push_linear(move held) })
+}
+
+/// Takes a program out of the pool. Whoever has it puts it back or ends it, and then calls [[let_go]].
+priv fn take_held(pool: std.sync.Mutex<Pool>, which: |Held| -> bool) -> Option<Held> {
+    pool.with({ mut p =>
+        let .Some(at) = p.programs.find_index({ h => which(h) }) else { return Option.None }
+        let found = p.programs.try_remove(at)
+        if found is .Some(h) { p.out.push((h.serial, h.server_id.clone())) }
+        move found
+    })
+}
+
+priv fn let_go(pool: std.sync.Mutex<Pool>, serial: u64) { pool.with({ mut p => p.out.retain({ o => o.0 != serial }) }) }
+
+priv fn end_held(pool: std.sync.Mutex<Pool>, move held: Held, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } {
+    let Held { serial, server_id, secrets, program, .. } = move held
+    keep_errors(pool, server_id, hide(program.errors(), secrets))
+    let _ = note(owner_of(serial), program_after(program.end(END_NS)))
+    let_go(pool, serial)
+}
+
+/// Ends the program of a talk, and waits until it is gone.
+fn end_program(pool: std.sync.Mutex<Pool>, serial: u64, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } {
+    loop {
+        let held = take_held(pool, { h => h.serial == serial })
+        if move held is .Some(h) { end_held(pool, move h, note); return }
+        if !pool.with({ mut p => p.out.any({ o => o.0 == serial }) }) { return }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn keep_errors(pool: std.sync.Mutex<Pool>, server_id: str, text: str) { if !text.is_empty() { pool.with({ mut p => p.errors.insert(server_id.clone(), text.clone()) }) } }
+
+/// Sends what there is to send, and hears what the program says, for a moment. False when somebody else does that just
+/// now, or when there is no program.
+fn look_at(pool: std.sync.Mutex<Pool>, serial: u64, wait_ns: u64, note: |str, protocol.HarnessProgram| -> bool) -> bool needs { Runs } {
+    let taken = take_held(pool, { h => h.serial == serial })
+    let .Some(held) = move taken else { return false }
+    let h = move held
+    for line in pool.with({ mut p => if p.find(serial) is .Some(i) { std.mem.take(mut p.talks[i].unsent) } else { [] } }) { h.output.push_str(line); h.output.push_str("\n") }
+    while !h.output.is_empty() {
+        let count = h.program.write(h.output.view_of()) ?? 0
+        if count == 0 { break }
+        h.output.consume(count)
+    }
+    let state = h.program.read(mut h.input, wait_ns)
+    let said: Vec<Heard> = []
+    let from = 0u64
+    loop {
+        let end = std.bytes.find_byte(h.input.view_of(), from, h.input.len(), 10u8)
+        if end >= h.input.len() { break }
+        if end > from { said.push(hear(h.input.view_range(from, end))) }
+        from = end + 1
+    }
+    if from > 0 { h.input.consume(from) }
+    let why: Option<str> = if h.input.len() > MOST_MESSAGE { .Some("It sent a message that is too long, so it was ended") } else if state == .End { .Some(ending_of(h.program.outcome())) } else { .None }
+    let now = std.sys.Clock.now()
+    if now > h.noted_at + NOTE_NS {
+        h.noted_at = now
+        keep_errors(pool, h.server_id, hide(h.program.errors(), h.secrets))
+        if h.program.changed_record() is .Some(record) { let _ = note(owner_of(serial), .Runs { record: record.clone() }) }
+    }
+    let server_id = h.server_id.clone()
+    let back = pool.with({ mut p =>
+        let at = p.find(serial)
+        if at is .Some(i) {
+            for one in said { p.talks[i].take(one) }
+            if why is .Some(text) {
+                // One that is starting may have to be asked in another way, which is no failure of its own.
+                if p.talks[i].phase == .Ready { p.note_end(server_id, now) }
+                p.talks[i].phase = .Gone
+                p.talks[i].why = text.clone()
+            }
+        }
+        // Without its talk, it was closed meanwhile.
+        if at.is_none() || why.is_some() { return Option.Some(move h) }
+        p.out.retain({ o => o.0 != serial })
+        p.programs.push_linear(move h)
+        Option.None
+    })
+    if move back is .Some(gone) { end_held(pool, move gone, note) }
+    true
+}
+
+priv fn ending_of(outcome: Option<tools.Outcome>) -> str {
+    match outcome { .Some(.Exited { code }) => "It ended with status $code", .Some(.Killed { signal }) => "It was ended by signal $signal", _ => "It ended" }
+}
+
+priv fn Talk.take(mut t: Talk, heard: Heard) {
+    match heard {
+        .Answer { id, got } => if t.waiting.remove(id) { t.answers.insert(id, got.clone()) }
+        .Progress { token } => t.moved.insert(token, (t.moved.lookup(token) ?? 0) + 1)
+        .ToolsChanged => t.stale = true
+        .Asks { answer } => t.unsent.push(answer.clone())
+        .Other => ()
+        .Nonsense => t.other_lines += 1
+    }
+}
+
+fn Pool.note_end(mut p: Pool, server_id: str, now: u64) {
+    let all = [at for at in p.ends.lookup(server_id) ?? [] if now < at.saturating_add(ENDS_WITHIN)]
+    all.push(now)
+    p.ends.insert(server_id.clone(), all)
+}
+
+/// It stays so until the user starts it again.
+fn Pool.is_stuck(p: Pool, server_id: str) -> bool { (p.ends.lookup(server_id) ?? []).len() >= MOST_ENDS }
+
+/// Makes room for one more program, by ending the one that has rested longest. Fails when all are at work.
+fn make_room(pool: std.sync.Mutex<Pool>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
+    loop {
+        let (is_full, rests) = pool.with({ mut p =>
+            if p.programs.len() + p.out.len() < MOST_PROGRAMS { return (false, Option<u64>.None) }
+            let first: Option<(u64, u64)> = .None
+            for t in p.talks { if t.users == 0 && p.programs.any({ h => h.serial == t.serial }) && (first is .None || (first is .Some((since, _)) && t.since < since)) { first = .Some((t.since, t.serial)) } }
+            if first is .Some((_, serial)) { p.talks.retain({ t => t.serial != serial }); return (true, Option.Some(serial)) }
+            (true, Option<u64>.None)
+        })
+        if !is_full { return }
+        let .Some(serial) = rests else { fail problem(.Busy, "$MOST_PROGRAMS programs of MCP servers are at work, and that is the most. Try again when one of them is done") }
+        end_program(pool, serial, note)
+    }
+}
+
+// ---------------------------------------------------------------- requests
+
+@derive(Copy)
+struct Patience {
+    /// Without any sign, and in all.
+    silent_ns: u64
+    most_ns: u64
+}
+
+/// Puts a request on its way to a program. Answers its number.
+fn send_to_program(pool: std.sync.Mutex<Pool>, serial: u64, is_new: bool, method: str, more: str) -> u64 {
+    pool.with({ mut p =>
+        let id = p.new_number()
+        let text = request_text(id, method, params_of(is_new, more, if method == "tools/call" { .Some(id) } else { .None }))
+        if p.find(serial) is .Some(i) { let _ = p.talks[i].waiting.insert(id); p.talks[i].unsent.push(text) }
+        id
+    })
+}
+
+fn tell_program(pool: std.sync.Mutex<Pool>, serial: u64, text: str) { pool.with({ mut p => if p.find(serial) is .Some(i) { p.talks[i].unsent.push(text.clone()) } }) }
+
+/// Waits for the first answer to one of `ids`. The others may still come.
+fn wait_for(pool: std.sync.Mutex<Pool>, serial: u64, ids: Vec<u64>, patience: Patience, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) -> (u64, Got) needs { Runs } {
+    let last = ids[ids.len() - 1]
+    let begun = std.sys.Clock.now()
+    let heard_at = begun
+    let moves = 0u64
+    loop {
+        let (got, moved): (Option<(u64, Got)>, u64) = pool.with({ mut p =>
+            let .Some(i) = p.find(serial) else { return (Option.Some((last, Got.Gone { why: "It was ended" })), 0u64) }
+            for id in ids { if p.talks[i].answers.remove(id) is .Some(g) { let _ = p.talks[i].moved.remove(id); return (Option.Some((id, g)), 0u64) } }
+            if p.talks[i].phase == .Gone { return (Option.Some((last, Got.Gone { why: p.talks[i].why.clone() })), 0u64) }
+            (Option.None, p.talks[i].moved.lookup(last) ?? 0u64)
+        })
+        if got is .Some(g) { return g }
+        if !look_at(pool, serial, LOOK_NS, note) { let _ = cancel.wait_timeout(MS) }
+        let now = std.sys.Clock.now()
+        if moved != moves { moves = moved; heard_at = now }
+        if cancel.is_cancelled() { return (last, .Stopped) }
+        if now >= heard_at + patience.silent_ns || now >= begun + patience.most_ns { return (last, .Late) }
+    }
+}
+
+/// Nobody waits for this any more, and the server should know. Neither its answer nor its end is waited for.
+fn give_up(pool: std.sync.Mutex<Pool>, serial: u64, id: u64, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } {
+    pool.with({ mut p => if p.find(serial) is .Some(i) { let _ = p.talks[i].waiting.remove(id); let _ = p.talks[i].moved.remove(id); p.talks[i].unsent.push(cancelled_text(id)) } })
+    let _ = look_at(pool, serial, 0, note)
+}
+
+// ------------------------------------------------------------- looking after
+
+/// Hears what programs without a call say, and ends those that have rested long enough. Answers when to look again.
+fn look_after_all(pool: std.sync.Mutex<Pool>, now: u64, note: |str, protocol.HarnessProgram| -> bool) -> Option<u64> needs { Runs } {
+    let (done, rest) = pool.with({ mut p =>
+        let done = [t.serial for t in p.talks if t.users == 0 && t.idle_ns > 0 && now >= t.since.saturating_add(t.idle_ns)]
+        p.talks.retain({ t => !done.contains(t.serial) })
+        (done, [h.serial for h in p.programs if !done.contains(h.serial)])
+    })
+    for serial in done { end_program(pool, serial, note) }
+    for serial in rest { let _ = look_at(pool, serial, 0, note) }
+    if pool.with({ mut p => p.programs.is_empty() && p.out.is_empty() && p.talks.is_empty() }) { .None } else { .Some(now + SECOND) }
+}
+
+/// Ends all programs of a server, or those of all servers. Their calls fail.
+fn close_those(pool: std.sync.Mutex<Pool>, server_id: Option<str>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } {
+    let all = pool.with({ mut p =>
+        if server_id.is_none() { p.closed = true }
+        let all = [h.serial for h in p.programs if server_id.is_none() || server_id == .Some(h.server_id.clone())]
+        for (serial, id) in p.out { if server_id.is_none() || server_id == .Some(id.clone()) { all.push(serial) } }
+        p.talks.retain({ t => !(server_id.is_none() || server_id == .Some(t.server_id.clone())) })
+        all
+    })
+    // Side by side, because each may take a moment, and our server has only a few seconds when it ends.
+    let ended: std.sync.Mutex<Vec<(str, protocol.HarnessProgram)>> = std.sync.Mutex.new([])
+    scope(max_concurrency = 16) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..all.len() { tasks.push_linear(fork { end_into(pool, all[i], ended) }) }
+        for t in move tasks { std.tasks.Task.join_ok(move t) }
+    }
+    for (owner, program) in std.sync.Mutex.into_inner(move ended) { let _ = note(owner, program) }
+}
+
+priv fn end_into(pool: std.sync.Mutex<Pool>, serial: u64, ended: std.sync.Mutex<Vec<(str, protocol.HarnessProgram)>>) needs { Runs } {
+    end_program(pool, serial, { owner, program => keep_end(ended, owner, program) })
+}
+
+priv fn keep_end(ended: std.sync.Mutex<Vec<(str, protocol.HarnessProgram)>>, owner: str, program: protocol.HarnessProgram) -> bool {
+    ended.with({ mut e => e.push((owner.clone(), program.clone())) })
+    true
+}
+
+fn empty_pool(move pool: std.sync.Mutex<Pool>) needs { Runs } {
+    let Pool { programs, .. } = std.sync.Mutex.into_inner(move pool)
+    programs.drain_with({ move h => let Held { program, .. } = move h; let _ = program.end(0) })
+}
