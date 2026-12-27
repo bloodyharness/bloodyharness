@@ -1,0 +1,140 @@
+/// Queued messages that go into the running reply of a harness, over a pretend one.
+namespace server
+
+/// A turn waits for something to be added, and takes it, unless it begins with `no`. With `hold` it is never settled,
+/// and with `fail` the turn fails after it was taken.
+layer Steered(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        if !note(.Runs { record: protocol.CommandRecord { session: 4000000, started: "then" } }) { fail error(.Storage, "not noted") }
+        on_event(.Session { id: "s1" })
+        on_event(.Offers { can: protocol.HarnessCan { steer: !turn.text.starts_with("deaf") }, efforts: [], modes: [], commands: [protocol.HarnessCommand { name: "review" }], effort: .None, mode: .None })
+        on_event(.Text { text: "Before ${turn.text}.", starts: true })
+        while turn.text.starts_with("wait") || turn.text.starts_with("deaf") {
+            if cancel.wait_timeout(1000000) { return protocol.HarnessEnding { finish: .Cancelled } }
+            for (id, text) in std.sync.Shared.with_mutex(adds, { mut a => std.mem.take(mut a) }) {
+                if text.starts_with("hold") { continue }
+                if text.starts_with("no") { on_event(.NotAdded { id: id.clone() }); return protocol.HarnessEnding { finish: .Complete } }
+                on_event(.Added { id: id.clone() })
+                // A second word about it changes nothing.
+                on_event(.Added { id: id.clone() })
+                if text.starts_with("fail") { fail error(.Provider, "Scripted failure") }
+                on_event(.Text { text: "After.", starts: false })
+                return protocol.HarnessEnding { finish: .Complete }
+            }
+        }
+        protocol.HarnessEnding { finish: .Complete }
+    }
+    fn add(_thread_id: str, id: str, text: str) -> bool { if text == "early" { return false }; std.sync.Shared.with_mutex(adds, { mut a => a.push((id.clone(), text.clone())) }); true }
+    ..
+}
+
+/// What a reply says, with `+` before what was added to it.
+priv fn words(m: protocol.Message) -> str { std.text.join([match p.body { .Text { text } => text.clone(), .Added { text, .. } => "+$text", _ => "?" } for p in m.parts], " ") }
+
+priv fn queue_words(t: protocol.Thread) -> str { "${std.text.join(["${q.text}${if q.adding { "*" } else { "" }}" for q in t.queue.messages], " ")}${if t.queue.paused { " (paused)" } else { "" }}" }
+
+/// Puts `text` into the queue as `own`, and gives it to the reply.
+priv fn Tester.adds(mut t: Tester, b: Bench, id: str, text: str, own: str) -> Outgoing needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() }))
+    t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: own.clone() })
+}
+
+/// Until the reply has said something.
+priv fn Tester.begins(mut t: Tester, b: Bench, id: str, text: str) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    assert is_started(t.say(b, id, text))
+    for _ in 0..5000 { let m = t.last(b, id); if m.status == .Streaming && !m.parts.is_empty() { return }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    assert false
+}
+
+test "a queued message goes into the running reply of a harness, once" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+
+            t.begins(b, id, "wait")
+            assert refused_with(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "none" })) == .Some(.NotFound)
+            assert is_done(t.adds(b, id, "more", "own-1"))
+            let first = t.wait_quiet(b, id)
+            assert words(first.messages[1]) == "Before wait. +more After." && first.messages.len() == 2 && first.queue == protocol.Queue {} && first.messages[1].status == .Complete
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .QueueChanged { queue, .. } && queue.messages.any({ q => q.adding }) })
+            assert words(protocol.Store.thread(id)?.messages[1]) == "Before wait. +more After."
+            // It isn't text of the reply, and its ID was used.
+            assert said(first.messages[1]) == "Before wait.After."
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "more", id: "own-1" })) && t.open(b, id).0.queue.messages.is_empty()
+
+            // It is found as the user's, and an export has it.
+            assert t.ask(b, .Search { text: "more", project_id: .None, archived: false, from: "" }) is .Reply { reply: .Found { threads, .. }, .. } && threads.len() == 1 && threads[0].matches.any({ m => m.role == .User && m.message_id == first.messages[1].id })
+            assert t.ask(b, .ExportThread { thread_id: id.clone(), format: .Markdown, from: "" }) is .Reply { reply: .Exported { text, .. }, .. } && text.contains("Before wait.\n\n> more\n\nAfter.\n")
+
+            // The harness never got it, so it is the next message.
+            t.begins(b, id, "wait")
+            assert is_done(t.adds(b, id, "no more", "own-2"))
+            let second = t.wait_quiet(b, id)
+            assert second.messages.len() == 6 && words(second.messages[3]) == "Before wait." && second.messages[4].id == "own-2" && words(second.messages[5]) == "Before no more."
+
+            // Nobody knows yet. It can't be changed or sent, only moved.
+            t.begins(b, id, "wait")
+            assert is_done(t.adds(b, id, "hold it", "own-3"))
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "later", id: "own-4" }))
+            assert queue_words(t.open(b, id).0) == "hold it* later"
+            for command in [protocol.Command.EditQueued { thread_id: id.clone(), queued_id: "own-3", text: "x" }, .RemoveQueued { thread_id: id.clone(), queued_id: "own-3" }, .SendQueued { thread_id: id.clone(), queued_id: "own-3" }, .AddToReply { thread_id: id.clone(), queued_id: "own-3" }] { assert refused_with(t.ask(b, command)) == .Some(.Busy) }
+            assert is_done(t.ask(b, .MoveQueued { thread_id: id.clone(), queued_id: "own-3", to: 1 }))
+            assert t.last(b, id).status == .Streaming
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert queue_words(t.wait_quiet(b, id)) == "later hold it (paused)"
+            assert refused_with(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "own-3" })) == .Some(.Invalid)
+            for own in ["own-3", "own-4"] { assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: own.clone() })) }
+
+            // What can't be added, and when.
+            t.begins(b, id, "wait")
+            assert refused_with(t.adds(b, id, "/review it", "own-5")) == .Some(.Invalid)
+            assert refused_with(t.adds(b, id, "early", "own-6")) == .Some(.Busy)
+            assert queue_words(t.open(b, id).0) == "/review it early"
+            for own in ["own-5", "own-6"] { assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: own.clone() })) }
+            // One that names a file would need the checks of a message by itself.
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "@a.txt more", id: "own-9", names: [protocol.NamedFile { at: 0, path: "a.txt" }] })) && t.open(b, id).0.queue.messages[0].names.len() == 1
+            assert refused_with(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "own-9" })) == .Some(.Invalid)
+            assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: "own-9" }))
+            // One with a slash that is no command.
+            assert is_done(t.adds(b, id, "/tmp is full", "own-7"))
+            assert words(t.wait_quiet(b, id).messages[9]).ends_with("+/tmp is full After.")
+            t.begins(b, id, "deaf")
+            assert refused_with(t.adds(b, id, "more", "own-8")) == .Some(.Invalid)
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && queue_words(t.wait_quiet(b, id)) == "more (paused)"
+        }?
+    }
+}
+
+test "what was added to a reply that failed waits again when it is retried" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            t.begins(b, id, "wait")
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "later", id: "own-1" }))
+            assert is_done(t.adds(b, id, "fail now", "own-2"))
+            let failed = t.wait_quiet(b, id)
+            assert failed.messages[1].status == .Failed && words(failed.messages[1]) == "Before wait. +fail now" && queue_words(failed) == "later (paused)"
+            assert is_started(t.ask(b, .RetryReply { thread_id: id.clone() }))
+            let again = t.open(b, id).0
+            assert [q.id.clone() for q in again.queue.messages] == ["own-2", "own-1"] && !again.queue.paused
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            assert queue_words(t.wait_quiet(b, id)) == "fail now later (paused)"
+        }?
+    }
+}
