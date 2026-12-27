@@ -1,0 +1,218 @@
+/// Writes `Read` for a struct or an enum: as little as possible for each type, because there are hundreds.
+namespace json
+
+/// One field of a struct or of a variant.
+struct Slot { name: str, ty: std.meta.Ty, needed: bool, raw: bool }
+
+/// What the derived code names.
+struct Names {
+    trait_def: std.meta.Def, members: std.meta.Def, first: std.meta.Def, next: std.meta.Def, in_field: std.meta.Def
+    all_there: std.meta.Def, variant: std.meta.Def, close: std.meta.Def, raw: std.meta.Def, option: std.meta.Def
+    u: std.meta.Ty, yes: std.meta.Ty, self_ty: std.meta.Ty, label: str
+}
+
+priv const MOST: u64 = 64u64
+
+@budget(max_steps: 20000000)
+pub fn derive_read(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { build(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn refused(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_linear(s)?
+    let b = std.meta.builder(s)
+    let info = std.meta.def_info(s, s.target)
+    let n = Names {
+        trait_def: s.trait_def, members: std.meta.declared_use(s, "json.Members")?, first: std.meta.declared_use(s, "json.first")?, next: std.meta.declared_use(s, "json.next")?
+        in_field: std.meta.declared_use(s, "json.in_field")?, all_there: std.meta.declared_use(s, "json.all_there")?, variant: std.meta.declared_use(s, "json.variant")?
+        close: std.meta.declared_use(s, "json.close")?, raw: std.meta.declared_use(s, "json.raw")?, option: std.meta.declared_use(s, "std.Option")?
+        u: std.meta.u64_ty(mut b), yes: std.meta.push_ty(mut b, .Bool), self_ty: std.meta.push_ty(mut b, .SelfType), label: info.name.clone()
+    }
+    let (read, empty) = match info.shape {
+        .Struct { fields, .. } => (read_struct(mut b, s, n, fields)?, empty_struct(mut b, s, n, fields))
+        .Enum { variants, .. } => (read_enum(mut b, s, n, variants)?, empty_enum(mut b, s, n, variants)?)
+        _ => fail refused("", "json.Read is for structs and enums")
+    }
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read }
+        std.meta.ImplFn { name: "empty", overflow: .Default, body: empty }
+    ])
+}
+
+priv fn slots_of(s: std.meta.Schema, n: Names, fields: Vec<std.meta.Field>) -> Vec<Slot> fails { std.meta.Refused } {
+    if fields.len() > MOST { fail refused(n.label, "more than 64 fields") }
+    let out: Vec<Slot> = []
+    for f in fields {
+        if f.refined is .Some(_) { fail refused(f.name, "json.Read can't check the rule of a refined type") }
+        let is_option = std.meta.ty_node(s, f.ty) is .Named { def, .. } && def.id == n.option.id
+        out.push(Slot { name: f.name.clone(), ty: f.ty, needed: f.default is .Required && !is_option, raw: std.meta.attr_bool(f.attrs, "raw")? })
+    }
+    out
+}
+
+/// How a missing value is reported.
+priv fn type_name(s: std.meta.Schema, ty: std.meta.Ty) -> str {
+    match std.meta.ty_node(s, ty) {
+        .Str => "str"
+        .Bool => "bool"
+        .Scalar { kind } => match kind { .U8 => "u8", .U16 => "u16", .U32 => "u32", .U64 => "u64", .I8 => "i8", .I16 => "i16", .I32 => "i32", .I64 => "i64", .F16 => "f16", .F32 => "f32", .F64 => "f64", .Bool => "bool" }
+        .Named { def, .. } => std.meta.def_info(s, def).name
+        _ => "value"
+    }
+}
+
+priv fn lines(names: Vec<str>) -> str {
+    let out = ""
+    for name in names { out.push(name); out.push("\n") }
+    out
+}
+
+priv fn empty_of(mut b: std.meta.Builder, n: Names, ty: std.meta.Ty) -> std.meta.Expr { std.meta.trait_call_typed(mut b, n.trait_def, "empty", [ty], []) }
+
+/// What every field without a default of its own begins as.
+priv fn empties(mut b: std.meta.Builder, n: Names, fields: Vec<std.meta.Field>) -> Vec<std.meta.FieldInit> {
+    let out: Vec<std.meta.FieldInit> = []
+    for f in fields { if f.default is .Required { let value = empty_of(mut b, n, f.ty); out.push(std.meta.FieldInit { name: f.name.clone(), value }) } }
+    out
+}
+
+priv fn empty_struct(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, fields: Vec<std.meta.Field>) -> std.meta.Expr {
+    let inits = empties(mut b, n, fields)
+    std.meta.quote_record(mut b, s.target, inits)
+}
+
+priv fn empty_enum(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, variants: Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    if variants.is_empty() { fail refused(n.label, "there is no value of it") }
+    let v = variants.find({ v => v.fields.is_empty() }) ?? variants[0].clone()
+    let inits = empties(mut b, n, v.fields)
+    std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+}
+
+/// Reads the fields of the object at `at` into `places`.
+priv fn read_fields(mut b: std.meta.Builder, n: Names, slots: Vec<Slot>, places: Vec<std.meta.Expr>, inside: std.meta.Expr) -> std.meta.Expr {
+    let (bytes, at) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1))
+    let (m, k) = (std.meta.local(mut b, "r_m"), std.meta.local(mut b, "r_k"))
+    let names = lines([x.name.clone() for x in slots])
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..slots.len() {
+        let (tr, place, raw) = (n.trait_def, places[i], n.raw)
+        let value = if slots[i].raw { quote { $raw($bytes, mut $at, $inside)? } } else {
+            let call = std.meta.trait_call_typed(mut b, tr, "read", [slots[i].ty], [std.meta.read_arg(bytes), std.meta.inout_arg(at), std.meta.read_arg(inside)])
+            quote { $call? }
+        }
+        let body = quote { $place = $value; }
+        let pat = std.meta.push_pat(mut b, .U64 { value: i })
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let wild = std.meta.wild_pat(mut b)
+    let stop = quote { break }
+    arms.push(std.meta.arm(mut b, wild, stop))
+    let dispatch = std.meta.match_expr(mut b, k, arms)
+    let (next, in_field, u) = (n.next, n.in_field, n.u)
+    let step = quote { $next($bytes, mut $at, $inside, mut $m, $names)? }
+    let once = std.meta.let_expr(mut b, "r_k", u, step, dispatch)
+    quote { try { loop { $once } } catch { e => fail $in_field(e, $m, $names) } }
+}
+
+priv fn check_all(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, slots: Vec<Slot>, start: std.meta.Expr) -> std.meta.Expr {
+    let needed = 0u64
+    for i in 0..slots.len() { if slots[i].needed { needed = needed | (1u64 << i) } }
+    if needed == 0 { return quote { () } }
+    let (m, all_there) = (std.meta.local(mut b, "r_m"), n.all_there)
+    let (names, types) = (lines([x.name.clone() for x in slots]), lines([type_name(s, x.ty) for x in slots]))
+    quote { $all_there($m, $start, $needed, $names, $types)? }
+}
+
+priv fn read_struct(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let slots = slots_of(s, n, fields)?
+    let (bytes, at, depth) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (start, out) = (std.meta.local(mut b, "r_start"), std.meta.local(mut b, "r_out"))
+    let members = std.meta.push_ty(mut b, .Named { def: n.members, args: [] })
+    let (first, label) = (n.first, n.label.clone())
+    let inside = quote { $depth + 1u64 }
+    let places: Vec<std.meta.Expr> = []
+    for x in slots { places.push(std.meta.field_expr(mut b, out, x.name)) }
+    let begin = quote { $first($bytes, mut $at, $depth, $label)? }
+    let empty = empty_struct(mut b, s, n, fields)
+    let fill = read_fields(mut b, n, slots, places, inside)
+    let check = check_all(mut b, s, n, slots, start)
+    std.meta.seq(mut b, [
+        .Let { name: "r_start", ty: n.u, value: at }
+        .Let { name: "r_m", ty: members, value: begin }
+        .Let { name: "r_out", ty: n.self_ty, value: empty }
+        .Do { expr: fill }
+        .Do { expr: check }
+    ], out)
+}
+
+/// The default of field `k`, which only the variant itself knows: taken out of one that leaves it out.
+priv fn default_in(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, v: std.meta.Variant, k: u64) -> std.meta.Expr {
+    let inits = empties(mut b, n, v.fields)
+    let whole = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+    let fields: Vec<std.meta.PatField> = []
+    for i in 0..v.fields.len() {
+        let pat = if i == k { std.meta.bind_pat(mut b, "r_d") } else { std.meta.wild_pat(mut b) }
+        fields.push(std.meta.PatField { name: v.fields[i].name.clone(), pat })
+    }
+    let this = std.meta.push_pat(mut b, .Variant { ty: s.target, variant: v.name.clone(), fields })
+    let rest = std.meta.wild_pat(mut b)
+    let got = std.meta.local(mut b, "r_d")
+    let none = empty_of(mut b, n, v.fields[k].ty)
+    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, this, got), std.meta.arm(mut b, rest, none)]
+    std.meta.match_expr(mut b, whole, arms)
+}
+
+priv fn read_enum(mut b: std.meta.Builder, s: std.meta.Schema, n: Names, variants: Vec<std.meta.Variant>) -> std.meta.Expr fails { std.meta.Refused } {
+    if variants.len() > MOST { fail refused(n.label, "more than 64 variants") }
+    let (bytes, at, depth) = (std.meta.param(mut b, 0), std.meta.param(mut b, 1), std.meta.param(mut b, 2))
+    let (start, wrapped) = (std.meta.local(mut b, "r_start"), std.meta.local(mut b, "r_wrapped"))
+    let members = std.meta.push_ty(mut b, .Named { def: n.members, args: [] })
+    let (first, close, variant, label) = (n.first, n.close, n.variant, n.label.clone())
+    let bare = 0u64
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if v.fields.is_empty() { bare = bare | (1u64 << i) }
+        let body = if v.fields.is_empty() { std.meta.enum_unit(mut b, s.target, v.name) } else {
+            let slots = slots_of(s, n, v.fields)?
+            let (outside, inside) = (quote { $depth + 1u64 }, quote { $depth + 2u64 })
+            let nothing = std.meta.quote_record(mut b, n.members, [])
+            let steps: Vec<std.meta.Step> = [.Let { name: "r_m", ty: members, value: nothing }]
+            let places: Vec<std.meta.Expr> = []
+            let inits: Vec<std.meta.FieldInit> = []
+            for k in 0..slots.len() {
+                let value = match v.fields[k].default {
+                    .Required => empty_of(mut b, n, slots[k].ty)
+                    .Literal { value } => std.meta.push_expr(mut b, .Lit { lit: value.clone() })
+                    .Computed => default_in(mut b, s, n, v, k)
+                }
+                let name = std.meta.numbered("r_f", k)
+                steps.push(.Let { name: name.clone(), ty: slots[k].ty, value })
+                let place = std.meta.local(mut b, name)
+                places.push(place)
+                inits.push(std.meta.FieldInit { name: slots[k].name.clone(), value: place })
+            }
+            let m = std.meta.local(mut b, "r_m")
+            let fill = read_fields(mut b, n, slots, places, inside)
+            steps.push(.Do { expr: quote { if $wrapped { $m = $first($bytes, mut $at, $outside, $label)?; $fill; $close($bytes, mut $at)?; } } })
+            let check = check_all(mut b, s, n, slots, start)
+            steps.push(.Do { expr: check })
+            let built = std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits })
+            std.meta.seq(mut b, steps, built)
+        }
+        let pat = if i + 1 == variants.len() { std.meta.wild_pat(mut b) } else { std.meta.push_pat(mut b, .U64 { value: i }) }
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    let names = lines([v.name.clone() for v in variants])
+    let which = quote { $variant($bytes, mut $at, $depth, $label, $names, $bare, mut $wrapped)? }
+    let k = std.meta.local(mut b, "r_v")
+    let no = std.meta.bool_lit(mut b, false)
+    let tail = std.meta.match_expr(mut b, k, arms)
+    std.meta.seq(mut b, [
+        .Let { name: "r_start", ty: n.u, value: at }
+        .Let { name: "r_wrapped", ty: n.yes, value: no }
+        .Let { name: "r_v", ty: n.u, value: which }
+    ], tail)
+}
