@@ -104,14 +104,16 @@ Many programs run what lies in the folder where they start. We tried it: `npx` t
 - **One that you add starts in an empty folder of its own,** `~/.cache/bloodyharness/mcp/…`. If that is inside of the project, it is `/`, because programs also look in the folders above. In the sandbox it can still write in the project.
 - **"Start in the project's folder"** is a switch of the server. One that came from a project's `.mcp.json` starts there from the beginning, since your yes was for the project.
 
-For one that starts in the project:
+**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals.
 
-- **It asks before its first start there.** Whoever adds it for certain projects, or takes the offer of one, says yes with that. One for all projects starts in none before a thread wants it.
+For one that starts in the project, or runs a file of one:
+
+- **It asks before its first start there.** Whoever adds it for certain projects, takes the offer of one, or types the path of a file in one, says yes with that. One that starts in the folder of every project starts in none before a thread wants it.
 - **It asks again when its command has changed, or a file of the project that it starts from.** Those are the files that the program, its arguments and its variables name, also inside of a longer text such as `--require=./hook.js`, and what links lead to. Package managers also read `package.json`, `.npmrc`, `node_modules/.package-lock.json` and the like, so these count too. A program that runs already goes on until it ends.
 - **Where no sandbox holds it, each start asks,** unless commands run without a question there. Any file of the project could be a part of it, as with a command.
 - **Changing a file that the command names asks, also with "Allow edits",** and commands in the sandbox can't. So building a server that you are working on, and that runs from the project, needs a command outside of the sandbox.
-- **"Never asks" asks nothing here either.**
-- **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that, and in the sandbox such a program still has the server's keys and the network. A file can also change in the moment between our look and the start.
+- **"Never asks" starts a project's servers without asking,** also when a file has changed.
+- **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that. **Even in the sandbox, a server has its keys, and the network as commands have it.** So another program in its place could send them away. A file can also change in the moment between our look and the start. Files that hold only data, such as `.sqlite`, `.csv` and `.log`, don't count, since servers write them.
 
 The question shows the folder, the whole command, and the files that we know of. It never starts anything before you answer, so it shows the tool as it was the last time. If it is another one then, the call isn't made.
 
