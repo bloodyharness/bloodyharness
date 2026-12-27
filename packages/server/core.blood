@@ -68,6 +68,8 @@ enum Job {
     LookAfter,
     /// End the program of a thread that is gone.
     CloseHarness { thread_id: str },
+    /// See [[Core.do_later]].
+    DoLater { thread_id: str },
 }
 
 /// Folders that the server has to know about.
@@ -246,8 +248,11 @@ struct State {
     /// with them.
     next_replies: Map<str, str> = Map.new()
     /// The threads for which a harness has a turn, each with the ID of its reply or compaction. That goes on after a
-    /// Stop until the harness has confirmed it or was ended. See [[Core.wait_for_turn]].
+    /// Stop until the harness has confirmed it or was ended. See [[Core.turn_ended]].
     turns: Vec<(str, str)> = []
+    /// What comes next in threads whose harness still has to confirm a Stop.
+    later: Vec<Later> = []
+    unasked: u64 = 0
     settings: protocol.Settings
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
@@ -482,14 +487,21 @@ pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Comma
         let .Some(i) = s.outbox(client) else { return }
         if s.begin_in_terminal(i, id, command) { return }
         if command is .Files { .. } { s.outboxes[i].unanswered += 1; s.begin_files(Work { client, id, command: move command }); return }
-        let slow = is_slow(command)
+        let work = Work { client, id, command: move command }
+        // Its reply is being stopped, so this one is sent as soon as that has ended.
+        if work.command is .SendMessage { thread_id, text, attachments, id: own, names } && s.waits_for_stop(thread_id) { work = Work { client, id, command: .SendNow { thread_id: thread_id.clone(), text: text.clone(), attachments: attachments.clone(), id: own.clone(), names: names.clone() } } }
+        match s.wait_in_line(work) {
+            .Ok(waits) => if waits { s.outboxes[i].unanswered += 1; return }
+            .Err(_) => { s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too much is waiting. Try again soon") }); return }
+        }
+        let slow = is_slow(work.command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
             s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
             return
         }
         if slow { s.slow += 1 } else { s.outboxes[i].current = .Some(id) }
         s.outboxes[i].unanswered += 1
-        s.add_job(.Run { work: Work { client, id, command: move command } })
+        s.add_job(.Run { work: move work })
     })
 }
 
@@ -512,6 +524,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
             if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
         }
         .GoOn { reply_id } => core.work_on(reply_id)
+        .DoLater { thread_id } => core.do_later(thread_id)
         .FindPrices => core.find_prices()
         .SaveDrafts => core.save_drafts(true)
         .SaveTerminals => core.save_terminals()
@@ -535,7 +548,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
     }
 }
 
-priv fn Core.run(core: Core, work: Work) needs { Services } {
+fn Core.run(core: Core, work: Work) needs { Services } {
     try {
         match work.command {
             .Hello { .. } => core.answer(work, welcome_reply(core.folders.no_data))
@@ -708,6 +721,7 @@ pub fn Core.stop(core: Core, reason: protocol.StopReason) {
         for a in s.active { a.cancel.cancel() }
         for i in s.idle { i.cancel.cancel() }
         for c in s.update_cancels { c.cancel() }
+        s.drop_later()
         s.end_terminals(reason)
         s.emit(.ServerStopping { reason })
     })
@@ -739,7 +753,7 @@ priv fn welcome_reply(no_data: Option<protocol.NoData>) -> protocol.Reply { .Wel
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(s.close_at, s.copies_at), earliest(s.calm_at, s.panels_at()))) }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(s.close_at, s.copies_at), earliest(s.calm_at, earliest(s.later_at(), s.panels_at())))) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -750,6 +764,7 @@ pub fn Core.flush(core: Core, now: u64) {
         }
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
         s.look_if_due(now)
+        s.give_up_waiting(now)
         if s.close_at is .Some(at) && now >= at { s.close_at = .None; s.add_job(.LookAfter) }
         if s.calm_at is .Some(at) && now >= at { s.calm_at = .None; s.add_job(.NoteCalm) }
         if s.copies_at is .Some(at) && now >= at { s.copies_at = .None; s.add_job(.KeepCopies) }
@@ -775,6 +790,7 @@ fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work
 
 /// Queues the one answer a command gets and lets the client's next command start.
 fn State.settle(mut s: State, work: Work, outgoing: Outgoing) {
+    s.done_later(.Some(work.clone()), .None)
     let .Some(i) = s.outbox(work.client) else { return }
     s.outboxes[i].items.push(for_client(outgoing))
     s.outboxes[i].unanswered = s.outboxes[i].unanswered.saturating_sub(1)
