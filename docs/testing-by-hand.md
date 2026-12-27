@@ -226,6 +226,10 @@ They work in threads that belong to a project, with models of an account. `build
 - [ ] **Tools** lists what it says about each. Set `echo` to Never, and `where` to Allow.
 - [ ] Add a second one with the arguments `mcp`, `--start` and `gone`. It says why it doesn't work. After three tries it stays off until you press **Start again**.
 - [ ] Add a hidden variable, save, and edit it again: it says "A value is saved." and never shows it.
+- [ ] In a thread, ask for the tool `picture`. A small picture stands below the card, and a click shows it large. A model of OpenAI, Anthropic or Google can say what is on it.
+- [ ] Put this into `.mcp.json` of a project: `{"mcpServers": {"mine": {"command": "npx", "args": ["-y", "something"], "env": {"KEY": "${KEY}"}}}}`. The page shows it under "Offered by projects" with its whole command. **Look at it and add…** wants the key. Press **Don't use it** instead, change the file, and open the page again: it asks anew.
+- [ ] Let commands run in the sandbox (**Settings > Permissions**). The tool `write` with a path in the project works, and with one on your Desktop it fails and says why. Then turn on **Run it outside of the sandbox** for the server: now every call asks, also when `write` is set to Allow.
+- [ ] **A real server, if you use one:** does it start in the sandbox? `npx` needs `~/.npm` in its folders. One with a browser needs `--no-sandbox` among its arguments.
 
 **How well do models find tools?** Please try this with a small model and a large one, because only you can judge it, and it uses your account. Give the pretend server the arguments `mcp`, `--tools` and `200`: that is too much to send with every message, so the model has to look with `find_tools`. In a new thread for each model:
 

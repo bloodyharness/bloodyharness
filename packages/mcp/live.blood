@@ -37,7 +37,7 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.McpServers needs
             let serial = try { enter(pool, variables, start, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
             defer leave(pool, serial)
             let answer = try { call_tool(pool, start, serial, tool, arguments, cancel, note)? } catch { e => fail hide_in_error(e, secrets) }
-            protocol.McpAnswer { text: hide(answer.text, secrets), outcome: answer.outcome }
+            protocol.McpAnswer { text: hide(answer.text, secrets), ..answer }
         }
     }
     fn state(server_id: str) -> (protocol.McpState, str) {
@@ -51,6 +51,18 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.McpServers needs
     fn look_after(now: u64, note: |str, protocol.HarnessProgram| -> bool) -> Option<u64> { look_after_all(pool, now, note) }
     fn close(server_id: str, note: |str, protocol.HarnessProgram| -> bool) { close_those(pool, .Some(server_id.clone()), note) }
     fn close_all(note: |str, protocol.HarnessProgram| -> bool) { close_those(pool, .None, note) }
+}
+
+/// Fails when it can't be held as it should be. Then it isn't started at all.
+priv fn how_to_start(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.McpStart) -> How needs { Runs } fails { protocol.Error } {
+    if start.server.is_address() { return How { environment: [], walls: tools.Walls { folder: "/" } } }
+    let walls = try { tools.walls_for(start.walls, start.folder, variables)? } catch { e => fail problem(e.kind, "${start.server.name}: ${e.message}") }
+    let environment = environment_for(variables, start.server)
+    if !walls.temporary.is_empty() && !start.server.variables.any({ v => v.name == "TMPDIR" }) {
+        environment.retain({ e => !e.starts_with("TMPDIR=") })
+        environment.push("TMPDIR=${walls.temporary}")
+    }
+    How { environment, walls }
 }
 
 fn environment_for(variables: Vec<std.sys.EnvEntryBytes>, s: protocol.McpServer) -> Vec<str> {
@@ -74,14 +86,15 @@ priv fn enter(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>,
     let s = start.server
     // An address is the same for all projects.
     let project = if s.is_address() { "" } else { start.project_id }
+    let walls = if s.is_address() { protocol.ProgramWalls {} } else { start.walls.clone() }
     loop {
         // One that has ended since its last call is noticed here, and not only by the call.
-        let known = pool.with({ mut p => [t.serial for t in p.talks if t.server_id == s.id && t.project_id == project && t.phase == .Ready] })
+        let known = pool.with({ mut p => [t.serial for t in p.talks if t.server_id == s.id && t.project_id == project && t.walls == walls && t.phase == .Ready] })
         for serial in known { let _ = look_at(pool, serial, 0, note) }
         let way = pool.with({ mut p =>
             if p.closed { return Way.Refuse { error: problem(.Busy, "The server is stopping") } }
-            p.talks.retain({ t => !(t.server_id == s.id && t.project_id == project && t.phase == .Gone) })
-            if p.talks.find_index({ t => t.server_id == s.id && t.project_id == project }) is .Some(i) {
+            p.talks.retain({ t => !(t.server_id == s.id && t.project_id == project && t.walls == walls && t.phase == .Gone) })
+            if p.talks.find_index({ t => t.server_id == s.id && t.project_id == project && t.walls == walls }) is .Some(i) {
                 if p.talks[i].phase == .Starting { return Way.Wait }
                 p.talks[i].users += 1
                 p.talks[i].idle_ns = s.idle_minutes * 60 * SECOND
@@ -89,7 +102,7 @@ priv fn enter(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>,
             }
             if p.is_stuck(s.id) { return Way.Refuse { error: problem(.Provider, "${s.name} ended again and again, so it isn't started any more. Look at it in Settings, and start it again there") } }
             let serial = p.new_number()
-            p.talks.push(Talk { serial, server_id: s.id.clone(), project_id: project.clone(), users: 1, idle_ns: s.idle_minutes * 60 * SECOND })
+            p.talks.push(Talk { serial, server_id: s.id.clone(), project_id: project.clone(), walls: walls.clone(), users: 1, idle_ns: s.idle_minutes * 60 * SECOND })
             Way.Start { serial }
         })
         match way {
@@ -97,7 +110,7 @@ priv fn enter(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>,
             .Refuse { error } => fail error
             .Wait => if cancel.wait_timeout(2 * MS) { fail stopped() }
             .Start { serial } => {
-                let done = try { connect(pool, environment_for(variables, s), start, serial, cancel, note)? }
+                let done = try { connect(pool, how_to_start(variables, start)?, start, serial, cancel, note)? }
                 if done is .Err(e) {
                     let now = std.sys.Clock.now()
                     pool.with({ mut p => p.talks.retain({ t => t.serial != serial }); if e.kind == .Provider { p.note_end(s.id, now) } })
@@ -131,12 +144,12 @@ priv fn failure(name: str, got: Got) -> protocol.Error {
 }
 
 /// Greets it, and finds out which kind of the protocol it speaks. See "How we find out" in `docs/phases/mcp.md`.
-priv fn connect(pool: std.sync.Mutex<Pool>, environment: Vec<str>, start: protocol.McpStart, serial: u64, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) needs { Needs } fails { protocol.Error } {
+priv fn connect(pool: std.sync.Mutex<Pool>, how: How, start: protocol.McpStart, serial: u64, cancel: std.tasks.CancelToken, note: |str, protocol.HarnessProgram| -> bool) needs { Needs } fails { protocol.Error } {
     let s = start.server
     let is_old = OLD_VERSIONS.to_vec().contains(start.about.speaks)
     if s.is_address() { greet_address(pool, start, serial, is_old, cancel)?; return }
     make_room(pool, note)?
-    start_held(pool, serial, start, environment, note)?
+    start_held(pool, serial, start, how, note)?
     let new_id: Option<u64> = if is_old { .None } else { .Some(send_to_program(pool, serial, true, "server/discover", "")) }
     let old_id: Option<u64> = .None
     let first_failure: Option<Got> = .None
@@ -147,7 +160,7 @@ priv fn connect(pool: std.sync.Mutex<Pool>, environment: Vec<str>, start: protoc
             .Result { json } => if read_greeting(json, true) is .Some(g) { keep_greeting(pool, serial, true, g, ""); return } else { new_id = .None }
             .Refused { .. } => new_id = .None
             // It can end because of the question, so it is started once more without it.
-            .Gone { .. } => { restart(pool, serial, start, environment, note)?; is_again = true; new_id = .None }
+            .Gone { .. } => { restart(pool, serial, start, how, note)?; is_again = true; new_id = .None }
             .Stopped => fail stopped()
             // It may only be slow. Then it still answers.
             _ => ()
@@ -177,7 +190,7 @@ priv fn connect(pool: std.sync.Mutex<Pool>, environment: Vec<str>, start: protoc
             }
             .Gone { .. } => {
                 if is_again || new_id is .None { fail failure(s.name, got) }
-                restart(pool, serial, start, environment, note)?
+                restart(pool, serial, start, how, note)?
                 is_again = true
                 new_id = .None
                 old_id = .None
@@ -188,10 +201,10 @@ priv fn connect(pool: std.sync.Mutex<Pool>, environment: Vec<str>, start: protoc
 }
 
 /// Starts the program of a talk once more, as if nothing had been said.
-priv fn restart(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, environment: Vec<str>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
+priv fn restart(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, how: How, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
     end_program(pool, serial, note)
     pool.with({ mut p => if p.find(serial) is .Some(i) { p.talks[i].phase = .Starting; p.talks[i].unsent.clear(); p.talks[i].waiting.clear(); p.talks[i].answers.clear() } })
-    start_held(pool, serial, start, environment, note)?
+    start_held(pool, serial, start, how, note)?
 }
 
 priv fn keep_greeting(pool: std.sync.Mutex<Pool>, serial: u64, is_new: bool, greeting: (str, str, str), session: str) {

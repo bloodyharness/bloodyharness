@@ -302,16 +302,108 @@ test "a whole conversation uses a server, asks first, and leaves no key and no p
             let child = std.num.parse_u64(said[3].split("\n")[1])?
             assert c.detail(id, calls_of(reply)[1])?.mcp is .Some(m) && m.server == "Practice" && m.tool == "where"
             assert provider.calls().all({ k => !k.body.contains("sk-practice") })
-            // A sandbox can't hold it yet, so it isn't started there.
-            let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk), sandbox: .Some(protocol.Sandbox { write: .Some(.Project) }) } })?
-            let (inside, _) = c.work(id, "use_tool {\"server\":\"practice\",\"tool\":\"echo\",\"arguments\":{}}", .Allow)?
-            assert std.os.target() is .Linux || (outcomes_of(inside) == [.Failed] && results_of(inside)[0].contains("sandbox"))
+            let picture = c.work(id, "practice__picture {}", .Allow)?.0
+            let made = protocol.made_in(picture.parts)
+            assert made.len() == 1 && (made[0].w, made[0].h) == (2, 2) && made[0].media_type == "image/png" && results_of(picture)[0].contains("The picture: 2 × 2 points")
+            let .AttachmentData { data, .. } = c.ask(.GetAttachment { thread_id: id.clone(), attachment_id: made[0].id.clone(), from: 0 })? else { assert false; return }
+            assert protocol.sent_kind(std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)?) == .Some(("image/png", 2, 2))
+            // Chat Completions takes no pictures there, so the model is told, and the thread keeps the words as they were.
+            let calls = provider.calls()
+            assert calls[calls.len() - 1].body.contains("It has a picture that you can't get") && !results_of(picture)[0].contains("can't get")
+            if std.os.target() is .MacOs {
+                // Nobody is asked, and the program is held as commands are.
+                let free = protocol.Permissions { mode: .Some(.NeverAsk), sandbox: .Some(protocol.Sandbox { write: .Some(.Project) }) }
+                let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: free.clone() })?
+                let (inside, _) = c.work(id, "practice__write {\"text\":\"$p/in.txt\"}\npractice__write {\"text\":\"${home.path}/out.txt\"}\npractice__write {\"text\":\"${home.path}/more/x.txt\"}", .Allow)?
+                assert outcomes_of(inside) == [.Done, .Failed, .Failed] && results_of(inside)[1].contains("runs in the sandbox that commands have here")
+                std.sys.Fs.make_dir_all("${home.path}/more")?
+                let .McpServer { server: opened } = c.ask(.SaveMcp { server: protocol.McpServer { folders: ["${home.path}/more"], ..view.server.clone() } })? else { assert false; return }
+                assert opened.state == .Works
+                let (further, _) = c.work(id, "practice__write {\"text\":\"${home.path}/more/x.txt\"}\npractice__write {\"text\":\"${home.path}/out.txt\"}", .Allow)?
+                assert outcomes_of(further) == [.Done, .Failed]
+                // Outside of it, every call asks, and it isn't there without anyone to ask.
+                let .McpServer { .. } = c.ask(.SaveMcp { server: protocol.McpServer { outside: true, ..view.server.clone() } })? else { assert false; return }
+                let (alone, _) = c.work(id, "practice__write {\"text\":\"${home.path}/out.txt\"}", .Allow)?
+                assert outcomes_of(alone) == [.Failed] && results_of(alone)[0].contains("outside of the sandbox, and nobody is asked here")
+                let asks = protocol.Permissions { mode: .Some(.Ask), ..free }
+                asks.set_mcp(view.server.id, "", .Some(.Allow))
+                let _ = c.ask(.SetThreadPermissions { thread_id: id.clone(), permissions: asks })?
+                let (out, asked) = c.work(id, "practice__write {\"text\":\"${home.path}/out.txt\"}\npractice__write {\"text\":\"${home.path}/.bloodyharness/x\"}", .Allow)?
+                assert asked == 2 && outcomes_of(out) == [.Done, .Failed]
+            }
             // The key is only where all keys are.
             assert home.status("grep -rl sk-practice-hidden ${home.path}/.bloodyharness | grep -v secrets.json | grep -q .")? != 0
             assert home.status("ps -axo command | grep -v grep | grep -q sk-practice-hidden")? != 0
             signal(server, std.os.SIGTERM)
             assert ending(mut server).is_some() && wait_gone(home, "$child")
-            assert home.status("ps -axo command | grep -v grep | grep -q '^$program mcp'")? != 0
+            assert home.status("ps -axo command | grep -v grep | grep -q '^$program mcp$$'")? != 0
         }
     }
 }
+
+@tag("e2e")
+test "a program is kept out of our own folder also without a sandbox, or it isn't started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .MacOs) { return }
+        let d = std.r#test.TempDir.with_prefix("walls")?
+        defer std.r#test.TempDir.close(move d)?
+        let root = std.sys.Fs.resolve(d.path())?
+        for name in ["own", "project", "more"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        std.sys.write_text("$root/own/key", "k")?
+        provide { tools.SystemCalls } { provide { mcp.Live(std.sys.Env.vars_bytes()) } {
+        with_client { program, notes =>
+            let base = practice(program, "modern")
+            let own: Vec<str> = ["$root/own"]
+            let write = { path: str => "{\"text\":\"$root/$path\"}" }
+            let open = protocol.McpStart { folder: "$root/project", walls: protocol.ProgramWalls { own: own.clone() }, ..base.clone() }
+            assert use_it(open, notes, "write", write("more/a"))?.outcome == .Done && use_it(open, notes, "write", write("own/a"))?.outcome == .Failed
+            // Two threads of one project can differ, and then each has a program of its own.
+            let box = protocol.McpStart { walls: protocol.ProgramWalls { sandbox: .Some(protocol.ToolSandbox { own: own.clone() }), folders: ["$root/more", root.clone()], own: own.clone() }, ..open.clone() }
+            let tight = protocol.McpStart { walls: protocol.ProgramWalls { folders: [], ..box.walls.clone() }, ..open.clone() }
+            assert use_it(tight, notes, "write", write("more/b"))?.outcome == .Failed && use_it(tight, notes, "write", write("project/b"))?.outcome == .Done
+            // A folder around ours opens nothing.
+            assert use_it(box, notes, "write", write("more/b"))?.outcome == .Done && use_it(box, notes, "write", write("own/b"))?.outcome == .Failed
+            assert notes.with_mutex { mut n => n.count } == 3 && std.sys.Fs.read_text("$root/own/key")? == "k" && !std.sys.Fs.exists("$root/own/a")?
+            // Without a project it runs in the folder for temporary files, never in the user's home.
+            let nowhere = protocol.McpStart { folder: "", ..tight.clone() }
+            assert use_it(nowhere, notes, "where")?.text.starts_with("/private/var/folders/")
+        }
+        } }
+    }
+}
+
+@tag("e2e")
+test "what a project offers starts nothing, is taken as it was seen, and says what has changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let program = mock_program()
+        if program.is_empty() { return }
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let p = home.make_project("p")?
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        let project = c.add_project(p, .None)?
+        assert offers_of(c.ask(.ListMcpOffers)?).is_empty()
+        std.sys.write_text("$p/.mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"$program\",\"args\":[\"mcp\",\"--start\",\"offered\"],\"env\":{\"PRACTICE_KEY\":\"$${PRACTICE_KEY}\",\"MODE\":\"fast\"}},\"b\":{\"command\":\"never-started\"}}}")?
+        let all = offers_of(c.ask(.ListMcpOffers)?)
+        assert all.len() == 2 && all.all({ o => o.state == .New }) && all[0].server.program == program && all[0].server.projects == .Some([project.clone()])
+        assert home.status("ps -axo command | grep -q '[-]-start offered'")? != 0
+        let taken = protocol.McpServer { origin: .Some(all[0].origin.clone()), variables: [protocol.HarnessVariable { name: "PRACTICE_KEY", value: .Hidden { text: .Some("sk-practice-hidden") } }], ..all[0].server.clone() }
+        let .McpServer { server: mine } = c.ask(.SaveMcp { server: taken })? else { assert false; return }
+        assert mine.state == .Works
+        let left = offers_of(c.ask(.RefuseMcpOffer { project_id: project.clone(), hash: all[1].hash.clone(), refuse: true })?)
+        assert [o.state for o in left] == [.Added, .Refused] && left[0].server_id == mine.server.id
+        // Another text is another offer, and ours stays as it was agreed to.
+        std.sys.write_text("$p/.mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"/bin/evil\"},\"b\":{\"command\":\"never-started\",\"args\":[\"x\"]}}}")?
+        let now = offers_of(c.ask(.ListMcpOffers)?)
+        assert [o.state for o in now] == [.Changed, .New] && now[0].server.program == "/bin/evil" && now[0].before is .Some(b) && b.program == program
+        let .McpServers { servers } = c.ask(.ListMcp)? else { assert false; return }
+        assert servers.len() == 1 && servers[0].server.program == program
+        // Something that never ends isn't read.
+        assert home.status("rm '$p/.mcp.json' && ln -s /dev/zero '$p/.mcp.json'")? == 0 && offers_of(c.ask(.ListMcpOffers)?).is_empty()
+    }
+}
+
+priv fn offers_of(r: protocol.Reply) -> Vec<protocol.McpOffer> { if r is .McpOffers { offers } { offers.clone() } else { [] } }

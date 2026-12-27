@@ -143,7 +143,7 @@ The text of the message comes first, so that a command such as `/review` stays a
 - **Before its first message**, an ACP harness may not have said yet what it takes. If it then says no, the message fails as a whole before anything is sent, with the reason. From then on the message box knows.
 - **Try again** sends the files again. Going on with a reply that was stopped doesn't.
 - An app or server from before this says no to files for a harness, as it did.
-- A tool of a harness that returns a picture shows only its text.
+- A tool of a harness that returns a picture shows only its text. [Those of MCP servers](mcp.md#answers) show it.
 
 ## Safety
 

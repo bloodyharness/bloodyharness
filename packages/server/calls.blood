@@ -74,7 +74,7 @@ fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks
         .Leave => false
         .Tell { output, outcome } => {
             let asked = core.has_asked(reply_id, call.id)
-            let goes_on = core.add_result(reply_id, call.id, output, outcome, [])
+            let goes_on = core.add_result(reply_id, call.id, output, outcome, [], [])
             // So that a refusal is kept if the server ends now. If it can't be, the user is asked again.
             if asked && goes_on {
                 if (try core.save_reply(reply_id)) is .Ok(_) && core.thread_of(reply_id) is .Some(t) { let _ = try core.end_wait(reply_id, t.id, call.id) }
@@ -279,12 +279,13 @@ priv fn find_result(t: protocol.Thread, call_id: str) -> Option<str> {
 
 /// See [[protocol.ToolDetail.sandbox]].
 priv fn in_sandbox(plan: protocol.ToolPlan) -> Option<bool> {
-    match plan.action { .Command { .. } => if plan.place.sandbox.is_some() { .Some(true) } else { .None }, .CommandOutside { .. } => .Some(false), _ => .None }
+    match plan.action { .Command { .. } => if plan.place.sandbox.is_some() { .Some(true) } else { .None }, .CommandOutside { .. } | .Mcp { outside: true, .. } => .Some(false), _ => .None }
 }
 
 /// Why a call asks, for people.
 priv fn reason_for(d: protocol.Decision, plan: protocol.ToolPlan) -> str {
     if plan.action is .CommandOutside { .. } { return "This would run outside of the sandbox, where a command can do anything that you can." }
+    if plan.action is .Mcp { outside: true, .. } { return "This server isn't in the sandbox that commands have here, so each of its calls asks. It does whatever its server does with it." }
     let what = if plan.action is .Mcp { .. } { "Tools of MCP servers ask first. This one does whatever its server does with it" } else { match d.name {
         .Read => "Reading files asks first"
         .ReadSecret => "This file may hold secrets"
@@ -353,7 +354,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
         .Choose { .. } | .Typed { .. } => fail error(.Invalid, "This question has no such answer")
         .Refuse { note } => { let short = note.trim(); verdict = .No { note: short[0..short.floor_char_boundary(std.num.min(short.len(), MAX_NOTE))].clone() } }
         .AllowInThread | .AllowInProject => {
-            if action is .CommandOutside { .. } { fail error(.Invalid, "Running outside of the sandbox can only be allowed once") }
+            if action is .CommandOutside { .. } | .Mcp { outside: true, .. } { fail error(.Invalid, "What is outside of the sandbox can only be allowed once") }
             core.projects.acquire(1)
             defer core.projects.release(1)
             let levels = core.levels(thread)?
@@ -419,7 +420,7 @@ priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: prot
         check_permissions(level)?
         return
     }
-    if action is .Mcp { server, tool, mark } {
+    if action is .Mcp { server, tool, mark, .. } {
         if protocol.decide(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside).rule != .Allow { level.set_mcp(server, tool, .Some(.Allow), mark); check_permissions(level)? }
         return
     }
@@ -473,7 +474,7 @@ fn check_permissions(p: protocol.Permissions) fails { protocol.Error } {
 priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail, cancel: std.tasks.CancelSource) -> bool needs { Services } {
     let .Some(thread) = core.thread_of(reply_id) else { return false }
     // It may have been removed while the question was open.
-    if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, []) }
+    if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, [], []) }
     let changes = plan.action is .Edit { .. } | .Command { .. } | .CommandOutside { .. } | .Mcp { .. }
     let record = protocol.ToolRecord { detail: detail.clone() }
     try {
@@ -494,21 +495,21 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
         true
     })
     if !is_on { return false }
-    let result: Result<protocol.ToolRun, protocol.Error> = if plan.action is .Mcp { .. } | .FindTools { try { core.run_mcp(plan, core.levels(thread)?, cancel.token())? } } else { try protocol.Tools.run(plan, cancel.token(), { command =>
+    let result: Result<protocol.ToolRun, protocol.Error> = if plan.action is .Mcp { .. } | .FindTools { try { core.run_mcp(plan, core.levels(thread)?, thread.id, cancel.token())? } } else { try protocol.Tools.run(plan, cancel.token(), { command =>
         record.running = .Some(command.clone())
         core.know_family(call.id, command)
         (try protocol.Store.save_tool_record(thread.id, call.id, record)).is_ok()
     }) }
     record.running = .None
     core.state.with({ mut s => let _ = s.families.remove(call.id) })
-    let (output, outcome, seen): (str, protocol.ToolOutcome, Vec<protocol.SeenFile>) = match move result {
-        .Err(e) => (e.message.clone(), .Failed, [])
+    let (output, outcome, seen, pictures): (str, protocol.ToolOutcome, Vec<protocol.SeenFile>, Vec<protocol.Attachment>) = match move result {
+        .Err(e) => (e.message.clone(), .Failed, [], [])
         .Ok(run) => {
-            let protocol.ToolRun { output, full, outcome, change, seen } = move run
+            let protocol.ToolRun { output, full, outcome, change, seen, pictures } = move run
             record.detail.can_undo = change.is_some()
             record.change = move change
             if move full is .Some(all) { record.detail.output = move all } else if outcome == .Stopped { record.detail.output = output.clone() }
-            (move output, outcome, move seen)
+            (move output, outcome, move seen, move pictures)
         }
     }
     if core.short_result(reply_id, plan.action, call.id, output) is .Some(short) {
@@ -519,7 +520,7 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
     // still complete, so a failure only costs undo and the full output.
     let _ = try protocol.Store.save_tool_record(thread.id, call.id, record)
     core.state.with({ mut s => s.tools_at_work -= 1 })
-    if !core.add_result(reply_id, call.id, output, outcome, seen) {
+    if !core.add_result(reply_id, call.id, output, outcome, seen, pictures) {
         // It was stopped. The details came after that, and a client may have looked already.
         core.state.with({ mut s => s.emit(.ThreadSettingsChanged { thread_id: thread.id.clone() }) })
         core.waker.wake()
@@ -534,8 +535,8 @@ fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.too
 
 /// Adds the result of a call. False when the reply has ended, which also happens here if there is no room
 /// for the result.
-priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>, pictures: Vec<protocol.Attachment>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false, pictures: pictures.clone() } }
     let size = part_size(part)
     let now = std.sys.Clock.now()
     let (is_on, fits) = core.state.with({ mut s =>
@@ -553,7 +554,7 @@ priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, ou
             return (true, false)
         }
         s.active[i].size += size.saturating_sub(RESULT_ROOM)
-        s.push_result(i, call_id, output, outcome)
+        s.push_result(i, call_id, output, outcome, pictures)
         (true, true)
     })
     core.waker.wake()
@@ -562,12 +563,12 @@ priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, ou
 }
 
 /// Adds a result and marks its call as finished.
-fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome) {
+fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome, pictures: Vec<protocol.Attachment> = []) {
     s.set_call(i, call_id, .Finished)
     s.touch_project(s.active[i].thread.project_id.clone())
     let last = s.active[i].reply()
     let place = s.active[i].thread.messages[last].parts.len()
-    let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+    let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false, pictures: pictures.clone() } }
     s.active[i].writing = .Nothing
     s.active[i].thread.messages[last].parts.push(value.clone())
     let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: s.active[i].thread.messages[last].id.clone(), part: place, value }

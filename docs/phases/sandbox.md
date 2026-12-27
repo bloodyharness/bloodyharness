@@ -200,6 +200,7 @@ A mode says **whether to ask**. The sandbox says **what a command can do** once 
 - **Folders that may be written too** are a list for each project, such as `~/.npm` and `~/.cargo`. We offer the usual ones and add none by ourselves. A shared cache is also a way out: something put there runs in another project later. A cache of our own for each project would be safer, and costs disk space and time.
 - Our own **file tools** are kept in the project by the server, except in "Never asks". This page first said that they are in every mode, which was wrong. With the sandbox on, they now are.
 - **Terminals** are the user's own and stay outside.
+- **Programs of [MCP servers](mcp.md#with-the-sandbox)** run in the sandbox of their project too. Each server can have folders of its own there, or be let out. Then each of its calls asks.
 
 ## What comes next
 

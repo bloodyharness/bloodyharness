@@ -1,6 +1,6 @@
 # MCP servers for our own models
 
-Status, 2026-12-27: the first half of step 1 is built: both versions, programs and addresses, keys, permissions, texts as answers, and the settings. Still to come in step 1: `.mcp.json` as an offer, pictures, and the sandbox. Until then a program of a server isn't started where commands run in the sandbox, and the model is told so.
+Status, 2026-12-27: step 1 is built: both versions, programs and addresses, keys, permissions, texts and pictures as answers, `.mcp.json` as an offer, the sandbox, and the settings. Nothing of it was tried with a real server or a real model.
 
 What came out otherwise than planned:
 
@@ -9,6 +9,10 @@ What came out otherwise than planned:
 - **Each call first asks its server what the tool is now,** and then you. So the question always shows the current description. Where the rule is "Never", nothing is started.
 - **Two servers can't have names that are the same for a model,** such as "Issues" and "issues!".
 - **After a change of the address, hidden values have to be typed again.** So no key goes to a new place unnoticed.
+- **Two threads of a project can have different sandboxes.** Then each has a program of its own.
+- **What a project offers is kept with your server to the letter,** not only as a hash, so that we can show what has changed.
+- **WebP and GIF become PNG,** or JPEG above 1.5 MB. Of a GIF that moves you see the first picture.
+- **Only OpenAI, Anthropic and Google get pictures in results.** Of Ollama and other servers that speak like OpenAI's Responses nobody says that they take them, so their models are told that there is one.
 
 [MCP](https://modelcontextprotocol.io/specification/2026-07-28) lets a program that others wrote offer tools: an issue tracker, a browser, a database. This page is about the models that we talk to ourselves. [Harnesses](harnesses.md) keep their own MCP servers, and we only show those, as today.
 
@@ -92,7 +96,7 @@ Read on 2026-12-27.
 
 Only you add a server, by typing or pasting its command. We also take the JSON that most of them have on their page (`"mcpServers": {…}`) and fill the fields with it. Nothing starts before you have seen the whole command and pressed Add.
 
-**A project's `.mcp.json` is only an offer.** The app says that there is one. For each entry you see the whole command, its variables and its address, and say yes or no. The yes holds for exactly this text, by a hash. After a change it asks again and shows what is different. An entry never brings a key: `${NAME}` stays an empty field that you fill in. We don't read variables of your environment for it, because the entry could name any.
+**A project's `.mcp.json` is only an offer.** The app says that there is one. For each entry you see the whole command, its variables and its address, and say yes or no. The yes holds for exactly this text, by a hash. After a change it asks again and shows what is different, and yours goes on as it was until you say yes. An entry never brings a key: `${NAME}` stays an empty field that you fill in. We don't read variables of your environment for it, because the entry could name any. A `${NAME}` in the command itself isn't filled in either, and the page says so.
 
 This is as strict as with [Claude Code's own](harnesses.md), and for the same reason: opening a folder must not start a program.
 
@@ -183,19 +187,25 @@ Seventeen tools of seven real servers take 461 tokens each on average, by our es
 | Sound | Named, not played |
 | `isError` | The card and the model see that it failed |
 
-Tool results have only text in our protocol today. **Pictures need a new field there,** and each provider has its own way: Anthropic, Responses and Google take them inside of a result. Chat Completions takes only text there, so the model reads "A picture, 800 × 600, which this model can't get", while you see it. Screenshots of a browser are the main use, so this belongs into the first step, as its last part.
+**Pictures are a field of the result,** and their files are the thread's, as those of messages are. A picture comes from a stranger, and one that a provider refuses would end the conversation. So a second process of ours (`bloodyharness-server picture`) decodes each and writes it anew. At most 8 of an answer are taken, and 80 in a conversation. They never use more than four fifths of what a request may have in files, so that your own still fit. What doesn't fit is named.
+
+Each provider has its own way: Anthropic, Responses and Google take them inside of a result. Chat Completions takes only text there, so the model reads "The picture: 800 × 600 points" and "It has a picture that you can't get", while you see it. Screenshots of a browser are the main use.
 
 ## With the sandbox
 
-[The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So my view is **yes, it holds for local servers too,** with the same setting and the same rules:
+[The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So **it holds for local servers too,** with the same setting and the same rules:
 
 - **On:** each program starts in the sandbox of its project: writing only there and in the temporary folder, our folder and your logins closed, the network as you set it. That works because each project has its own program.
 - **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. `npx` can't start without `~/.npm` unless what it needs is there already.
-- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered, as nothing gets out there.
-- **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside.
-- **Off,** as at first: they run as commands do. Our own folder is closed to them even then, if that proves to work with all that we try. It costs nothing, and keeps the keys and our socket from a program that nobody has read.
+- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered and it isn't started, as nothing gets out there.
+- **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside. One on this computer only does when commands reach nothing at all.
+- **Off,** as at first: they run as commands do, but our own folder is closed to them even then, with a sandbox that closes nothing else. That keeps the keys and our socket from a program that nobody has read, and takes about 15 ms for each start.
+- **Never with less:** if macOS can't do that, such as when our server is in a sandbox itself, the program isn't started and the settings say why.
+- **Without a project,** such as when you add one for all projects, a program in the sandbox runs in the folder for temporary files, so that it can't write in your home.
 
-On Linux there is no sandbox yet, so none for these either.
+**What doesn't work in ours is a program with a sandbox of its own,** also when commands have none: macOS doesn't let one start inside of another. Browsers have one. They need a switch that turns it off, such as `--no-sandbox`.
+
+On Linux there is no sandbox yet, so none for these either, and our own folder isn't closed to them.
 
 ## Steps
 
@@ -257,4 +267,6 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 - A tool of a public server. We only asked them for their lists.
 - How well models work with `find_tools` and `use_tool`. That needs real ones, and decides whether 5% is a good limit. **It is the first thing to try by hand.**
 - `npx` in the sandbox, and which folders common servers need there.
+- A real browser as a server, with and without its own sandbox.
+- Pictures in results with a real provider. Their shapes are those of the documentation.
 - A program of ours that is stopped by force, and its MCP servers. The way is the one that commands use, which is tested.

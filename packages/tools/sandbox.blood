@@ -20,7 +20,9 @@ priv const RULES: str = r#"(version 1)
 (deny file-write*)
 (allow file-write* (subpath (param "PROJECT")) (subpath (param "TEMPORARY")) (subpath (param "CACHE"))
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$") (literal "/dev/dtracehelper") (subpath "/dev/fd"))
-(deny file-write* (literal (string-append (param "PROJECT") "/.git"))
+"#
+
+priv const CLOSED: str = r#"(deny file-write* (literal (string-append (param "PROJECT") "/.git"))
   (require-all (subpath (string-append (param "PROJECT") "/.git"))
     (regex #"/\.[gG][iI][tT]/(.*/)?([cC][oO][nN][fF][iI][gG][^/]*|[cC][oO][mM][mM][oO][nN][dD][iI][rR]|[hH][oO][oO][kK][sS](/.*)?)$")
     (require-not (regex #"/\.[gG][iI][tT]/(refs|logs|objects|rr-cache)/"))))
@@ -53,11 +55,14 @@ struct Launch {
 }
 
 /// Fails with a sentence for people and the model. A command that should be in the sandbox never runs without it.
-priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sys.EnvEntryBytes>) -> Launch needs { SystemCalls, std.sys.Fs } fails { protocol.Error } {
+/// `folders` are more whole paths where it may write.
+priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sys.EnvEntryBytes>, folders: Vec<str> = []) -> Launch needs { SystemCalls, std.sys.Fs } fails { protocol.Error } {
     let .Some((temporary, cache)) = system_folders() else { fail no_sandbox("this server's system has none") }
     if !(std.sys.Fs.exists(SANDBOX_PROGRAM) ?? false) { fail no_sandbox("macOS has no $SANDBOX_PROGRAM any more") }
     let given: Vec<(str, str)> = [("PROJECT", root.clone()), ("TEMPORARY", temporary.clone()), ("CACHE", cache)]
     let rules = RULES.clone()
+    for i in 0..folders.len() { rules.push("(allow file-write* (subpath (param \"MORE$i\")))\n"); given.push(("MORE$i", real_path(folders[i]))) }
+    rules.push(CLOSED)
     match s.reach {
         .Nothing => rules.push("(deny network*)\n")
         .Network => {
@@ -78,12 +83,61 @@ priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sy
     }
     // After everything else, so that nothing opens them again.
     for i in 0..s.own.len() { close(mut rules, mut given, "OWN$i", real_path(s.own[i])) }
+    let program = with_rules(rules, given)
+    program.push("/bin/sh")
+    Launch { program, temporary }
+}
+
+/// All that comes before the program itself.
+priv fn with_rules(rules: str, given: Vec<(str, str)>) -> Vec<str> {
     let program: Vec<str> = [SANDBOX_PROGRAM.clone()]
     for (name, value) in given { program.push("-D"); program.push("$name=$value") }
     program.push("-p")
-    program.push(rules)
-    program.push("/bin/sh")
-    Launch { program, temporary }
+    program.push(rules.clone())
+    program
+}
+
+/// What holds a program that runs for longer, such as that of an MCP server.
+@derive(Eq, Show)
+pub struct Walls {
+    /// Goes in front of the program's path. Empty where the system has no such thing.
+    pub before: Vec<str> = []
+    /// Where it runs, and where its temporary files go, if that isn't left to the user's environment.
+    pub folder: str
+    pub temporary: str = ""
+}
+
+/// `walls.sandbox` is the sandbox that commands have there. Without one, the program may do all that the user can,
+/// except get into our own folders. An empty `folder` is the one for temporary files, so that a program without a
+/// project can't write in the user's home. Nothing is ever started with less than this says.
+pub fn walls_for(walls: protocol.ProgramWalls, folder: str, variables: Vec<std.sys.EnvEntryBytes>) -> Walls needs { SystemCalls, std.sys.Fs } fails { protocol.Error } {
+    let home = value_of(variables, "HOME")
+    if walls.sandbox is .Some(s) {
+        // Its variables are the user's choice, so our own `SSH_AUTH_SOCK` isn't opened for it.
+        let own = [v.clone() for v in variables if (v.key.to_str() ?? "") == "HOME"]
+        let at = if folder.is_empty() { (system_folders() ?? fail no_walls("this server's system has none")).0 } else { folder.clone() }
+        let more = [if f.starts_with("~/") { std.path.join(home, f[2..f.len()]) } else { f.clone() } for f in walls.folders]
+        let launch = try { sandbox_launch(s, real_path(at), own, more)? } catch { e => fail no_walls(e.message) }
+        let _ = launch.program.pop()
+        return Walls { before: launch.program, folder: at, temporary: launch.temporary }
+    }
+    let at = if folder.is_empty() { if home.starts_with("/") { home } else { "/" } } else { folder.clone() }
+    if !(std.os.target() is .MacOs) || walls.own.is_empty() { return Walls { folder: at } }
+    if !(std.sys.Fs.exists(SANDBOX_PROGRAM) ?? false) { fail no_walls("macOS has no $SANDBOX_PROGRAM any more") }
+    let rules = "(version 1)\n(allow default)\n"
+    let given: Vec<(str, str)> = []
+    for i in 0..walls.own.len() { close(mut rules, mut given, "OWN$i", real_path(walls.own[i])) }
+    // It changes the user, which can't be done in here.
+    rules.push("(allow process-exec* (literal \"/bin/ps\") (with no-sandbox))\n")
+    Walls { before: with_rules(rules, given), folder: at }
+}
+
+fn no_walls(why: str) -> protocol.Error { protocol.Error { kind: .Invalid, message: "It wasn't started, because it can't be kept out of where it doesn't belong: $why" } }
+
+/// Why a program with [[Walls]] never began, by how it ended and what it printed.
+pub fn refused_walls(outcome: Option<Outcome>, errors: str) -> Option<str> {
+    let .Some(o) = outcome else { return .None }
+    .Some(no_walls(refused_launch(o, errors) ?? return .None).message)
 }
 
 /// Neither its text nor its sockets. Not being able to read a socket's folder doesn't keep anyone from the socket.
@@ -137,11 +191,17 @@ priv fn refused_launch(outcome: Outcome, output: str) -> Option<str> {
     .Some(if output.contains("sandbox_apply") { "this server is in a sandbox itself" } else { visible_name(shortened(output[0..output.find("\n") ?? output.len()].clone(), 200)) })
 }
 
+/// Whether this may be about something that a sandbox refused.
+pub fn sounds_closed(output: str) -> bool {
+    let said = std.text.lower(output)
+    ["operation not permitted", "eperm", "permission denied", "sandbox", "read-only file system"].any({ w => said.contains(w) })
+}
+
 /// What the model should know when something was refused. It names what isn't allowed, because programs guess: npm says
 /// that the user should run `sudo chown`.
 priv fn sandbox_note(s: protocol.ToolSandbox, output: str) -> Option<str> {
     let said = std.text.lower(output)
-    let is_closed = ["operation not permitted", "eperm", "permission denied", "sandbox", "read-only file system"].any({ w => said.contains(w) })
+    let is_closed = sounds_closed(output)
     let is_cut_off = s.reach != .Network && ["could not resolve", "couldn't resolve", "enotfound", "eai_again", "name or service not known", "nodename nor servname", "network is unreachable", "couldn't connect", "failed to connect", "failed to lookup address", "name resolution"].any({ w => said.contains(w) })
     if !is_closed && !is_cut_off { return .None }
     let net = match s.reach { .Network => "", .ThisComputer => ", and reach nothing but this computer", .Nothing => ", and it has no network" }
