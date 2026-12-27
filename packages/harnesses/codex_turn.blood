@@ -79,8 +79,22 @@ priv struct CodexOpen {
     form: Option<Filling> = .None
 }
 
+/// What the user added, until the model has it.
+@derive(Eq)
+priv struct CodexAdded {
+    id: str
+    /// The number of our request.
+    request: u64
+    /// Codex has it, and gives it to the model with its next step.
+    accepted: bool = false
+}
+
+/// How long to wait for the answer about something added after the turn has ended.
+priv const ADDED_NS: u64 = 2 * SECOND
+
 /// What is known of a turn.
 priv struct CodexTurn {
+    adding: Vec<CodexAdded> = []
     t: Turning = Turning {}
     asked: Vec<CodexOpen> = []
     /// Items whose text or thinking came piece by piece. They come once more as a whole.
@@ -407,7 +421,7 @@ priv fn Codex.open(mut c: Codex, thread: str, instructions: Option<str>, cancel:
     c.thread = .Some(found)
 }
 
-fn codex_can() -> protocol.HarnessCan { protocol.HarnessCan { models: true, efforts: true, modes: true, resume: true, instructions: true } }
+fn codex_can() -> protocol.HarnessCan { protocol.HarnessCan { steer: true, models: true, efforts: true, modes: true, resume: true, instructions: true } }
 
 priv fn Codex.efforts(c: Codex) -> Vec<str> { if c.models.find({ m => m.info.id == c.model }) is .Some(m) { m.info.efforts.clone() } else { [] } }
 
@@ -436,16 +450,16 @@ priv fn Codex.set_up(mut c: Codex, turn: protocol.HarnessTurn) -> str fails { Tr
 // -------------------------------------------------------------------- a turn
 
 /// Makes it ready, if it isn't, and has it answer.
-fn Codex.turn(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
+fn Codex.turn(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
     if !c.greeted { c.greet(cancel)? }
     if c.thread.is_none() { c.open(turn.session_id, turn.instructions, cancel)? }
-    c.run(turn, cancel, answers, note, on_event)?
+    c.run(turn, cancel, answers, adds, note, on_event)?
 }
 
 /// Whether this program has the conversation of `turn`, or none yet.
 fn Codex.is_fit_for(c: Codex, turn: protocol.HarnessTurn) -> bool { if c.thread is .Some(t) { c.is_told && t.id == turn.session_id } else { true } }
 
-priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
+priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
     // What it said since the last turn. Nobody can answer its questions any more.
     let until = std.sys.Clock.now() + STOP_NS
     loop {
@@ -472,6 +486,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     let quiet_since = std.sys.Clock.now()
     let noted_at = quiet_since
     let stopping: Option<u64> = .None
+    let ended_at = quiet_since
     let has_asked_to_stop = false
     let finish: protocol.Finish = loop {
         let now = std.sys.Clock.now()
@@ -489,7 +504,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         if g.end is .Some(end) {
             // One that never began can't be told to stop.
             if stopping.is_some() && !c.helpers.any({ h => h.works && !h.turn.is_empty() }) { c.is_spent = !g.open.is_empty() || c.helpers.any({ h => h.works }); break .Cancelled }
-            if stopping.is_none() && !c.is_helped(now) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
+            if stopping.is_none() && !c.is_helped(now) && (g.adding.all({ a => a.accepted }) || now > ended_at + ADDED_NS) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
         }
         if stopping is .Some(at) && now > at + STOP_NS { fail .Broken { message: "It went on after it was stopped" } }
         for (question, choice) in if stopping.is_none() { answers(0) } else { [] } {
@@ -497,6 +512,15 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             let .Some(q) = g.t.questions.try_remove(i) else { continue }
             let decided = if g.has_changed(q) { Option<str>.None } else { choice.clone() }
             c.answer(mut g, q, decided, now, on_event)?
+            quiet_since = now
+        }
+        for (id, text) in if stopping.is_none() && !g.turn.is_empty() { adds(0) } else { [] } {
+            // Only its subagents work on, and nobody is there to take it.
+            if g.end.is_some() { on_event(.NotAdded { id: id.clone() }); continue }
+            let number = c.next_id
+            c.next_id += 1
+            g.adding.push(CodexAdded { id: id.clone(), request: number })
+            c.send(codex_request(number, "turn/steer", codex_steer_params(thread, g.turn, id, text)))?
             quiet_since = now
         }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
@@ -507,6 +531,11 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             continue
         }
         quiet_since = now
+        let answered = match line { .Answer { id: i, .. } => i, .Refusal { id: i, .. } => i, _ => 0 }
+        if answered > 0 && g.adding.find_index({ a => a.request == answered }) is .Some(at) {
+            if line is .Answer { .. } { g.adding[at].accepted = true } else if g.adding.try_remove(at) is .Some(a) { on_event(.NotAdded { id: a.id.clone() }) }
+            continue
+        }
         match line {
             .Answer { id: i, result } => if i != id { c.rename_helper(mut g, i, result, now, on_event)? } else { if g.turn.is_empty() { g.turn = read_codex_turn(result) }; c.begin(thread, on_event) }
             .Refusal { id: i, message } => if i == id { if stopping.is_some() { break .Cancelled }; fail .Refused { code: 0, message: message.clone() } }
@@ -532,6 +561,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
                     if of != thread || g.end.is_some() || (!g.turn.is_empty() && !ended.is_empty() && ended != g.turn) { continue }
                     if status == "failed" && stopping.is_none() { c.is_spent = c.is_helped(now); g.t.tell_changes(on_event); fail codex_trouble(message, reason) }
                     // What its subagents do still belongs to this reply.
+                    ended_at = now
                     g.end = .Some(if status == "interrupted" { .Cancelled } else { .Complete })
                     continue
                 }
@@ -543,6 +573,8 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         }
     }
     g.t.tell_changes(on_event)
+    // One that it had taken is forgotten with a stop.
+    for a in g.adding { on_event(if a.accepted && finish == .Complete { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone() } }) }
     c.note_others(note)
     protocol.HarnessEnding { finish, usage: g.usage }
 }
@@ -681,6 +713,12 @@ priv fn Codex.pass_on(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNews, 
         .Team { call, act, members } => { if ours { c.begin(of, on_event) }; c.show_team(mut g, of, call, act, members, now, on_event)? }
         .Server { name, trouble } => if ours { c.note_server(name, trouble); c.tell_servers(mut g, now, on_event)? }
         .Plan { steps } => if ours { g.t.plan = .Some(steps.clone()); g.t.wait_until(now) }
+        .Delivered { id } => if ours && g.adding.find_index({ a => a.id == id }) is .Some(i) {
+            let _ = g.adding.try_remove(i)
+            g.t.tell_changes(on_event)
+            g.t.message = .None
+            on_event(.Added { id: id.clone() })
+        }
         .Settled { request } => if g.t.questions.find_index({ q => q.request == request }) is .Some(i) && g.t.questions.try_remove(i) is .Some(q) { g.t.close_question(q, .None, on_event) }
         _ => ()
     }

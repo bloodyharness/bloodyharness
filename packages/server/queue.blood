@@ -61,6 +61,7 @@ fn Core.edit_queued(core: Core, work: Work, id: str, queued_id: str, text: str) 
     core.hold(id)
     defer core.let_go(id)
     core.change_queue(work, id, { mut q => match place_of(q, queued_id) { .Ok(at) => {
+        if q.messages[at].adding { return .Some(being_added()) }
         if q.messages[at].attachments.is_empty() && text.trim().is_empty() { return .Some(error(.Invalid, "The message is empty")) }
         q.messages[at].text = text.clone()
         .None
@@ -70,13 +71,105 @@ fn Core.edit_queued(core: Core, work: Work, id: str, queued_id: str, text: str) 
 fn Core.remove_queued(core: Core, work: Work, id: str, queued_id: str) needs { protocol.Store } fails { protocol.Error } {
     core.hold(id)
     defer core.let_go(id)
-    core.change_queue(work, id, { mut q => match place_of(q, queued_id) { .Ok(at) => { let _ = q.messages.try_remove(at); .None }, .Err(e) => .Some(e.clone()) } })?
+    core.change_queue(work, id, { mut q => match place_of(q, queued_id) { .Ok(at) => { if q.messages[at].adding { return .Some(being_added()) }; let _ = q.messages.try_remove(at); .None }, .Err(e) => .Some(e.clone()) } })?
 }
 
 fn Core.move_queued(core: Core, work: Work, id: str, queued_id: str, to: u64) needs { protocol.Store } fails { protocol.Error } {
     core.hold(id)
     defer core.let_go(id)
     core.change_queue(work, id, { mut q => match place_of(q, queued_id) { .Ok(at) => { move_to(mut q, at, to); .None }, .Err(e) => .Some(e.clone()) } })?
+}
+
+priv fn being_added() -> protocol.Error { error(.Busy, "That message is being added to the reply") }
+
+/// Gives a message to the running reply of a harness. What comes of it follows as an event: see [[Core.take_added]].
+fn Core.add_to_reply(core: Core, work: Work, id: str, queued_id: str) needs { protocol.OtherHarnesses } fails { protocol.Error } {
+    core.hold(id)
+    defer core.let_go(id)
+    let text = core.state.with({ mut s => try s.begin_adding(id, queued_id) })?
+    let is_taken = protocol.OtherHarnesses.add(id, queued_id, text)
+    if !is_taken { core.state.with({ mut s => if s.find(id) is .Some(i) { s.set_adding(i, queued_id, false) } }) }
+    core.waker.wake()
+    if !is_taken { fail error(.Busy, "The harness is still starting. Try again in a moment") }
+    core.answer(work, .Done)
+}
+
+/// Checks that it can be added, marks it, and answers with its text.
+priv fn State.begin_adding(mut s: State, id: str, queued_id: str) -> str fails { protocol.Error } {
+    let i = s.find(id) ?? fail error(.Invalid, "There is no reply to add it to. Send it instead")
+    let t = s.active[i].thread
+    let q = t.queue.messages[find_queued(t.queue, queued_id)?].clone()
+    if q.adding { fail being_added() }
+    if s.active[i].halted || s.active[i].ended { fail error(.Busy, "The reply is ending") }
+    let .Some(h) = t.harness else { fail error(.Invalid, "This reply can't take another message") }
+    if !s.active[i].by_harness || !h.can.steer { fail error(.Invalid, "This reply can't take another message") }
+    if !q.attachments.is_empty() { fail error(.Invalid, "A message with files can't be added to a reply") }
+    if is_command_of(h, q.text) { fail error(.Invalid, "A command can't be added to a reply") }
+    s.set_adding(i, queued_id, true)
+    q.text
+}
+
+/// Whether the harness would take `text` as one of its commands.
+priv fn is_command_of(h: protocol.ThreadHarness, text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    let name = text[1..std.text.find(text, " ") ?? text.len()].clone()
+    h.commands.any({ c => c.name == name })
+}
+
+/// Marks a queued message, and tells clients.
+priv fn State.set_adding(mut s: State, i: u64, queued_id: str, adding: bool) {
+    let .Some(at) = s.active[i].thread.queue.messages.find_index({ q => q.id == queued_id }) else { return }
+    if s.active[i].thread.queue.messages[at].adding == adding { return }
+    s.active[i].thread.queue.messages[at].adding = adding
+    s.tell_queue(i)
+}
+
+priv fn State.tell_queue(mut s: State, i: u64) {
+    s.active[i].unsaved = true
+    let event: protocol.Event = .QueueChanged { thread_id: s.active[i].thread.id.clone(), queue: s.active[i].thread.queue.clone() }
+    s.emit(event)
+}
+
+/// The harness didn't get it, so it waits as before.
+fn Core.take_not_added(core: Core, reply_id: str, queued_id: str) {
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.set_adding(i, queued_id, false) } })
+    core.waker.wake()
+}
+
+/// The harness has it, so it moves from the queue into the reply. Answers with the problem when the reply would get
+/// too long.
+fn Core.take_added(core: Core, reply_id: str, queued_id: str, now: u64) -> Option<protocol.Error> needs { protocol.Store, std.sys.Random } {
+    let found = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) && s.active[i].thread.queue.messages.find({ q => q.id == queued_id }) is .Some(q) { Option.Some(q.clone()) } else { Option.None } })
+    let .Some(q) = found else { return .None }
+    if core.add_piece(reply_id, .Whole { part: protocol.Part { body: .Added { id: q.id.clone(), text: q.text.clone() } } }, now) is .Some(problem) { return .Some(problem) }
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return }
+        s.active[i].thread.queue.messages.retain({ x => x.id != queued_id })
+        if s.active[i].thread.queue.messages.is_empty() { s.active[i].thread.queue.paused = false }
+        s.tell_queue(i)
+    })
+    core.waker.wake()
+    .None
+}
+
+/// A reply that ends leaves nothing behind that is being added. Whoever ends it tells clients of the thread.
+fn State.stop_adding(mut s: State, i: u64) {
+    if !s.active[i].thread.queue.messages.any({ q => q.adding }) { return }
+    for q in mut s.active[i].thread.queue.messages { q.adding = false }
+    s.tell_queue(i)
+}
+
+/// What the user added to `reply` waits again, before all others, because the reply is written anew without it.
+fn wait_again(mut queue: protocol.Queue, reply: protocol.Message) {
+    let all = [protocol.Queued { id: id.clone(), text: text.clone() } for (id, text) in added_to(reply)]
+    for q in queue.messages { all.push(q.clone()) }
+    queue.messages = all
+}
+
+fn added_to(m: protocol.Message) -> Vec<(str, str)> {
+    let all: Vec<(str, str)> = []
+    for p in m.parts { if p.body is .Added { id, text } { all.push((id.clone(), text.clone())) } }
+    all
 }
 
 priv fn place_of(q: protocol.Queue, id: str) -> Result<u64, protocol.Error> { try find_queued(q, id) }
@@ -186,6 +279,8 @@ priv fn Core.replace_reply(core: Core, work: Work, id: str, start: Start) -> Opt
         return .Some(core.launch(.Some(work.clone()), ready)?)
     }
     if has_message(now, start.own_id()) { return .None }
+    // The reply may have it already, and then it would count twice.
+    if start is .Queued { queued_id } && now.queue.messages.any({ q => q.id == queued_id && q.adding }) { fail being_added() }
     // A reply isn't stopped for a message that can't be sent.
     let _ = core.prepare_reply(now, start)?
     let ended = core.end_reply(reply_id, .Stopped, .None, .None, true)
