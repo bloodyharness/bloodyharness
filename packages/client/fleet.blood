@@ -51,8 +51,6 @@ priv struct FleetState {
     login_folder: str = ""
     never_asks: bool = false
     forgets_lists: bool = false
-    /// Which container the user was last asked about, by the server's ID.
-    planned: Map<str, str> = Map.new()
 }
 
 priv struct Work { number: u64, what: What }
@@ -60,9 +58,9 @@ priv enum What {
     Connect { server_id: str, target: Target },
     Test { target: Target },
     Plan { server: protocol.SavedServer },
-    Start { server: protocol.SavedServer },
+    Start { server: protocol.SavedServer, id: str },
     List { machine: str, engine: str, args: Vec<str> },
-    Install { server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool },
+    Install { server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool, container: str },
 }
 
 /// What a server on another machine is doing. `IsOurs` when it is of our version already.
@@ -212,21 +210,21 @@ pub fn Fleet.run(fleet: Fleet) needs { Machine, std.tasks.Tasks } {
                     .Err(message) => fleet.refuse(number, message)
                 }
                 .ListContainers { machine, engine, args } => { fleet.begin_plan(number); fleet.hand_over(number, .List { machine: machine.clone(), engine: engine.clone(), args: args.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
-                .StartContainer { server_id } => match fleet.server(server_id) {
-                    .Ok(server) => { fleet.begin_plan(number); fleet.hand_over(number, .Start { server: server.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
+                .StartContainer { server_id, reach, id } => match fleet.server(server_id, .Some(reach)) {
+                    .Ok(server) => { fleet.begin_plan(number); fleet.hand_over(number, .Start { server: server.clone(), id: id.clone() }); others.push_linear(fork { fleet.do_work(number) }) }
                     .Err(message) => fleet.refuse(number, message)
                 }
-                .Install { server_id, stop_replies, unasked, again } => match fleet.server(server_id) {
+                .Install { server_id, stop_replies, unasked, again, reach, container } => match fleet.server(server_id, reach) {
                     .Ok(server) => {
                         if !fleet.begin_install(number, server_id, stop_replies) { continue }
-                        fleet.hand_over(number, .Install { server: server.clone(), stop_replies, unasked, again })
+                        fleet.hand_over(number, .Install { server: server.clone(), stop_replies, unasked, again, container: container.clone() })
                         others.push_linear(fork { fleet.do_work(number) })
                     }
                     .Err(message) => fleet.refuse(number, message)
                 }
                 .Cancel { request } => { fleet.cancel(request); fleet.tell(.Done { request: number }) }
-                .Save { server } => fleet.save(number, server, mut links)
-                .Remove { server_id } => fleet.remove(number, server_id, mut links)
+                .Save { server, was } => fleet.save(number, server, was, mut links)
+                .Remove { server_id, reach } => fleet.remove(number, server_id, reach, mut links)
                 .Use { server_id } => fleet.use(number, server_id)
                 .AnswerLogin { question, answer } => { std.sync.Shared.with_mutex(fleet.logins, { mut l => l.answer(question, answer) }); fleet.tell(.Done { request: number }) }
                 .ForgetLogins { server_id } => match fleet.server(server_id) {
@@ -300,6 +298,7 @@ priv fn Fleet.way_to_machine(fleet: Fleet, id: str) -> Option<Way> needs { std.s
     if id == protocol.HERE_ID { return .Some(Way { host: "" }) }
     if fleet.server(id) is .Ok(s) && s.reach is .Ssh { .. } { fleet.way_of(s.reach) } else { .None }
 }
+priv const CHANGED: str = "It was changed in your list meanwhile. Nothing was done."
 priv const NO_MACHINE: str = "The machine that this container runs on isn't in your list any more."
 
 
@@ -313,9 +312,9 @@ fn Fleet.hand_over(fleet: Fleet, number: u64, what: What) {
         .Connect { server_id, target } => .Connect { server_id: server_id.clone(), target: target.to_copy() }
         .Test { target } => .Test { target: target.to_copy() }
         .Plan { server } => .Plan { server: server.clone() }
-        .Start { server } => .Start { server: server.clone() }
+        .Start { server, id } => .Start { server: server.clone(), id: id.clone() }
         .List { machine, engine, args } => .List { machine: machine.clone(), engine: engine.clone(), args: args.clone() }
-        .Install { server, stop_replies, unasked, again } => .Install { server: server.clone(), stop_replies, unasked, again }
+        .Install { server, stop_replies, unasked, again, container } => .Install { server: server.clone(), stop_replies, unasked, again, container: container.clone() }
     }
     let one: Option<Work> = .Some(Work { number, what: copy })
     std.sync.Shared.with_mutex(fleet.state, { mut s => if std.mem.replace(mut one, .None) is .Some(w) { s.work.push(w) } })
@@ -334,9 +333,9 @@ fn Fleet.do_work(fleet: Fleet, number: u64) needs { Machine, std.tasks.Tasks } {
             if move link is .Some(l) { run_link(move l) }
         }
         .Plan { server } => fleet.plan(number, server)
-        .Start { server } => fleet.start_container(number, server)
+        .Start { server, id } => fleet.start_container(number, server, id)
         .List { machine, engine, args } => fleet.list_containers(number, machine, engine, args)
-        .Install { server, stop_replies, unasked, again } => fleet.install(number, server, stop_replies, unasked, again)
+        .Install { server, stop_replies, unasked, again, container } => fleet.install(number, server, stop_replies, unasked, again, container)
     }
 }
 
@@ -389,9 +388,12 @@ fn Fleet.set_remembering(fleet: Fleet, number: u64, on: bool) needs { std.sys.Fs
     fleet.tell(.Done { request: number })
 }
 
-fn Fleet.server(fleet: Fleet, id: str) -> Result<protocol.SavedServer, str> needs { std.sys.Fs } {
+/// With `reach`, only while the list still has it so. Otherwise the user was asked about something else, and the app
+/// gets the new list first.
+fn Fleet.server(fleet: Fleet, id: str, reach: Option<protocol.Reach> = .None) -> Result<protocol.SavedServer, str> needs { std.sys.Fs } {
     let list = store.load_servers(fleet.base)
     let .Some(i) = list.servers.find_index({ s => s.id == id }) else { return .Err("This server isn't in your list any more.") }
+    if reach is .Some(r) && r != list.servers[i].reach { fleet.tell(.List { list }); return .Err(CHANGED.clone()) }
     .Ok(list.servers[i].clone())
 }
 
@@ -415,14 +417,14 @@ fn Fleet.reach(fleet: Fleet, server: protocol.SavedServer) -> Result<Target, str
 @inline
 fn Fleet.change(fleet: Fleet, number: u64, change: |mut protocol.ServerList| -> Option<str>) -> bool needs { std.sys.Fs } {
     let list = store.load_servers(fleet.base)
-    if change(mut list) is .Some(why) { fleet.refuse(number, why); return false }
+    if change(mut list) is .Some(why) { if why == CHANGED { fleet.tell(.List { list: store.load_servers(fleet.base) }) }; fleet.refuse(number, why); return false }
     let saved = try { store.save_servers(fleet.base, list)?; Option<str>.None } catch { e => .Some(e.message) }
     if saved is .Some(why) { fleet.refuse(number, why); return false }
     fleet.tell(.List { list: store.load_servers(fleet.base) })
     true
 }
 
-fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, mut links: Vec<Running>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, was: Option<protocol.Reach>, mut links: Vec<Running>) needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
     let wanted = server.clone()
     if wanted.id.is_empty() {
         let id = std.bytes.of_str("s")
@@ -436,6 +438,7 @@ fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, mut links
         if protocol.mistake_in(wanted) is .Some(why) { return .Some(why) }
         if is_new { list.servers.push(wanted.clone()); return .None }
         let .Some(i) = list.servers.find_index({ s => s.id == wanted.id }) else { return .Some("This server isn't in your list any more.") }
+        if was is .Some(r) && r != list.servers[i].reach { return .Some(CHANGED.clone()) }
         moved = list.servers[i].reach != wanted.reach
         list.servers[i] = wanted.clone()
         .None
@@ -449,10 +452,11 @@ fn Fleet.save(fleet: Fleet, number: u64, server: protocol.SavedServer, mut links
     fleet.tell(.Saved { request: number, server_id: wanted.id.clone() })
 }
 
-fn Fleet.remove(fleet: Fleet, number: u64, id: str, mut links: Vec<Running>) needs { std.sys.Fs, std.tasks.Tasks } {
+fn Fleet.remove(fleet: Fleet, number: u64, id: str, reach: Option<protocol.Reach>, mut links: Vec<Running>) needs { std.sys.Fs, std.tasks.Tasks } {
     let before = fleet.target(id)
     let done = fleet.change(number, { mut list =>
         if id == protocol.HERE_ID { return .Some("The server on this computer can't be removed.") }
+        if reach is .Some(r) && list.servers.any({ s => s.id == id && s.reach != r }) { return .Some(CHANGED.clone()) }
         list.servers.retain({ s => s.id != id })
         if list.last == id { list.last = protocol.HERE_ID.clone() }
         .None
@@ -561,7 +565,7 @@ priv fn steps_before(problem: protocol.Problem) -> u64 {
         .NameNotFound { .. } | .NoNetwork { .. } | .ConnectionRefused { .. } | .NoAnswer { .. } | .NoSuchCommand { .. } | .BadKey { .. } | .Other | .Dropped => 0
         .UnknownHost { .. } | .ChangedHost { .. } | .LoginRefused { .. } | .NeedsAnswer { .. } => 1
         .NoProgram { .. } | .NoProgramFor { .. } | .CantRun | .NotInstalled { .. } => 2
-        .NoEngine { .. } | .EngineFailed | .NoContainer | .ContainerStopped { .. } | .ManyContainers | .NoShell | .NotStarted | .MadeAnew { .. } => 2
+        .NoEngine { .. } | .EngineFailed | .NoContainer | .ContainerStopped { .. } | .ManyContainers | .NoShell | .NotStarted | .OtherContainer | .MadeAnew { .. } => 2
         .ServerIsOlder | .ServerIsNewer => 3
     }
 }
@@ -624,9 +628,8 @@ fn Fleet.plan(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { s
     let asker = fleet.asker("", number)
     defer asker.close()
     let found = look_there(fleet.settings(), way, asker, { => fleet.has_stopped(number) })
-    if found is .Ok(f) && !server.id.is_empty() { std.sync.Shared.with_mutex(fleet.state, { mut s => s.planned.insert(server.id.clone(), f.container_id.clone()) }) }
     let news: protocol.ServerNews = match found {
-        .Ok(f) => match plan_there(fleet.programs, f) { .Ok(p) => { if p.plan.theirs is .None && p.plan.container is .Some(there) { let c = there.clone(); look_at_neighbours(fleet.settings(), way, asker, mut c, f.container_id, fleet.neighbours(server), { => fleet.has_stopped(number) }); p.plan.container = .Some(c) }; .Plan { request: number, plan: p.plan.clone() } }, .Err(t) => .NoPlan { request: number, trouble: t.clone() } }
+        .Ok(f) => match plan_there(fleet.programs, f) { .Ok(p) => { if p.plan.theirs is .None && p.plan.container is .Some(there) { let c = there.clone(); look_at_neighbours(fleet.settings(), way, asker, mut c, f.container_id, fleet.neighbours(server), { => fleet.has_stopped(number) }); p.plan.container = .Some(c) }; if p.plan.container is .Some(there) { p.plan.container = .Some(protocol.ContainerPlan { id: f.container_id.clone(), mounted_otherwise: !fleet.is_mounted_as_before(server, f), ..there.clone() }) }; .Plan { request: number, plan: p.plan.clone() } }, .Err(t) => .NoPlan { request: number, trouble: t.clone() } }
         .Err(t) => .NoPlan { request: number, trouble: t.clone() }
     }
     fleet.end_install(number, news)
@@ -643,11 +646,11 @@ priv fn Fleet.neighbours(fleet: Fleet, server: protocol.SavedServer) -> Vec<Neig
     out
 }
 
-fn Fleet.start_container(fleet: Fleet, number: u64, server: protocol.SavedServer) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+fn Fleet.start_container(fleet: Fleet, number: u64, server: protocol.SavedServer, id: str) needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let .Some(way) = fleet.way_of(server.reach) else { fleet.end_install(number, .Refused { request: number, message: only_ssh(server) }); return }
     let asker = fleet.asker("", number)
     defer asker.close()
-    let news: protocol.ServerNews = match start_there(fleet.settings(), way, asker, { => fleet.has_stopped(number) }) { .None => .Done { request: number }, .Some(t) => .NoContainers { request: number, trouble: t } }
+    let news: protocol.ServerNews = match start_there(fleet.settings(), way, id, asker, { => fleet.has_stopped(number) }) { .None => .Done { request: number }, .Some(t) => .NoContainers { request: number, trouble: t } }
     fleet.end_install(number, news)
 }
 
@@ -673,8 +676,8 @@ fn Fleet.end_install(fleet: Fleet, number: u64, news: protocol.ServerNews) {
     })
 }
 
-fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool) needs { Machine, std.tasks.Tasks } {
-    let last: protocol.InstallState = match fleet.put(number, server, stop_replies, unasked, again) {
+fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool, container: str) needs { Machine, std.tasks.Tasks } {
+    let last: protocol.InstallState = match fleet.put(number, server, stop_replies, unasked, again, container) {
         .Ok(version) => .Done { version }
         .Err(t) => .Failed { trouble: t }
     }
@@ -683,7 +686,18 @@ fn Fleet.install(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_r
     if last is .Done { .. } || (unasked && last is .Failed { trouble } && trouble.problem.may_pass()) { fleet.hurry(server.id, !unasked) }
 }
 
-fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
+/// Whether our folder is mounted in this container as it was in the one that the user chose it for. Nothing was chosen
+/// yet for a new one. Where the app doesn't know, only a volume is as good as what may have been.
+priv fn Fleet.is_mounted_as_before(fleet: Fleet, server: protocol.SavedServer, found: Found) -> bool needs { std.sys.Fs } {
+    if store.load_container(fleet.base, server.id).is_empty() { return true }
+    let before = store.load_container_place(fleet.base, server.id)
+    let .Some(now) = found.mounted else { return false }
+    if before.is_empty() { now is .Volume } else { before == place_name(now) }
+}
+
+priv fn place_name(kind: protocol.PlaceKind) -> str { match kind { .Volume => "volume", .Shared => "shared", .Inside => "inside" } }
+
+fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_replies: bool, unasked: bool, again: bool, container: str) -> Result<str, protocol.Trouble> needs { Machine, std.tasks.Tasks } {
     if server.reach is .Here { return fleet.put_here(number, server, stop_replies, unasked) }
     let .Some(way) = fleet.way_of(server.reach) else { return .Err(not_installed(only_ssh(server))) }
     let settings = fleet.settings()
@@ -696,13 +710,14 @@ fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_repli
     let found: Found = match look_there(settings, way, asker, { => fleet.has_stopped(number) }) { .Ok(f) => f, .Err(t) => return .Err(t) }
     if !found.container_id.is_empty() {
         // The user said yes to the one that they were asked about.
-        let planned = std.sync.Shared.with_mutex(fleet.state, { mut s => if s.planned.lookup(server.id) is .Some(id) { id.clone() } else { "" } })
-        if !unasked && !planned.is_empty() && planned != found.container_id { return .Err(not_installed("The container was made anew meanwhile. Look at it again, because this is another one.")) }
+        if !container.is_empty() && container != found.container_id { return .Err(not_installed("The container was made anew meanwhile. Look at it again, because this is another one.")) }
         // From here on only the one that was looked at.
         if way.inside is .Some(i) { way.inside = .Some(Inside { which: .Id { id: found.container_id.clone() }, ..i.clone() }) }
     }
     // Someone was faster.
     if again && found.version.is_some() { return .Ok("") }
+    // The user said yes beforehand to the same as before, so that nothing is lost that they thought was kept.
+    if unasked && again && (store.load_container(fleet.base, server.id).is_empty() || !fleet.is_mounted_as_before(server, found)) { return .Err(protocol.Trouble { problem: .MadeAnew { system: found.system } }) }
     // The first time is for the user to decide.
     if unasked && !again && found.version.is_none() { return .Err(protocol.Trouble { problem: .NoProgram { system: found.system } }) }
     let program: Program = match plan_there(fleet.programs, found) { .Ok(p) => p, .Err(t) => return .Err(t) }
@@ -714,7 +729,7 @@ fn Fleet.put(fleet: Fleet, number: u64, server: protocol.SavedServer, stop_repli
     if failed is .Some(t) { return .Err(t) }
     let version = program.version.text()
     // The user knows that nothing of the old one is there.
-    if !unasked && !found.container_id.is_empty() { let _ = try store.save_container(fleet.base, server.id, found.container_id) }
+    if !unasked && !found.container_id.is_empty() { let _ = try store.save_container(fleet.base, server.id, found.container_id, if found.mounted is .Some(kind) { place_name(kind) } else { "" }) }
     // Nothing of ours can be running where nothing was.
     if found.version.is_none() { return .Ok(version) }
     // Sending may have taken a while.
