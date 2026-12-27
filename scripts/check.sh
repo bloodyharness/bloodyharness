@@ -51,7 +51,7 @@ astray=$(find packages/app -mindepth 2 -name '*_tests.blood' -not -path 'package
 [ -z "$astray" ] || printf 'Slow: tests of the app outside packages/app/tests, about 20 s more for each folder:\n%s\n' "$astray"
 
 # Each type read with it makes the server about 6 KB larger. See docs/architecture/json.md.
-"$timed" json-reading sh -c 'found=$(grep -rnE "std\.json\.decode|std\.Json\.from" packages --include="*.blood" | grep -vE "_tests\.blood:|^packages/(json|e2e)/|^packages/client/containers\.blood:"); [ -z "$found" ] || { printf "Read with json.decode instead of std.json.decode, see docs/architecture/json.md:\n%s\n" "$found"; exit 1; }' >"$work/json-reading.log" 2>&1
+"$timed" json-reading sh -c 'found=$(grep -rnE "std\.json\.decode|std\.Json\.from" packages --include="*.blood" | grep -vE "_tests\.blood:|^packages/(json|e2e)/"); [ -z "$found" ] || { printf "Read with json.decode instead of std.json.decode, see docs/architecture/json.md:\n%s\n" "$found"; exit 1; }' >"$work/json-reading.log" 2>&1
 report json-reading $?
 
 # A copy made here has all that the check just took in, and takes no space on a Mac. Every end-to-end test still

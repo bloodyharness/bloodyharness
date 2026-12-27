@@ -47,9 +47,30 @@ enum CodexNews {
     Plan { steps: Vec<protocol.PlanStep> },
     /// `last` is that of one request to the model, and `total` counts all tokens of the conversation.
     Usage { turn: str, last: protocol.Usage, total: u64, context: Option<protocol.ContextUse> },
+    /// The limits of the plan. One that isn't there stays as it was.
+    Limits { limits: CodexLimits },
     /// Nobody waits for the answer to this request any more.
     Settled { request: str },
     Other,
+}
+
+/// The two that Codex tells of its own use, usually those of some hours and of a week. `id` is empty when it isn't said.
+@derive(Eq, Show)
+struct CodexLimits { id: str = "", first: Option<protocol.PlanLimit> = .None, second: Option<protocol.PlanLimit> = .None }
+
+/// Takes in news of them, which may be only a part. Those of something else, such as one model, aren't shown.
+fn CodexLimits.merge(mut l: CodexLimits, new: CodexLimits) {
+    if !new.id.is_empty() && !l.id.is_empty() && new.id != l.id { return }
+    if l.id.is_empty() { l.id = new.id.clone() }
+    if new.first.is_some() { l.first = new.first.clone() }
+    if new.second.is_some() { l.second = new.second.clone() }
+}
+
+fn CodexLimits.all(l: CodexLimits) -> Vec<protocol.PlanLimit> {
+    let out: Vec<protocol.PlanLimit> = []
+    if l.first is .Some(x) { out.push(x.clone()) }
+    if l.second is .Some(x) { out.push(x.clone()) }
+    out
 }
 
 /// What a call does with subagents. The first two give them work.
@@ -107,7 +128,6 @@ priv fn CodexThread.can_be_given_back(own: CodexThread) -> bool { !own.approval.
 
 // ------------------------------------------------------------------ writing
 
-@derive(std.Json) priv struct CodexInput { r#type: str = "text", text: str }
 
 const ACCEPT: str = "accept"
 const ACCEPT_SESSION: str = "acceptForSession"
@@ -129,19 +149,29 @@ fn codex_thread_params(thread: str, folder: str, instructions: Option<str>) -> s
     "{$own\"cwd\":${std.json.encode(folder)}$system}"
 }
 
+/// A copy of a conversation, up to a turn and with it.
+fn codex_fork_params(thread: str, last: str, folder: str, instructions: Option<str>) -> str { "{\"lastTurnId\":${std.json.encode(last)},${codex_thread_params(thread, folder, instructions)[1..].clone()}" }
+
+/// The turns of a conversation, the newest first, without what was said in them.
+fn codex_turns_params(thread: str, at: str, most: u64) -> str {
+    let from = if at.is_empty() { "" } else { ",\"cursor\":${std.json.encode(at)}" }
+    "{\"threadId\":${std.json.encode(thread)},\"limit\":$most,\"sortDirection\":\"desc\",\"itemsView\":\"notLoaded\"$from}"
+}
+
 /// For a conversation that is never saved nor used, whose answer says what the user's own settings allow in a folder.
 fn codex_probe_params(folder: str) -> str { "{\"cwd\":${std.json.encode(folder)},\"ephemeral\":true}" }
 fn codex_leave_params(thread: str) -> str { "{\"threadId\":${std.json.encode(thread)}}" }
 
 /// `rights` are the fields that [[codex_rights]] or the conversation's own settings give, or nothing.
-fn codex_turn_params(thread: str, text: str, model: str, effort: str, rights: str) -> str {
-    let input: Vec<CodexInput> = [CodexInput { text: text.clone() }]
+fn codex_turn_params(thread: str, input: str, model: str, effort: str, rights: str) -> str {
     let more = ""
     if !model.is_empty() { more.push(",\"model\":${std.json.encode(model)}") }
     if !effort.is_empty() { more.push(",\"effort\":${std.json.encode(effort)}") }
     more.push(rights)
-    "{\"threadId\":${std.json.encode(thread)},\"input\":${std.json.encode(input)}$more}"
+    "{\"threadId\":${std.json.encode(thread)},\"input\":$input$more}"
 }
+
+fn codex_compact_params(thread: str) -> str { "{\"threadId\":${std.json.encode(thread)}}" }
 
 fn codex_stop_params(thread: str, turn: str) -> str { "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)}}" }
 
@@ -230,6 +260,7 @@ priv fn read_codex_news(method: str, p: std.json.DocNode) -> CodexNews {
         // A new part of the same thoughts.
         "item/reasoning/summaryPartAdded" => .Thinking { item: text_at(p, "itemId", MAX_ID), text: if count(p.get("summaryIndex")) > 0 { "\n\n" } else { "" } }
         "item/mcpToolCall/progress" => { let said = whole_text(p, "message"); if said.is_empty() { .Other } else { .Output { item: text_at(p, "itemId", MAX_ID), text: "$said\n" } } }
+        "account/rateLimits/updated" => .Limits { limits: read_codex_limits(p) }
         "mcpServer/startupStatus/updated" => {
             let name = line_at(p, "name")
             if name.is_empty() { return .Other }
@@ -641,6 +672,42 @@ fn read_codex_login(result: str) -> (protocol.LoginState, str) {
     if n.get("requiresOpenaiAuth") is .Some(r) && r.as_bool() == .Some(false) { (.Unknown, "Its settings use a provider of your own") } else { (.LoggedOut, "") }
 }
 
+/// The IDs of a page of turns, and where the next page begins. `.None` when it is none.
+fn read_codex_turns(result: str) -> Option<(Vec<str>, str)> {
+    let doc = try { std.json.Doc.parse(result)? } catch { _ => return .None }
+    let .Some(list) = doc.root().get("data") else { return .None }
+    if !list.is_array() { return .None }
+    let ids: Vec<str> = []
+    let all = list.elems()
+    while all.next(list) is .Some(t) { ids.push(text_at(t, "id", MAX_ID)) }
+    .Some((ids, text_at(doc.root(), "nextCursor", MAX_ID)))
+}
+
+/// From an answer or a notification. Whatever isn't there is left out.
+fn read_codex_limits(n: std.json.DocNode) -> CodexLimits {
+    let .Some(l) = n.get("rateLimits") else { return CodexLimits {} }
+    CodexLimits { id: text_at(l, "limitId", MAX_ID), first: read_codex_limit(l.get("primary")), second: read_codex_limit(l.get("secondary")) }
+}
+
+priv fn read_codex_limit(n: Option<std.json.DocNode>) -> Option<protocol.PlanLimit> {
+    let .Some(w) = n else { return .None }
+    let .Some(used) = w.get("usedPercent") else { return .None }
+    let .Some(percent) = used.as_f64() else { return .None }
+    let minutes = count(w.get("windowDurationMins"))
+    // In seconds.
+    let resets = count(w.get("resetsAt"))
+    .Some(protocol.PlanLimit { used: std.num.clamp(percent, 0.0, 1000.0).to_u64(), minutes: if minutes == 0 { .None } else { .Some(minutes) }, resets_at: if resets == 0 || resets > 100000000000 { .None } else { .Some((resets * 1000).to_i64()) } })
+}
+
+/// Whether a list of what a model takes in has pictures. `.None` without such a list.
+fn takes_images(list: Option<std.json.DocNode>) -> Option<bool> {
+    let .Some(l) = list else { return .None }
+    if !l.is_array() || l.len() == 0 { return .None }
+    let all = l.elems()
+    while all.next(l) is .Some(x) { if x.as_str() == .Some("image") { return .Some(true) } }
+    .Some(false)
+}
+
 /// A page of models, and where the next one begins.
 fn read_codex_models(result: str) -> (Vec<CodexModel>, str) {
     let found: Vec<CodexModel> = []
@@ -656,7 +723,7 @@ fn read_codex_models(result: str) -> (Vec<CodexModel>, str) {
             let each = e.elems()
             while efforts.len() < 20 && each.next(e) is .Some(x) { let name = text_at(x, "reasoningEffort", 100); if !name.is_empty() { efforts.push(name) } }
         }
-        found.push(CodexModel { info: protocol.ModelInfo { id, name: line_at(m, "displayName"), efforts }, is_default: is_true(m.get("isDefault")), effort: text_at(m, "defaultReasoningEffort", 100) })
+        found.push(CodexModel { info: protocol.ModelInfo { id, name: line_at(m, "displayName"), efforts, sees: takes_images(m.get("inputModalities")) }, is_default: is_true(m.get("isDefault")), effort: text_at(m, "defaultReasoningEffort", 100) })
     }
     (found, text_at(n, "nextCursor", MAX_ID))
 }
