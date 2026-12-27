@@ -195,13 +195,13 @@ Each provider has its own way: Anthropic, Responses and Google take them inside 
 
 [The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So **it holds for local servers too,** with the same setting and the same rules:
 
-- **On:** each program starts in the sandbox of its project: writing only there and in the temporary folder, our folder and your logins closed, the network as you set it. That works because each project has its own program.
+- **On:** each program starts in the sandbox of its project: writing only there and in two folders of its own for temporary files and caches, which go with it, our folder and your logins closed, the network as you set it. That works because each project has its own program.
 - **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. `npx` can't start without `~/.npm` unless what it needs is there already.
 - **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered and it isn't started, as nothing gets out there.
 - **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside. One on this computer only does when commands reach nothing at all.
 - **Off,** as at first: they run as commands do, but our own folder is closed to them even then, with a sandbox that closes nothing else. That keeps the keys and our socket from a program that nobody has read, and takes about 15 ms for each start.
 - **Never with less:** if macOS can't do that, such as when our server is in a sandbox itself, the program isn't started and the settings say why.
-- **Without a project,** such as when you add one for all projects, a program in the sandbox runs in the folder for temporary files, so that it can't write in your home.
+- **Without a project,** such as when you add one for all projects, a program in the sandbox runs in its own folder for temporary files, so that it can't write in your home.
 
 **What doesn't work in ours is a program with a sandbox of its own,** also when commands have none: macOS doesn't let one start inside of another. Browsers have one. They need a switch that turns it off, such as `--no-sandbox`.
 
