@@ -312,7 +312,6 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 
 The tests of the second look, where somebody else tried to get around all this, are in `packages/mcp/`, `packages/server/mcp_attack_tests.blood` and `packages/e2e/mcp_attack_tests.blood`.
 
-- `app.every control of the settings` and `app.every control in a narrow window` ran longer than 500 seconds on a busy computer. They found nothing until then, but they haven't ended.
 - Nobody has tried it with a real provider or a real MCP server, on Linux, or with a file that is exchanged between our look and the start.
 - A program outside of the project that by itself runs a file in it isn't seen. Neither is a folder that comes from a variable after `npx`, such as `NODE_PATH`.
 - Which packages run what they are given is a fixed list of names. One that isn't on it, followed by a folder of the project, doesn't ask, and neither does a folder after an option's value, as in `npx --loglevel error /project`. That concerns only servers that you typed that way yourself.

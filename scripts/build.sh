@@ -26,7 +26,7 @@ rm -f "$mark"
 source=$(scripts/server-build.sh folder)
 # On a Mac with Apple's processor exactly as scripts/build-servers.sh does it, so that Blood does the work only
 # once, and the program that is tested is the one that goes to other machines.
-if [ "$(uname -sm)" = "Darwin arm64" ]; then set -- env BLOOD_CPU=generic blood build packages/server --target aarch64-apple-darwin
+if [ "$(uname -sm)" = "Darwin arm64" ]; then set -- env BLOOD_CPU=generic blood build packages/server --lto full --target aarch64-apple-darwin
 else set -- blood build packages/server; fi
 (cd "$source" && "$root/scripts/timed.sh" server "$@" --release --opt s -o "$root/build/bloodyharness-server")
 scripts/timed.sh desktop blood build packages/desktop --release -o build/bloodyharness

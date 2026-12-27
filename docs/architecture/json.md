@@ -22,6 +22,7 @@ Never read with `std.json.decode`. `scripts/check.sh` fails on it.
 - An error is the same `std.json.Bad`, with the same place. Where `std.Json` names no field, such as in broken JSON inside an enum, ours does. So [names from a newer version](storage.md) work the same.
 - One known difference: with a wrong value and, after it, a field that is there twice, ours names the wrong value and `std.Json` can name the field. Both refuse the text. `json.compare` lets that pass, and nothing else of the kind.
 - It reads once from start to end and keeps no second copy of the text.
+- `json.Reading` keeps the first mistake and then reads nothing more, so a reader can't fail and needs no code after each step to hand a mistake up. Whoever calls it looks for the mistake once at the end. An `impl json.Read` of its own sets `r.bad` and returns any value.
 - `json.compare` runs both readers over texts, their beginnings and random damage. The tests of `json` and `protocol` do that for everything on the wire. A new command is in there once `commands()` in the protocol's tests has it, and a new parameter type once `reading_tests.blood` names it.
 
 ## Limits

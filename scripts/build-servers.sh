@@ -15,6 +15,7 @@ cd "$(dirname "$0")/.."
 # Blood builds for processors from about 2013 on. Rented machines often have less, or don't show what they have.
 export BLOOD_CPU=generic
 # In bytes, for each of them. It is the user's own number: see docs/architecture/client-server.md.
+# scripts/check.sh reads it from here.
 limit=10000000
 systems=${*:-macos-arm64 macos-x86_64 linux-x86_64 linux-arm64}
 out=$PWD/build/servers
@@ -83,8 +84,8 @@ for system in $systems; do
     file=bloodyharness-server-$system
     echo "Building $file"
     case $system in
-        macos-arm64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target aarch64-apple-darwin -o "$out.new/$file" ;;
-        # In one piece: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
+        macos-arm64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target aarch64-apple-darwin -o "$out.new/$file" ;;
+        # Not without `--lto full`: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
         macos-x86_64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
         linux-*)
             if [ "$system" = linux-arm64 ]; then
@@ -96,12 +97,13 @@ for system in $systems; do
             fi
             linker=$(find_linker)
             PATH="$linker:$PATH" BLOOD_MUSL_SYSROOT="$parts/$processor" \
-                "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target "$processor-unknown-linux-musl" -o "$out.new/$file"
+                "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target "$processor-unknown-linux-musl" -o "$out.new/$file"
             file "$out.new/$file" | grep -q "statically linked\|static-pie linked" || give_up "$file isn't static"
             ;;
         *) give_up "there is no system called $system" ;;
     esac
     size=$(wc -c <"$out.new/$file" | tr -d ' ')
+    echo "size: $file has $size bytes, $((limit - size)) left"
     [ "$size" -le "$limit" ] || too_large="$too_large
   $file has $size bytes"
     entries="$entries${entries:+,}
