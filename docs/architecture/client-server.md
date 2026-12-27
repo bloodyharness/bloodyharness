@@ -128,6 +128,8 @@ One rule for commands of models, terminals, sign-in programs and other harnesses
 2. **What only the `PATH` of the app or of `connect` has.** It comes second, because it begins with the system's folders. Otherwise `git` or `python3` could be another program than in your terminal.
 3. **The usual folders of installers,** which the server adds itself however it was started: `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, those of npm (also with `nvm`), Bun, Volta, pnpm and Homebrew, and the system's.
 
+If the shell gives no answer, because it fails or hangs, the usual folders have to do. Nobody waits for it a second time until a program is missed: then the error says that the shell didn't answer and why, and the next message or command asks it again.
+
 It is made once for each server. A folder that is new since then, such as one for another version of Node, counts after a restart. A harness entry with a `PATH` of its own uses only that. A shell in a terminal reads its own files besides.
 
 ### How fast it starts
