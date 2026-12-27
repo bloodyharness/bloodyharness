@@ -1,0 +1,244 @@
+/// Settings count at once, without a Save button. A choice counts at the click, and typed text with Enter, when its
+/// field is left, and when the page or the window closes. Only forms that make something new, or that belong together
+/// such as an account and its key, are saved as a whole. See `docs/phases/first-look.md`.
+namespace app.settings
+
+/// Why typed text doesn't count yet.
+@derive(Eq, Show)
+pub enum Held {
+    /// It can't be right. The page says why, and stops once it is.
+    Wrong
+    /// In full, as the page shows it.
+    Refused { why: str }
+    /// The connection was lost before the server answered.
+    Unsure
+    /// It was, and the server doesn't have it. It isn't sent again by itself.
+    Lost
+}
+
+/// What the answers say when the connection goes before the server answered.
+pub const LOST: str = "The connection to the server was lost before it answered. Check whether it worked before you try again."
+priv const UNSURE_CHOICE: str = "Not known whether your last change was saved. This page shows what counts once the server is back."
+
+/// Never shown, so it never counts by leaving the field either: nobody could check what was typed.
+pub fn Slot.is_hidden(slot: Slot) -> bool { slot is .Key | .VariableSecret { .. } }
+
+/// Whether the texts of the open page count by themselves.
+pub fn State.counts_at_once(s: State) -> bool { s.shows_server() || s.page is .Model | .HarnessModel | .UpdateSources | .Instructions }
+
+/// A page of settings that the server keeps. All of them hold the same inputs.
+fn State.shows_server(s: State) -> bool { s.page is .General | .LongThreads | .Names | .Terminals | .Tools | .ToolLimits }
+
+/// The inputs that count by themselves now, in the order of their pages.
+fn State.texts(s: State) -> Vec<Slot> {
+    let all: Vec<Slot> = match s.page {
+        .Model => if s.model is .Some(f) { f.slots() } else { [] }
+        .HarnessModel => if s.harness.model is .Some(_) { [.DisplayName] } else { [] }
+        .UpdateSources => [.UpdatesList, .UpdatesNpm]
+        .Instructions => if s.own is .Some(f) && f.loaded { [.Instructions] } else { [] }
+        _ => if s.shows_server() && s.filled && s.server is .Some(info) { setting_slots(info.settings) } else { [] }
+    }
+    all.retain({ slot => !slot.is_hidden() })
+    all
+}
+
+fn State.text_problem(s: State, slot: Slot) -> Option<str> {
+    match s.page {
+        .Model => model_problem(slot, s.inputs)
+        .HarnessModel => .None
+        .UpdateSources => source_problem(slot, s.inputs)
+        .Instructions => instructions_problem(s.inputs.text(slot))
+        _ => if s.server is .Some(info) { setting_problem(info.settings, slot, s.inputs) } else { .None }
+    }
+}
+
+/// Sends what was typed and is right. What is wrong stays with its reason, and holds up nothing else. What the server
+/// refused goes out again only `by_hand`, or once it was changed.
+pub fn State.keep_typed(mut s: State, accounts: Vec<protocol.AccountView>, by_hand: Option<Slot> = .None) needs { protocol.Harness } {
+    let ready: Vec<Slot> = []
+    let own_price = s.page is .Model && s.model is .Some(f) && f.own_price && !f.start_own_price
+    let prices = own_price
+    for slot in s.texts() {
+        let is_price = s.page is .Model && PRICE_SLOTS.to_vec().contains(slot)
+        if !s.inputs.changed(slot) { if !is_price { s.inputs.release(slot) }; continue }
+        if s.inputs.is_sent(slot) { if is_price { prices = false }; continue }
+        let again = by_hand == .Some(slot) || (is_price && by_hand is .Some(x) && PRICE_SLOTS.to_vec().contains(x))
+        if s.inputs.held(slot) is .Some(why) && !(why is .Wrong) && !again { if is_price { prices = false }; continue }
+        if s.text_problem(slot) is .Some(_) { s.inputs.hold(slot, .Wrong); continue }
+        if is_price { prices = true } else { ready.push(slot) }
+    }
+    // The four are one price.
+    if prices && PRICE_SLOTS.all({ slot => model_problem(slot, s.inputs) is .None }) { for slot in PRICE_SLOTS { ready.push(slot) } }
+    if ready.is_empty() { return }
+    let token = s.new_token()
+    s.inputs.sending(token, ready)
+    match s.page {
+        .Model => {
+            let Option.Some(f) = s.model else { return }
+            let (account_id, model, patch) = (f.account_id.clone(), f.model.clone(), f.patch(s.inputs, ready))
+            s.edit(accounts, account_id, .Model { model, patch }, .Form { token })
+        }
+        .HarnessModel => {
+            let Option.Some(f) = s.harness.model else { return }
+            let name = s.inputs.trimmed(.DisplayName)
+            let change = HarnessChange.Model { model: f.model.clone(), patch: ModelPatch { display_name: .Some(if name.is_empty() { .None } else { .Some(name) }) } }
+            s.edit_harness(s.harness.models_of.clone(), move change, .Form { token })
+        }
+        .UpdateSources => {
+            s.board.sources_problem = .None
+            s.board_asks.push(.SaveSources { sources: typed_sources(s.inputs, s.board.sources.clone() ?? protocol.UpdateSources {}, ready) })
+        }
+        .Instructions => s.send_own(token)
+        _ => s.send_texts(token, ready)
+    }
+}
+
+/// `ready` are the inputs to send, on one of the server's pages.
+fn State.send_texts(mut s: State, token: u64, ready: Vec<Slot>) needs { protocol.Harness } {
+    let .Some(info) = s.server else { return }
+    let now = info.settings.clone()
+    let new = now.clone()
+    for slot in ready { put_setting(mut new, slot, s.inputs) }
+    // "010" is still 10.
+    if new == now { s.inputs.arrived(token); s.fill(); return }
+    s.server_problem = .None
+    s.save_beside({ mut x => x = new.clone() }, .SaveTyped { token })
+}
+
+/// Text that isn't on its way yet, or a price of one's own that has no numbers yet.
+fn State.has_typed(s: State) -> bool {
+    if s.page is .Model && s.model is .Some(f) && f.own_price != f.start_own_price && !PRICE_SLOTS.all({ slot => s.inputs.is_sent(slot) }) { return true }
+    // It has a button, since it moves where everything is kept.
+    if s.page is .General && s.filled && s.inputs.changed(.DataDir) && !s.inputs.is_sent(.DataDir) { return true }
+    s.texts().any({ slot => s.inputs.changed(slot) && !s.inputs.is_sent(slot) })
+}
+
+/// Says what is wrong in every field, before leaving asks whether to lose it.
+fn State.show_wrong(mut s: State) { for slot in s.texts() { if s.text_problem(slot) is .Some(_) { s.inputs.hold(slot, .Wrong) } } }
+
+/// The new data folder, which has a button of its own.
+fn State.use_folder(mut s: State, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    if !s.shows_server() || !s.inputs.changed(.DataDir) || s.inputs.is_sent(.DataDir) { return }
+    if s.text_problem(.DataDir) is .Some(_) { s.inputs.hold(.DataDir, .Wrong); cmds.focus(input_id(.DataDir)); return }
+    let token = s.new_token()
+    s.inputs.release(.DataDir)
+    s.inputs.sending(token, [.DataDir])
+    s.send_texts(token, [.DataDir])
+}
+
+/// The server has the texts sent as `token`. False when they weren't from this page.
+fn State.texts_arrived(mut s: State, token: u64) -> bool { s.inputs.arrived(token) }
+
+/// The texts sent as `token` were refused. They stay in their fields.
+fn State.texts_refused(mut s: State, token: u64, why: str) -> bool {
+    s.inputs.failed(token, if why == LOST { Held.Unsure } else { Held.Refused { why: "Not saved: ${app.told(why, 400)}" } })
+}
+
+/// A choice was refused. The page goes back to what counts, so the reason stands above it.
+fn State.choice_refused(mut s: State, why: str) { s.server_problem = .Some(if why == LOST { UNSURE_CHOICE.clone() } else { "Not saved: ${app.told(why, 400)}" }) }
+
+/// A page shows again what counts, so there is no doubt left about a choice.
+fn State.forget_doubt(mut s: State) { if s.server_problem == .Some(UNSURE_CHOICE.clone()) { s.server_problem = .None } }
+
+/// Settings are on their way to the server. An answer that was asked for earlier doesn't have them.
+pub fn State.is_saving_settings(s: State) -> bool {
+    for ask in s.asks.values_view() { if ask is .SaveOne | .SaveRules | .SaveTyped { .. } { return true } }
+    false
+}
+
+/// Something typed or chosen here hasn't been answered yet.
+pub fn State.is_sending(s: State) -> bool {
+    for ask in s.asks.values_view() { if ask is .SaveOne | .SaveTyped { .. } | .Edit { .. } { return true } }
+    s.edits.len() > 0
+}
+
+// ------------------------------------------------------------ what the server has
+
+/// Puts what the server has into the inputs, apart from those that the user is changing.
+fn State.fill(mut s: State) {
+    if !s.shows_server() { return }
+    let .Some(info) = s.server else { return }
+    let settings = info.settings.clone()
+    for (slot, text) in setting_texts(settings) { s.inputs.refill(slot, text) }
+    s.filled = true
+    if s.is_saving_settings() { return }
+    for slot in s.inputs.in_doubt() {
+        let new = settings.clone()
+        put_setting(mut new, slot, s.inputs)
+        s.inputs.settle_doubt(slot, new == settings)
+    }
+}
+
+/// Follows what others change, and goes back to what counts after a refusal.
+pub fn State.follow(mut s: State, accounts: Vec<protocol.AccountView>) {
+    match s.page {
+        .Model => {
+            let .Some(f) = std.mem.take(mut s.model) else { return }
+            let busy = s.is_saving(f.account_id) || s.edits.any({ e => e.account_id == f.account_id })
+            if !busy && s.newest(accounts, f.account_id) is .Some(a) { f.follow(settings_of(a, f.model), mut s.inputs) }
+            s.model = .Some(move f)
+        }
+        .HarnessModel => s.follow_harness_model()
+        .UpdateSources => {
+            if s.board.sources_saving { return }
+            let .Some(now) = s.board.sources.clone() else { return }
+            let refused = s.board.sources_problem.clone()
+            for token in s.inputs.tokens() {
+                if refused is .Some(why) { let _ = s.inputs.failed(token, .Refused { why: why.clone() }) }
+                else if typed_sources(s.inputs, now, [.UpdatesList, .UpdatesNpm]) == now { let _ = s.inputs.arrived(token) }
+            }
+            s.inputs.refill(.UpdatesList, now.list)
+            s.inputs.refill(.UpdatesNpm, now.npm)
+        }
+        _ => ()
+    }
+}
+
+/// The app has the accounts again, after the connection was lost.
+pub fn State.accounts_came(mut s: State, accounts: Vec<protocol.AccountView>) {
+    if !(s.page is .Model) { return }
+    let Option.Some(f) = s.model else { return }
+    let .Some(a) = s.newest(accounts, f.account_id) else { return }
+    let doubts = s.inputs.in_doubt()
+    if doubts.is_empty() { return }
+    let now = settings_of(a, f.model)
+    let there: Vec<(Slot, bool)> = []
+    for slot in doubts {
+        let new = now.clone()
+        f.patch(s.inputs, if PRICE_SLOTS.to_vec().contains(slot) { PRICE_SLOTS.to_vec() } else { [slot] }).put_on(mut new)
+        there.push((slot, new == now))
+    }
+    for (slot, same) in there { s.inputs.settle_doubt(slot, same) }
+    s.forget_doubt()
+}
+
+// ------------------------------------------------------------ on the page
+
+/// Adds what became of the texts to the fields of a page.
+fn State.with_held(s: State, move sheet: Sheet) -> Sheet {
+    let parts: Vec<Part> = []
+    // Those two pages show it themselves.
+    if s.server_problem is .Some(why) && !(s.page is .Updates | .UpdateSources) { parts.push(text("server problem", why, .Bad)) }
+    for old in sheet.parts {
+        let part = old.clone()
+        let slot: Option<Slot> = match part { .Field { slot, .. } => .Some(slot), .Area { slot, .. } => .Some(slot), _ => .None }
+        let held: Option<Held> = if slot is .Some(x) && s.counts_at_once() { s.inputs.held(x) } else { .None }
+        let words: Option<str> = match held {
+            .None => Option.None
+            .Some(.Wrong) => if slot is .Some(x) { s.text_problem(x) } else { .None }
+            .Some(.Refused { why }) => .Some(why.clone())
+            .Some(.Unsure) => .Some("Not known whether this was saved")
+            .Some(.Lost) => .Some("Not saved, because the connection was lost")
+        }
+        if words is .Some(why) {
+            if part is .Field { slot: at, label, hint, note, button, .. } { part = .Field { slot: at, label: label.clone(), hint: hint.clone(), note: note.clone(), problem: .Some(why.clone()), button: button.clone() } }
+            else if part is .Area { slot: at, label, note, lines, .. } { part = .Area { slot: at, label: label.clone(), note: note.clone(), problem: .Some(why.clone()), lines } }
+        }
+        parts.push(move part)
+        if slot is .Some(x) && held is .Some(.Refused { .. } | .Lost) { parts.push(.Buttons { key: "again $x", items: [button("again", "Try again", if x is .DataDir { .UseFolder } else { .Keep { slot: x } })] }) }
+    }
+    Sheet { parts: move parts, ..move sheet }
+}
+
+/// Such a page has no buttons, only the question whether to lose what can't be saved.
+fn page_foot(s: State) -> Vec<Part> { if s.question is .Some(.Discard { .. }) { form_foot(s, .None, false, "") } else { [] } }
