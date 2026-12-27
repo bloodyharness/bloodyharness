@@ -16,7 +16,7 @@ As of 2026-12-27, before noon. Joined for the next release: PDF and HEIC in [mes
 
 - **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
-- **A crash loses the usage record** of the request that was under way.
+- **A crash loses the usage record** of a harness turn that was under way. Requests to providers keep theirs, marked as cut off.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
 
 - **Files can't be dropped on the window.** Blood 0.0.22 has no event for that in `ui`. We ask Blood for it, and until then files are pasted, chosen or named by their path. Choosing files and copied files don't exist in `ui.desktop` on Linux either.
