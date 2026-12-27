@@ -194,6 +194,7 @@ Before installing, one question says everything that matters:
 
 - **If there is a volume and the user has chosen a place without one, the first "Install" doesn't install.** It says what would be lost and puts the keyboard on the volume. Only a second "Install anyway" does. Enter alone never installs there.
 - Without a volume, the second choice is the only one, and the sentence stays. We never add a volume: that needs a new container.
+- A volume whose path in the container has a space or another character that our script can't take isn't offered, and the question doesn't say so.
 - Volumes [keep their data](https://docs.docker.com/engine/storage/) when a container is removed. A folder of the host (a bind mount) does too, but our files would then lie among the user's own, perhaps in a repository. It is offered below the volumes, with its path on the host.
 - A volume that two containers share would have two servers on one folder. The lock lets only one win if the lock reaches across containers (to try). So the question says it when a container of our list on the same machine has it too, and offers another volume first. Only containers in our list are looked at.
 
