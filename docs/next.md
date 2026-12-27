@@ -9,7 +9,7 @@ As of 2026-12-27, at noon. Joined for the next release: [files by name in messag
 1. **"Add to this reply"** for a message in the queue, with OpenCode and Codex. Being tested.
 2. **[Codex](phases/harnesses.md):** saying so when its own terminal went back or on in a conversation, and plain words for a version that is too old. Being tested.
 3. **A chosen data folder that is missing** is never made anew at a start, and on Linux "Keep running after logout". Being tested.
-4. **[MCP](phases/later.md#mcp)** for our own models: a design first.
+4. **[MCP](phases/mcp.md)** for our own models: designed and tried, waits for a yes to the plan.
 5. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
