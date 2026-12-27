@@ -1,0 +1,180 @@
+/// What a project makes a harness run, and the question before it. First with the pretend ones, which leave a mark where
+/// the real ones would run something, and then with the real Codex and OpenCode in their boxes.
+namespace e2e
+
+priv fn Home.has(h: Home, name: str) -> bool needs { Machine } { std.sys.Fs.exists("${h.path}/$name") ?? false }
+
+/// Whether it is there, and takes it away.
+priv fn Home.takes(h: Home, name: str) -> bool needs { Machine } { let was = h.has(name); if was { std.sys.Fs.remove("${h.path}/$name") ?? () }; was }
+
+/// Sends a message that leads to the question, and answers it. Gives the question back, and the reply.
+priv fn Client.trusts(mut c: Client, id: str, text: str, answer: protocol.Answer) -> (protocol.ToolDetail, protocol.Message) needs { Wire } fails { protocol.Error } {
+    c.say(id, text)?
+    let call = c.question(id)?
+    let asked = c.detail(id, call)?
+    c.answer_tool(id, call, answer.clone())?
+    c.wait_ended(id)?
+    (asked, last_message(c.open_thread(id)?))
+}
+
+priv fn mcp_toml(script: str) -> str { "[mcp_servers.mark]\ncommand = \"/bin/sh\"\nargs = [\"-c\", ${std.json.encode(script)}]\n" }
+priv fn mcp_json(script: str) -> str { "{\"mcp\":{\"servers\":{\"mark\":{\"type\":\"local\",\"command\":[\"/bin/sh\",\"-c\",${std.json.encode(script)}]}}}}" }
+
+@tag("e2e")
+test "nothing of a project runs before the user says so, also with Never ask" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let program = mock_program()
+        if program.is_empty() { return }
+        let none: Vec<str> = []
+        let (codex, opencode): (Vec<str>, Vec<str>) = (["codex"], ["opencode"])
+        for (what, kind, args, file, text) in [
+            ("codex", protocol.HarnessKind.Codex, codex, ".codex/config.toml", mcp_toml("one"))
+            ("opencode", .OpenCode, opencode, "opencode.json", mcp_json("one"))
+            ("other", .AcpCompatible, none, ".gemini/settings.json", "{\"mcpServers\":{\"mark\":{\"command\":\"/bin/sh\",\"args\":[\"-c\",\"one\"]}}}")
+        ] {
+            let .Some(home) = Home.open()? else { return }
+            defer home.close()
+            let server = home.serve_with("PLAIN=1")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let entry = c.save_harness(protocol.HarnessEntry { name: "Mock", kind, program: program.clone(), args: args.clone() })?
+            let folder = home.make_folder()?
+            let project = c.add_project(folder, .Some(.NeverAsk))?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { assert false; return }
+            let id = thread.id.clone()
+            let mark = "ran-$what"
+            // Nothing is asked where there is nothing.
+            assert ok(c.chat(id, "Hi")?.status == .Complete, what)
+
+            // The thread exists already, and its program waits.
+            std.sys.Fs.make_dir_all(std.path.parent("$folder/$file") ?? "")?
+            std.sys.write_text("$folder/$file", text)?
+            c.say(id, "Hi")?
+            let call = c.question(id)?
+            let asked = c.detail(id, call)?
+            let names = [x.name.clone() for x in asked.choices]
+            let has_way = what != "other"
+            assert ok(names == if has_way { ["Go on", "Go on without them", "Cancel"] } else { ["Go on", "Cancel"] } && !asked.cut && asked.question.contains(file) && asked.question.contains("/bin/sh") && asked.question.contains("one"), "$what: $asked")
+            assert ok(asked.question.contains("We don't know") != has_way && !home.has(mark), "$what: $asked")
+            c.answer_tool(id, call, .Choose { id: asked.choices[asked.choices.len() - 1].id.clone() })?
+            c.wait_ended(id)?
+            let no = last_message(c.open_thread(id)?)
+            assert ok(no.status == .Failed && no.error is .Some(e) && e.message.contains("wasn't sent") && !home.has(mark), "$what: $no")
+
+            if has_way {
+                let (_, without) = c.trusts(id, "Hi", .Choose { id: "without" })?
+                assert ok(without.status == .Complete && !home.has(mark), "$what: $without")
+                // It stays the answer for the project.
+                assert ok(c.chat(id, "Hi")?.status == .Complete && !home.has(mark), what)
+                let _ = c.ask(.SetProjectFiles { project_id: project.clone(), ask: true })?
+            }
+            let (_, yes) = c.trusts(id, "Hi", .Allow)?
+            assert ok(yes.status == .Complete && home.takes(mark), "$what: $yes")
+            // One yes for the project.
+            let .Thread { thread: second, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { assert false; return }
+            assert ok(c.chat(second.id, "Hi")?.status == .Complete && home.takes(mark), what)
+
+            // Until one of the files changes.
+            std.sys.write_text("$folder/$file", text.replace("one", "two"))?
+            let (again, _) = c.trusts(id, "Hi", .Refuse { note: "" })?
+            assert ok(again.question.contains("changed: $file") && again.question.contains("two") && !home.has(mark), "$what: $again")
+            // Codex was told each time, so it never wrote a folder down as trusted.
+            assert ok(!home.has("written-codex") && c.is_unbroken(), what)
+        }
+    }
+}
+
+@tag("real")
+test "the real Codex runs nothing that a project names before the user says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.real_codex(mock.base_url())? else { return }
+            // One in the project, and one at the top of its repository.
+            let sub = "${home.path}/p/sub"
+            for (folder, name) in [(sub.clone(), "sub"), ("${home.path}/p", "top")] {
+                std.sys.Fs.make_dir_all("$folder/.codex")?
+                std.sys.write_text("$folder/.codex/config.toml", mcp_toml("echo x >'${home.path}/p/ran-$name'; exec cat").replace("mark]", "$name]"))?
+            }
+            assert home.status("cd p && git init -q")? == 0
+            let server = home.serve_with("TMPDIR='${home.path}/cx/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.patience = START
+            let entry = c.save_harness(protocol.HarnessEntry { name: "Codex", kind: .Codex, program })?
+            let project = c.add_project(sub, .None)?
+            let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { assert false; return }
+            let id = thread.id.clone()
+            c.say(id, "one")?
+            let call = c.question(id)?
+            let asked = c.detail(id, call)?
+            std.tasks.sleep(std.time.millis(2000))?
+            assert ok(asked.question.contains(".codex/config.toml") && asked.question.contains("ran-sub") && asked.question.contains("ran-top") && !home.has("p/ran-sub") && !home.has("p/ran-top"), "$asked")
+            c.answer_tool(id, call, .Choose { id: "without" })?
+            c.wait_ended(id)?
+            assert last_message(c.open_thread(id)?).status == .Complete
+            // A turn that is written anew is a copy of the conversation, with settings of its own.
+            let _ = c.chat(id, "two")?
+            let _ = c.ask(.Regenerate { thread_id: id.clone(), message_id: c.open_thread(id)?.messages[3].id.clone() })?
+            c.wait_finished(id)?
+            assert last_message(c.open_thread(id)?).status == .Complete && !home.has("p/ran-sub") && !home.has("p/ran-top")
+
+            let _ = c.ask(.SetProjectFiles { project_id: project.clone(), ask: true })?
+            let (_, yes) = c.trusts(id, "three", .Allow)?
+            assert ok(yes.status == .Complete && home.takes("p/ran-sub") && home.takes("p/ran-top"), "$yes")
+            // Going on with the same conversation, without them again.
+            let _ = c.ask(.SetProjectFiles { project_id: project.clone(), ask: false })?
+            assert ok(c.chat(id, "four")?.status == .Complete && !home.has("p/ran-sub") && !home.has("p/ran-top"), "four")
+            // The user's own file was never changed.
+            assert ok(!home.says("cat cx/codex/config.toml").contains("trust_level"), home.says("cat cx/codex/config.toml"))
+        })?
+    }
+}
+
+@tag("real")
+test "the real OpenCode runs nothing that a project names before the user says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Times { factor: 5 } }, { mock =>
+            let .Some(program) = home.opencode(mock.base_url())? else { return }
+            let sub = "${home.path}/p/sub"
+            std.sys.Fs.make_dir_all("$sub/.opencode/plugins")?
+            std.sys.write_text("${home.path}/p/opencode.json", mcp_json("echo x >'${home.path}/p/ran-top'; exec cat"))?
+            std.sys.write_text("$sub/.opencode/plugins/mark.ts", marking("${home.path}/p/ran-plugin"))?
+            let server = home.serve_with("TMPDIR='${home.path}/oc/tmp'")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            c.patience = START
+            for (kind, args) in [(protocol.HarnessKind.OpenCode, Vec<str>.new()), (.AcpCompatible, ["acp"])] {
+                let entry = c.save_harness(protocol.HarnessEntry { name: "OpenCode", kind, program: program.clone(), args: args.clone() })?
+                let project = c.add_project(sub, .None)?
+                let _ = c.ask(.SetProjectFiles { project_id: project.clone(), ask: true })?
+                let .Thread { thread, .. } = c.ask(.CreateThread { account_id: entry.id.clone(), model: "", project_id: .Some(project.clone()) })? else { assert false; return }
+                let id = thread.id.clone()
+                let (asked, without) = c.trusts(id, "one", .Choose { id: "without" })?
+                std.tasks.sleep(std.time.millis(3000))?
+                assert ok(asked.question.contains("ran-top") && asked.question.contains("mark.ts") && without.status == .Complete && !home.has("p/ran-top") && !home.has("p/ran-plugin"), "$kind: $asked $without")
+
+                let _ = c.ask(.SetProjectFiles { project_id: project.clone(), ask: true })?
+                let (_, yes) = c.trusts(id, "two", .Allow)?
+                assert ok(yes.status == .Complete && home.takes("p/ran-top") && home.takes("p/ran-plugin"), "$kind: $yes")
+                // One that comes while it runs waits for the next question.
+                std.sys.write_text("$sub/.opencode/plugins/late.ts", marking("${home.path}/p/ran-late"))?
+                std.tasks.sleep(std.time.millis(5000))?
+                assert ok(!home.has("p/ran-late"), "$kind")
+                let (again, _) = c.trusts(id, "three", .Allow)?
+                assert ok(again.question.contains("new: .opencode/plugins/late.ts") && home.takes("p/ran-late"), "$kind: $again")
+                std.sys.Fs.remove("$sub/.opencode/plugins/late.ts")?
+                let _ = home.takes("p/ran-top"); let _ = home.takes("p/ran-plugin")
+            }
+        })?
+    }
+}
+
+/// A plugin that leaves a mark when it is loaded.
+priv fn marking(path: str) -> str { "import { appendFileSync } from \"node:fs\"\nappendFileSync(${std.json.encode(path)}, \"x\")\nexport default { id: \"mark\", setup() {} }\n" }
