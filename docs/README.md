@@ -23,7 +23,7 @@ bloodyharness is a native AI harness for macOS and Linux, written in Blood. You 
 
 Being built: [projects and tools](phases/phase-3.md), [changes after the first test](phases/app-feedback.md) and [small features](phases/small-features.md). Built except for harnesses and dropping: [images and files in messages](phases/attachments.md). Built, but not tried with a real machine yet: [remote servers](phases/phase-2.md). Tests that click [every control](phases/every-control.md), and the rule for where the keyboard goes. Built: [changes](phases/changes.md), and, not tried with a real second machine yet, [one list for all machines](phases/one-list.md) and [updates](phases/updates.md). Built, but not tried with real harnesses yet: [questions that wait across a restart](phases/waiting-questions.md). Being built: [containers as machines](phases/containers.md) and [a sandbox for commands](phases/sandbox.md). Ideas after that: [later](phases/later.md).
 
-Architecture topics: [overview](architecture/overview.md), [client and server](architecture/client-server.md), [concurrency](architecture/concurrency.md), [storage](architecture/storage.md), [providers](architecture/providers.md).
+Architecture topics: [overview](architecture/overview.md), [client and server](architecture/client-server.md), [concurrency](architecture/concurrency.md), [storage](architecture/storage.md), [JSON](architecture/json.md), [providers](architecture/providers.md).
 
 Writing code: [Blood patterns that worked](reference/blood-patterns.md).
 
