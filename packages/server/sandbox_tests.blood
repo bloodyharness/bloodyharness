@@ -1,0 +1,120 @@
+/// The sandbox as a setting: who can turn it on and off, and when a command gets out of it. That it holds is tested in
+/// `tools`.
+namespace server
+
+priv fn box(go_ahead: bool) -> Option<protocol.Sandbox> { .Some(protocol.Sandbox { write: .Some(.Project), go_ahead: .Some(go_ahead) }) }
+priv fn ruled(mode: protocol.Mode, go_ahead: bool) -> protocol.Permissions { protocol.Permissions { mode: .Some(mode), sandbox: box(go_ahead) } }
+
+/// The next question after `before`.
+priv fn next_question(b: Bench, id: str, before: str) -> str needs { std.tasks.Tasks } {
+    for _ in 0..5000 {
+        if open_question(b, id) is .Some(call) && call != before { return call }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    ""
+}
+
+priv fn ran(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> { [l.clone() for l in testkit.lines_of(log) if l.starts_with("run ")] }
+
+test "a command in the sandbox can be let out once, by the user alone" {
+    if !(std.os.target() is .MacOs) { return }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        provide { Obedient } {
+            with_tools { b, mut t, account, project =>
+                assert is_done(t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: ruled(.Ask, false) }))
+                let id = t.project_thread(b, account, project, "obey")
+                assert is_started(t.say(b, id, "run ls\nrun make\nrun outside brew"))
+                let first = t.question(b, id)
+                let detail = protocol.Store.tool_record(id, first)?.detail
+                assert detail.sandbox == .Some(true) && detail.reason.contains("runs in the sandbox")
+                assert is_done(t.reply_with(b, id, first, .Allow))
+                let second = next_question(b, id, first)
+                assert is_done(t.reply_with(b, id, second, .AllowOutside))
+                let third = next_question(b, id, second)
+                let asked = protocol.Store.tool_record(id, third)?.detail
+                assert asked.sandbox == .Some(false) && asked.reason.contains("outside of the sandbox")
+                // Once is all there is, and a command that would run outside anyway has no such answer.
+                for answer in [protocol.Answer.AllowInThread, .AllowInProject, .AllowOutside] { assert !is_done(t.reply_with(b, id, third, answer)) }
+                assert is_done(t.reply_with(b, id, third, .Allow))
+                assert t.wait_finished(b, id)
+                assert ran(log) == ["run run ls in the sandbox", "run run make", "run run outside brew"]
+                assert protocol.Store.tool_record(id, second)?.detail.sandbox == .Some(false)
+            }?
+        }
+    }
+}
+
+test "commands go ahead in the sandbox where the user says so, and still ask to leave it" {
+    if !(std.os.target() is .MacOs) { return }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        provide { Obedient } {
+            with_tools { b, mut t, account, project =>
+                let _ = t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: ruled(.Ask, true) })
+                let id = t.project_thread(b, account, project, "obey")
+                assert is_started(t.say(b, id, "run ls\nrun outside brew"))
+                let call = t.question(b, id)
+                assert ran(log) == ["run run ls in the sandbox"]
+                assert is_done(t.reply_with(b, id, call, .Refuse { note: "" })) && t.wait_finished(b, id)
+                // A list doesn't let it out either.
+                let _ = t.ask(b, .SetThreadPermissions { thread_id: id.clone(), permissions: protocol.Permissions { commands: ["outside brew"] } })
+                assert is_started(t.say(b, id, "run outside brew")) && !t.question(b, id).is_empty()
+                assert ran(log).len() == 1
+            }?
+        }
+    }
+}
+
+test "without anyone to ask, nothing leaves the sandbox, and no other tool goes further" {
+    if !(std.os.target() is .MacOs) { return }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        provide { Obedient } {
+            with_tools { b, mut t, account, project =>
+                let _ = t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: ruled(.NeverAsk, false) })
+                let id = t.project_thread(b, account, project, "obey")
+                assert is_started(t.say(b, id, "run ls\nrun outside brew\nedit /etc/x")) && t.wait_finished(b, id)
+                let said = results(t.last(b, id))
+                assert ran(log) == ["run run ls in the sandbox"] && said[1].contains("never leave the sandbox here") && said[2].contains("outside the project")
+                let p = find_project(project)?
+                let place = b.core.place(Levels { thread: protocol.Permissions {}, project: p.clone(), tools: protocol.ToolSettings { secret_files: .Some([".env*", ".ssh", "~/work/keys", "../x"]) } }, [], "c")?
+                assert place.sandbox is .Some(s) && s.alone && s.own == ["/ours"] && s.unreadable == [".ssh", ".aws", ".gnupg", "work/keys"]
+                assert !place.outside && place.secret_folders.contains("/ours") && place.secret_folders.any({ f => f.ends_with(".ssh") }) && place.secret_variables.contains("*KEY*")
+            }?
+        }
+    }
+}
+
+test "an app that doesn't know the sandbox can't turn it off, and one that does can" {
+    if !(std.os.target() is .MacOs) { return }
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()) } {
+        provide { Obedient } {
+            with_tools { b, mut t, account, project =>
+                let id = t.project_thread(b, account, project, "obey")
+                let old = protocol.Permissions { mode: .Some(.AllowEdits) }
+                let settings = b.core.settings()
+                for (on, now) in [(ruled(.Ask, false), box(false)), (old.clone(), box(false)), (protocol.Permissions { sandbox: .Some(protocol.Sandbox {}) }, Option.Some(protocol.Sandbox {}))] {
+                    let _ = t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: on.clone() })
+                    let _ = t.ask(b, .SetThreadPermissions { thread_id: id.clone(), permissions: on.clone() })
+                    let new = settings.clone()
+                    new.tools.permissions = on.clone()
+                    let _ = t.ask(b, .SaveSettings { settings: new })
+                    assert find_project(project)?.permissions == protocol.Permissions { sandbox: now.clone(), ..on.clone() }
+                    assert t.open(b, id).0.permissions.sandbox == now && b.core.settings().tools.permissions.sandbox == now
+                }
+            }?
+        }
+    }
+}
+
+test "a system without a sandbox refuses it, and doesn't leave it out" {
+    assert (try check_sandbox(ruled(.Ask, false), false)) is .Err(e) && e.message.contains("On Linux")
+    assert (try check_sandbox(ruled(.Ask, false), true)).is_ok()
+    assert (try check_sandbox(protocol.Permissions { sandbox: .Some(protocol.Sandbox { write: .Some(.Anywhere), reach: .Some(.Nothing) }) }, false)).is_ok()
+}
