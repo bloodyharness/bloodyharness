@@ -90,7 +90,7 @@ Use `mock-slow` to have time.
 ## New: appearance
 
 - [ ] Settings > Appearance: theme, fonts and sizes, with the preview. "Back to the defaults" works.
-- [ ] With "Same as the computer", switch the Mac between dark and light while the app is open. Nobody has tried this yet.
+- [ ] With the theme "System", switch the Mac between dark and light while the app is open. Nobody has tried this yet.
 
 ## New: safer tools
 
@@ -569,6 +569,7 @@ Settings > Permissions > Sandbox. It is off at first.
 - [ ] Let the model build and test a project of yours, commit, and `git fetch` over SSH. *Wrong: something fails that you think should work. Please say which program.*
 - [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
 - [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
+- [ ] Let it run `mktemp` and `echo x > .mcp.json`. The first names a folder that begins with `bh-c` and is gone afterwards. The second fails.
 
 ## New: a data folder that isn't there
 
