@@ -48,6 +48,15 @@ So the reply ends as failed, with "The server was restarted before you answered,
 
 A harness can also ask in the middle of a call, such as when a command that runs wants to connect somewhere. So we never say that such a call did nothing, only that what it asked for wasn't done.
 
+**A harness can take its question back** and go on without an answer. Then the card stops asking at once, a late yes finds nothing, and `waits` goes before that is shown, because the call may go on. Each says it in its own way:
+
+| | How it says so |
+|---|---|
+| ACP | `$/cancel_request` with the ID of our open request. We answer with the error `-32800` (its page on request cancellation, read on 2026-12-27) |
+| Codex | `serverRequest/resolved`: "answered or cleared". It also comes after our own answer, and then there is nothing left to close (`app-server`, read on 2026-12-27) |
+| Claude Code | Our hook program ends, or is ended after its time, and with it the connection |
+| OpenCode | `permission.replied`, `form.replied` or `form.cancelled` without an answer of ours |
+
 Before a yes goes to a harness, `waits` is removed too (rule 4). Other calls of the harness that were open say that they may have been done partly.
 
 ## An older copy of a thread
