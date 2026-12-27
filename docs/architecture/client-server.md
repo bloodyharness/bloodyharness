@@ -187,6 +187,12 @@ Handing the Linux programs to others needs the licence texts of musl (MIT) and c
 
 `scripts/server-build.sh` makes that number. It must never get smaller. Whoever takes a package out of what counts, or rewrites the history, adds as much to `more` there.
 
+## A server without its data
+
+If its data folder [isn't there](storage.md#when-the-data-folder-isnt-there), a server still answers, with the folder and what is wrong in `Welcome.no_data`. It then takes only the commands for its settings, status, end and list of folders, and `UseDataFolder`, and refuses the others with the reason. `UseDataFolder` looks again, takes another folder, or begins anew in the empty one. After that, and when the folder comes back by itself, the server closes all connections and begins again in the same process, so clients connect again at once.
+
+The app shows a page with **Try again**, **Choose another folder…** and **Begin with an empty folder there**. This works the same for this computer, a remote machine and a container. For the rest of the app it counts as a lost connection. An older app doesn't know `no_data` and shows the server's refusals.
+
 ## What a server can do
 
 `Welcome.features` lists what a server can do beyond the basics. The names are in `packages/protocol/features.blood`. The app hides what isn't listed, and ignores names it doesn't know. So a new group of commands gets a name there, and doesn't need a new protocol version.

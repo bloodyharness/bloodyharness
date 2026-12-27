@@ -1,0 +1,105 @@
+/// Whether the folder for our data is the one that was in use. A chosen one may lie on a disk that isn't connected.
+/// Where such a disk would be, there is often an empty folder. Data must never begin anew in there by itself, as if
+/// all threads were gone.
+///
+/// The folder has an ID in `folder.json`, and `data-folders.json` beside the settings has the ID for each path that was
+/// in use. The usual folder is made at the first start. A chosen one is made when it is chosen, never at a start.
+namespace store
+
+@derive(std.Json, json.Read)
+priv struct FolderMark { id: str }
+
+@derive(std.Json, json.Read)
+priv struct KnownFolders { version: u64 = 1, folders: Map<str, str> = Map.new() }
+
+/// More would only be there after somebody tried things out.
+priv const MOST_FOLDERS: u64 = 50
+
+priv fn mark_file(data: str) -> str { std.path.join(data, "folder.json") }
+priv fn folders_file(base: str) -> str { std.path.join(base, "data-folders.json") }
+priv fn usual_data(base: str) -> str { std.path.join(base, "data") }
+
+priv fn read_small(path: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } { try { .Some(std.sys.Fs.read_regular_bounded(path, 65536)?) } catch { _ => .None } }
+
+priv fn known_folders(base: str) -> KnownFolders needs { std.sys.Fs } {
+    if read_small(folders_file(base)) is .Some(b) && (try json.decode_bytes<KnownFolders>(b.view_of())) is .Ok(k) { k } else { KnownFolders {} }
+}
+
+priv fn id_in(data: str) -> Option<str> needs { std.sys.Fs } {
+    if read_small(mark_file(data)) is .Some(b) && (try json.decode_bytes<FolderMark>(b.view_of())) is .Ok(m) && !m.id.is_empty() { .Some(m.id) } else { .None }
+}
+
+/// Whether anything of ours is in there, beside folders that are empty themselves. Unsure counts as yes, because
+/// starting then says what is wrong.
+priv fn has_data(data: str) -> bool needs { std.sys.Fs } {
+    for name in ["threads", "providers", "projects", "harnesses", "prompts", "usage"] {
+        let found = try { std.sys.Fs.list(std.path.join(data, name))? } catch { e => if e.kind is .NotFound { continue } else { return true } }
+        if found.any({ e => !(e.kind is .Dir) && !e.name.starts_with(".") }) { return true }
+    }
+    false
+}
+
+/// What is wrong with the data folder, without changing anything. Another problem than these two is left to whoever
+/// then uses the folder, and says it better.
+pub fn data_trouble(p: Places) -> Option<protocol.NoData> needs { std.sys.Fs } {
+    let was_used = known_folders(p.base).folders.contains(p.data)
+    let chosen = p.data != usual_data(p.base)
+    let is_there = try { let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.data))?; true } catch { e => !(e.kind is .NotFound) }
+    // The first start.
+    if !was_used && !chosen { return .None }
+    if !is_there { return .Some(protocol.NoData { path: p.data.clone(), trouble: .Missing }) }
+    if id_in(p.data).is_some() || has_data(p.data) { .None } else { .Some(protocol.NoData { path: p.data.clone(), trouble: .Empty }) }
+}
+
+/// For a folder that has none yet.
+priv fn new_folder_id() -> str needs { std.sys.Random } fails { protocol.Error } {
+    let id = std.bytes.of_str("d")
+    for b in (try { std.sys.Random.bytes(12)? } catch { e => fail storage_error("No random numbers: $e") }) { id.push_hex(b.to_u64(), 2, .Lower) }
+    id.to_str() ?? fail storage_error("Could not make an ID")
+}
+
+/// Notes that the folder at `data` is in use. It gets `new_id` if it has none.
+priv fn mark_folder(base: str, data: str, new_id: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let there = id_in(data)
+    if there.is_none() {
+        let path = mark_file(data)
+        try { write_file(path, std.bytes.of_str(std.json.encode(FolderMark { id: new_id.clone() })), .Some(.Ordered))? } catch { e => fail io_error("Can't save", path, e.kind) }
+    }
+    let id = there ?? new_id.clone()
+    let known = known_folders(base)
+    if known.folders.lookup(data) == .Some(id.clone()) { return }
+    if known.folders.len() >= MOST_FOLDERS { known.folders = Map.new() }
+    known.folders.insert(data.clone(), id)
+    save_folders(base, known)?
+}
+
+priv fn save_folders(base: str, known: KnownFolders) needs { std.sys.Fs } fails { protocol.Error } {
+    let path = folders_file(base)
+    try { write_file(path, std.bytes.of_str(std.json.encode(known)), .Some(.Ordered))? } catch { e => fail io_error("Can't save", path, e.kind) }
+}
+
+/// Makes ready the folder that the user has just chosen, or the usual one with `.None`. Only the last folder of the
+/// path is made: if those before it aren't there, a disk is missing, or there is a mistake in it.
+priv fn take_folder(base: str, chosen: Option<str>, home: str, new_id: str) needs { std.sys.Fs } fails { protocol.Error } {
+    let data = if chosen is .Some(dir) { std.path.normalize(expand_home(dir, home)) } else { usual_data(base) }
+    let parent = std.path.parent(data) ?? data
+    try { let _ = std.sys.Fs.list(parent)? } catch { e => if e.kind is .NotFound { fail protocol.Error { kind: .NotFound, message: "$parent isn't there. Connect its disk, or make the folder first" } } }
+    make_inside(data)?
+    mark_folder(base, data, new_id)?
+}
+
+/// Makes a folder, but none around it. What is on a disk that went away must not be made again in its place.
+priv fn make_inside(path: str) needs { std.sys.Fs } fails { protocol.Error } {
+    try { std.sys.Fs.create_dir_mode(path, 0o700)? } catch {
+        e => {
+            let is_folder = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .Dir } catch { _ => false }
+            if !(e.kind is .Exists) || !is_folder { fail io_error("Can't create the folder", path, e.kind) }
+        }
+    }
+}
+
+/// Fails unless the data folder has its folders. For files that lie directly in it: the others can't be written
+/// anyway once those are gone.
+priv fn check_data(p: Places) needs { std.sys.Fs } fails { protocol.Error } {
+    if !(std.sys.Fs.exists(threads_dir(p)) ?? true) { fail storage_error("The data folder ${p.data} isn't there any more. Its disk may not be connected") }
+}
