@@ -253,7 +253,7 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 
 **Addresses,** with our own `http` package: answers as JSON and as a stream, sessions, and the error that tells an old server all worked. On this Mac a request takes under 1 ms, to Microsoft Learn and grep.app 0.7 to 1.2 s.
 
-**Size:** linked into our server for macOS (arm64), the trial's client added 49,677 bytes to 7,599,611. The real one also has the pool, the rules, the fixed lists, the search, pictures and about 15 more types that are read (about 6 KB each). That makes my guess of 0.3 to 0.5 MB.
+**Size:** linked into our server for macOS (arm64), the trial's client added 49,677 bytes to 7,599,611. The real one also has the pool, the rules, the fixed lists, the search, pictures and about 15 more types that are read (about 6 KB each). That made my guess of 0.3 to 0.5 MB. It became [0.9 MB](../architecture/client-server.md#size-and-speed) for Linux on x86-64, with the pictures, the sandbox and the offers.
 
 **What it showed besides:**
 
