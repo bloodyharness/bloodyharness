@@ -25,9 +25,13 @@ The last three count only in the sandbox. Each comes from the closest level that
 **What is always closed in it:**
 
 - Our own folders, for reading, writing and their sockets, also when the project holds them.
-- In the project's `.git`: `config`, `hooks` and `commondir`, and making or renaming `.git` itself. So `git init`, `git remote add` and `git worktree add` have to run outside. Commits, branches and tags work.
-- Sockets, apart from those in the project and the temporary folder, the SSH agent's and the one that looks up names. So Docker and tmux can't be reached.
+- **All of the project's `.git`, apart from what everyday work writes there:** `HEAD` and names like `MERGE_MSG`, the index, `objects`, `refs`, `logs`, `info`, the state of a merge, rebase or cherry-pick, and `lfs`. So `config`, `hooks`, `commondir`, `modules` and `worktrees` can't be changed, replaced or renamed, nor `.git` itself. Commits, branches, tags, stashes, merges, rebases, fetching and `git gc` work. `git init`, `git remote add`, submodules and `git worktree add` have to run outside.
+- Right in the project's folder: **what harnesses and editors start programs from**, such as `.claude`, `.mcp.json`, `.codex`, `.opencode`, `opencode.json` and `.vscode`. See [the table](#files-that-others-run). They can be read. `git switch` to a branch where they differ goes through, and leaves them as they were.
+- Sockets, apart from those in the project and in the command's own temporary folder, the SSH agent's and the one that looks up names. So Docker and tmux can't be reached.
+- What we keep in the temporary folders that all your programs share, for reading, writing and sockets, whenever it was made. All of these names begin with `bh-` or `bloodyharness-`.
 - Signals to programs outside. Opening apps and controlling them with Apple events are closed as well, but whether nothing gets around that wasn't tried.
+
+**Each command has a temporary folder of its own.** `TMPDIR` leads there, and Apple's libraries and Clang's module cache are led to a second one. Both are removed when the command and all it started have ended. If something is left running, they stay until that has ended, also over a restart of the server. **The folders that all your programs share can be read, and not written:** not the one for temporary files, nor the one for caches, nor `/tmp`.
 
 **Logins** are `~/.ssh`, `~/.aws`, `~/.gnupg`, and what you added to the secret names that is a path, such as `work/keys`. `known_hosts`, `config`, `config.d` and `*.pub` in `~/.ssh` stay readable.
 
@@ -45,15 +49,62 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 - **`~/.ssh` can't be closed completely.** `git fetch` over SSH then failed even with a key in the agent: `ssh` couldn't read `known_hosts` and refused the server. With the four exceptions above it worked, and the private key stayed closed. A key that isn't in an agent needs "Run outside".
 - **A folder around ours could be renamed.** With the home folder's parent as the project, `mv home h2` made our keys readable, since the rules go by paths. Now no folder around a closed one can be renamed.
+- **The shared temporary folder was a way out.** At first it was open, since compilers wrote there. But a harness's desk lies in it, with a `settings.json` that names the program Claude Code runs for each question. A command could change that, and connect to the socket beside it. The first tests missed it, because their `TMPDIR` was a folder in the test. The new ones use the real one.
+- **Nothing needs the shared folders for writing** that we tried: Git, `cc`, `swiftc`, Python with `venv` and processes of its own, `pip`, `codesign`, Node and npm without the network. It costs this:
+  - Clang's module cache begins empty for each command. `cc -fmodules` took 1.3 s, and the first `swiftc` 2.5 s instead of 1.0.
+  - `xcrun` says that it can't write its cache `xcrun_db` when something isn't in it, and works. That file stays closed because it says which program `git` or `cc` is, also outside of the sandbox.
+  - `/usr/bin/mktemp` only knows the shared folder. So a small `mktemp` of ours comes first in `PATH`. A script that calls it by its whole path, or a template in `/tmp`, fails.
 - **`.git/commondir`** makes Git read another folder's configuration. It wasn't on the first list.
+- **A list of what is closed in `.git` was the wrong way round.** The rules see only the name that something is moved to, not what is in it. So a folder with its own `config`, moved to `.git/modules/m`, replaced a submodule's configuration, and one in `.git/worktrees` made our program run at the next `git status` in that worktree. Now the list says what is open.
+- **Removing a command's temporary folder must never go by paths.** A program can leave the session with two forks, and then we take the command for ended while it still runs. By swapping folders with links, it made us change the rights of a folder outside. Now only what was opened, without following a link, is changed.
+- **A `TMPDIR` in the project** could be renamed, and then our folders in it were open. Now it can't be.
 
 ### What it doesn't stop
 
 - **Reading your other files,** and sending them away if the network is open.
 - **The environment of your other programs.** Any program of yours can read it on macOS, and no rule that we tried stopped that. So the key of an account that comes from an environment variable can be read from our server's process, in the sandbox and outside. We never pass it on to a command ourselves.
-- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. So can a build script that you run later.
+- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. **A `git status` in the project is enough for that:** a command can enter the subfolder into Git's index, and Git then asks it with that configuration (`core.fsmonitor`, tried). Your terminal, an editor or a harness may do that by itself. Our own view of changes runs no Git and no programs. Closing it would mean that `git clone` and `git init` can't be used anywhere in the project.
+- **What you run later:** a build script, a test, `package.json`, `.envrc`, a hook that Git finds in the project, such as Husky's.
+- **The shared folders for temporary files** can be read: what your other programs have there, apart from ours.
+- **The keychain.** No rule of ours closes the way to it. Whether `security` gives a command a password without macOS asking you wasn't tried.
+- **A rebase that a command left unfinished.** Its list of steps lies in `.git/rebase-merge` and can name commands, which your `git rebase --continue` runs. Closing it would mean no rebase in the sandbox.
+- **A program that leaves the command's session** isn't found any more, so Stop doesn't reach it. It stays in the sandbox. Its temporary folder can stay behind too, until macOS removes it.
+- **Shared memory of your other programs.** A command that knows its name can read and change it (tried).
+- **Instructions for a model,** such as `AGENTS.md` and `CLAUDE.md`, can be changed, and a harness follows them later with its own rights. Models change them often, so they are open.
 - **A hard link that was there before** leads out.
 - **A proxy on this computer** leads to the network when only this computer can be reached.
+
+### Files that others run
+
+What a program reads from the project and then starts something from. "Closed" means for writing, by commands, and by the file tools in "Never asks". In the other modes the file tools ask, also in "Allow edits". One list counts for all of it. Names are compared as a disk compares them: capitals, and letters such as `ſ` that it takes for an `s`, make no other name.
+
+| What | Who starts it | Without a further question? | In the sandbox |
+|---|---|---|---|
+| `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change. **In "Never asks" nobody asks** | Closed |
+| `.codex` with `config.toml` | Codex | **Yes** (tried with the real one): an MCP server in it ran with the first message. Codex notes the project as trusted by itself when we start a thread there | Closed |
+| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | **Yes** (tried with the real one): MCP servers and plugins ran with the first message | Closed |
+| `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.grok`, `.kimi`, `.copilot`, `.agents` | The other harnesses | Not tried, and not all of these names were checked | Closed by name |
+| `.vscode`, `.idea`, `.zed` | Editors | Not tried | Closed by name |
+| `.git/config`, `.git/hooks`, `.git/commondir`, and the same in `.git/modules` and `.git/worktrees` | Git | Yes | Closed |
+| The desk of a harness in the shared temporary folder: `settings.json`, `instructions.md`, `lock` and the socket `s` | Claude Code runs the program that `settings.json` names for each question | Yes, by its documentation. What it does with a file that changes while it runs wasn't tried with the real one | Closed |
+| Our own files | Our server | Nothing of ours is kept in a project. Our folder holds the settings and the programs for updates | Closed |
+
+**That Codex and OpenCode run what a project names isn't about the sandbox alone:** a project that you have just downloaded does the same with its first thread. For Claude Code we ask first, for these two we don't yet.
+
+Limits: only right in the project's folder. A harness that you start in a subfolder reads what is there, and so do the worktrees in `.claude/worktrees`, which stay open. If one of these names is a link, what it leads to is open. Downloaded packages have such folders too, so closing them everywhere would break `npm install`.
+
+### What was tried to get out
+
+| | Result |
+|---|---|
+| A linked worktree | Its `.git` and the main checkout can't be written, so a commit there fails. `.git/worktrees` in the main checkout can't be changed |
+| Another `HOME` | Changes nothing, since the rules have fixed paths |
+| `crontab`, `at` | Can't be started: they change the user |
+| `screen`, `tmux` that run outside | Can't be reached. Only `screen` was tried |
+| Shared memory | **Goes through,** see above |
+| `launchctl`, `open`, Apple events, login items | **Not tried again,** since that would touch your own session. The rules `lsopen` and `appleevent-send` close the last ones by what they are meant for |
+
+`packages/tools/sandbox_tests.blood` and `second_look_tests.blood` have the attacks, and `packages/e2e/sandbox_tests.blood` one where a command in a thread goes for the questions of a harness in another.
 
 ## What it would protect
 
@@ -213,4 +264,4 @@ On 2026-12-27, as defaults that the user can change:
 
 1. It is **off for new projects** at first.
 2. **Our own folders are always closed** when it is on. Logins are a choice, on when the sandbox is on.
-3. **`.git/config` and `.git/hooks` are closed,** with "Run outside" for what needs them.
+3. **`.git/config`, `.git/hooks` and all else that everyday work doesn't write are closed,** with "Run outside" for what needs them.

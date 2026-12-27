@@ -10,6 +10,8 @@ priv const MODEL_PAGES: u64 = 10
 /// The most pages of turns to look through, each with this many.
 priv const TURN_PAGES: u64 = 200
 priv const TURNS: u64 = 100
+/// How many turns from outside of this app are looked at, to count the messages in them.
+priv const MAX_SEEN: u64 = 20
 /// How long a subagent that got work may take to begin.
 priv const BEGIN_NS: u64 = 10 * SECOND
 /// The most subagents that are known of one conversation.
@@ -56,7 +58,13 @@ linear struct Codex {
     told_limits: Vec<protocol.PlanLimit> = []
     /// The request for them, which nobody waits for.
     asked_limits: u64 = 0
+    /// How the conversation differs from the thread, until the user knows.
+    apart: Apart = Apart {}
 }
+
+/// What was changed outside of this app: how many of the thread's last replies the conversation doesn't have any more,
+/// and how many messages it has after the last one that it does have. `all` when it has none of the thread's.
+struct Apart { lost: u64 = 0, all: bool = false, more: u64 = 0 }
 
 /// A subagent, which has a conversation of its own.
 priv struct CodexHelper {
@@ -89,8 +97,22 @@ priv struct CodexOpen {
     form: Option<Filling> = .None
 }
 
+/// What the user added, until the model has it.
+@derive(Eq)
+priv struct CodexAdded {
+    id: str
+    /// The number of our request.
+    request: u64
+    /// Codex has it, and gives it to the model with its next step.
+    accepted: bool = false
+}
+
+/// How long to wait for the answer about something added after the turn has ended.
+priv const ADDED_NS: u64 = 2 * SECOND
+
 /// What is known of a turn.
 priv struct CodexTurn {
+    adding: Vec<CodexAdded> = []
     t: Turning = Turning {}
     asked: Vec<CodexOpen> = []
     /// Items whose text or thinking came piece by piece. They come once more as a whole.
@@ -412,6 +434,7 @@ priv fn Codex.leave(mut c: Codex) {
     c.has_own = true
 }
 
+priv const CODEX_IN_USE: str = "This conversation is open in another program, such as Codex's own terminal. Close it there, wait a minute, and try again"
 priv const CODEX_NO_MESSAGE: str = "It doesn't have that message any more. Start a new thread"
 
 /// Why it can't show or copy a conversation. `thread` and `turn` may be gone from its folder.
@@ -420,7 +443,8 @@ priv fn no_copy(t: Trouble) -> Trouble {
     if message.contains("rollout") || message.contains("thread not found") { return .Refused { code: NOT_FOUND, message: message.clone() } }
     if message.contains("in-progress") { return .Refused { code: 0, message: "It is still at work on the message before. Try again when it is done" } }
     if message.contains("turn not found") { return .Refused { code: 0, message: CODEX_NO_MESSAGE.clone() } }
-    if message.contains("unknown") { return .Refused { code: 0, message: "This version of Codex can't go back to an earlier message. Update it" } }
+    // Versions before 0.151 want to be told that we know it to be an experiment.
+    if message.contains("unknown") || message.contains("experimentalApi") { return .Refused { code: 0, message: "This version of Codex can't go back to an earlier message. Update it" } }
     t.clone()
 }
 
@@ -438,9 +462,55 @@ priv fn Codex.turn_before(mut c: Codex, thread: str, turn: str, cancel: std.task
     fail .Refused { code: 0, message: CODEX_NO_MESSAGE.clone() }
 }
 
+/// Compares the conversation with the thread. An older Codex can't tell, and then nothing is said.
+priv fn Codex.compare(mut c: Codex, thread: str, places: Vec<str>, cancel: std.tasks.CancelToken) needs { AgentNeeds } fails { Trouble } {
+    c.apart = Apart {}
+    if places.is_empty() { return }
+    let at = ""
+    // How many turns come after the last one that both have.
+    let after = 0u64
+    let shared: Option<u64> = .None
+    let is_whole = false
+    for _ in 0..TURN_PAGES {
+        let said = match try c.ask("thread/turns/list", codex_turns_params(thread, at, TURNS), cancel) { .Ok(text) => text.clone(), .Err(.Refused { .. }) => return, .Err(t) => fail t.clone() }
+        let Option.Some((ids, next)) = read_codex_turns(said) else { return }
+        for id in ids { shared = places.find_index({ p => p == id }); if shared.is_some() { break }; after += 1 }
+        if shared.is_some() { break }
+        if next.is_empty() || next == at { is_whole = true; break }
+        at = next.clone()
+    }
+    if shared.is_none() && !is_whole { return }
+    let lost = if shared is .Some(i) { places.len() - 1 - i } else { places.len() }
+    let more = 0u64
+    if after > 0 {
+        // Turns without a message of the user's are its own, such as a compaction.
+        match try c.ask("thread/turns/list", codex_messages_params(thread, std.num.min(after, MAX_SEEN)), cancel) { .Ok(text) => more = read_codex_messages(text), .Err(.Refused { .. }) => (), .Err(t) => fail t.clone() }
+    }
+    c.apart = Apart { lost, all: shared.is_none(), more }
+}
+
+/// Says once how the conversation differs from the thread.
+priv fn Codex.tell_apart(mut c: Codex, mut g: CodexTurn, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let a = std.mem.replace(mut c.apart, Apart {})
+    if a.lost == 0 && a.more == 0 { return }
+    let many = if a.more == 1 { "a message" } else if a.more >= MAX_SEEN { "$MAX_SEEN or more messages" } else { "${a.more} messages" }
+    let (title, text) = if a.lost > 0 {
+        let what = if a.all { "Codex doesn't remember the replies above" } else if a.lost == 1 { "Codex doesn't remember the last reply" } else { "Codex doesn't remember the last ${a.lost} replies" }
+        let why = "Its conversation is without them now, as after going back in its own terminal.${if a.all { "" } else { " It goes on from the reply before." }} Files stay as they are."
+        (what, if a.more > 0 { "$why\n\nIt also has $many from there that this thread doesn't show." } else { why })
+    } else { ("Codex's conversation went on outside of this app", "It has $many that this thread doesn't show, such as from its own terminal. Codex remembers them.") }
+    let _ = g.t.own_card(CallChange { id: "", title: .Some(title), kind: .Some(.Other), state: .Some(if a.lost > 0 { CallStage.Failed } else { .Done }), text: .Some(text) }, "apart-${g.t.question_id(now)}", on_event)?
+}
+
 /// Copies a part of a conversation, and answers what it said about the copy. `.None` when there is nothing before it.
-priv fn Codex.branch(mut c: Codex, from: protocol.HarnessFrom, instructions: Option<str>, cancel: std.tasks.CancelToken) -> Option<str> needs { AgentNeeds } fails { Trouble } {
-    let last = match from.until { .Through { message_id } => message_id.clone(), .Before { message_id } => c.turn_before(from.session_id, message_id, cancel)? }
+/// `places` are those of the thread before the copy.
+priv fn Codex.branch(mut c: Codex, from: protocol.HarnessFrom, places: Vec<str>, instructions: Option<str>, cancel: std.tasks.CancelToken) -> Option<str> needs { AgentNeeds } fails { Trouble } {
+    let last = match from.until { .Through { message_id } => message_id.clone(), .Before { message_id } => match try c.turn_before(from.session_id, message_id, cancel) {
+        .Ok(id) => id.clone()
+        // It was taken back outside of this app, but may still have the reply before.
+        .Err(.Refused { message, .. }) if message == CODEX_NO_MESSAGE && !places.is_empty() => places[places.len() - 1].clone()
+        .Err(t) => fail t.clone()
+    } }
     if last.is_empty() {
         // Without a turn it would copy all.
         if from.until is .Before { .. } { return .None }
@@ -456,17 +526,18 @@ priv fn Codex.branch(mut c: Codex, from: protocol.HarnessFrom, instructions: Opt
 }
 
 /// Begins a new conversation, goes on with `thread`, or with a copy that is made now.
-priv fn Codex.open(mut c: Codex, thread: str, from: Option<protocol.HarnessFrom>, instructions: Option<str>, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { AgentNeeds } fails { Trouble } {
+priv fn Codex.open(mut c: Codex, thread: str, from: Option<protocol.HarnessFrom>, places: Vec<str>, instructions: Option<str>, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { AgentNeeds } fails { Trouble } {
     // Otherwise the first message would fail after it was sent.
     if c.login(cancel)?.0 == .LoggedOut { fail .Refused { code: NOT_LOGGED_IN, message: "" } }
     c.list_models(cancel)?
     if c.asked_limits == 0 { c.ask_limits()? }
-    let copy: Option<str> = if from is .Some(f) { c.branch(f, instructions, cancel)? } else { .None }
+    let copy: Option<str> = if from is .Some(f) { c.branch(f, places, instructions, cancel)? } else { .None }
     let is_new = thread.is_empty() && copy.is_none()
     let result = if copy is .Some(said) { Result<str, Trouble>.Ok(said.clone()) } else { try c.ask(if thread.is_empty() { "thread/start" } else { "thread/resume" }, codex_thread_params(thread, c.start.folder, instructions), cancel) }
     let text = match result {
         .Ok(text) => text.clone()
         // It gives no code of its own for this. Version 0.180.0 says "no rollout found for thread id …".
+        .Err(.Refused { message, .. }) if message.contains("active writer") => fail .Refused { code: 0, message: CODEX_IN_USE.clone() }
         .Err(.Refused { message, .. }) => fail .Refused { code: if !thread.is_empty() && (message.contains("not found") || message.contains("no rollout")) { NOT_FOUND } else { 0 }, message: message.clone() }
         .Err(t) => fail t.clone()
     }
@@ -479,7 +550,7 @@ priv fn Codex.open(mut c: Codex, thread: str, from: Option<protocol.HarnessFrom>
     c.own = found.clone()
     let _ = c.left.remove(found.id)
     // Before anything else can go wrong, or the next message would copy it again.
-    if copy.is_some() { on_event(.Session { id: found.id.clone() }) }
+    if copy.is_some() { on_event(.Session { id: found.id.clone() }) } else if !is_new { c.compare(found.id, places, cancel)? }
     if !is_new {
         // It goes on with the rights of its last turn, so "Full access" would outlast a change back to "Default".
         // A new conversation always has the user's own.
@@ -498,7 +569,7 @@ priv fn Codex.open(mut c: Codex, thread: str, from: Option<protocol.HarnessFrom>
     c.thread = .Some(found)
 }
 
-fn codex_can() -> protocol.HarnessCan { protocol.HarnessCan { fork_at_message: true, fork_at_end: true, models: true, efforts: true, modes: true, resume: true, instructions: true, pictures: .Some(true), compact: true } }
+fn codex_can() -> protocol.HarnessCan { protocol.HarnessCan { steer: true, fork_at_message: true, fork_at_end: true, models: true, efforts: true, modes: true, resume: true, instructions: true, pictures: .Some(true), compact: true } }
 
 priv fn Codex.efforts(c: Codex) -> Vec<str> { if c.models.find({ m => m.info.id == c.model }) is .Some(m) { m.info.efforts.clone() } else { [] } }
 
@@ -527,14 +598,14 @@ priv fn Codex.set_up(mut c: Codex, turn: protocol.HarnessTurn) -> str fails { Tr
 // -------------------------------------------------------------------- a turn
 
 /// Makes it ready, if it isn't, and has it answer.
-fn Codex.turn(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
+fn Codex.turn(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
     if !c.greeted { c.greet(cancel)? }
     if c.thread is .Some(t) && t.id != turn.session_id { c.leave() }
-    if c.thread.is_none() { c.open(turn.session_id, turn.from, turn.instructions, cancel, on_event)? }
-    c.run(turn, cancel, answers, note, on_event)?
+    if c.thread.is_none() { c.open(turn.session_id, turn.from, turn.places, turn.instructions, cancel, on_event)? }
+    c.run(turn, cancel, answers, adds, note, on_event)?
 }
 
-priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
+priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds } fails { Trouble } {
     // What it said since the last turn. Nobody can answer its questions any more.
     let until = std.sys.Clock.now() + STOP_NS
     loop {
@@ -552,6 +623,8 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     if c.context is .Some(context) { on_event(.Context { context }) }
     let g = CodexTurn {}
     c.tell_servers(mut g, std.sys.Clock.now(), on_event)?
+    // A compaction has no reply that could show it.
+    if !turn.compacts { c.tell_apart(mut g, std.sys.Clock.now(), on_event)? }
     c.tell_limits(on_event)
     let id = c.next_id
     c.next_id += 1
@@ -564,6 +637,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     let quiet_since = std.sys.Clock.now()
     let noted_at = quiet_since
     let stopping: Option<u64> = .None
+    let ended_at = quiet_since
     let has_asked_to_stop = false
     let finish: protocol.Finish = loop {
         let now = std.sys.Clock.now()
@@ -582,7 +656,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             // One that never began can't be told to stop.
             // An item that is still open may be a command, but not while it compacts.
             if stopping.is_some() && !c.helpers.any({ h => h.works && !h.turn.is_empty() }) { c.is_spent = (!g.open.is_empty() && !turn.compacts) || c.helpers.any({ h => h.works }); break .Cancelled }
-            if stopping.is_none() && !c.is_helped(now) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
+            if stopping.is_none() && !c.is_helped(now) && (g.adding.all({ a => a.accepted }) || now > ended_at + ADDED_NS) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
         }
         if stopping is .Some(at) && now > at + STOP_NS { fail .Broken { message: "It went on after it was stopped" } }
         for (question, choice) in if stopping.is_none() { answers(0) } else { [] } {
@@ -590,6 +664,15 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             let .Some(q) = g.t.questions.try_remove(i) else { continue }
             let decided = if g.has_changed(q) { Option<str>.None } else { choice.clone() }
             c.answer(mut g, q, decided, now, on_event)?
+            quiet_since = now
+        }
+        for (id, text) in if stopping.is_none() && !g.turn.is_empty() { adds(0) } else { [] } {
+            // While it compacts, or when only its subagents work on, nobody is there to take it.
+            if turn.compacts || g.end.is_some() { on_event(.NotAdded { id: id.clone() }); continue }
+            let number = c.next_id
+            c.next_id += 1
+            g.adding.push(CodexAdded { id: id.clone(), request: number })
+            c.send(codex_request(number, "turn/steer", codex_steer_params(thread, g.turn, id, text)))?
             quiet_since = now
         }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
@@ -600,6 +683,11 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             continue
         }
         quiet_since = now
+        let answered = match line { .Answer { id: i, .. } => i, .Refusal { id: i, .. } => i, _ => 0 }
+        if answered > 0 && g.adding.find_index({ a => a.request == answered }) is .Some(at) {
+            if line is .Answer { .. } { g.adding[at].accepted = true } else if g.adding.try_remove(at) is .Some(a) { on_event(.NotAdded { id: a.id.clone() }) }
+            continue
+        }
         match line {
             .Answer { id: i, result } => if i != id { if i == c.asked_limits { c.read_limits(result); c.tell_limits(on_event) }; c.rename_helper(mut g, i, result, now, on_event)? } else { if g.turn.is_empty() { g.turn = read_codex_turn(result) }; c.place(mut g, thread, on_event) }
             .Refusal { id: i, message } => if i == id { if stopping.is_some() { break .Cancelled }; fail .Refused { code: 0, message: if turn.compacts && message.contains("unknown") { "This version of Codex can't do this. Update it" } else { message.clone() } } }
@@ -629,6 +717,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
                     if of != thread || g.end.is_some() || (!g.turn.is_empty() && !ended.is_empty() && ended != g.turn) { continue }
                     if status == "failed" && stopping.is_none() { c.is_spent = c.is_helped(now); g.t.tell_changes(on_event); fail codex_trouble(message, reason) }
                     // What its subagents do still belongs to this reply.
+                    ended_at = now
                     g.end = .Some(if status == "interrupted" { .Cancelled } else { .Complete })
                     continue
                 }
@@ -640,6 +729,8 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         }
     }
     g.t.tell_changes(on_event)
+    // One that it had taken is forgotten with a stop.
+    for a in g.adding { on_event(if a.accepted && finish == .Complete { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone() } }) }
     c.note_others(note)
     protocol.HarnessEnding { finish, usage: g.usage }
 }
@@ -784,6 +875,12 @@ priv fn Codex.pass_on(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNews, 
         .Team { call, act, members } => { if ours { c.begin(of, on_event) }; c.show_team(mut g, of, call, act, members, now, on_event)? }
         .Server { name, trouble } => if ours { c.note_server(name, trouble); c.tell_servers(mut g, now, on_event)? }
         .Plan { steps } => if ours { g.t.plan = .Some(steps.clone()); g.t.wait_until(now) }
+        .Delivered { id } => if ours && g.adding.find_index({ a => a.id == id }) is .Some(i) {
+            let _ = g.adding.try_remove(i)
+            g.t.tell_changes(on_event)
+            g.t.message = .None
+            on_event(.Added { id: id.clone() })
+        }
         .Settled { request } => if g.t.questions.find_index({ q => q.request == request }) is .Some(i) && g.t.questions.try_remove(i) is .Some(q) { g.t.withdraw(q, on_event) }
         _ => ()
     }

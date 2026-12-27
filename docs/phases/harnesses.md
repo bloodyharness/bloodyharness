@@ -51,7 +51,7 @@ The harness runs its own loop and its own tools. We show them, and answer its qu
 | Permission questions | The same card. **The harness decides when it asks.** Our mode "Never asks" answers yes for you |
 | Our protections for secret and hidden files | **Don't apply**, because the harness uses its own tools. The app says so |
 | Stop, queue, drafts, search, export, pin, archive | Yes. They are ours |
-| Sending during a reply | Stop and send works everywhere. Steering without stopping: OpenCode, Codex, and some through ACP |
+| Sending during a reply | Stop and send works everywhere. Adding to a reply without stopping it: OpenCode and Codex. Some could do it through ACP |
 | Edit, regenerate, versions | Only where the harness can fork at a message: OpenCode and Codex. Otherwise only a fork at the end, or nothing |
 | Undo of files | With OpenCode, in Git repositories: [going back with the files](#going-back-in-opencode). Ours doesn't know what the others changed |
 | Models, effort | From the harness, when it lists them |
@@ -262,7 +262,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 
 - **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
 - **Stop** is `POST …/interrupt`. It is repeated until `/api/session/active` is empty twice, because the first one can come before the turn has begun. If that takes more than 5 seconds, the program is ended.
-- **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our protocol still needs a command for it. Our own queue stays, and OpenCode's isn't used.
+- **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our own queue stays, and OpenCode's isn't used.
 - **Going back** is described [below](#going-back-in-opencode), with undo and sending during a turn.
 - **Modes** are OpenCode's agents that aren't hidden and not only subagents, such as `build` and `plan`. **Efforts** are the variants of a model. Our "Never asks" answers its questions with yes and changes no rule in OpenCode.
 - **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
@@ -346,11 +346,17 @@ What the real 2.6.3 does, tried in the box with pretend models on 26 December 20
 
 The code is `packages/harnesses/opencode_files.blood` (reading the list), `packages/server/file_undo.blood` (comparing, copying, writing) and `packages/app/harnesses/going_back.blood` (the screen).
 
-**Sending during a reply,** not built. `POST …/prompt` with `delivery: "steer"` and `resume: false`. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply". Only for a harness that can `steer`.
+**Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
 
-- OpenCode takes it into the running reply, also while a question is open, and it stands there as a message of the user. The app shows it at that place.
+- The message stays in the queue as `adding` until the harness says that the model has it. Then it moves into the reply, as a part of its own (`Added`) at that place, and the app shows it there as the user's. Meanwhile it can only be moved, because changing or sending it could make it count twice.
+- Messages with files, attached or named with `@`, and the harness's commands (`/name`) can't be added. They wait as before.
+
+- OpenCode takes it into the running reply between two steps, also while a question is open.
 - If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
-- Codex has the same with `turn/steer`, so the command in our protocol is for both.
+- With OpenCode the reply then ends at the added message, so going back to what follows keeps it, and going back before the reply leaves both out.
+- Codex has the same with `turn/steer`. Our ID goes along as `clientUserMessageId` and comes back as `clientId` with the item `userMessage`, when the model gets it. Codex refuses it when the turn is over. While a thread is being compacted, nothing is sent into it: a message waits.
+- After a Stop, what the model didn't have yet stays in the queue. If the harness had taken it in just that moment, it is there too, and it is up to the user to remove it.
+- When a failed reply is retried, what was added to it goes back to the front of the queue, because the reply is written anew without it. Another version of a reply leaves it in the old one.
 
 **One program for all threads,** not built. It will be a setting, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
 
@@ -415,12 +421,23 @@ The same as [in OpenCode](#going-back-in-opencode), with the same code in our se
 
 - **A place is a turn** (`turn/start` answers with its ID), and not a message. If Codex begins another turn by itself in a reply, the reply ends with that one.
 - **`thread/fork` with `lastTurnId`** copies up to a turn and with it. So for editing a message we look for the turn before it, in Codex's own list (`thread/turns/list`): there may be turns that we have no reply for. If there is none before it, a new conversation begins.
-- **An older Codex** may not know `lastTurnId`, and then copies everything. So we look at the last turn of the copy, and refuse one that has more.
+- **It needs Codex 0.151 or newer.** `lastTurnId` came with 0.143, and `thread/turns/list` was an experiment until 0.150, which a program has to ask for. An older one gets "This version of Codex can't go back to an earlier message. Update it". One that doesn't know `lastTurnId` would copy everything. So we also look at the last turn of the copy, and refuse one that has more.
+- **Not `thread/rollback`,** which is gone since 0.156, and not `thread/revert`, which took its place. That one cuts the conversation itself, and afterwards no copy can be made up to a turn that was cut. `thread/fork` keeps the old version, and is neither deprecated nor experimental in 0.180.0.
 - A copy keeps the IDs of the turns, the model, the instructions, and also the rights of the last turn. So "Default" is handled as when an old conversation goes on.
 - It can be made while the first conversation is at work, also from another program, but not up to a turn that is still running. A stopped turn is fine.
 - **One program for all versions of a thread.** It stays, with what earlier replies left running. What an old version still says isn't shown, and its questions get a no.
 
+- **Files stay as they are.** Codex has no undo for them: its old setting `undo` still exists, but does nothing. Editing a message says "Changed files stay changed", and the list of permissions names our **Changes** tab, which can undo what was changed in a file of a Git project.
+
 Replies from before this was built have no place, so only the first message of such a thread can be edited, and everything after the next message.
+
+**Outside of this app.** `codex resume` in a terminal goes on with the same conversation, and Escape, Escape and Enter there go back in it (`thread/revert`). Tried with the real terminal of 0.180.0 in the box.
+
+- **The thread still shows everything,** because it is our own copy. Codex doesn't remember what was cut, and it can't be brought back. So when Codex goes on with a conversation after a start, we compare its list of turns with the places of our replies. A card before the next reply says "Codex doesn't remember the last 2 replies", and how many messages it has that the thread doesn't show. If only something was added, it says "Codex's conversation went on outside of this app". Each is said once.
+- **An earlier message can still be edited.** If it was cut as well, the copy goes up to our reply before it, if Codex still has that one.
+- **Only one program at a time can have a conversation.** A second one is refused with "already has an active writer". So a message of ours can fail with "This conversation is open in another program, such as Codex's own terminal. Close it there, wait a minute, and try again". The minute is there because Codex's terminal uses a program in the background, which lets go after 60 seconds (`thread_unload_delay_secs`).
+- **The other way round** Codex's terminal is refused as long as our program for the thread runs: 10 minutes after the last reply, or what the entry says. Copies can be made at any time.
+- Not built: showing the messages from there in our thread.
 
 ### The limits of the plan
 
@@ -465,7 +482,6 @@ Not used yet, the most useful first:
 
 | What | Cost |
 |---|---|
-| Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
 | Login with a link and a code | Medium, and it needs a real login to try |
 | Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
 | State and login of MCP servers | Medium: a page in Settings |
@@ -489,7 +505,7 @@ Summaries of its thinking and its plan are shown already.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
-- **Later:** steering, and the login with a link and a code.
+- **Later:** the login with a link and a code.
 - **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
 - **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 
