@@ -1,6 +1,13 @@
 # Start at login
 
-Status: a plan, 2026-12-27. Nothing is built. Tried on one Mac without loading anything. Everything about Linux is from its documentation.
+Status: decided on 2026-12-27. **Most of this is not built, and this page says why.** Two parts are:
+
+- **The data folder that isn't there.** A server never makes a chosen one at a start, says which is missing, and goes on when it is back. See [storage](../architecture/storage.md#when-the-data-folder-isnt-there).
+- **Keep running after logout,** a line of a machine in Settings > Machines. It shows `loginctl enable-linger NAME`, runs it only on a click, and has the way back with `loginctl disable-linger NAME`. If the machine refuses, it shows the same with `sudo`.
+
+That line is shown only where `systemd` really ends a user's programs at logout (`KillUserProcesses=yes`), because elsewhere our server stays anyway and lingering would change nothing. It counts from the server's next start: the one that runs still belongs to the login. The next is started by `connect` through `systemd-run --user --scope`. This was tried only with a pretended `loginctl`.
+
+There is no file for `launchd` or `systemd`, and no word `login`. What follows is the plan as it was. It was tried on one Mac without loading anything, and everything about Linux is from its documentation.
 
 ## What it is worth
 
@@ -156,15 +163,10 @@ A server was started as `launchd` would do it: from `/`, with a bare environment
 
 ## Steps
 
-1. The data folder that isn't there, by itself, because it counts today.
+1. The data folder that isn't there, by itself, because it counts today. **Done.**
 2. The word `login`, the two files, and reading them back. Tests with a temporary home and pretended `launchctl`, `systemctl` and `loginctl`.
 3. The line and the question in Machines, with one test from the app's own click through a real server.
 4. `docs/testing-by-hand.md`: login, logout and restart on a Mac and on Linux.
-
-## Questions
-
-1. All of it, or only lingering for Linux?
-2. Step 1 now, before the rest?
 
 ## Sources
 

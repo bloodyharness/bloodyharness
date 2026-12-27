@@ -55,7 +55,7 @@ Built on the server's side, and [fast enough without an index](../architecture/c
 
 ## Start at login
 
-Planned in [its own page](start-at-login.md), which also says why it is worth less than it seems.
+Not built, except for **Keep running after logout**. [Its own page](start-at-login.md) says why.
 
 **Value.** A remote server is ready after a restart, and isn't ended when you log out.
 
