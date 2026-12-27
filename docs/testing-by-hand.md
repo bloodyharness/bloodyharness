@@ -568,6 +568,21 @@ Settings > Permissions > Sandbox. It is off at first.
 - [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
 - [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
 
+## New: a data folder that isn't there
+
+Use a folder that you don't need, not the one with your threads.
+
+- [ ] Settings > General > Data folder: type `~/bh-disk/chat`. Without `~/bh-disk` it says that this isn't there. Make `~/bh-disk` and save again. The folder is there at once.
+- [ ] Stop the server, start the app again and write a message. Then rename `~/bh-disk`. After about 10 seconds the app names the folder and says that its disk may not be connected. Nothing new is at the old place.
+- [ ] **Try again** says the same. Rename it back: after a few seconds your thread is there, without a click.
+- [ ] Rename it once more, and take another folder with **Choose another folder…**. Afterwards, leave the field in Settings blank for the usual folder, and restart the server.
+
+## New: work goes on after a logout (Linux)
+
+- [ ] Settings > Machines. A Linux machine that ends your programs at logout has the line **Keep running after logout…**. Others don't. `loginctl show-user -p KillUserProcesses` there says `yes` or `no`.
+- [ ] It shows the command. **Run it** changes the line to **Keeps running after logout**, and there **Stop this** takes it back.
+- [ ] With it on, stop the server of that machine, connect again, start a long reply, and quit the app. After a minute the reply is complete. *This has never been tried on a real machine.*
+
 ## Not in this version
 
 A terminal doesn't open links that a program hides behind other words.

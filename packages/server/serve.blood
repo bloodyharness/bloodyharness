@@ -31,8 +31,8 @@ struct Running {
 /// The caller must hold the data folder's lock. That is what makes it safe to remove a socket file
 /// left behind by a crash.
 ///
-/// `watcher` does what is asked through `list`.
-pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.sync.Shared<std.sync.Mutex<tools.WatchList>>) needs { Services, tools.SystemCalls, terminals.Programs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, protocol.Error } {
+/// `watcher` does what is asked through `list`. True when it is to be called again, with the folders found anew.
+pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.sync.Shared<std.sync.Mutex<tools.WatchList>>) -> bool needs { Services, tools.SystemCalls, terminals.Programs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Signals, std.sys.Process } fails { std.sys.IoError, protocol.Error } {
     // First, so that on Linux every later thread leaves these signals to the loop.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { std.sys.Signals.close(move signals) ?? () }
@@ -52,6 +52,9 @@ pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.
     std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER, std.sys.Interest.of(.Readable))?
     let socket = file_at(path)
     let look_at = std.sys.Clock.now() + SOCKET_LOOK_NS
+    // The task that looks at the data folder. It isn't work that keeps a server from being idle.
+    let looking: Option<u64> = .None
+    let looks = false
 
     // Cleaning up after a killed server doesn't wait for the first client.
     core.waker.wake()
@@ -71,7 +74,8 @@ pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.
         let tasks = Vec.new_linear<Running>()
         let running = true
         while running {
-            let idle = connections.all.is_empty() && tasks.len() <= core.resting_terminals() + core.waiting_harnesses()
+            let resting = core.resting_terminals() + core.waiting_harnesses() + (if looking.is_some() { 1 } else { 0 })
+            let idle = connections.all.is_empty() && tasks.len() <= resting
             let deadline: Option<u64> = if stopping_since.is_some() { .Some(std.sys.Clock.now() + STOP_TICK_NS) } else if idle { idle_deadline(core.settings(), idle_since, served) } else { .None }
             wait(mut poller, mut events, if connections.more { .Some(0) } else { earliest(.Some(look_at), earliest(deadline, core.flush_at())) })
             let now = std.sys.Clock.now()
@@ -85,6 +89,8 @@ pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.
             // because we hold the data folder. If this fails, it is tried again.
             if now >= look_at {
                 look_at = now + SOCKET_LOOK_NS
+                // A disk that has gone may take long to answer.
+                looks = looking.is_none() && stopping_since.is_none()
                 if stopping_since.is_none() && file_at(path) != socket {
                     let again: Option<std.os.Fd> = try open_listener(path)
                     if move again is .Some(new) {
@@ -121,16 +127,20 @@ pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.
             }
             for number in finished.with({ mut f => std.mem.take(mut f) }) {
                 if tasks.find_index({ r => r.number == number }) is .Some(i) { if tasks.try_remove(i) is .Some(r) { r.join() } }
+                if looking == .Some(number) { looking = .None }
             }
 
-            if !connections.all.is_empty() || tasks.len() > core.resting_terminals() + core.waiting_harnesses() { idle_since = now }
+            if !connections.all.is_empty() || tasks.len() > core.resting_terminals() + core.waiting_harnesses() + (if looking.is_some() { 1 } else { 0 }) { idle_since = now }
+            let kills = stopping_since is .Some(since) && !killing && now >= since + KILL_NS && core.has_tools_at_work()
+            // One `fork` for both, because the compiler refuses one more in here.
+            if kills || (looks && stopping_since.is_none()) {
+                let number = next_task
+                next_task += 1
+                if kills { killing = true } else { looking = .Some(number) }
+                tasks.push_linear(Running { number, task: fork { kill_or_look(core, kills, number, finished) } })
+            }
+            looks = false
             if stopping_since is .Some(stopped) {
-                if !killing && now >= stopped + KILL_NS && core.has_tools_at_work() {
-                    killing = true
-                    let number = next_task
-                    next_task += 1
-                    tasks.push_linear(Running { number, task: fork { kill_commands(core, number, finished) } })
-                }
                 if saved_since.is_none() && core.has_ended() { saved_since = .Some(now) }
                 let done = saved_since is .Some(saved) && (connections.are_settled(core) || now >= saved + GOODBYE_NS)
                 if done && tasks.is_empty() { running = false }
@@ -142,6 +152,7 @@ pub fn serve(path: str, folders: Folders, mut watcher: tools.Watcher, list: std.
         for r in move tasks { r.join() }
         watcher.turn(list)
     }
+    core.begins_again()
 }
 
 /// Saves every reply for the last time.
@@ -153,8 +164,9 @@ priv fn end_replies(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>)
     core.waker.wake()
 }
 
-priv fn kill_commands(core: Core, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { Services } {
-    core.kill_commands()
+/// Kills the commands that still run while the server stops, or looks after the data folder.
+priv fn kill_or_look(core: Core, kills: bool, number: u64, finished: std.sync.Mutex<Vec<u64>>) needs { Services } {
+    if kills { core.kill_commands() } else { core.look_at_data() }
     finished.with({ mut f => f.push(number) })
     core.waker.wake()
 }
