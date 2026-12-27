@@ -1,0 +1,266 @@
+/// Going back with the files that a harness changed. It only says what it did. Whether a file still is as it left it,
+/// and what is written, is decided here, file by file: see `docs/phases/harnesses.md`.
+///
+/// The conversation isn't touched. For the harness, a file that was put back is one that the user changed.
+namespace server
+
+/// Larger ones aren't looked at for their line ends.
+priv const MAX_FOR_LINES: u64 = 33554432
+/// How many other threads are named.
+priv const MAX_NAMED: u64 = 20
+
+priv bundle UndoNeeds = { protocol.Store, protocol.OtherHarnesses, protocol.Tools, std.sys.Fs, std.sys.Clock, std.sys.Random }
+
+/// The hash of a file and whether it may be run, as in [[protocol.KeptFile]].
+fn file_mark(now: tools.FileNow) -> str { if now is .File { hash, runs, .. } { "$hash${if runs { "x" } else { "" }}" } else { "" } }
+
+/// Whether a file is as the harness said. Git can keep a text with other line ends than the file has.
+priv fn is_as(path: str, now: tools.FileNow, wanted: Option<protocol.HarnessText>) -> bool needs { std.sys.Fs } {
+    match (now, wanted) {
+        (.Nothing, .None) => true
+        (.File { hash, runs, .. }, .Some(w)) => runs == w.runs && (w.hash.is_empty() || hash == w.hash || plain_hash(path) == Option.Some(w.hash.clone()))
+        _ => false
+    }
+}
+
+/// The hash of a text with Windows line ends as it would be without them.
+priv fn plain_hash(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = small_text(path) ?? return .None
+    if text.contains("\r\n") { .Some(tools.git_hash_of(std.bytes.of_str(text.replace("\r\n", "\n")))) } else { .None }
+}
+
+priv fn small_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .File) || st.len > MAX_FOR_LINES { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    text
+}
+
+/// The old text with the line ends that the file has now, because Git may have left them out.
+fn with_lines_of(old: str, now: str) -> str {
+    let ends = std.bytes.count_byte(now, '\n')
+    if ends == 0 || std.text.count(now, "\r\n") != ends || old.contains("\r") { return old.clone() }
+    old.replace("\n", "\r\n")
+}
+
+/// What to say about a file. `.None` if it is already as it was before.
+priv fn file_before(folder: str, f: protocol.HarnessFile) -> Option<protocol.FileBefore> needs { std.sys.Fs } {
+    let path = std.path.join(folder, f.path)
+    let now = tools.file_now(path)
+    let cant = f.cant
+    if now is .Odd { cant = .Some(.Special) }
+    if cant.is_none() && !(f.before is .Some(b) && b.hash.is_empty()) && is_as(path, now, f.before) { return .None }
+    // Without its text, a file that only got the right to be run has to be there.
+    if cant.is_none() && now is .Nothing && f.before is .Some(b) && b.text.is_none() { cant = .Some(.Unclear) }
+    if cant.is_none() && f.before is .Some(b) && b.hash.is_empty() && now is .File { runs, .. } && runs == b.runs { return .None }
+    let step: protocol.FileStep = if f.before.is_none() { .Goes } else if now is .Nothing { .ComesBack } else { .Changes }
+    .Some(protocol.FileBefore { path: f.path.clone(), step, changed_since: cant.is_none() && (f.touched || !is_as(path, now, f.after)), cant, now: file_mark(now) })
+}
+
+/// The folder in which a harness works, and what it did there since this message.
+priv struct Since { place: files.Place, folder: str, changes: protocol.HarnessChanges, unknown: u64, from: i64, to: i64 }
+
+priv fn Core.changes_since(core: Core, thread: protocol.Thread, message_id: str) -> Since needs { UndoNeeds } fails { protocol.Error } {
+    let entry = usable_harness(thread.account_id)?
+    if !tells_changes(entry) { fail error(.Invalid, if entry.is_opencode() { "This needs \"Connect through: OpenCode's own server\", in Settings under Harnesses" } else { "This harness doesn't say what it changed" }) }
+    let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
+    let at = shown_message(thread, message_id, .User)?
+    let places: Vec<protocol.HarnessPlace> = []
+    let unknown = 0u64
+    let to = thread.messages[at].created_at
+    for m in thread.messages[at + 1..thread.messages.len()] {
+        if m.role != .Assistant { continue }
+        to = m.created_at + (if m.stats is .Some(s) { s.total_ms } else { 0 }).to_i64()
+        if m.place is .Some(p) && !p.first.is_empty() && !p.last.is_empty() { places.push(p.clone()) } else if !m.parts.is_empty() { unknown += 1 }
+    }
+    let changes = if places.is_empty() { protocol.HarnessChanges {} } else {
+        let id = thread.id.clone()
+        protocol.OtherHarnesses.changes(core.harness_start(entry, project.path)?, id, places, core.slow_cancel.token(), { program => core.note_program(id, program) })?
+    }
+    Since { place: core.files_of(project.id)?, folder: project.path.clone(), changes, unknown, from: thread.messages[at].created_at, to }
+}
+
+priv fn Core.check_rests(core: Core, id: str) fails { protocol.Error } {
+    if core.state.with({ mut s => s.find(id).is_some() || s.find_idle(id).is_some() || s.loose.contains(id) }) { fail error(.Busy, "This thread is still working") }
+}
+
+fn Core.look_back(core: Core, work: Work, id: str, message_id: str) needs { UndoNeeds } fails { protocol.Error } {
+    core.check_rests(id)?
+    let thread = core.current_thread(id)?
+    let since = core.changes_since(thread, message_id)?
+    let found: Vec<protocol.FileBefore> = []
+    for f in since.changes.files { if file_before(since.folder, f) is .Some(b) { found.push(b) } }
+    found.sort_by({ a, b => a.path.cmp(b.path) })
+    core.answer(work, .FilesBefore { before: protocol.FilesBefore { files: found, no_git: since.changes.no_git, unknown: since.unknown, others: others_at_work(thread, since.from, since.to) } })
+}
+
+/// The threads of the same project that wrote a reply in this time.
+fn others_at_work(t: protocol.Thread, from: i64, to: i64) -> Vec<str> needs { protocol.Store } {
+    let found: Vec<str> = []
+    for s in protocol.Store.thread_summaries() {
+        if s.id == t.id || s.project_id != t.project_id || s.updated_at < from || found.len() >= MAX_NAMED { continue }
+        let other = try protocol.Store.thread(s.id)
+        let .Ok(o) = other else { continue }
+        if o.messages.any({ m => wrote_in(m, from, to) }) || o.branches.any({ b => b.messages.any({ m => wrote_in(m, from, to) }) }) { found.push(if o.title.is_empty() { "New thread" } else { o.title.clone() }) }
+    }
+    found
+}
+
+priv fn wrote_in(m: protocol.Message, from: i64, to: i64) -> bool { m.role == .Assistant && m.created_at <= to && m.created_at + (if m.stats is .Some(s) { s.total_ms } else { 0 }).to_i64() >= from }
+
+// ------------------------------------------------------------------ writing
+
+/// A file that is about to be put back. `text_in` is a file of ours with the text for it.
+priv struct Putting { kept: protocol.KeptFile, version: Option<str>, text_in: Option<str>, runs: Option<bool> }
+
+fn Core.put_files_back(core: Core, work: Work, id: str, message_id: str, chosen: Vec<protocol.FileSeenNow>) needs { UndoNeeds } fails { protocol.Error } {
+    core.check_rests(id)?
+    let since = core.changes_since(core.current_thread(id)?, message_id)?
+    core.hold(id)
+    defer core.let_go(id)
+    // It may have begun to work while the harness was asked.
+    core.check_rests(id)?
+    let thread = load_thread(id)?
+    let results: Vec<protocol.FileResult> = []
+    let plan: Vec<Putting> = []
+    let entry = new_id("b")?
+    let folder = std.path.join(protocol.Store.kept_files(id)?, entry)
+    try { std.sys.Fs.create_dir_mode(folder, 0o700)?; std.sys.Fs.create_dir_mode("$folder/trash", 0o700)? } catch { e => fail error(.Storage, "The server can't keep copies of the files: ${e.kind.message()}") }
+    errdefer { std.sys.Fs.remove_tree(folder) ?? () }
+    for c in chosen {
+        if plan.any({ p => p.kept.path == c.path }) || results.any({ r => r.path == c.path }) { continue }
+        let planned = try plan_file(since, folder, c, plan.len())
+        match planned { .Ok(.Some(p)) => plan.push(p.clone()), .Ok(.None) => results.push(protocol.FileResult { path: c.path.clone(), outcome: .Changed }), .Err(e) => results.push(protocol.FileResult { path: c.path.clone(), outcome: .Failed { message: e.message.clone() } }) }
+    }
+    let back = protocol.FilesBack { id: entry, at: wall_ms(), files: [p.kept.clone() for p in plan] }
+    // First, so that nothing that is replaced is ever without a way back.
+    if !plan.is_empty() { thread.files_back.push(back.clone()); protocol.Store.save_thread(thread)? }
+    for p in plan {
+        let (outcome, touched) = put_one(since.place, folder, p, .In { at: "$folder/${p.kept.copy}" })
+        let copy = "$folder/${p.kept.copy}"
+        if !touched {
+            back.files.retain({ f => f.path != p.kept.path })
+            if !p.kept.copy.is_empty() { std.sys.Fs.remove(copy) ?? () }
+        // With the same text nothing was replaced, and so nothing copied. Then the new text is the old one too.
+        } else if !p.kept.copy.is_empty() && p.text_in is .Some(same) && !(std.sys.Fs.exists(copy) ?? true) { std.sys.Fs.rename(same, copy) ?? () }
+        results.push(protocol.FileResult { path: p.kept.path.clone(), outcome })
+    }
+    for i in 0..plan.len() { std.sys.Fs.remove("$folder/$i.new") ?? () }
+    std.sys.Fs.remove_tree("$folder/trash") ?? ()
+    if back.files.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
+    if !plan.is_empty() { keep_back(mut thread, back)? }
+    core.told_of_files(work, thread, results)
+}
+
+/// `.None` when it isn't as the user saw it any more.
+priv fn plan_file(since: Since, folder: str, c: protocol.FileSeenNow, i: u64) -> Option<Putting> needs { std.sys.Fs } fails { protocol.Error } {
+    let .Some(f) = since.changes.files.find({ f => f.path == c.path }) else { return .None }
+    let path = std.path.join(since.folder, f.path)
+    let now = tools.file_now(path)
+    if now is .Odd || file_mark(now) != c.now { return .None }
+    if f.cant.is_some() { fail error(.Invalid, "It can't be put back") }
+    let version = if now is .File { version, .. } { Option<str>.Some(version.clone()) } else { Option<str>.None }
+    let kept = protocol.KeptFile { path: f.path.clone(), was: file_mark(now), copy: if version.is_some() { "$i" } else { "" } }
+    let .Some(b) = f.before else { return .Some(Putting { kept, version, text_in: .None, runs: .None }) }
+    let text_in = "$folder/$i.new"
+    if b.text is .Some(text) {
+        let whole = if small_text(path) is .Some(there) { with_lines_of(text, there) } else { text.clone() }
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(text_in), .CreateNew, 0o600)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, whole)?
+        } catch { e => fail error(.Storage, "The server can't keep the old text: ${e.kind.message()}") }
+        kept.left = "${tools.git_hash_of(std.bytes.of_str(whole))}${if b.runs { "x" } else { "" }}"
+        return .Some(Putting { kept, version, text_in: .Some(text_in), runs: .Some(b.runs) })
+    }
+    // Only the right to be run is different, so the text is its own.
+    let .File { hash, .. } = now else { return .None }
+    kept.left = "$hash${if b.runs { "x" } else { "" }}"
+    if copy_file(path, text_in) != version { return .None }
+    .Some(Putting { kept, version, text_in: .Some(text_in), runs: .Some(b.runs) })
+}
+
+/// Copies a file into a new one, and answers the version that this was.
+priv fn copy_file(from: str, to: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(to), .CreateNew, 0o600) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let whole = true
+    let version = tools.read_version(from, { piece => if (try std.sys.Fs.write_all(fd, piece)).is_err() { whole = false } })
+    if !whole || (try std.sys.Fs.sync(fd, .Stable)).is_err() { return .None }
+    version
+}
+
+/// What came of it, and whether the file may be another one now. One that goes, goes into the Trash, where there is
+/// one, besides our copy.
+priv fn put_one(place: files.Place, folder: str, p: Putting, keep: protocol.KeepCopy) -> (protocol.FileOutcome, bool) needs { protocol.Tools, std.sys.Fs } {
+    try {
+        let work = protocol.FileToPutBack { path: p.kept.path.clone(), now: p.version.clone(), text_in: p.text_in.clone(), runs: p.runs, keep: keep.clone() }
+        if p.text_in.is_none() && p.version.is_some() {
+            if keep is .In { at } { if copy_file(std.path.join(place.root, p.kept.path), at) != p.version { std.sys.Fs.remove(at) ?? (); return (.Changed, false) } }
+            work.keep = .Trash { folder: "$folder/trash" }
+        }
+        let done = protocol.Tools.put_back(files.tool_place(place), place.own, work)?
+        if done is .NoTrash { work.keep = .Nothing; done = protocol.Tools.put_back(files.tool_place(place), place.own, work)? }
+        match done {
+            .Done { .. } => (.Done, true)
+            .Changed => (.Changed, false)
+            .NoTrash => (.Failed { message: "It couldn't be put into the Trash, and stays" }, false)
+            .Unsure { message } => (.Failed { message: "It isn't clear whether it was put back: $message" }, true)
+        }
+    } catch { e => (.Failed { message: "Nothing was done to it: ${e.message}" }, false) }
+}
+
+/// Whether our copy of a file is still what it was. Its name came from a file of ours, so it is looked at too.
+priv fn is_whole_copy(folder: str, f: protocol.KeptFile) -> bool needs { std.sys.Fs } {
+    let number: Option<u64> = try std.num.parse_u64(f.copy)
+    number.is_some() && tools.file_now("$folder/${f.copy}") is .File { hash, .. } && f.was.starts_with(hash)
+}
+
+/// Saves what can still be brought back.
+priv fn keep_back(mut thread: protocol.Thread, back: protocol.FilesBack) needs { protocol.Store } fails { protocol.Error } {
+    thread.files_back.retain({ b => b.id != back.id })
+    if !back.files.is_empty() { thread.files_back.push(back.clone()) }
+    protocol.Store.save_thread(thread)?
+}
+
+priv fn Core.told_of_files(core: Core, work: Work, thread: protocol.Thread, results: Vec<protocol.FileResult>) {
+    core.state.with({ mut s =>
+        s.touch_project(thread.project_id.clone())
+        s.answer(work, .FilesPutBack { results: results.clone() })
+        s.emit(.ThreadRewritten { thread_id: thread.id.clone() })
+    })
+    core.waker.wake()
+}
+
+fn Core.bring_files_back(core: Core, work: Work, id: str) needs { UndoNeeds } fails { protocol.Error } {
+    core.hold(id)
+    defer core.let_go(id)
+    core.check_rests(id)?
+    let thread = load_thread(id)?
+    if thread.files_back.is_empty() { fail error(.NotFound, "There is nothing to bring back any more") }
+    let back = thread.files_back[thread.files_back.len() - 1].clone()
+    if !is_id(back.id) { fail error(.NotFound, "There is nothing to bring back any more") }
+    let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
+    let place = core.files_of(project.id)?
+    let folder = std.path.join(protocol.Store.kept_files(id)?, back.id)
+    std.sys.Fs.create_dir_mode("$folder/trash", 0o700) ?? ()
+    let results: Vec<protocol.FileResult> = []
+    for f in back.files.clone() {
+        let now = tools.file_now(std.path.join(project.path, f.path))
+        let mark = file_mark(now)
+        let copy = "$folder/${f.copy}"
+        let outcome: protocol.FileOutcome = if now is .Odd { .Changed } else if mark == f.was { .Done } else if mark != f.left { .Changed }
+            else if !f.was.is_empty() && !is_whole_copy(folder, f) { .Failed { message: "Its copy is damaged or gone" } }
+            else {
+                let version = if now is .File { version, .. } { Option<str>.Some(version.clone()) } else { Option<str>.None }
+                let was_there = !f.was.is_empty()
+                put_one(place, folder, Putting { kept: f.clone(), version, text_in: if was_there { .Some(copy) } else { .None }, runs: if was_there { .Some(f.was.ends_with("x")) } else { .None } }, .Nothing).0
+            }
+        if outcome == .Done { back.files.retain({ k => k.path != f.path }) }
+        results.push(protocol.FileResult { path: f.path.clone(), outcome })
+    }
+    std.sys.Fs.remove_tree("$folder/trash") ?? ()
+    keep_back(mut thread, back)?
+    if back.files.is_empty() { std.sys.Fs.remove_tree(folder) ?? () }
+    core.told_of_files(work, thread, results)
+}

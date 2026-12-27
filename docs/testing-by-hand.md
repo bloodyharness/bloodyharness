@@ -242,6 +242,7 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
 - [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
+- [ ] **Going back with the files:** in a folder with a Git repository, let OpenCode change one file, make another and delete a third. Change one of them yourself. Point at your message and choose the arrow, "Go back to here with the files". The list has all three, and yours isn't ticked. Put the others back: the app says what came of each, and the new file is in the Trash. Then **Bring back replaced files** in the thread's menu. In a folder without Git it says that there is nothing to put back.
 - [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
 
 ## New: the project's files
@@ -390,7 +391,12 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Paste a part of the screen (⌃⇧⌘4, then ⌘V). A tile shows it small, with its size.
 - [ ] Add a photo with the paperclip. The tile says "made smaller", and a photo taken upright stands upright.
 - [ ] Send it. It stands above your message. A click shows it large, and Esc or a click beside it closes it. Save it.
-- [ ] Add an iPhone photo (HEIC). The tile says to save it as JPEG first.
+- [ ] Add an iPhone photo (HEIC). On macOS it shows like any other picture, the right way up, and the model sees it. On Linux the app says to save it as JPEG first.
+- [ ] Add a PDF. The tile shows its first page and how many there are. Ask about something on a later page.
+- [ ] A click on the PDF in the message shows the first page large, and **Save as…** saves the whole file.
+- [ ] Add a PDF with a password: it is refused.
+- [ ] Choose a model of Ollama with a PDF in the box. Send is refused with the reason, and **Use text** puts the text in its place. A scan has none, and the app says so.
+- [ ] On Linux, with `poppler-utils` and `bwrap` installed, the same with a written path. Without them the PDF is sent all the same, with a plain tile.
 - [ ] Drag a picture from the files panel onto the conversation, or choose "Add to message" in its menu. It is a tile then. A folder only gives its name.
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
@@ -487,6 +493,68 @@ You need another machine. Tests can't log in with a real password.
 - [ ] Every sign is there: the arrows of the menus in the header, ⋯ and + in the thread list, the crosses that close something, the arrows of folders, the ticks in Settings and the stars of models. No empty boxes.
 - [ ] Shortcuts are words, such as Ctrl+Enter.
 - [ ] A reply with `→ ✓ ★ 漢字`: which of them show? `fc-list | grep -c DejaVuSans.ttf` says whether the font is there that helps out. `sudo apt install fonts-dejavu-core` adds it.
+
+## New: containers
+
+Nobody has tried this with a real Docker or Podman yet, only with a pretend one. **The first three decide whether containers may be called ready.** They need Docker (Desktop, OrbStack or Colima). For Podman write `podman` in place of `docker`.
+
+**1. Two kinds of Linux on this Mac.** In a terminal:
+
+```sh
+docker volume create bh-data
+docker run -d --name bh-debian -v bh-data:/data debian sleep infinity
+docker run -d --name bh-alpine alpine sleep infinity
+docker exec bh-debian sh -c "apt-get update && apt-get install -y ca-certificates"
+```
+
+- [ ] "Add a project…" > "A container…" lists `bh-debian` and `bh-alpine`. *Wrong: "There is no Docker or Podman", although `docker ps` works in a terminal.*
+- [ ] Choose `bh-debian`. The question offers `/data, a volume` first and `~, in the container` second. *Wrong: no volume in the list, or a note about certificates.*
+- [ ] Choose `~`, then Install. It says that your threads would be lost, and nothing is installed until "Install anyway". Take `/data` instead.
+- [ ] Choose a folder, add an account, and chat. Close the app, open it again: the thread is there and goes on. *Wrong: "The server can't run", or an empty list.*
+- [ ] `docker exec bh-debian ls /data/.bloodyharness` lists `bin` and `data`.
+- [ ] The same with `bh-alpine`. It has no volume, so only `~` and "Another folder" are offered.
+
+**2. A cut connection.** Start a long reply in `bh-debian`, then:
+
+```sh
+pkill -f "exec -i.*bloodyharness"
+docker top bh-debian
+```
+
+- [ ] The app says "Reconnecting…" and connects again within a minute. The reply is whole. *Wrong: it ends in the middle. Then our server ended with the connection.*
+- [ ] `docker top` shows `bloodyharness-server` once as the server, and `bloodyharness-server connect` once for each app that is connected. Wait a minute and look again. *Wrong: more `connect` lines after each cut. They are bridges that stayed behind, and with them the server never ends when idle. Write down how many cuts and how many lines.*
+- [ ] Close the app during a reply, wait, and open it. The reply is whole.
+- [ ] The same with Podman, if you have it.
+
+**3. On a Linux machine over SSH.** On that machine, with a user who may use Docker:
+
+```sh
+docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
+```
+
+- [ ] "A container…" > "Another machine…", enter the address. The list has `bh-far`. The machine itself doesn't show in the list on the left, and `~/.bloodyharness` isn't made on it.
+- [ ] Install, chat, and turn the network off and on during a reply. It is whole afterwards. Then `docker top bh-far` on that machine, as in 2. *Wrong: a `connect` line for a connection that is long gone.*
+- [ ] The same through a machine in between, if you have one.
+- [ ] A user who may not use Docker: "The containers can't be looked at", with Docker's own words below it.
+
+- [ ] `docker stop bh-far`: the app says "bh-far doesn't run" and never starts it. After `docker start bh-far` it connects by itself.
+- [ ] Machines > "Only for its containers" shows and hides the machine around them.
+
+**Afterwards**, if you want to remove all of it with its threads:
+
+```sh
+docker rm -f bh-debian bh-alpine && docker volume rm bh-data
+```
+
+## New: a sandbox for commands (macOS)
+
+Settings > Permissions > Sandbox. It is off at first.
+
+- [ ] "In the project" shows three more choices. Ask a model in a project to run `touch ~/bh-test`. The question says "in the sandbox". After "Allow", it fails, and the model says that it ran in a sandbox. *Wrong: the file is there.*
+- [ ] Again, with "Run outside of the sandbox". The file is there. Remove it.
+- [ ] Let the model build and test a project of yours, commit, and `git fetch` over SSH. *Wrong: something fails that you think should work. Please say which program.*
+- [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
+- [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
 
 ## Not in this version
 

@@ -27,6 +27,8 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Difficulty.** Medium to large. macOS has `sandbox-exec`, which works but is marked as deprecated. Linux has namespaces, Landlock and tools such as bubblewrap. Compilers and package managers need caches and the network, so every project needs its own exceptions, and a sandbox that is too strict gets switched off. Start with one rule: write only in the project and in temporary folders, and don't read our own folder. Decide the network separately.
 
+**Built for our own commands on macOS:** [what it does, and what it doesn't stop](sandbox.md). Linux is left.
+
 ## Token and cost tracking
 
 **Value.** You see what a thread costs before it surprises you.
@@ -45,7 +47,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Value.** Ask about a screenshot, a PDF or a file that isn't in a project.
 
-**Difficulty.** Each provider has its own format and size limits, some models can't read images, and Blood reports no files dropped on a window. The [design](attachments.md) is written, and nothing is built.
+**Difficulty.** Each provider has its own format and size limits, some models can't read images, and Blood reports no files dropped on a window. Text files, pictures and PDFs are [built](attachments.md). Dropping and files for harnesses are left.
 
 ## Search over threads
 

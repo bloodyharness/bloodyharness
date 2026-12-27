@@ -13,7 +13,7 @@ priv const STALL_NS: u64 = 60000000000u64
 priv const PIECE_BYTES: u64 = 65536u64
 
 /// What is there now.
-struct Found { system: protocol.System, version: Option<Version>, ends_at_logout: bool = false }
+struct Found { system: protocol.System, version: Option<Version>, ends_at_logout: bool = false, container: Option<protocol.ContainerPlan> = .None }
 
 /// What a script on the other machine printed for us, and how it ended.
 priv struct Said { marks: Vec<str>, end: Ending }
@@ -54,10 +54,9 @@ fn not_installed(why: str) -> protocol.Trouble { trouble(.NotInstalled { why: wh
 
 /// Runs a script on the other machine to its end, sending it `input`. Answers with the lines that are ours.
 /// `step` is told how much was sent and what came, and ends everything by answering true.
-priv fn run_there(target: Target, asker: Asker, input: [u8], step: |u64, Vec<str>| -> bool) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
+priv fn run_there(target: Target, asker: Asker, input: [u8], step: |u64, Vec<str>| -> bool, most: u64 = MAX_NOISE_BYTES) -> Said needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
     let marks: Vec<str> = []
-    let .Through { command, machines, key } = target else { return Said { marks, end: ending_with("Only through SSH", .Other) } }
-    let host = machines[machines.len() - 1].clone()
+    let .Through { command, machines, key, .. } = target else { return Said { marks, end: ending_with("Only through SSH", .Other) } }
     if bad_key(key) is .Some(end) { return Said { marks, end } }
     let (started, login) = asker.start(target, !asker.is_quiet)
     let child: std.sys.IoChild = match move started { .Ok(c) => move c, .Err(end) => return Said { marks, end } }
@@ -93,8 +92,8 @@ priv fn run_there(target: Target, asker: Asker, input: [u8], step: |u64, Vec<str
         if end.is_some() { break }
         if step(sent, marks) { end = .Some(ending_with("Stopped", not_installed("You stopped it.").problem)) }
         else if got == .Closed { end = .Some(ending_with("The connection ended", .Other)) }
-        else if noise + lines.bytes.len() > MAX_NOISE_BYTES { end = .Some(ending_with("What answers there isn't a shell", .Other)) }
-        else if std.sys.Clock.now() - progress_at > STALL_NS + machines.len() * REACH_SECONDS * 1000000000 { end = .Some(ending_with("No answer", .NoAnswer { machine: host.clone() })) }
+        else if noise + lines.bytes.len() > most { end = .Some(ending_with("What answers there isn't a shell", .Other)) }
+        else if std.sys.Clock.now() - progress_at > STALL_NS + machines.len() * REACH_SECONDS * 1000000000 { end = .Some(ending_with("No answer", if machines.is_empty() { .Other } else { .NoAnswer { machine: machines[machines.len() - 1].clone() } })) }
     }
     if login > 0 { asker.stop(login) }
     let last = wire.close(end ?? ending_with("", .Other), machines)
@@ -106,16 +105,22 @@ priv fn after(marks: Vec<str>, start: str) -> Option<str> {
     .None
 }
 
-priv fn script_target(settings: SshSettings, way: Way, script: str) -> Result<Target, protocol.Trouble> {
-    let command = try { ssh_command(settings, way, script)? } catch { e => return .Err(not_installed(e.message)) }
-    .Ok(.Through { command, machines: way.machines(), key: whole_key(settings, way) })
+priv fn script_target(settings: SshSettings, way: Way, script: str, before: str = "") -> Result<Target, protocol.Trouble> {
+    let command = try { way_command(settings, way, script, before)? } catch { e => return .Err(not_installed(e.message)) }
+    .Ok(.Through { command, machines: way.machines(), key: whole_key(settings, way), has_marks: true })
+}
+
+/// Our script may know better than how it ended.
+priv fn what_went_wrong(way: Way, marks: Vec<str>, end: Ending) -> protocol.Trouble {
+    if way.inside is .Some(i) { for m in marks { if container_problem(m, i.engine) is .Some(p) { return trouble(p, end.trouble.said) } } }
+    end.trouble.clone()
 }
 
 /// Finds out what the machine runs and has.
 fn look_there(settings: SshSettings, way: Way, asker: Asker, stopped: || -> bool) -> Result<Found, protocol.Trouble> needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Random } {
-    let target = match script_target(settings, way, look_script()) { .Ok(t) => t, .Err(why) => return .Err(why) }
+    let target = match (if way.inside.is_some() { script_target(settings, way, "${inside_script()}; ${look_script()}", about_script()) } else { script_target(settings, way, look_script()) }) { .Ok(t) => t, .Err(why) => return .Err(why) }
     let Said { marks, end } = run_there(target, asker, [], { _sent, _marks => stopped() })
-    if after(marks, MARK_DONE).is_none() { return .Err(end.trouble.clone()) }
+    if after(marks, MARK_DONE).is_none() { return .Err(what_went_wrong(way, marks, end)) }
     let name = after(marks, MARK_SYSTEM) ?? ""
     let parts = name.trim().split(" ")
     let known: Option<protocol.System> = if parts.len() == 2 { system_of(parts[0], parts[1]) } else { .None }
@@ -124,7 +129,7 @@ fn look_there(settings: SshSettings, way: Way, asker: Asker, stopped: || -> bool
     let version = Version.parse(said)
     // It runs, and says something that we don't understand. It could be from the future.
     if version.is_none() && !said.is_empty() { return .Err(trouble(.ServerIsNewer, short(one_line(said), 100))) }
-    .Ok(Found { system, version, ends_at_logout: marks.contains(MARK_LEAVES) })
+    .Ok(Found { system, version, ends_at_logout: marks.contains(MARK_LEAVES), container: if way.inside.is_some() { .Some(container_plan(marks)) } else { .None } })
 }
 
 /// What an installation would do, and with which program. Refuses a step back.
@@ -135,6 +140,7 @@ fn plan_there(folder: str, found: Found) -> Result<Program, protocol.Trouble> ne
         program.plan.theirs = .Some(there.text())
     }
     program.plan.ends_at_logout = found.ends_at_logout
+    program.plan.container = found.container.clone()
     .Ok(program)
 }
 
@@ -154,6 +160,6 @@ fn put_there(settings: SshSettings, way: Way, asker: Asker, p: Program, there: O
         .Some("part") => .Some(trouble(.NotInstalled { why: "The file didn't arrive whole. Try again." }, said))
         .Some("run") => .Some(trouble(.CantRun, said))
         .Some("changed") => .Some(trouble(.NotInstalled { why: "Something else changed the server there meanwhile. Try again." }, said))
-        _ => if after(marks, MARK_CHECKING).is_none() { .Some(end.trouble.clone()) } else { .Some(trouble(.NotInstalled { why: "The connection broke at the end, so the new server may or may not be in place. Try again." }, said)) }
+        _ => if after(marks, MARK_CHECKING).is_none() { .Some(what_went_wrong(way, marks, end)) } else { .Some(trouble(.NotInstalled { why: "The connection broke at the end, so the new server may or may not be in place. Try again." }, said)) }
     }
 }

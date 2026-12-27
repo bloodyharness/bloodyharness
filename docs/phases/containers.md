@@ -1,6 +1,6 @@
 # Containers as machines
 
-Status: agreed, 2026-12-27. Being built. No Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
+Status: steps 1 to 4 are built, 2026-12-27, and tested with a pretend `docker` only. Steps 5 and 6 are open. No Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
 
 ## Goal
 
@@ -40,7 +40,7 @@ enum Reach {
         /// ID of the saved machine it runs on, "here" for this computer.
         machine: str
         /// Empty: `docker`, else `podman`, whichever is there.
-        program: str
+        engine: str
         /// Before our own words, such as ["--context", "work"].
         args: Vec<str>
         which: Which
@@ -67,16 +67,16 @@ enum Which {
 **Why the machine is named by its ID.** Its address, key file, jumps and login then have one place. Several containers of one machine share them, and a changed address changes them all.
 
 - The machine must be this computer or one reached by SSH. A container in a container, or behind the user's own command, isn't offered. The own command still does that, as today.
-- Removing a machine that has containers in the list says which ones go with it.
+- Removing a machine that has containers in the list says that the app can't get to them any more.
 - **A machine that is only the way** to its containers needs no server of ours. It gets a switch "Only for its containers", which is on if it was added for one. Then the app doesn't install our server there, doesn't connect to it at the start, and doesn't show it in the list.
 
-**What is run.** On this computer, the program gets its arguments directly, without a shell. Through SSH:
+**What is run.** On this computer, `/bin/sh` runs the same script that goes through SSH, so there is one way to find, compare and enter a container:
 
 ```
 ssh … box  exec /bin/sh -c '… exec docker exec -i <ID> /bin/sh -c "<our script>"'
 ```
 
-The outer part is what we send today. The inner script's `"`, `$` and `` ` `` get a backslash, and our scripts have no backslash of their own. A login shell passes that on unchanged, `fish` too. Into this text go only: an ID of hex digits, a user, a program and arguments, each checked for harmless characters. A name or label never goes in.
+The outer part is what we send today. The inner script's `"`, `$` and `` ` `` get a backslash, and our scripts have no backslash of their own. A login shell passes that on unchanged, `fish` too. Into this text go only: an ID of hex digits, a user, a program and arguments, each checked for harmless characters. A name or label only goes in as numbers, from which `printf` makes the text again.
 
 ## 2. Finding them
 
@@ -108,9 +108,11 @@ After one is chosen, `inspect` with a [template](https://docs.docker.com/referen
 │  + Another machine…                › │   │  old-tests            Paused         │
 │  + A container…                    › │   │                                      │
 │                                      │   │ ▸ Program, user, how to find it again│
-│                            [Cancel]  │   │ [Back]            [Cancel] [Connect] │
+│                            [Cancel]  │   │ [Back]        [Look again]  [Cancel] │
 └──────────────────────────────────────┘   └──────────────────────────────────────┘
 ```
+
+A click on a container goes on at once, as with the machines. One that doesn't run can't be chosen: the app says so and leaves it alone. One that is in the list already opens.
 
 Then come the same steps as for a machine: connecting, installing after a yes, choosing a folder. In the list, the project shows the container's name where a machine's name stands, and the tip says "Container on build-box".
 
@@ -156,7 +158,7 @@ The app notes the last ID and looks again when the user asks or a connection end
 | System | `uname` inside. A container on a Mac is Linux. We have programs for arm64 and x86-64 |
 | libc | None is needed: our Linux servers are linked statically with musl. So Debian and Alpine take the same program |
 | No shell (distroless, scratch) | Not possible. Our script and the models' commands need `/bin/sh`. We say so before anything is sent |
-| Another user than root | The default is the container's own user. For a dev container we offer the [`remoteUser`](https://containers.dev/implementors/spec/) of its label `devcontainer.metadata`. The field "User" takes any other |
+| Another user than root | The default is the container's own user. The [`remoteUser`](https://containers.dev/implementors/spec/) of a dev container isn't read yet. The field "User" takes any other |
 | No home, or none that can be written | Docker [sets `HOME` by the user](https://docs.docker.com/engine/containers/run/), but the folder may not exist or belong to root. We test by writing, and then ask for a folder |
 | [Read-only file system](https://docs.docker.com/reference/cli/docker/container/run/) | Only a writable volume works, and we offer those. A `tmpfs` is [empty after each stop](https://docs.docker.com/engine/storage/), so it isn't offered by itself |
 | Folder that lets no program run (`noexec`) | The trial run fails, and we say that this folder can't hold programs |
@@ -184,10 +186,10 @@ Before installing, one question says everything that matters:
 └──────────────────────────────────────────────────┘
 ```
 
-- **If there is a volume and the user has chosen a place without one, Enter doesn't install.** It leads back to the choice.
+- **If there is a volume and the user has chosen a place without one, the first "Install" doesn't install.** It says what would be lost and puts the keyboard on the volume. Only a second "Install anyway" does. Enter alone never installs there.
 - Without a volume, the second choice is the only one, and the sentence stays. We never add a volume: that needs a new container.
 - Volumes [keep their data](https://docs.docker.com/engine/storage/) when a container is removed. A folder of the host (a bind mount) does too, but our files would then lie among the user's own, perhaps in a repository. It is offered below the volumes, with its path on the host.
-- A volume that two containers share would have two servers on one folder. The lock lets only one win if the lock reaches across containers (to try). So we say it when a mount's source is already used by a container in our list.
+- A volume that two containers share would have two servers on one folder. The lock lets only one win if the lock reaches across containers (to try). We don't say it yet when a mount's source is already used by a container in our list.
 
 **Updates** work as on a machine, with the same switch, and go to the same folder.
 
@@ -201,7 +203,7 @@ Before installing, one question says everything that matters:
 
 **Left-over processes.** A process whose parent has ended belongs to the container's first program. If that isn't an init, it may never collect the ended ones, and each stays in the process list as a "zombie". That would be one for each time our server ends, plus what the models' commands leave behind. [`--init`](https://docs.docker.com/reference/cli/docker/container/run/) is the remedy, and [Podman's default is without](https://docs.podman.io/en/latest/markdown/podman-run.1.html) as well. We can't add it to a running container. So:
 
-- The page of the container says "It has no init. Ended programs may stay in its process list until it restarts." It is a note, not a warning.
+- The question before installing says "It has no init. Ended programs may stay in its process list until it restarts." It is a note, not a warning.
 - If the count matters in practice, the server can be started with `docker exec -d`. Its parent then lies outside of the container. That stays in reserve, because the bridge would have two ways to start a server.
 
 `loginctl` and `systemd-run` don't matter here, and the existing look finds that out by itself.
@@ -221,7 +223,7 @@ As with machines, nothing is copied, neither from this computer nor from the mac
 
 - We run the user's own `docker` with the user's own rights, and never `sudo`. If it isn't allowed, we show its words. We don't advise joining the `docker` group without saying what that means.
 - Only the user's app asks for any of this. No server, model or container can make it run `docker`. A model with a terminal on that machine could always do so, and the permission questions cover that as today.
-- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, the page says so.
+- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, the question before installing says so.
 - Everything a container answers is foreign: names, labels, and what its programs print. It is checked, shortened and shown as plain text, as with machines.
 - We use neither `--privileged` nor root. "User" is empty unless the user fills it in.
 
@@ -240,9 +242,9 @@ As with machines, nothing is copied, neither from this computer nor from the mac
 
 ## 8. Tests
 
-With a pretend `docker`, as there is a pretend `ssh`. Nothing is installed. `BLOODYHARNESS_DOCKER` names it, in development only.
+With a pretend `docker`, as there is a pretend `ssh`. Nothing is installed. No variable is needed for it: the script looks in `PATH` first.
 
-It is a small script with a folder for each container, holding its labels, mounts, state and a home. `ps` and `inspect` answer from that. `exec` checks the ID and runs the rest on this Mac with that folder as `HOME`. So the real server, bridge and installer run in the end-to-end tests. Inside the pretend `ssh` it gives the way through a machine.
+It is `packages/client/fake-docker.pl`, with a folder for each container, holding its labels, mounts, state and a home. `ps` and `inspect` answer from that. `exec` checks the ID and runs the rest on this Mac with that folder as `HOME`. So the real server, bridge and installer run in the end-to-end tests. Inside the pretend `ssh` it gives the way through a machine.
 
 | To prove | How |
 |---|---|
@@ -254,7 +256,7 @@ It is a small script with a folder for each container, holding its labels, mount
 | Each problem | No program, no rights, Docker not running, paused, stopped, no shell, read-only, no certificates |
 | A cut line | The pretend program is killed: the server goes on, the bridge is gone |
 
-**Only a real one shows** the rest. The first, second and fourth decide whether containers may be called ready. Their exact commands will be in [testing by hand](../testing-by-hand.md):
+**Only a real one shows** the rest. The first, second and fourth decide whether containers may be called ready. Their exact commands are in [testing by hand](../testing-by-hand.md#new-containers):
 
 1. A Debian and an Alpine container on this Mac: add, install, chat, close the app, open it again.
 2. Kill the `docker exec` program and break the network of a machine. Then see in the container with `ps` whether the server is there and the bridge is gone. The same with Podman.

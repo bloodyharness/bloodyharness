@@ -20,6 +20,8 @@ The data folder is chosen in this order:
 3. `data_dir` in `~/.bloodyharness/config.json`, which the Settings screen edits.
 4. `~/.bloodyharness/data`.
 
+`BLOODYHARNESS_HOME` names another folder that `.bloodyharness` lies in, instead of the home folder. The app sets it for a server in a container, to have its data in a volume. It has to be a whole path, and development mode doesn't use it.
+
 Development mode is on only when `BLOODYHARNESS_DEV=1`. We don't guess it from finding a `.bloodyharness` folder, because later any opened project could contain one.
 
 The `data_dir` setting lives outside the data folder, since it has to be read before we know where that is. Changing it takes effect when the server restarts and does not move existing files. The Settings screen says so.

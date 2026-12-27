@@ -195,7 +195,7 @@ The table is for the default mode. **In the mode that never asks, only the limit
 - Everything the model reads goes to the provider.
 - Between checking a path and using it, another program could swap a folder for a link. Such a program already runs as you, so we accept this.
 
-A sandbox for commands is the best next step. On macOS, `sandbox-exec` worked in [our test](../reference/experiments.md#files-and-commands), but Apple has deprecated it. Linux needs something different.
+On macOS, commands can be kept in [a sandbox](sandbox.md), if the user turns it on. Linux needs something different.
 
 ## Several threads in one folder
 
