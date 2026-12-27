@@ -531,7 +531,7 @@ Summaries of its thinking and its plan are shown already.
 
 Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and ask for Claude Code is in [its own part](#how-we-connect).
 
-**One setting for each machine,** on the page Permissions: "When a project brings programs for harnesses". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
+**One setting for each machine,** on the page Permissions: "When a project brings programs". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
 
 | Choice | What happens |
 |---|---|
