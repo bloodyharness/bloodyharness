@@ -86,8 +86,9 @@ test "a container that is made anew while we install gets nothing that the user 
                 container(dir, OTHER, "other", []) catch { _ => assert false }
                 let _ = run("echo 'cd \"$dir/containers\"; echo gone >$API/names; echo api >$OTHER/names' >'$dir/containers/ps-$when'")
             }, { dir, fleet => provide { AllServers(fleet) } {
-                assert answer_to(.PlanInstall { server_id: "c1" }) is .Plan { .. }
-                let answer = answer_to(.Install { server_id: "c1" })
+                let .Plan { plan, .. } = answer_to(.PlanInstall { server_id: "c1" }) else { assert false; return }
+                let .Some(inside) = plan.container else { assert false; return }
+                let answer = answer_to(.Install { server_id: "c1", container: inside.id.clone() })
                 std.test.assert_eq("list $when: $answer", has_server(dir, OTHER), false)
             } })?
         }
@@ -153,5 +154,89 @@ test "the home folder is the home folder, whatever the container has set for its
     provide { std.sys.Host } {
         let i = Inside { which: .Name { name: "x" } }
         assert run("${protocol.HOME_VARIABLE}=/elsewhere; export ${protocol.HOME_VARIABLE}; ${i.own_folder()}echo $PROGRAM_THERE | grep -c elsewhere") == "0"
+    }
+}
+
+/// Whether the pretend `docker` was asked to start this one.
+priv fn was_started(dir: str, id: str) -> bool needs { std.sys.Fs } { calls(dir).contains("start $id") }
+
+// The question was about the one that we know. Another of its name may be something else, whose program does something else.
+test "a yes to starting a container never starts another one of the same name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        with_nasty({ dir => container(dir, OTHER, "api", [("state", "exited")]) catch { _ => assert false } }, { dir, fleet => provide { AllServers(fleet) } {
+            // Where our server was the last time.
+            store.save_container("$dir/base", "c1", API) catch { _ => assert false }
+            let answer = answer_to(start_of("api", protocol.HERE_ID))
+            std.test.assert_eq("$answer", was_started(dir, OTHER), false)
+        } })?
+    }
+}
+
+// The user chose a volume, so that nothing is lost with the container, and said yes beforehand to the same again.
+test "our server doesn't go in again without a question where the chosen volume isn't any more" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        for (what, mounts, goes) in [("mounted", true, true), ("not mounted", false, false)] {
+            with_nasty({ _dir => () }, { dir, fleet => provide { AllServers(fleet) } {
+                let folder = "$dir/volume"
+                let _ = run("mkdir -p '$folder'")
+                let all = if mounts { "[{\"Type\":\"volume\",\"Source\":\"/v\",\"Destination\":\"$folder\",\"RW\":true}]" } else { "[]" }
+                container(dir, OTHER, "api", [("mounts", all)]) catch { _ => assert false }
+                let reach: protocol.Reach = .Container { machine: protocol.HERE_ID.clone(), engine: "docker", which: .Name { name: "api" }, folder: folder.clone() }
+                store.save_servers("$dir/base", protocol.ServerList { servers: [saved("c1", reach)] }) catch { _ => assert false }
+                store.save_container("$dir/base", "c1", API) catch { _ => assert false }
+                let answer = answer_to(.Install { server_id: "c1", unasked: true, again: true })
+                std.test.assert_eq("$what: $answer", std.sys.Fs.exists("$folder/.bloodyharness") ?? false, goes)
+            } })?
+        }
+    }
+}
+
+test "a container whose long label isn't in English is offered too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        // One of these is cut within a character.
+        for start in ["", "a"] {
+            with_nasty({ dir => container(dir, OTHER, "big", [("label.devcontainer.config_file", "$start${"\u{e9}".repeat(9000)}")]) catch { _ => assert false } }, { _dir, fleet => provide { AllServers(fleet) } {
+                let answer = answer_to(.ListContainers { machine: protocol.HERE_ID })
+                let .Containers { found, .. } = answer else { std.test.assert_eq("${answer}", 1u64, 0); return }
+                std.test.assert_eq(start, found.any({ c => c.name == "big" }), true)
+            } })?
+        }
+    }
+}
+
+test "how our folder is mounted goes by the innermost mount around it" {
+    let mounts = "[{\"Type\":\"bind\",\"Source\":\"/s\",\"Destination\":\"/data\",\"RW\":true},{\"Type\":\"volume\",\"Source\":\"/v\",\"Destination\":\"/data/own\",\"RW\":true},{\"Type\":\"tmpfs\",\"Source\":\"\",\"Destination\":\"/run\",\"RW\":true}]"
+    let marks: Vec<str> = ["$MARK_MOUNTS$mounts", MARK_INSIDE.clone(), "${MARK_HOME}/root"]
+    let cases: Vec<(str, Option<protocol.PlaceKind>)> = [("/data/own", .Some(.Volume)), ("/data/own/x", .Some(.Volume)), ("/data/owner", .Some(.Shared)), ("/srv", .Some(.Inside)), ("", .Some(.Inside)), ("/run/x", .None)]
+    for (folder, kind) in cases { std.test.assert_eq(folder, "${mounted_in(marks, folder)}", "$kind") }
+}
+
+test "a folder that was in the container goes into the next one too, and one from a volume doesn't" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        for (before, goes) in [("inside", true), ("volume", false), ("", false)] {
+            with_nasty({ dir => container(dir, OTHER, "api", []) catch { _ => assert false } }, { dir, fleet => provide { AllServers(fleet) } {
+                store.save_container("$dir/base", "c1", API, before) catch { _ => assert false }
+                let answer = answer_to(.Install { server_id: "c1", unasked: true, again: true })
+                std.test.assert_eq("$before: $answer", has_server(dir, OTHER), goes)
+                if !goes { assert answer is .Installing { state: .Failed { trouble }, .. } && trouble.problem is .MadeAnew { .. } }
+                let .Plan { plan, .. } = answer_to(.PlanInstall { server_id: "c1" }) else { assert goes; return }
+                let .Some(inside) = plan.container else { assert false; return }
+                assert inside.id == OTHER && inside.mounted_otherwise != goes
+                // Only the one that the user was asked about.
+                if !goes { let _ = answer_to(.Install { server_id: "c1", container: API }); assert !has_server(dir, OTHER) }
+            } })?
+        }
+    }
+}
+
+test "nothing is installed or removed once the list has something else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        with_nasty({ dir => container(dir, API, "api", []) catch { _ => assert false } }, { dir, fleet => provide { AllServers(fleet) } {
+            let was = reach_to(.Name { name: "other" })
+            assert answer_to(.Install { server_id: "c1", reach: .Some(was.clone()) }) is .Refused { .. } && answer_to(.Remove { server_id: "c1", reach: .Some(was.clone()) }) is .Refused { .. }
+            assert answer_to(.Save { server: saved("c1", reach_to(.Name { name: "third" })), was: .Some(was.clone()) }) is .Refused { .. }
+            assert !has_server(dir, API) && store.load_servers("$dir/base").servers.any({ s => s.id == "c1" && s.reach == reach_to(.Name { name: "api" }) }) && calls(dir).is_empty()
+            assert answer_to(.Remove { server_id: "c1", reach: .Some(reach_to(.Name { name: "api" })) }) is .Done { .. }
+        } })?
     }
 }
