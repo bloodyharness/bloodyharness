@@ -75,15 +75,15 @@ What a program reads from the project and then starts something from. "Closed" m
 | What | Who starts it | Without a further question? | In the sandbox |
 |---|---|---|---|
 | `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change. **In "Never asks" nobody asks** | Closed |
-| `.codex` with `config.toml` | Codex | **Yes** (tried with the real one): an MCP server in it ran with the first message. Codex notes the project as trusted by itself when we start a thread there | Closed |
-| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | **Yes** (tried with the real one): MCP servers and plugins ran with the first message | Closed |
-| `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.grok`, `.kimi`, `.copilot`, `.agents` | The other harnesses | Not tried, and not all of these names were checked | Closed by name |
+| `.codex` with `config.toml` | Codex | By itself yes (tried with the real one). [We ask first](harnesses.md#what-a-project-can-make-them-run), also in "Never asks" | Closed |
+| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | By itself yes (tried with the real one): MCP servers and plugins. We ask first, also in "Never asks" | Closed |
+| `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.grok`, `.kimi`, `.copilot`, `.agents` | The other harnesses | We ask first, by their documentation. None was tried | Closed by name |
 | `.vscode`, `.idea`, `.zed` | Editors | Not tried | Closed by name |
 | `.git/config`, `.git/hooks`, `.git/commondir` | Git | Yes | Closed |
 | The desk of a harness in the shared temporary folder: `settings.json`, `instructions.md`, `lock` and the socket `s` | Claude Code runs the program that `settings.json` names for each question | Yes, by its documentation. What it does with a file that changes while it runs wasn't tried with the real one | Closed |
 | Our own files | Our server | Nothing of ours is kept in a project. Our folder holds the settings and the programs for updates | Closed |
 
-**That Codex and OpenCode run what a project names isn't about the sandbox alone:** a project that you have just downloaded does the same with its first thread. For Claude Code we ask first, for these two we don't yet.
+**That Codex and OpenCode run what a project names isn't about the sandbox alone:** a project that you have just downloaded would do the same with its first thread. So [we ask first](harnesses.md#what-a-project-can-make-them-run).
 
 Limits: only right in the project's folder. A harness that you start in a subfolder reads what is there, and so do the worktrees in `.claude/worktrees`, which stay open. If one of these names is a link, what it leads to is open. Downloaded packages have such folders too, so closing them everywhere would break `npm install`.
 
