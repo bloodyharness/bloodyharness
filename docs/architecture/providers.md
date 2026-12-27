@@ -55,7 +55,7 @@ Hosting only changes the address, sign-in, a few extra fields and how models are
 - **Google Cloud** was formerly called Vertex AI. `{host}` depends on the location: `aiplatform.googleapis.com` for `global`, `aiplatform.{us|eu}.rep.googleapis.com` for `us` and `eu`, and `{location}-aiplatform.googleapis.com` for a region. For Gemini, Google documents only `global`; the others are our assumption.
 - **Anthropic's API version** is `2026-10-21`, which no longer accepts `temperature`, `top_p` or `top_k`. If one of those is set, we send the older `2023-06-01` instead, as [Anthropic advises](https://platform.claude.com/docs/en/api/migration-2026-10-21). On Google Cloud the version goes in the request body, and the older one is called `vertex-2023-10-16`.
 - **AWS (Bedrock)** is not in phase 1. Check its sign-in and streaming format first, since they may need more than extra fields.
-- `openai_chat` exists only because many custom servers don't support Responses. **Test connection** tries Responses first, then Chat Completions, and saves what worked. The user can also choose. Until it has been tested, every reply starts with one or two extra small requests to find out.
+- `openai_chat` exists only because many custom servers don't support Responses. **Test** tries Responses first, then Chat Completions, and saves what worked. The user can also choose. Until it has been tested, every reply starts with one or two extra small requests to find out.
 
 ## Sign-in
 
