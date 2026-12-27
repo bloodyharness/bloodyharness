@@ -420,7 +420,7 @@ Replies from before this was built have no place, so only the first message of s
 
 Codex says how much of the user's plan is used in some hours and in a week, in percent, and when that begins anew. We ask once for each program (`account/rateLimits/read`), without waiting for it, and take its news during replies (`account/rateLimits/updated`), which may have only a part. They belong to the entry and not to a thread (`HarnessAbout.limits`).
 
-- Beside the message box: "42% of 5 hours, 9% of the week used". From 80% on it is a warning.
+- Beside the message box: "42% of 5 hours, 9% of the week used". Where that and the context don't fit together, the numbers of tokens go first. From 80% on it is a warning.
 - In **Settings > Harnesses**, with the time when it begins anew.
 - With an API key, or when Codex says nothing, nothing is shown. A time that is over isn't shown either.
 - Limits of something else, such as a single model, aren't shown.
