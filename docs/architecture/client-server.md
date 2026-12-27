@@ -170,7 +170,7 @@ The server ships in SDKs and runs on remote machines, so small and instant are r
 
 | | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Program size, for each system | 10 MB, which is 10,000,000 bytes, raised by the user from 5 MB | 9.6 MB for Linux on x86-64, and 8.5 MB for a Mac with Apple Silicon |
+| Program size, for each system | 10 MB, which is 10,000,000 bytes, raised by the user from 5 MB | 9.9 MB for Linux on x86-64, and 8.5 MB for a Mac with Apple Silicon |
 | Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
 | Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
@@ -189,7 +189,7 @@ On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,
 
 On 2026-12-27, reading JSON with [shared code](json.md) took 1,145,728 bytes off the server for Linux on x86-64, from 9,560,456 to 8,414,728. Measured anew after that, `--lto full` saves 428,400 more there and 544,624 on Apple Silicon. Building took 77 s instead of 21 to 59. In two runs each on Apple Silicon it was no longer slower with a thread of 26.6 MB (125 to 130 ms, 126 to 135 without it). It stays the reserve.
 
-[MCP servers](../phases/mcp.md) took 884,416 bytes on the same day, from 8,760,968 to 9,645,384 for Linux on x86-64: 393,728 for speaking to them, and the rest for pictures, the sandbox and what projects offer. So 354,616 bytes are left. Reading every kind of picture would have taken 799,104 more.
+[MCP servers](../phases/mcp.md) took 884,416 bytes on the same day, from 8,760,968 to 9,645,384 for Linux on x86-64: 393,728 for speaking to them, and the rest for pictures, the sandbox and what projects offer. With the repairs after the second look, and the settings of the same day, it has 9,857,992, so 142,008 bytes are left. Reading every kind of picture would have taken 799,104 more.
 
 Later on 2026-12-27, four things that the server had many times over became one each. Measured one after the other for Linux on x86-64, with `--lto full`, from 9,171,480 to 8,829,208 bytes:
 
