@@ -16,7 +16,7 @@ priv const ENDS_WITHIN: u64 = 60 * SECOND
 /// How often to note what a program has started.
 priv const NOTE_NS: u64 = 5 * SECOND
 
-bundle Runs = { tools.SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+bundle Runs = { tools.SystemCalls, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 
 @derive(Copy, Eq)
 enum Phase { Starting, Ready, Gone }
@@ -58,6 +58,8 @@ linear struct Held {
     server_id: str
     /// Never shown, also not when the program itself says them.
     secrets: Vec<str>
+    /// The name of its folders for temporary files, in the sandbox.
+    temporary: str
     program: tools.Program
     input: std.bytes.Bytes = std.bytes.Bytes.new()
     output: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -92,25 +94,27 @@ fn program_after(left: Option<protocol.CommandRecord>) -> protocol.HarnessProgra
 
 // ----------------------------------------------------------- the programs
 
-/// How to start a program: what it gets, and what holds it.
-@derive(Eq)
-struct How { environment: Vec<str>, walls: tools.Walls }
-
 /// Puts a program in the pool, for a talk that is starting. The user's command never goes through a shell.
-fn start_held(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, how: How, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
+fn start_held(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, variables: Vec<std.sys.EnvEntryBytes>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
     let s = start.server
-    let path = tools.find_program(s.program, how.environment)?
+    let environment = environment_for(variables, s)
+    let path = tools.find_program(s.program, environment)?
+    // Fails when it can't be held as it should be. Then it isn't started at all.
+    let walls = try { tools.walls_for(start.walls, start.folder, variables)? } catch { e => fail problem(e.kind, "${s.name}: ${e.message}") }
+    walls.fit(mut environment)
+    // The user's own choice counts more.
+    for v in s.variables { if v.name == "TMPDIR" && value_of(v) is .Some(theirs) { environment.retain({ e => !e.starts_with("TMPDIR=") }); environment.push("TMPDIR=$theirs") } }
     let owner = owner_of(serial)
     // What holds it becomes it, in the same process.
-    let (first, all) = if how.walls.before.is_empty() { (path, s.args.clone()) } else {
-        let more = how.walls.before[1..how.walls.before.len()].to_vec()
+    let (first, all) = if walls.before.is_empty() { (path, s.args.clone()) } else {
+        let more = walls.before[1..walls.before.len()].to_vec()
         more.push(path)
         more.append_cloned(s.args)
-        (how.walls.before[0].clone(), more)
+        (walls.before[0].clone(), more)
     }
-    let started = try { tools.start_program(first, all, how.walls.folder, how.environment, { record => note(owner, .Runs { record: record.clone() }) })? } catch { e => fail problem(.Provider, "${s.name} can't be started: ${e.kind.message()}") }
-    let .Some(program) = move started else { fail problem(.Storage, "${s.name} wasn't started, because our server couldn't note it") }
-    let held = Held { serial, server_id: s.id.clone(), secrets: secrets_of(s), program: move program, noted_at: std.sys.Clock.now() }
+    let started = try { tools.start_program(first, all, walls.folder, environment, { record => note(owner, .Runs { record: record.clone() }) }, walls.temporary)? } catch { e => tools.clear_walls(walls.temporary); fail problem(.Provider, "${s.name} can't be started: ${e.kind.message()}") }
+    let .Some(program) = move started else { tools.clear_walls(walls.temporary); fail problem(.Storage, "${s.name} wasn't started, because our server couldn't note it") }
+    let held = Held { serial, server_id: s.id.clone(), secrets: secrets_of(s), temporary: walls.temporary.clone(), program: move program, noted_at: std.sys.Clock.now() }
     pool.with({ mut p => p.programs.push_linear(move held) })
 }
 
@@ -127,9 +131,12 @@ priv fn take_held(pool: std.sync.Mutex<Pool>, which: |Held| -> bool) -> Option<H
 priv fn let_go(pool: std.sync.Mutex<Pool>, serial: u64) { pool.with({ mut p => p.out.retain({ o => o.0 != serial }) }) }
 
 priv fn end_held(pool: std.sync.Mutex<Pool>, move held: Held, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } {
-    let Held { serial, server_id, secrets, program, .. } = move held
+    let Held { serial, server_id, secrets, temporary, program, .. } = move held
     keep_errors(pool, server_id, hide(program.errors(), secrets))
-    let _ = note(owner_of(serial), program_after(program.end(END_NS)))
+    let left = program.end(END_NS)
+    // What we couldn't end is still using them. The next start of our server looks again.
+    if left.is_none() { tools.clear_walls(temporary) }
+    let _ = note(owner_of(serial), program_after(left))
     let_go(pool, serial)
 }
 

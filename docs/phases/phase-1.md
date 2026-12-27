@@ -47,7 +47,7 @@ Also:
 - Enter sends and Shift+Enter adds a new line.
 - The view follows new text only if you are already at the bottom.
 - The model picker groups models by account label.
-- Settings lists provider accounts, with add, duplicate, edit, delete, **Test connection** and **Sync models**. It also covers model settings, the data folder and when the server stops.
+- Settings lists provider accounts, with add, duplicate, edit, delete, **Test** and **Sync models**. It also covers model settings, the data folder and when the server stops.
 - With no provider configured, the main area leads to Settings.
 - The thread list marks threads that are working, finished but unread, or failed.
 - A thread's title comes from its first message.
