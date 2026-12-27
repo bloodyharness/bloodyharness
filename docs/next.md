@@ -24,7 +24,7 @@ As of 2026-12-27, in the morning. Released since the evening before: [Undo this 
 
 ## Never tried
 
-Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, and Codex and OpenCode with the user's own login.
+Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, a PDF or a picture with a real provider, and Codex and OpenCode with the user's own login.
 
 ## Good to know
 

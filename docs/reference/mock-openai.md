@@ -51,8 +51,8 @@ Mock prices are $1 per million input tokens and $4 per million output tokens, fo
 | `mock-long` | 300 lines |
 | `mock-reasoning` | Thinks for 2 seconds first. Streams a summary only with `{"reasoning": {"summary": "auto"}}`, as OpenAI does. Comes with sealed `encrypted_content` and a `phase` on its messages. Refuses `temperature`, `top_p` and, in Chat Completions, `max_tokens` |
 | `mock-thinking` | Thinks for 2 seconds and shows a summary in small pieces, without being asked. In Chat Completions it sends `reasoning_content`, as DeepSeek does. OpenAI's models do neither |
-| `mock-echo` | Repeats the last message, and says which messages, instructions and pictures it received |
-| `mock-blind` | Can't see pictures, and refuses them |
+| `mock-echo` | Repeats the last message, and says which messages, instructions, pictures and PDFs it received |
+| `mock-blind` | Can't see pictures or read PDFs, and refuses them |
 | `mock-markdown`, `mock-unicode` | Every Markdown element; many scripts and emoji |
 | `mock-refusal` | Refuses |
 | `mock-cutoff` | Always stops at the output limit, after at most 20 tokens |
@@ -140,6 +140,7 @@ The tool models and `mock-reasoning` were compared later that day in the same wa
 - Function calls: their items, events and chunks, `tool_choice`, `parallel_tool_calls`, and `strict`, which Responses turns on by itself where the schema allows it.
 - Names of functions: letters, digits, `_` and `-`, at most 128 characters in Responses and 64 in Chat Completions. A `call_id` has 1 to 64 characters.
 - Pictures: PNG, JPEG, WebP or GIF as a Base64 data URL, as `input_image` with the address itself in Responses and as `image_url` with an object in Chat Completions, and the values of `detail`. Only the start and the end of a PNG or JPEG are looked at. WebP and GIF, addresses on the web and `file_id` are refused as not mocked.
+- PDFs: as a Base64 data URL with a file name, as `input_file` in Responses and as `file` in Chat Completions. Only its start is looked at. `file_id` and addresses on the web are refused as not mocked.
 - A picture counts as squares of 32 points.
 - Every call needs exactly one result. In Chat Completions the results must be the very next messages.
 
