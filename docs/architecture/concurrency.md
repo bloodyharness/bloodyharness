@@ -86,6 +86,17 @@ Until December 2026 one lock, `editing`, covered all of this. It is gone, and th
 | `stop_when_quiet` | that a reply which is just starting isn't overlooked | none: its place in `state` counts |
 | `end_all` | every reply and draft is saved | `stopping` is set in `state` first, so nothing new starts. Then each thread's, until none has or starts a reply. The server's limit of 5 s is for all of them together. Terminals are told to end in the step that sets `stopping`, and each does so in its own task, so they need about 1 s side by side with the saves |
 
+**What it brought**, measured on 27 December 2026 on an 8-core Mac with little else running. Ten replies start together, over ten connections, in ten threads of about 500 KB each. In milliseconds until a reply has started, the middle of 8 rounds and in brackets the best and worst:
+
+| | One lock | A lock for each thread |
+|---|---|---|
+| Last of the ten, calm | 96 (77 to 320) | 52 (44 to 62) |
+| Last of the ten, all cores and the disk busy | 119 (83 to 342) | 69 (43 to 184) |
+| First of the ten, calm | 14 (11 to 58) | 31 (17 to 39) |
+| First of the ten, busy | 11 (8 to 84) | 36 (8 to 124) |
+
+So the last one waits about half as long. The first one waits longer, because the others now work beside it. For the busy rounds, 16 loops kept the cores busy and 20 writers the disk. They are few rounds, so only the large difference counts.
+
 **Stop** marks the reply in `state` at once: its request or tool is cancelled, nothing more is added, and clients hear `ReplyStopping`. Only then it waits for the thread's lock, ends the reply and saves it. The command is answered after that save, as before. If it ended nothing, also because the reply was just ending by itself, it ends the thread's harness program, which may go on after its reply.
 
 **The life of a thread's lock.** It is made in `state` when the first task asks for it, and counts who holds it or waits for it. The last one to let go removes it, also in `state`. It doesn't depend on whether the thread exists. So two tasks never hold different locks for one thread, also not when a late command follows its deletion.

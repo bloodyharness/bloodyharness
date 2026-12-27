@@ -434,3 +434,55 @@ test "what became secret while a question was open stays secret after a yes" {
         }?
     }
 }
+
+/// Asks about a call, wants no answer any more, and goes on with it. `log` gets the answers that it hears.
+layer ImpatientHarness(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible] }
+    fn turn(_turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        on_event(.Session { id: "s1" })
+        for (call, question) in [("x", "q1"), ("y", "q2")] {
+            on_event(.Call { id: call.clone(), call: protocol.HarnessCall { title: "make", kind: .Run }, state: .Running, output: "", diff: "", cut: false })
+            on_event(.Question { id: question.clone(), call_id: call.clone(), choices: [protocol.AnswerChoice { id: "yes", name: "Yes", kind: .AllowOnce }], text: "", diff: "", cut: false })
+        }
+        // One that it never asked, and one of the two.
+        on_event(.Withdrawn { id: "q0" })
+        on_event(.Withdrawn { id: "q1" })
+        log.with_mutex { mut l => l.push("went on") }
+        cancel.wait()
+        protocol.HarnessEnding { finish: .Cancelled }
+    }
+    fn answer(_thread_id: str, question_id: str, choice: Option<str>) { log.with_mutex { mut l => l.push("$question_id ${choice ?? "nothing"}") } }
+    ..
+}
+
+test "a question that a harness took back can't be answered, and its call may have been done" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, ImpatientHarness(log), testkit.NoTools, testkit.ScriptedModels(scripts()), Mortal(life) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        let id = ""
+        one_server(d.path(), life) { b, mut t =>
+            let project = t.project(b, d.path())
+            let saved = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } })
+            let .Reply { reply: .Harness { harness }, .. } = saved else { assert false; return }
+            id = t.project_thread(b, harness.harness.id, project, "")
+            assert is_started(t.say(b, id, "go"))
+            for _ in 0..5000 { if testkit.lines_of(log).contains("went on") { break }; std.tasks.sleep(std.time.millis(1))? }
+            let calls = [(call.clone(), state) for p in t.last(b, id).parts if p.body is .ToolCall { id: call, state, .. }]
+            assert [c.1 for c in calls] == [protocol.ToolState.Running, .Waiting] && state_of(mut t, b, id) == .Some(.Waiting)
+            // Only the other one still waits, also for the next server.
+            assert [c.call_id.clone() for c in protocol.Store.waiting_calls()?] == [calls[1].0.clone()]
+            assert refused_with(t.reply_with(b, id, calls[0].0, .Allow)) == .Some(.NotFound) && testkit.lines_of(log) == ["went on"]
+            assert is_done(t.reply_with(b, id, calls[1].0, .Allow)) && testkit.lines_of(log) == ["went on", "q2 yes"]
+            assert state_of(mut t, b, id) == .Some(.Working)
+            life.with_mutex { mut l => l.dead = true }
+        }?
+        one_server(d.path(), life) { b, mut t =>
+            let may = "The server was ended while this call was open. It may have been done, or done partly."
+            assert results(t.last(b, id)) == [may.clone(), may.clone()]
+        }?
+    }
+}
