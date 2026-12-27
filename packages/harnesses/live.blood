@@ -7,6 +7,10 @@ priv struct Busy {
     harness_id: str
     /// The user's answers that weren't passed on yet: the question, and the choice.
     answers: Vec<(str, Option<str>)> = []
+    /// What the user added that wasn't passed on yet: our ID, and the text.
+    adds: Vec<(str, str)> = []
+    /// It is a turn that writes a reply. Nothing can be added to anything else.
+    replies: bool = false
     /// Its program ends with the turn.
     closing: bool = false
 }
@@ -85,6 +89,9 @@ pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.OtherHarnesses n
     fn answer(thread_id: str, question_id: str, choice: Option<str>, text: str) {
         let choice = if choice is .Some(id) && !text.is_empty() { Option.Some(typed_choice(id, text)) } else { choice.clone() }
         pool.with({ mut p => for b in mut p.busy { if b.thread_id == thread_id { b.answers.push((question_id.clone(), choice.clone())) } } })
+    }
+    fn add(thread_id: str, id: str, text: str) -> bool {
+        pool.with({ mut p => for b in mut p.busy { if b.thread_id == thread_id && b.replies { b.adds.push((id.clone(), text.clone())); return true } }; false })
     }
     fn close(thread_id: str, gone: |str, Option<protocol.CommandRecord>| -> ()) {
         // Once, so that a turn that begins afterwards keeps its program.
@@ -174,12 +181,12 @@ priv fn empty_pool(move pool: std.sync.Mutex<Pool>) needs { LiveNeeds } {
 // ----------------------------------------------------------------- the pool
 
 /// Takes the thread for a turn, waiting for the one before it. False when it was cancelled first.
-priv fn take_thread(pool: std.sync.Mutex<Pool>, thread_id: str, harness_id: str, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } fails { protocol.Error } {
+priv fn take_thread(pool: std.sync.Mutex<Pool>, thread_id: str, harness_id: str, replies: bool, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } fails { protocol.Error } {
     loop {
         let (taken, closed) = pool.with({ mut p =>
             if p.closed { return (false, true) }
             if p.busy.any({ b => b.thread_id == thread_id }) { return (false, false) }
-            p.busy.push(Busy { thread_id: thread_id.clone(), harness_id: harness_id.clone() })
+            p.busy.push(Busy { thread_id: thread_id.clone(), harness_id: harness_id.clone(), replies })
             (true, false)
         })
         if closed { fail problem(.Busy, "The server is stopping") }
@@ -328,7 +335,7 @@ priv fn is_word_byte(b: u8) -> bool { b >= 128 || std.text.is_ascii_alnum(b) }
 
 priv fn run_turn(pool: std.sync.Mutex<Pool>, checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
     needs { LiveNeeds } fails { protocol.Error } {
-    if !take_thread(pool, turn.thread_id, turn.start.entry.id, cancel)? { return protocol.HarnessEnding { finish: .Cancelled } }
+    if !take_thread(pool, turn.thread_id, turn.start.entry.id, !turn.compacts, cancel)? { return protocol.HarnessEnding { finish: .Cancelled } }
     let result = try run_taken(pool, checked, variables, turn, cancel, note, on_event)
     free_thread(pool, turn.thread_id, { left => let _ = note(program_after(left)) })
     result?
@@ -398,7 +405,7 @@ priv fn use_codex(pool: std.sync.Mutex<Pool>, move talk: Codex, turn: protocol.H
     let c = move talk
     // How long it may stay idle can have changed.
     c.start = turn.start.clone()
-    let result = try c.turn(turn, cancel, { _now => take_answers(pool, turn.thread_id) }, note, on_event)
+    let result = try c.turn(turn, cancel, { _now => take_answers(pool, turn.thread_id) }, { _now => take_adds(pool, turn.thread_id) }, note, on_event)
     let secrets = c.secrets.clone()
     let is_spent = c.is_spent
     // Ending it would also end what it left running in other versions.
@@ -416,7 +423,7 @@ priv fn use_codex(pool: std.sync.Mutex<Pool>, move talk: Codex, turn: protocol.H
 priv fn look_at_changes(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, thread_id: str, places: Vec<protocol.HarnessPlace>, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessChanges
     needs { LiveNeeds } fails { protocol.Error } {
     if start.entry.kind != .OpenCode { fail problem(.Invalid, "This harness doesn't say what it changed") }
-    if !take_thread(pool, thread_id, start.entry.id, cancel)? { fail problem(.Busy, "It was stopped") }
+    if !take_thread(pool, thread_id, start.entry.id, false, cancel)? { fail problem(.Busy, "It was stopped") }
     let result = try changes_of(pool, variables, start, thread_id, places, cancel, note)
     free_thread(pool, thread_id, { left => let _ = note(program_after(left)) })
     result?
@@ -461,7 +468,7 @@ priv fn use_opencode(pool: std.sync.Mutex<Pool>, move serve: OpenCode, turn: pro
     let c = move serve
     // How long it may stay idle can have changed.
     c.start = turn.start.clone()
-    let result = try c.turn(turn, cancel, { _now => take_answers(pool, turn.thread_id) }, note, on_event)
+    let result = try c.turn(turn, cancel, { _now => take_answers(pool, turn.thread_id) }, { _now => take_adds(pool, turn.thread_id) }, note, on_event)
     let secrets = c.secrets.clone()
     let is_fit = match result { .Ok(_) => true, .Err(.Refused { .. }) | .Err(.Stopped) => !c.session.is_empty(), .Err(_) => false }
     if is_fit {
@@ -484,6 +491,13 @@ priv fn is_same_start(a: protocol.HarnessStart, b: protocol.HarnessStart) -> boo
 priv fn take_answers(pool: std.sync.Mutex<Pool>, thread_id: str) -> Vec<(str, Option<str>)> {
     pool.with({ mut p =>
         for b in mut p.busy { if b.thread_id == thread_id { return std.mem.take(mut b.answers) } }
+        []
+    })
+}
+
+priv fn take_adds(pool: std.sync.Mutex<Pool>, thread_id: str) -> Vec<(str, str)> {
+    pool.with({ mut p =>
+        for b in mut p.busy { if b.thread_id == thread_id { return std.mem.take(mut b.adds) } }
         []
     })
 }
