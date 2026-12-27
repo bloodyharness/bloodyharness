@@ -43,3 +43,65 @@ test "the app draws a PDF as a locked-in helper, and hostile ones are ended" {
         assert (try system.pdf_page(program, page, 1, 2000, 4000, 206, system.PdfLimits { ms: 10000, mb: 10 })) is .Err(.Memory)
     }
 }
+
+@tag("e2e")
+@target(os = "macos")
+test "the app reads a photo and the text of a PDF as a locked-in helper" {
+    provide { std.sys.Host, system.Pdf } {
+        let program = std.sys.Env.var("BLOODYHARNESS_APP") ?? { std.sys.Stdio.eprintln("Skipped: BLOODYHARNESS_APP names no app"); return }
+        let limits = system.PdfLimits {}
+        let photo = system.sample_heic()?
+        assert system.photo_size(program, photo, 211, limits)? == (24, 16)
+        // Without the way to the system's decoder there would be nothing here, and no error either.
+        let points = system.photo_points(program, photo, 12, 8, 212, limits)?
+        let (left, right) = ((4u64 * 12 + 2) * 4, (4u64 * 12 + 9) * 4)
+        assert points[left] > 200 && points[left + 2] < 60 && points[right] < 60 && points[right + 2] > 200
+        assert (try system.photo_points(program, photo[0..photo.len() / 2], 12, 8, 213, limits)) is .Err(.Damaged)
+        assert (try system.photo_size(program, b"no photo", 214, limits)) is .Err(.Damaged)
+        let page = one_page("BT /F 20 Tf 10 130 Td (Hi) Tj ET", "/Font<</F<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>>>")
+        assert [p.trim().clone() for p in system.pdf_text(program, page, 215, limits)?] == ["Hi"]
+        assert system.pdf_text(program, one_page("0 0 9 9 re f"), 216, limits)? == [""]
+        assert (try system.pdf_text(program, b"no pdf", 217, limits)) is .Err(.Damaged)
+    }
+}
+
+@tag("e2e")
+test "a PDF reaches a model through both APIs, and one that refuses it answers without once that is known" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        mock_openai.with_server(mock_openai.Options { speed: .Instant }, { mock =>
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let pdf = one_page("0 0 9 9 re f")
+            for chat in [protocol.ChatApi.Responses, protocol.ChatApi.ChatCompletions] {
+                let account = protocol.Account { label: "Mock $chat", api: .Custom, base_url: .Some(mock.base_url()), chat_api: chat }
+                let saved = c.ask(.SaveAccount { account: account.clone() })?
+                if saved is .Account { account: a } { account = a.account.clone() }
+                let _ = c.ask(.SetKey { account_id: account.id.clone(), key: .Some(protocol.Secret { value: "${mock_openai.KEY_PREFIX}ok" }) })?
+                let id = c.add_thread(account.id, "mock-echo")?
+                let .AttachmentStarted { attachment_id, .. } = c.ask(.StartAttachment { path: "/tmp/report.pdf", bytes: pdf.len(), hash: protocol.attachment_hash(pdf), writer: "w", media_type: protocol.PDF, pages: 1, w: 100, h: 200 })? else { assert false; return }
+                let _ = c.ask(.AttachmentPiece { attachment_id: attachment_id.clone(), at: 0, data: std.enc.base64_str(pdf, .Standard) })?
+                let .AttachmentReady { attachment } = c.ask(.EndAttachment { attachment_id })? else { assert false; return }
+                assert attachment.is_pdf() && attachment.pages == 1 && attachment.w == 100 && attachment.h == 200 && !attachment.is_locked
+                assert c.ask(.SendMessage { thread_id: id.clone(), text: "Look", attachments: [attachment.id.clone()] })? is .Started { .. }
+                c.wait_finished(id)?
+                assert said(c.open_thread(id)?.messages[1]).contains("PDF report.pdf")
+                // The next question sends it again.
+                assert said(c.chat(id, "And now?")?).contains("PDF report.pdf")
+
+                let _ = c.ask(.SetThreadModel { thread_id: id.clone(), account_id: account.id.clone(), model: "mock-blind" })?
+                let refused = c.chat(id, "And you?")?
+                assert refused.status == .Failed && refused.error is .Some(e) && e.no_pdf
+                account.overrides = [protocol.ModelOverride { model: "mock-blind", settings: protocol.ModelSettings { reads_pdf: .Some(false) } }]
+                let _ = c.ask(.SaveAccount { account: account.clone() })?
+                let _ = c.ask(.RetryReply { thread_id: id.clone() })?
+                c.wait_finished(id)?
+                let thread = c.open_thread(id)?
+                assert thread.messages[thread.messages.len() - 1].status == .Complete && c.is_unbroken()
+            }
+        })?
+    }
+}

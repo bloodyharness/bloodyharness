@@ -45,7 +45,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Value.** Ask about a screenshot, a PDF or a file that isn't in a project.
 
-**Difficulty.** Each provider has its own format and size limits, some models can't read images, and Blood reports no files dropped on a window. The [design](attachments.md) is written, and nothing is built.
+**Difficulty.** Each provider has its own format and size limits, some models can't read images, and Blood reports no files dropped on a window. Text files, pictures and PDFs are [built](attachments.md). Dropping and files for harnesses are left.
 
 ## Search over threads
 

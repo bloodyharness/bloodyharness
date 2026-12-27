@@ -6,13 +6,22 @@
 namespace server
 
 /// Half of a file for a message.
-struct Upload { id: str, name: str, media_type: str, is_smaller: bool, writer: str, hash: str, bytes: u64, have: u64 = 0 }
+struct Upload { id: str, name: str, media_type: str, is_smaller: bool, writer: str, hash: str, bytes: u64, have: u64 = 0, pages: u64 = 0, w: u64 = 0, h: u64 = 0 }
 
 /// More at once are only those that nobody goes on with.
 priv const MAX_UPLOADS: u64 = 100u64
 /// Anthropic's limits for a request with many pictures.
 priv const MANY_PICTURES: u64 = 20u64
 priv const MOST_OF_MANY: u64 = 3000u64
+/// How many pages Google takes in one PDF, and the most tokens it says that it counts for one.
+priv const GOOGLE_PAGES: u64 = 1000u64
+priv const GOOGLE_PAGE: u64 = 1120u64
+/// All files in one request to OpenAI have to be below this.
+priv const OPENAI_FILES: u64 = 50000000u64
+/// Anthropic says up to 3,000 for the text of a page and 1,568 for its picture. OpenAI gives no number.
+priv const PAGE_TOKENS: u64 = 4600u64
+/// How large a page is taken to be when nobody counted them.
+priv const PAGE_BYTES: u64 = 50000u64
 priv const DAY_MS: i64 = 86400000i64
 
 /// `1.5 MB`, and so on.
@@ -23,20 +32,29 @@ fn size_words(bytes: u64) -> str {
     if tenths % 10 == 0 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
 }
 
-fn Core.start_attachment(core: Core, work: Work, path: str, media_type: str, is_smaller: bool, bytes: u64, hash: str, writer: str) needs { std.sys.Random } fails { protocol.Error } {
+fn Core.start_attachment(core: Core, work: Work, path: str, media_type: str, is_smaller: bool, bytes: u64, hash: str, writer: str, pages: u64, w: u64, h: u64) needs { std.sys.Random } fails { protocol.Error } {
     let settings = core.settings()
     let most = settings.attaching().text_kb * 1024
     if bytes == 0 { fail error(.Invalid, "This file is empty") }
     if media_type == protocol.PNG || media_type == protocol.JPEG {
         most = bytes
         if bytes > protocol.MOST_PICTURE { fail error(.Invalid, "This picture is too large: ${size_words(bytes)}. Providers take ${size_words(protocol.MOST_PICTURE)}") }
-    } else if media_type != protocol.PLAIN_TEXT { fail error(.Invalid, "Only text files and pictures can be sent yet") }
+    } else if media_type == protocol.PDF {
+        most = settings.attaching().pdf_mb * 1048576
+        if bytes > most { fail error(.Invalid, "This PDF is too large: ${size_words(bytes)}. A PDF can have ${size_words(most)}, and you can change that in the settings") }
+    } else if media_type != protocol.PLAIN_TEXT { fail error(.Invalid, "Only text files, pictures and PDFs can be sent yet") }
     if bytes > most { fail error(.Invalid, "This file is too large: ${size_words(bytes)}. A text file can have ${size_words(most)}, and you can change that in the settings") }
     if hash.is_empty() || hash.len() > 64 { fail error(.Invalid, "The file has no usable hash") }
     // As in [[Core.place]]: whoever never wants to be asked isn't asked here either.
     let is_secret = settings.tools.permissions.mode != Option.Some(protocol.Mode.NeverAsk) && tools.is_secret_path(path, settings.tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec())
     let name = protocol.attachment_name(path)
     let new = Upload { id: new_id("f")?, name, media_type: media_type.clone(), is_smaller, writer: writer.clone(), hash: hash.clone(), bytes }
+    if media_type == protocol.PDF {
+        // It is the client's word. A wrong one only makes the estimate wrong.
+        new.pages = std.num.min(pages, protocol.MOST_PDF_PAGES)
+        new.w = std.num.min(w, 100000)
+        new.h = std.num.min(h, 100000)
+    }
     core.state.with({ mut s =>
         // Only what the same window has begun. Otherwise anyone could find out which files the server has.
         let old: Option<Upload> = if writer.is_empty() { .None } else { s.uploads.find({ u => u.writer == new.writer && u.hash == new.hash && u.bytes == new.bytes && u.name == new.name && u.media_type == new.media_type && u.is_smaller == new.is_smaller }) }
@@ -82,6 +100,9 @@ fn Core.end_attachment(core: Core, work: Work, id: str) needs { protocol.Store, 
             if kind != u.media_type { fail error(.Invalid, "This picture is damaged, or of another kind than its name says") }
             if w > protocol.MOST_PICTURE_SIDE || h > protocol.MOST_PICTURE_SIDE { fail error(.Invalid, "This picture is too large: $w × $h. Providers take ${protocol.MOST_PICTURE_SIDE} points a side") }
             a = protocol.Attachment { w, h, tokens: weight_of_picture(w, h), is_smaller: u.is_smaller, ..a }
+        } else if a.is_pdf() {
+            if !protocol.is_pdf_file(bytes) { fail error(.Invalid, "This PDF is damaged, or something else than its name says") }
+            a = protocol.Attachment { w: u.w, h: u.h, pages: u.pages, tokens: weight_of_pdf(u.pages, u.bytes), is_locked: is_encrypted(bytes), ..a }
         } else {
             if !protocol.is_plain_text(bytes) { fail error(.Invalid, "This isn't a text file, and other files can't be sent yet") }
             a.tokens = weight_of(file_words(u.name, std.text.from_utf8(bytes) ?? ""))
@@ -140,7 +161,7 @@ fn keep_attachments(thread_id: str, wanted: Vec<protocol.Attachment>, known: Vec
 
 /// Before a message waits in the queue. Its model may be another one by the time it is sent.
 fn check_queued_pictures(t: protocol.Thread, files: Vec<protocol.Attachment>) needs { protocol.Store } fails { protocol.Error } {
-    if !files.any({ a => a.is_picture() }) || t.account_id.is_empty() { return }
+    if !files.any({ a => a.is_picture() || a.is_pdf() }) || t.account_id.is_empty() { return }
     let account = protocol.Store.accounts()?.find({ a => a.id == t.account_id }) ?? return
     let (settings, info) = model_facts(account, t.model)
     check_pictures(protocol.ChatRequest { account, key: .None, model: t.model.clone(), info, settings, messages: [] }, protocol.Thread { messages: [protocol.Message { id: "", role: .User, attachments: files.clone() }], ..t.clone() }, true)?
@@ -156,10 +177,26 @@ fn can_see(r: protocol.ChatRequest) -> bool {
     told != Option.Some(false)
 }
 
+/// What a model gets of the files, besides texts.
+@derive(Copy, Eq, Show)
+struct Takes {
+    pictures: bool
+    pdfs: bool
+    /// The most tokens for a page of a PDF, or 0 for the usual estimate.
+    page: u64 = 0
+}
+
+/// As [[can_see]], a PDF too is only kept back after a clear no.
+fn takes_of(r: protocol.ChatRequest) -> Takes {
+    Takes { pictures: can_see(r), pdfs: protocol.reads_pdf(r.account.api, r.settings, r.info) != Option.Some(false), page: if r.account.api is .Google { GOOGLE_PAGE } else { 0 } }
+}
+
 /// `is_new` when the last message is one that the user sends now.
 fn check_pictures(r: protocol.ChatRequest, t: protocol.Thread, is_new: bool) fails { protocol.Error } {
-    if !is_new || can_see(r) || t.messages.is_empty() { return }
-    if t.messages[t.messages.len() - 1].attachments.any({ a => a.is_picture() }) { fail protocol.Error { is_blind: true, ..error(.Invalid, "${r.model} can't see pictures. Choose another model, or take the pictures away. If it can, say so in the model's settings") } }
+    if !is_new || t.messages.is_empty() { return }
+    let (takes, files) = (takes_of(r), t.messages[t.messages.len() - 1].attachments.clone())
+    if !takes.pdfs && files.any({ a => a.is_pdf() }) { fail protocol.Error { no_pdf: true, ..error(.Invalid, "${r.model} can't read PDFs. Choose another model, or take the PDF away. If it can, say so in the model's settings") } }
+    if !takes.pictures && files.any({ a => a.is_picture() }) { fail protocol.Error { is_blind: true, ..error(.Invalid, "${r.model} can't see pictures. Choose another model, or take the pictures away. If it can, say so in the model's settings") } }
 }
 
 /// The most that a provider takes in one request, in bytes. A picture is a third longer there. 0 when it says
@@ -175,19 +212,30 @@ priv fn most_sent(a: protocol.Account) -> u64 {
 /// Every request sends all of them again.
 fn check_request(r: protocol.ChatRequest, t: protocol.Thread, s: protocol.Settings) fails { protocol.Error } {
     let most = s.attaching().request_mb * 1048576
-    let (sum, sent, pictures, large) = (0u64, 0u64, 0u64, 0u64)
+    let (sum, sent, pictures, large, pages, pdfs) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let takes = takes_of(r)
     for m in history_of(t) { for a in m.attachments {
+        if a.is_pdf() {
+            if !takes.pdfs { continue }
+            if a.is_locked && r.account.api is .Anthropic { fail error(.Invalid, "${a.name} is encrypted, and this provider takes no such PDF. Save it without that, for example by printing it into a new PDF") }
+            if a.pages > GOOGLE_PAGES && r.account.api is .Google { fail error(.Invalid, "${a.name} has ${a.pages} pages, and the provider takes $GOOGLE_PAGES in one PDF") }
+            pages += a.pages
+            pdfs += a.bytes
+        }
         if a.is_picture() {
-            if !can_see(r) { continue }
+            if !takes.pictures { continue }
             pictures += 1
             large = std.num.max(large, std.num.max(a.w, a.h))
         }
         sum += a.bytes
-        sent += if a.is_picture() { a.bytes / 3 * 4 + 4 } else { a.bytes }
+        sent += if a.is_picture() || a.is_pdf() { a.bytes / 3 * 4 + 4 } else { a.bytes }
     } }
     if most_sent(r.account) > 0 && sent > most_sent(r.account) / 100 * 95 { fail error(.Invalid, "The files of this conversation are too large together for this provider, which takes ${most_sent(r.account) / 1000000} MB at once. Compact it, or send fewer or smaller ones") }
+    if r.account.api is .OpenAI && pdfs >= OPENAI_FILES { fail error(.Invalid, "The PDFs of this conversation are too large together: ${size_words(pdfs)}. The provider takes less than 50 MB at once. Compact it, or send fewer") }
     if r.account.api is .Anthropic {
-        let limit = if r.info is .Some(i) && (i.context_tokens ?? 0) > 200000 { 600 } else { 100 }
+        let limit = if r.info is .Some(i) && (i.context_tokens ?? 0) >= 1000000 { 600 } else { 100 }
+        // It draws each page, and counts that as a picture.
+        if pages > 0 && pictures + pages > limit { fail error(.Invalid, "This conversation has $pages pages in PDFs${if pictures > 0 { " and $pictures pictures" } else { "" }}, and the provider takes $limit at once. Compact it first, or send a shorter PDF") }
         if pictures > limit { fail error(.Invalid, "This conversation has $pictures pictures, and the provider takes $limit at once. Compact it first") }
         // It counts pictures that large only while there are few.
         if pictures > MANY_PICTURES && large > MOST_OF_MANY { fail error(.Invalid, "With more than $MANY_PICTURES pictures in a conversation, the provider takes none that has more than $MOST_OF_MANY points a side. Compact it first, or start a new thread") }
@@ -206,6 +254,13 @@ fn picture_words(a: protocol.Attachment) -> str { "[The user attached the pictur
 
 fn unseen_words(a: protocol.Attachment) -> str { "[The user attached the picture ${std.json.encode(a.name)}, ${a.points()} points, but you can't see pictures, so you only get its name.]" }
 
+/// Such as `PDF "a.pdf", 12 pages`.
+fn pdf_name(a: protocol.Attachment) -> str { "PDF ${std.json.encode(a.name)}${if a.pages > 0 { ", ${a.pages_words()}" } else { "" }}" }
+
+fn pdf_words(a: protocol.Attachment) -> str { "[The user attached the ${pdf_name(a)}. It follows.]" }
+
+fn unread_words(a: protocol.Attachment) -> str { "[The user attached the ${pdf_name(a)}, but you can't read PDFs, so you only get its name.]" }
+
 fn missing_words(name: str) -> str { "[The user attached the file ${std.json.encode(name)}, but it can't be read any more.]" }
 
 /// All of its text, or `.None` if it can't be read any more.
@@ -215,26 +270,26 @@ fn attached_text(thread_id: str, a: protocol.Attachment) -> Option<str> needs { 
     .Some(std.text.from_utf8(bytes) ?? return .None)
 }
 
-/// A picture as Base64, or `.None` if it can't be read any more.
+/// A picture or a PDF as Base64, or `.None` if it can't be read any more.
 fn attached_picture(thread_id: str, a: protocol.Attachment) -> Option<str> needs { protocol.Store } {
-    if !a.is_picture() { return .None }
+    if !a.is_picture() && !a.is_pdf() { return .None }
     let bytes = protocol.Store.attachment_bytes(thread_id, a, 0, a.bytes) ?? return .None
     // Something else would be refused by the provider, and with it the whole conversation.
-    if !(protocol.sent_kind(bytes) is .Some((kind, _, _)) && kind == a.media_type) { return .None }
+    if !(if a.is_pdf() { protocol.is_pdf_file(bytes) } else { protocol.sent_kind(bytes) is .Some((kind, _, _)) && kind == a.media_type }) { return .None }
     .Some(std.enc.base64_str(bytes, .Standard))
 }
 
 /// Puts the files' text and the pictures into the messages that have them. This reads them all, so never while holding `state`.
 fn with_files(r: protocol.ChatRequest, thread_id: str) -> protocol.ChatRequest needs { protocol.Store } {
     if r.messages.all({ m => m.attachments.is_empty() }) { return r.clone() }
-    let sees = can_see(r)
+    let takes = takes_of(r)
     let messages: Vec<protocol.ChatMessage> = []
     for m in r.messages {
         if m.attachments.is_empty() { messages.push(m.clone()); continue }
         let parts: Vec<protocol.Part> = []
         let pictures: Vec<protocol.SentPicture> = []
         for p in 0..m.parts.len() + 1 {
-            if p == std.num.min(m.files_at, m.parts.len()) { for a in m.attachments { add_file(mut parts, mut pictures, thread_id, a, sees) } }
+            if p == std.num.min(m.files_at, m.parts.len()) { for a in m.attachments { add_file(mut parts, mut pictures, thread_id, a, takes) } }
             // Some providers refuse an empty text, and a message with files may have one.
             if p < m.parts.len() && !(m.parts[p].body is .Text { text } && text.trim().is_empty()) { parts.push(m.parts[p].clone()) }
         }
@@ -243,11 +298,12 @@ fn with_files(r: protocol.ChatRequest, thread_id: str) -> protocol.ChatRequest n
     protocol.ChatRequest { messages, ..r.clone() }
 }
 
-priv fn add_file(mut parts: Vec<protocol.Part>, mut pictures: Vec<protocol.SentPicture>, thread_id: str, a: protocol.Attachment, sees: bool) needs { protocol.Store } {
-    if a.is_picture() && !sees { parts.push(protocol.text_part(unseen_words(a))); return }
-    if a.is_picture() && attached_picture(thread_id, a) is .Some(data) {
-        parts.push(protocol.text_part(picture_words(a)))
-        pictures.push(protocol.SentPicture { before: parts.len(), media_type: a.media_type.clone(), data })
+priv fn add_file(mut parts: Vec<protocol.Part>, mut pictures: Vec<protocol.SentPicture>, thread_id: str, a: protocol.Attachment, takes: Takes) needs { protocol.Store } {
+    if a.is_pdf() && !takes.pdfs { parts.push(protocol.text_part(unread_words(a))); return }
+    if a.is_picture() && !takes.pictures { parts.push(protocol.text_part(unseen_words(a))); return }
+    if attached_picture(thread_id, a) is .Some(data) {
+        parts.push(protocol.text_part(if a.is_pdf() { pdf_words(a) } else { picture_words(a) }))
+        pictures.push(protocol.SentPicture { before: parts.len(), media_type: a.media_type.clone(), data, name: if a.is_pdf() { a.name.clone() } else { "" } })
         return
     }
     parts.push(protocol.text_part(match attached_text(thread_id, a) { .Some(text) => file_words(a.name, text), .None => missing_words(a.name) }))
@@ -257,21 +313,38 @@ priv fn add_file(mut parts: Vec<protocol.Part>, mut pictures: Vec<protocol.SentP
 /// make larger ones smaller by themselves.
 fn weight_of_picture(w: u64, h: u64) -> u64 { std.num.min(std.num.max(((w + 27) / 28) * ((h + 27) / 28), ((w + 31) / 32) * ((h + 31) / 32) * 12 / 10), 12000) }
 
-/// The words around a picture, or instead of it.
+/// Of a PDF whose pages nobody counted, it takes the size.
+fn weight_of_pdf(pages: u64, bytes: u64) -> u64 { (if pages > 0 { pages } else { bytes / PAGE_BYTES + 1 }) * PAGE_TOKENS }
+
+/// The words around a picture or a PDF, or instead of it.
 priv const PICTURE_WORDS: u64 = 40u64
 
-/// `sees` is whether the model gets the pictures too.
-fn weight_of_files(all: Vec<protocol.Attachment>, sees: bool) -> u64 {
+/// Of the picture or the PDF itself, if the model gets it.
+priv fn Takes.weight(t: Takes, a: protocol.Attachment) -> u64 {
+    if a.is_picture() { return if t.pictures { a.tokens } else { 0 } }
+    if !a.is_pdf() || !t.pdfs { return 0 }
+    if t.page > 0 { a.tokens / PAGE_TOKENS * t.page } else { a.tokens }
+}
+
+fn weight_of_files(all: Vec<protocol.Attachment>, takes: Takes) -> u64 {
     let sum = 0u64
-    for a in all { sum += FRAME + if !a.is_picture() { a.tokens } else if sees { PICTURE_WORDS + a.tokens } else { PICTURE_WORDS } }
+    for a in all { sum += FRAME + if a.is_picture() || a.is_pdf() { PICTURE_WORDS + takes.weight(a) } else { a.tokens } }
     sum
 }
 
-/// The part of [[weight_of_request]] that is pictures.
+/// The part of [[weight_of_request]] that is pictures and PDFs.
 fn weight_of_pictures(r: protocol.ChatRequest) -> u64 {
     let sum = 0u64
-    if can_see(r) { for m in r.messages { for a in m.attachments { if a.is_picture() { sum += a.tokens } } } }
+    let takes = takes_of(r)
+    for m in r.messages { for a in m.attachments { sum += takes.weight(a) } }
     sum
+}
+
+/// Every encrypted PDF says so in words that are never packed.
+fn is_encrypted(bytes: [u8]) -> bool {
+    let sign = b"/Encrypt"
+    for i in 0..bytes.len().saturating_sub(sign.len() - 1) { if bytes[i] == '/' && std.bytes.eq(bytes[i..i + sign.len()], sign) { return true } }
+    false
 }
 
 /// The names, for whoever gets to know no more.

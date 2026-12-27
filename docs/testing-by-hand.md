@@ -378,7 +378,12 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Paste a part of the screen (⌃⇧⌘4, then ⌘V). A tile shows it small, with its size.
 - [ ] Add a photo with the paperclip. The tile says "made smaller", and a photo taken upright stands upright.
 - [ ] Send it. It stands above your message. A click shows it large, and Esc or a click beside it closes it. Save it.
-- [ ] Add an iPhone photo (HEIC). The tile says to save it as JPEG first.
+- [ ] Add an iPhone photo (HEIC). On macOS it shows like any other picture, the right way up, and the model sees it. On Linux the app says to save it as JPEG first.
+- [ ] Add a PDF. The tile shows its first page and how many there are. Ask about something on a later page.
+- [ ] A click on the PDF in the message shows the first page large, and **Save as…** saves the whole file.
+- [ ] Add a PDF with a password: it is refused.
+- [ ] Choose a model of Ollama with a PDF in the box. Send is refused with the reason, and **Use text** puts the text in its place. A scan has none, and the app says so.
+- [ ] On Linux, with `poppler-utils` and `bwrap` installed, the same with a written path. Without them the PDF is sent all the same, with a plain tile.
 - [ ] Drag a picture from the files panel onto the conversation, or choose "Add to message" in its menu. It is a tile then. A folder only gives its name.
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
