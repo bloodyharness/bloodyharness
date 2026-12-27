@@ -11,9 +11,13 @@ priv const SIGN_IN_REMEMBER_SECONDS: u64 = 300u64
 priv const SIGN_IN_MARGIN_SECONDS: u64 = 60u64
 
 /// What sign-in keeps in memory, and never on disk: the server's environment as it was at start, and
-/// the tokens that commands printed. Safe to use from many tasks at once, which `std.sys.Env` is not.
+/// the tokens that commands printed.
 pub shareable service SignInMemory {
     fn variable(name: str) -> Option<str>
+    /// Where a program is that was given by its name, and the variables that it gets.
+    fn prepare(program: str) -> (str, Vec<str>)
+    /// Why it may not have been found, see [[protocol.Variables.missed]].
+    fn missed() -> Option<str>
     /// The token last remembered for this account, if the same command made it and it is still
     /// good at `now` (Unix seconds).
     fn token(account: protocol.Account, now: u64) -> Option<str>
@@ -23,11 +27,16 @@ pub shareable service SignInMemory {
 
 priv struct RememberedToken { account_id: str, sign_in: protocol.SignIn, token: str, until: u64 }
 
-/// Provide it once, for the life of the server: `LiveSignInMemory(std.sys.Env.snapshot())`.
-pub layer LiveSignInMemory(env: std.sys.EnvMap): SignInMemory {
+/// Provide it once, for the life of the server.
+pub layer LiveSignInMemory: SignInMemory needs { protocol.Variables, std.sys.Fs } {
     let kept: std.sync.Shared<std.sync.Mutex<Vec<RememberedToken>>> = std.sync.Shared.new_mutex<Vec<RememberedToken>>([])
 
-    fn variable(name: str) -> Option<str> { env.get(name) }
+    fn variable(name: str) -> Option<str> { for v in protocol.Variables.own() { if (v.key.to_str() ?? "") == name { return .Some(v.value.to_str() ?? return .None) } }; .None }
+    fn prepare(program: str) -> (str, Vec<str>) {
+        let environment = protocol.whole_environment(protocol.Variables.all())
+        (place_of(program, environment), environment)
+    }
+    fn missed() -> Option<str> { protocol.Variables.missed() }
     fn token(account: protocol.Account, now: u64) -> Option<str> {
         std.sync.Shared.with_mutex(kept, { mut all =>
             let found: Option<str> = .None
@@ -43,6 +52,22 @@ pub layer LiveSignInMemory(env: std.sys.EnvMap): SignInMemory {
         })
     }
     fn forget(account_id: str) { std.sync.Shared.with_mutex(kept, { mut all => all.retain({ t => t.account_id != account_id }) }) }
+}
+
+/// The system would only look in the folders that this process was started with.
+priv fn place_of(program: str, environment: Vec<str>) -> str needs { std.sys.Fs } {
+    if program.contains("/") { return program.clone() }
+    for v in environment {
+        if !v.starts_with("PATH=") { continue }
+        let folders = v[5..v.len()].clone()
+        for folder in folders.split(":") {
+            let path = "$folder/$program"
+            let real = std.sys.Fs.resolve(path) ?? continue
+            let .Ok(st) = try std.sys.Fs.stat(real) else { continue }
+            if folder.starts_with("/") && st.kind == .File && st.mode & 0o111u16 != 0 { return path }
+        }
+    }
+    program.clone()
 }
 
 /// `refresh` skips any remembered token, after a provider refused it.
@@ -62,7 +87,7 @@ pub fn resolve_sign_in(account: protocol.Account, key: Option<str>, refresh: boo
         .Command { program, args } => {
             let now = sign_in_now()
             if refresh { SignInMemory.forget(account.id) } else if SignInMemory.token(account, now) is .Some(token) { return .Token { value: token } }
-            let token = sign_in_secret(sign_in_run(program, args, SIGN_IN_COMMAND_NS)?, "The sign-in command's output")?
+            let token = sign_in_secret(sign_in_run(program.trim(), args, SIGN_IN_COMMAND_NS)?, "The sign-in command's output")?
             let until = sign_in_until(token, now)
             if until > now { SignInMemory.remember(account, token, until, now) }
             .Token { value: token }
@@ -84,13 +109,18 @@ priv fn sign_in_secret(raw: str, what: str) -> str fails { protocol.Error } {
 
 /// Runs the program directly, without a shell, and returns what it printed. Its error output is
 /// dropped, because it could contain a secret.
-priv fn sign_in_run(program: str, args: Vec<str>, limit_ns: u64) -> str needs { std.sys.Process } fails { protocol.Error } {
+priv fn sign_in_run(program: str, args: Vec<str>, limit_ns: u64) -> str needs { std.sys.Process, SignInMemory } fails { protocol.Error } {
     if program.trim().is_empty() { fail hosted_error(.Invalid, "The sign-in command is empty") }
-    let command = std.sys.command(program)
+    let (place, environment) = SignInMemory.prepare(program)
+    let command = std.sys.Command { env: .Some(environment), ..std.sys.command(place) }
     for a in args { std.sys.arg(mut command, a) }
     std.sys.timeout(mut command, limit_ns)
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(command, options)? } catch { e => fail sign_in_io_error(e) }
+    let child = try { std.sys.spawn_io(command, options)? } catch { e => {
+        let error = sign_in_io_error(e)
+        if e.kind is .NotFound && SignInMemory.missed() is .Some(why) { error.message = "${error.message}. $why" }
+        fail error
+    } }
     let out = std.bytes.Bytes.new()
     let problem: Option<protocol.Error> = try {
         while std.sys.IoChild.read_stdout_some(mut child, mut out)? > 0 { if out.len() > SIGN_IN_OUTPUT_MAX { break } }

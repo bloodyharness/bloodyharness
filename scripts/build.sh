@@ -11,7 +11,7 @@ root=$PWD
 mark=build/programs.built-from
 made_from() {
     tree=$(git rev-parse 'HEAD^{tree}' 2>/dev/null) && [ -z "$(git status --porcelain)" ] || return 0
-    echo "$tree $(scripts/server-build.sh number) $(blood --version)"
+    echo "$tree $(scripts/server-build.sh number) $(blood --version)${BLOOD_CC:+ $BLOOD_CC}"
 }
 programs() { shasum -a 256 build/bloodyharness-server build/bloodyharness 2>/dev/null | cut -d' ' -f1; }
 from=$(made_from)

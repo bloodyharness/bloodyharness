@@ -7,15 +7,16 @@ priv fn path_with(script: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.P
     let shell = d.join("shell")?
     std.sys.Fs.write(shell, std.bytes.of_str("#!/bin/sh\n$script"))?
     let _ = std.sys.Process.run_status(std.sys.Command { args: ["+x", shell.clone()], ..std.sys.command("/bin/chmod") })?
-    shell_path(shell) ?? "none"
+    let (path, why) = shell_path(shell)
+    if why.is_empty() { path } else { why }
 }
 
 test "the user's shell says where programs are, whatever else it prints" {
     provide { std.sys.Host } {
         assert path_with("echo welcome; echo PATH=/fake; PATH=/opt/mine/bin:/usr/bin; export PATH; exec /usr/bin/env")? == "/opt/mine/bin:/usr/bin"
         assert path_with("[ \"$$1 $$2 $$3\" = '-l -i -c' ] && [ -n \"$$BLOODYHARNESS_ASKS_PATH\" ] && echo PATH=/yes")? == "/yes"
-        assert path_with("exit 3")? == "none"
-        assert shell_path("/no/such/shell") is .None
+        assert path_with("exit 3")? == "it ended without an answer"
+        assert shell_path("/no/such/shell").1 == "it couldn't be started"
     }
 }
 
@@ -31,12 +32,12 @@ test "the shell's folders come first, then ours, then the usual ones, and nothin
         let rest = "$home/.opencode/bin:$home/.cargo/bin:$home/.npm-global/bin:$home/.bun/bin:$home/.volta/bin:$home/.local/share/pnpm:$home/Library/pnpm:$home/npm/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin"
         let end = "/usr/sbin:/sbin:$home/.nvm/versions/node/v22.3.0/bin:$home/.nvm/versions/node/v9.1.0/bin"
         provide { Told([("PATH", "/usr/bin:/bin:/only-ours::."), ("HOME", home.clone()), ("NPM_CONFIG_PREFIX", "$home/npm"), ("SHELL", shell.clone())]) } {
-            assert full_path() == "/mine:/usr/bin:$home/.local/bin:/bin:/only-ours:$rest:$end"
+            assert full_path().0 == "/mine:/usr/bin:$home/.local/bin:/bin:/only-ours:$rest:$end"
             // A server keeps what its `PATH` says, also what depends on the folder.
             assert searched_path() == "/usr/bin:/bin:/only-ours:.:$home/.local/bin:$rest:$end"
         }
         // A shell that says nothing.
-        provide { Told([("PATH", "/usr/bin:/a"), ("SHELL", "/no/such/shell")]) } { assert full_path() == "/usr/bin:/a:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin" }
+        provide { Told([("PATH", "/usr/bin:/a"), ("SHELL", "/no/such/shell")]) } { assert full_path().0 == "/usr/bin:/a:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/bin:/usr/sbin:/sbin" }
     }
 }
 
@@ -50,13 +51,74 @@ layer Told(all: Vec<(str, str)>): std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "here" }
 }
 
-test "a different search path changes nothing else" {
-    provide { std.sys.Env.Test } {
-        std.sys.Env.TestControl.set("PATH", "/usr/bin")
-        std.sys.Env.TestControl.set("HOME", "/Users/me")
-        provide { WithPath("/mine") } {
-            assert std.sys.Env.var("PATH") == .Some("/mine") && std.sys.Env.var("HOME") == .Some("/Users/me")
-            assert std.sys.Env.vars_bytes().count({ v => (v.key.to_str() ?? "") == "PATH" }) == 1
+test "the user's shell is asked once, and only by who needs programs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer std.r#test.TempDir.close(move d) ?? ()
+        let (shell, calls) = (d.join("shell")?, d.join("calls")?)
+        std.sys.Fs.write(shell, std.bytes.of_str("#!/bin/sh\necho x >>'$calls'; /bin/sleep 0.3; echo PATH=/mine\n"))?
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["+x", shell.clone()], ..std.sys.command("/bin/chmod") })?
+        let own = [std.sys.EnvEntryBytes { key: raw(n), value: raw(v) } for (n, v) in [("PATH", "/usr/bin"), ("HOME", d.path().clone()), ("SHELL", shell.clone())]]
+        let path = new_search_path(own, true)
+        defer std.sync.Shared.release_mutex(move path)
+        provide { LateVariables(path), WithPath(path) } {
+            assert std.sys.Env.var("HOME").is_some() && protocol.Variables.own().len() == 3
+            assert !std.sys.Fs.exists(calls)?
+            scope {
+                let others = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+                for _i in 0..3u64 { others.push_linear(fork { path_of(path) }) }
+                for t in move others { assert std.tasks.Task.join_ok(move t).starts_with("/mine:/usr/bin:") }
+            }
+            assert std.sys.Env.var("PATH") == .Some(path_of(path))
+            for all in [std.sys.Env.vars_bytes(), protocol.Variables.all()] {
+                assert all.len() == 3 && all.any({ v => (v.key.to_str() ?? "") == "PATH" && (v.value.to_str() ?? "").starts_with("/mine:") })
+            }
+            assert std.sys.Fs.read_text(calls)? == "x\n"
         }
+        // One that nobody has to ask.
+        let plain = new_search_path(own, false)
+        defer std.sync.Shared.release_mutex(move plain)
+        assert path_of(plain).starts_with("/usr/bin:") && std.sys.Fs.read_text(calls)? == "x\n"
+    }
+}
+
+test "a shell that gave no answer is asked again once someone missed a program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer std.r#test.TempDir.close(move d) ?? ()
+        let (shell, calls) = (d.join("shell")?, d.join("calls")?)
+        std.sys.Fs.write(shell, std.bytes.of_str("#!/bin/sh\necho x >>'$calls'; [ -e '${d.path()}/well' ] && echo PATH=/mine\n"))?
+        let _ = std.sys.Process.run_status(std.sys.Command { args: ["+x", shell.clone()], ..std.sys.command("/bin/chmod") })?
+        let path = new_search_path([std.sys.EnvEntryBytes { key: raw(n), value: raw(v) } for (n, v) in [("PATH", "/usr/bin"), ("SHELL", shell.clone())]], true)
+        defer std.sync.Shared.release_mutex(move path)
+        provide { LateVariables(path) } {
+            // Until then the usual folders do, and nobody waits for the shell a second time.
+            assert path_of(path).starts_with("/usr/bin:") && path_of(path).contains("/opt/homebrew/bin")
+            assert std.sys.Fs.read_text(calls)? == "x\n"
+            assert protocol.Variables.missed() == .Some("The shell on the server's machine didn't say where your programs are: it ended without an answer. It is asked again the next time.")
+            std.sys.Fs.write("${d.path()}/well", [])?
+            assert path_of(path).starts_with("/mine:/usr/bin:") && protocol.Variables.missed() is .None
+            assert path_of(path).starts_with("/mine:") && std.sys.Fs.read_text(calls)? == "x\nx\n"
+        }
+    }
+}
+
+test "a command that lacks a program says that the shell gave no answer" {
+    provide { Real } {
+        with_project { base =>
+            let shell = "$base/shell"
+            put(shell, "#!/bin/sh\n[ -e '$base/well' ] && echo PATH=$base/tools:/usr/bin:/bin\n")?
+            put("$base/tools/mine", "#!/bin/sh\necho mine\n")?
+            let _ = std.sys.Process.run_status(std.sys.Command { args: ["+x", shell.clone(), "$base/tools/mine"], ..std.sys.command("/bin/chmod") })?
+            let path = new_search_path([std.sys.EnvEntryBytes { key: raw(n), value: raw(v) } for (n, v) in [("PATH", "/usr/bin:/bin"), ("SHELL", shell.clone())]], true)
+            defer std.sync.Shared.release_mutex(move path)
+            provide { LateVariables(path), Live } {
+                let p = at("$base/p")
+                assert !call(mut p, "run", r#"{"command":"exit 3"}"#)?.output.contains("where your programs are")
+                assert call(mut p, "run", r#"{"command":"mine"}"#)?.output.contains("didn't say where your programs are: it ended without an answer. It is asked again the next time.")
+                put("$base/well", "")?
+                assert call(mut p, "run", r#"{"command":"mine"}"#)?.output == "mine\n"
+            }
+        }?
     }
 }

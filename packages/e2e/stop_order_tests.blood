@@ -1,0 +1,176 @@
+/// What can be done while a harness hasn't confirmed a Stop yet. `deaf` never does, so its program is ended after a few
+/// seconds, or by a second Stop.
+namespace e2e
+
+priv fn users(t: protocol.Thread) -> Vec<str> { [protocol.joined_text(m.parts) for m in t.messages if m.role == .User] }
+
+/// How long another thread takes, from opening it to the end of its reply.
+priv fn Client.time_of(mut c: Client, other: str) -> u64 needs { Wire } fails { protocol.Error } {
+    let from = std.sys.Clock.now()
+    let _ = c.open_thread(other)?
+    let reply = c.chat(other, "about")?
+    assert ok(reply.status == .Complete, "$reply")
+    std.sys.Clock.now() - from
+}
+
+/// Has the deaf one write, and says which program it is.
+priv fn Client.goes_deaf(mut c: Client, id: str) -> str needs { Wire } fails { protocol.Error } {
+    let program = what_of(c.chat(id, "about")?, "process")
+    c.say(id, "deaf")?
+    c.wait_text(id, 20)?
+    program
+}
+
+priv fn Client.wait_state(mut c: Client, id: str, what: str, done: |protocol.Thread| -> bool) -> protocol.Thread needs { Wire, std.tasks.Tasks } fails { protocol.Error } {
+    let until = std.sys.Clock.now() + PATIENCE
+    loop {
+        let t = c.open_thread(id)?
+        if done(t) { break t }
+        if std.sys.Clock.now() > until { fail told("$what never came: $t") }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+}
+
+priv fn has_own(t: protocol.Thread, id: str) -> bool { t.messages.any({ m => m.id == id }) }
+
+priv fn at_rest(t: protocol.Thread) -> bool { t.messages.len() > 0 && last_message(t).status != .Streaming }
+
+priv fn Workshop.while_it_stops(mut w: Workshop, home: Home) needs { Machine, Wire, std.tasks.Tasks } fails { protocol.Error, std.sys.IoError } {
+    let kind = "${w.entry.kind}"
+    let id = w.thread()?
+    let other = w.thread()?
+    // Their programs run already.
+    let _ = w.tell(other, "about")?
+    let u = home.join()?
+    defer u.close()
+
+    // Nobody is held up, in this window or another. A busy computer can slow one round down, so the best of some counts.
+    let program = w.c.goes_deaf(id)?
+    let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+    let same = 60 * SECOND
+    let another = same
+    for _ in 0..4 { same = std.num.min(same, w.c.time_of(other)?); another = std.num.min(another, u.time_of(other)?) }
+    assert ok(same < SECOND / 5 && another < SECOND / 5, "$kind: ${same / 1000000} and ${another / 1000000} ms")
+    // It was so all the time.
+    assert ok(last_message(w.c.open_thread(id)?).status == .Streaming, "$kind: it had ended")
+    // A second Stop ends the program at once.
+    let from = std.sys.Clock.now()
+    let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+    w.c.wait_ended(id)?
+    let took = std.sys.Clock.now() - from
+    let gone = wait_gone(home, program)
+    assert ok(took < SECOND && gone && last_message(w.c.open_thread(id)?).status == .Stopped, "$kind: the second Stop took ${took / 1000000} ms, gone: $gone")
+
+    // What is sent meanwhile comes once, and in this order. Nothing waits for the answers before.
+    let _ = w.c.goes_deaf(id)?
+    let before = w.c.open_thread(id)?.messages.len()
+    let _ = w.c.send(.StopReply { thread_id: id.clone() })
+    let _ = w.c.send(.SendMessage { thread_id: id.clone(), text: "about", id: "one-$id" })
+    let _ = w.c.send(.QueueMessage { thread_id: id.clone(), text: "about", id: "two-$id" })
+    // The same once more, as after a lost connection.
+    let last = w.c.send(.SendMessage { thread_id: id.clone(), text: "about", id: "one-$id" })
+    let _ = w.c.answer(last)?
+    let t = w.c.wait_state(id, "$kind: both replies", { t => at_rest(t) && t.messages.len() >= before + 4 && t.queue.messages.is_empty() })?
+    assert ok([m.id.clone() for m in t.messages[before..] if m.role == .User] == ["one-$id", "two-$id"] && t.messages.len() == before + 4, "$kind, order: $t")
+    assert ok(t.messages[before - 1].status == .Stopped && t.messages[before + 1].status == .Complete && last_message(t).status == .Complete, "$kind, order: $t")
+
+    // A Stop also counts for what was sent before it.
+    let _ = w.c.goes_deaf(id)?
+    let _ = w.c.send(.StopReply { thread_id: id.clone() })
+    let _ = w.c.send(.SendMessage { thread_id: id.clone(), text: "endless", id: "short-$id" })
+    let _ = w.c.send(.StopReply { thread_id: id.clone() })
+    let t = w.c.wait_state(id, "$kind: the end of all", { t => at_rest(t) && has_own(t, "short-$id") && t.queue.messages.is_empty() })?
+    assert ok(last_message(t).status == .Stopped && t.messages[t.messages.len() - 2].id == "short-$id", "$kind, twice: $t")
+
+    // An ACP harness can't go back.
+    if w.entry.kind != .AcpCompatible { w.edits_meanwhile(id)? }
+
+    // The window goes away. What it sent is still done.
+    let _ = w.c.goes_deaf(id)?
+    home.leaves(id)?
+    let own = "left-$id"
+    let t = w.c.wait_state(id, "$kind: the reply of a closed window", { t => at_rest(t) && has_own(t, own) })?
+    assert ok(last_message(t).status == .Complete && t.messages[t.messages.len() - 2].id == "left-$id" && t.messages.count({ m => m.id == "left-$id" }) == 1, "$kind, closed: $t")
+    assert w.c.is_unbroken()
+}
+
+priv fn Workshop.edits_meanwhile(mut w: Workshop, id: str) needs { Machine, Wire, std.tasks.Tasks } fails { protocol.Error, std.sys.IoError } {
+    let kind = "${w.entry.kind}"
+    // An edit goes back to a message, and what is sent after it comes after it. This one confirms a Stop soon, because a
+    // pretend harness that was ended has forgotten its conversation.
+    let _ = w.tell(id, "about")?
+    let t = w.c.open_thread(id)?
+    let at = t.messages.len() - 2
+    w.c.say(id, "endless")?
+    w.c.wait_text(id, 20)?
+    let _ = w.c.send(.StopReply { thread_id: id.clone() })
+    let _ = w.c.send(.EditMessage { thread_id: id.clone(), message_id: t.messages[at].id.clone(), text: "about", id: "edit-$id" })
+    let _ = w.c.send(.QueueMessage { thread_id: id.clone(), text: "about", id: "after-$id" })
+    let t = w.c.wait_state(id, "$kind: the edit", { t => at_rest(t) && has_own(t, "after-$id") && t.queue.messages.is_empty() })?
+    assert ok(t.messages.len() == at + 4 && t.messages[at].id == "edit-$id" && t.messages[at + 1].status == .Complete && t.messages[at + 2].id == "after-$id" && last_message(t).status == .Complete, "$kind, edit: $t")
+}
+
+/// A window that stops the reply, sends a message and closes.
+priv fn Home.leaves(h: Home, id: str) needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    let c = h.join()?
+    defer c.close()
+    let _ = c.ask(.StopReply { thread_id: id.clone() })?
+    let _ = c.ask(.SendNow { thread_id: id.clone(), text: "about", id: "left-$id" })?
+}
+
+/// The server ends while one Stop isn't confirmed and a message waits for it.
+priv fn Workshop.server_ends(move w: Workshop, home: Home, kindly: bool) needs { Machine, Wire, std.tasks.Tasks } fails { protocol.Error, std.sys.IoError } {
+    let Workshop { server, c, entry, first: id, .. } = move w
+    let kind = "${entry.kind}, kindly $kindly"
+    let program = {
+        defer std.sys.IoChild.abort(move server)
+        defer c.close()
+        let program = c.goes_deaf(id)?
+        let _ = c.ask(.StopReply { thread_id: id.clone() })?
+        let _ = c.ask(.SendNow { thread_id: id.clone(), text: "about", id: "kept-$id" })?
+        signal(server, if kindly { std.os.SIGTERM } else { std.sys.SIGKILL })
+        let _ = ending(mut server)
+        program
+    }
+    let next = home.serve()?
+    defer std.sys.IoChild.abort(move next)
+    let c = home.join()?
+    defer c.close()
+    assert ok(wait_gone(home, program), "$kind: $program works on")
+    let t = c.open_thread(id)?
+    assert ok(last_message(t).status == .Stopped && !users(t).contains("") && t.messages.len() == 4 && [q.id.clone() for q in t.queue.messages] == ["kept-$id"] && t.queue.paused, "$kind: $t")
+    std.tasks.sleep(std.time.millis(200)) ?? ()
+    assert ok(c.open_thread(id)? == t, "$kind: it was written on")
+    let _ = c.ask(.SendQueued { thread_id: id.clone(), queued_id: "kept-$id" })?
+    let t = c.wait_state(id, "$kind: its reply", { t => at_rest(t) && t.messages.len() == 6 })?
+    assert ok(last_message(t).status == .Complete && t.messages[4].id == "kept-$id" && t.queue.messages.is_empty(), "$kind, then: $t")
+}
+
+priv fn Home.of_kind(h: Home, kind: str) -> Option<Workshop> needs { Machine, Wire } fails { protocol.Error, std.sys.IoError } {
+    match kind { "OpenCode" => h.opencode_served("")?, "Codex" => h.codex([])?, _ => h.workshop([])? }
+}
+
+priv fn stops_well(kind: str) needs { Machine, Wire, std.tasks.Tasks } fails { protocol.Error, std.sys.IoError } {
+    {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.of_kind(kind)? else { return }
+        defer w.close()
+        w.while_it_stops(home)?
+    }
+    for kindly in [true, false] {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.of_kind(kind)? else { return }
+        w.server_ends(home, kindly)?
+    }
+}
+
+@tag("e2e")
+test "while OpenCode's server confirms a Stop, nobody waits and nothing is lost" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_well("OpenCode")? } }
+
+@tag("e2e")
+test "while Codex confirms a Stop, nobody waits and nothing is lost" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_well("Codex")? } }
+
+@tag("e2e")
+test "while an ACP harness confirms a Stop, nobody waits and nothing is lost" { provide { std.sys.Host, std.tasks.PoolTasks } { stops_well("ACP")? } }

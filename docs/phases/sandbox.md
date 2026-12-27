@@ -59,6 +59,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 - **A list of what is closed in `.git` was the wrong way round.** The rules see only the name that something is moved to, not what is in it. So a folder with its own `config`, moved to `.git/modules/m`, replaced a submodule's configuration, and one in `.git/worktrees` made our program run at the next `git status` in that worktree. Now the list says what is open.
 - **Removing a command's temporary folder must never go by paths.** A program can leave the session with two forks, and then we take the command for ended while it still runs. By swapping folders with links, it made us change the rights of a folder outside. Now only what was opened, without following a link, is changed.
 - **A `TMPDIR` in the project** could be renamed, and then our folders in it were open. Now it can't be.
+- **`sed -i` fails, an editor doesn't.** `sed -i` rewrites a file in place through a temporary one it makes beside and renames, and inside the box that rename onto a tracked file was refused. An editor that writes its own new file and renames it over the target works, so a `GIT_EDITOR` of that kind rewords a commit (`git commit --amend` → "reworded" in the box, re-checked on the third look). Only `sed`'s own in-place method is caught; everyday editing and commit messages go through.
 
 ### What it doesn't stop
 

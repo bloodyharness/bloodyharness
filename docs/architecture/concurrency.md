@@ -14,6 +14,7 @@ Several threads can work at once. Switching threads, or closing the window, neve
 - One failed reply doesn't affect the others.
 - Limit active replies to 64, as a safety cap. Over that, the server gives a clear error.
 - **Stop takes effect at once.** Clients hear so before anything is saved. Its thread is free after the save, even if the provider takes seconds to let go. Late text is ignored.
+- **A reply of a harness counts as stopped only when the harness has confirmed it,** or when its program has been ended with all that it started. Until then it could change files. The app shows "Stopping…" meanwhile, and "Send" during a reply waits in the same way. That usually takes 20 to 200 ms, and at most 3 seconds with ACP and Codex and 5 with OpenCode, plus the end of the program. A second Stop ends the program at once. What the harness says about an added message counts until then. No command and no window waits for it. Stop answers at once, and the end comes as an event. What needs the ended reply (a new message, an edit, a new version, compacting, going back, deleting) is noted (`State.later`) and begins when the harness's turn is over, in the order in which it came. Whatever follows it in the same thread comes after it. Other threads and a second Stop go on. A message that is sent during a Stop waits in the thread's queue meanwhile, so it is on the disk. The rest is only in memory. If the server ends then, the app still has it and gives it back.
 - One task looks after all connections and timers, and sleeps when there is nothing to do. Each command runs in its own task.
 - Each [terminal](../phases/files-and-terminal.md#plan-for-the-terminal) has a task of its own, which alone reads the program and keeps the screen. Others leave their wishes in its inbox and never wait for it. Looking at a terminal and typing into it need no other task.
 
@@ -110,7 +111,7 @@ So the last one waits about half as long. The first one waits longer, because th
 1. About one thread: `core.hold(id)` and `defer core.let_go(id)`. Under it, read with `core.held_thread(id)`, never `current_thread`, which would wait for itself.
 2. About accounts, keys, models or harness entries: `core.accounts`. About projects, settings, prompts or new drafts: `core.projects`, or `core.with_projects`. Take them in the order above.
 3. Before a reply starts: `core.take_place(id)`, only then read the entry, and `core.give_place_back(id)` if it fails.
-4. To stop something: `core.halt(id)` first, then hold the thread, then `core.stop_held(id)`.
+4. To stop something: `core.stop_and_hold(id)`, then `core.stop_held(id)`. When it answers `.None`, a harness has to confirm first: note what comes next with `State.put_off`, and wait for nothing.
 5. Never call a provider, a harness or a tool, or wait for the user, while holding any of them. Add a line to the table.
 
 ## Use `fork`, not `par_map`
