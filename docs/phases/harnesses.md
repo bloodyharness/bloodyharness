@@ -395,7 +395,7 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 **MCP servers, tried with a server of our own:**
 
 - A tool that isn't marked as read-only asks through `mcpServer/elicitation/request`, with `codex_approval_kind` in `_meta`. We offer "Allow", "Allow for this session" and "Refuse". "Always" would change Codex's own settings, so we leave it out.
-- A form of the server itself comes the same way. The user answers it field by field, with choices. What has to be typed can't be asked yet: a form that needs it gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
+- A form of the server itself comes the same way. The user answers it field by field, with a choice or [a text](#typed-answers). A form with a field that we can't show gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
 - "Work in the project" together with Codex's own "never" refuses such a tool without a question.
 - A server that doesn't start is reported again with each message. We show one card for it.
 
@@ -409,18 +409,63 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 
 **Web search** asks nothing. A card says what was looked for, which page was opened, or what was looked for in it.
 
+### Going back in Codex
+
+The same as [in OpenCode](#going-back-in-opencode), with the same code in our server. What is different, tried with version 0.180.0 in the box and pretend models:
+
+- **A place is a turn** (`turn/start` answers with its ID), and not a message. If Codex begins another turn by itself in a reply, the reply ends with that one.
+- **`thread/fork` with `lastTurnId`** copies up to a turn and with it. So for editing a message we look for the turn before it, in Codex's own list (`thread/turns/list`): there may be turns that we have no reply for. If there is none before it, a new conversation begins.
+- **An older Codex** may not know `lastTurnId`, and then copies everything. So we look at the last turn of the copy, and refuse one that has more.
+- A copy keeps the IDs of the turns, the model, the instructions, and also the rights of the last turn. So "Default" is handled as when an old conversation goes on.
+- It can be made while the first conversation is at work, also from another program, but not up to a turn that is still running. A stopped turn is fine.
+- **One program for all versions of a thread.** It stays, with what earlier replies left running. What an old version still says isn't shown, and its questions get a no.
+
+Replies from before this was built have no place, so only the first message of such a thread can be edited, and everything after the next message.
+
+### The limits of the plan
+
+Codex says how much of the user's plan is used in some hours and in a week, in percent, and when that begins anew. We ask once for each program (`account/rateLimits/read`), without waiting for it, and take its news during replies (`account/rateLimits/updated`), which may have only a part. They belong to the entry and not to a thread (`HarnessAbout.limits`).
+
+- Beside the message box: "42% of 5 hours, 9% of the week used". Where that and the context don't fit together, the numbers of tokens go first. From 80% on it is a warning.
+- In **Settings > Harnesses**, with the time when it begins anew.
+- With an API key, or when Codex says nothing, nothing is shown. A time that is over isn't shown either.
+- Limits of something else, such as a single model, aren't shown.
+
+**Not tried with a real login:** made after the schema, and tested with the pretend Codex only.
+
+### Typed answers
+
+Forms of OpenCode and of MCP servers (Codex, Claude Code) can ask for a text, a number or a whole number.
+
+- The card has a field, with what the harness says about it and what it takes: "How many files (a whole number from 1 to 9)". What the harness suggests stands there already. Enter or **Send** sends it.
+- The app and the server both check the length, the smallest and largest number, and whether it is a number. If something is wrong, the card says what, and the question stays open. A pattern or a format, such as an e-mail address, is only shown: the harness checks it.
+- A question with choices that also takes a text has the field as well.
+- A question that needs no answer has "Leave it out".
+- An app from before this version can't answer such a question, only refuse it. It says so.
+- Under "Never asks", nobody types anything. The form gets a no, and OpenCode is told that nobody is there.
+
+In the protocol, `AnswerChoice.typed` says what a choice takes, and `Answer.Typed` carries the text.
+
+### Its own compaction
+
+**Compact now** in a thread of Codex sends `thread/compact/start`. Codex writes a summary with its model, which uses the plan, and goes on with that. We never see the summary, so the line "Compacted, 52K to 9K tokens" can't be opened, and there is no field for what matters.
+
+Tried with 0.180.0 and the pretend model:
+
+- The answer is empty. Then comes a turn like any other, with an item `contextCompaction` and no message.
+- What is left in the conversation comes last, in `thread/tokenUsage/updated`, with the same `total` as before. The same happens when Codex shortens a conversation by itself, so the context beside the message box is right then too.
+- While a turn runs, it would interrupt that turn. So our server refuses it, as it does for its own.
+- Going back to a message before it works, with all that was said until there.
+
+It counts as work on the thread: **Stop** ends it, a message waits, and its use is in the reports. A thread offers it from the first reply on that it got with this version of the app. In the protocol, `HarnessCan.compact` says who can be asked, and `HarnessTurn.compacts` asks.
+
 ### What else Codex offers
 
 Not used yet, the most useful first:
 
 | What | Cost |
 |---|---|
-| Pictures in a message (`localImage`) | Small to medium: the file has to be on the server's machine for the turn |
-| Limits of the plan (`account/rateLimits/read`) | Small, but it needs a real login to try |
 | Another word during a turn (`turn/steer`) | Medium: it needs a third way to send, beside "now" and "queue" |
-| Typed answers in forms | Medium: a text field in our protocol, the app and three harnesses |
-| Its own compaction (`thread/compact/start`) | Small: a button and a line in the thread |
-| Forking and going back (`thread/fork`) | Medium: our versions of a message have to match its turns |
 | Login with a link and a code | Medium, and it needs a real login to try |
 | Reviews (`review/start`) | Medium: a command of its own, and its findings as text |
 | State and login of MCP servers | Medium: a page in Settings |
@@ -444,7 +489,7 @@ Summaries of its thinking and its plan are shown already.
 - **Modes.** "Default" is what the user's own configuration says. "Read only", "Work in the project" and "Full access" set the sandbox and when it asks, for this thread only. Our "Never asks" answers its questions with yes, and changes no mode.
 - **Stop** is `turn/interrupt`. If the turn doesn't end within 3 seconds, the program is ended.
 - **Test** asks for the version (`userAgent`), `account/read` and `model/list`. None of them asks a model. It shows the kind of login and never the e-mail address. Not logged in, it shows `codex login`. An API key among the entry's variables counts too.
-- **Later:** steering, forking (`thread/fork`, `lastTurnId`), usage limits, and the login with a link and a code.
+- **Later:** steering, and the login with a link and a code.
 - **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
 - **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 
