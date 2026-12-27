@@ -104,7 +104,7 @@ Many programs run what lies in the folder where they start. We tried it: `npx` t
 - **One that you add starts in an empty folder of its own,** `~/.cache/bloodyharness/mcp/…`. If that is inside of the project, it is `/`, because programs also look in the folders above. In the sandbox it can still write in the project.
 - **"Start in the project's folder"** is a switch of the server. One that came from a project's `.mcp.json` starts there from the beginning, since your yes was for the project.
 
-**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals.
+**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals. So does one that only names a folder in there, such as `npm --prefix /project run mcp`, since what lies there says what runs. The exception is a folder after the name of a package, as in `npx -y files /project`: the package works there and is itself no part of the project.
 
 For one that starts in the project, or runs a file of one:
 
@@ -113,6 +113,7 @@ For one that starts in the project, or runs a file of one:
 - **Where no sandbox holds it, each start asks,** unless commands run without a question there. Any file of the project could be a part of it, as with a command.
 - **Changing a file that the command names asks, also with "Allow edits",** and commands in the sandbox can't. So building a server that you are working on, and that runs from the project, needs a command outside of the sandbox.
 - **"Never asks" starts a project's servers without asking,** also when a file has changed.
+- **Not seen, and no question at all:** a program outside of the project that by itself runs a file in it, without the command naming it. **Not watched:** a script whose name ends as one with data does, such as `x.log`.
 - **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that. **Even in the sandbox, a server has its keys, and the network as commands have it.** So another program in its place could send them away. A file can also change in the moment between our look and the start. Files that hold only data, such as `.sqlite`, `.csv` and `.log`, don't count, since servers write them.
 
 The question shows the folder, the whole command, and the files that we know of. It never starts anything before you answer, so it shows the tool as it was the last time. If it is another one then, the call isn't made.
@@ -301,3 +302,20 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 - A real browser as a server, with and without its own sandbox.
 - Pictures in results with a real provider. Their shapes are those of the documentation.
 - A program of ours that is stopped by force, and its MCP servers. The way is the one that commands use, which is tested.
+
+## Where we stopped
+
+On 27 December 2026, on `wave31/mcp-repairs`, with `release/next` (fb1289b) in it. It isn't released.
+
+**What passes:** `blood check`, the tests of protocol, store, mcp, tools, harnesses, server and app, all end-to-end tests ("a Codex that goes on after its reply shows as working, and Stop ends it" only on its own, not in the full run), and all 23 tests of the second look, among them 13 ways to name a file or folder of a project in a command. The server for Linux on x86-64 has 9,849,160 bytes, so 150,840 are left.
+
+**What is open:**
+
+- `app.every control of the settings` and `app.every control in a narrow window` ran longer than 500 seconds on a busy computer. They found nothing until then, but they haven't ended.
+- Nobody has tried it with a real provider or a real MCP server, on Linux, or with a file that is exchanged between our look and the start.
+- A program outside of the project that by itself runs a file in it isn't seen. Neither is a folder that comes from a variable after `npx`, such as `NODE_PATH`.
+- A key made of many backslashes in a row makes `read_key` try many ways to read it.
+- "Never asks" starts a project's servers without asking, while a harness still asks about [what a project brings](harnesses.md#what-a-project-can-make-them-run) in that mode. Decide whether both should do the same.
+- The size: `wave30/smaller` makes the server about 365,000 bytes smaller and isn't joined.
+
+**First next time:** let somebody else try to start a changed file of a project without a question once more (`packages/server/mcp_attack_tests.blood` and `packages/e2e/mcp_attack_tests.blood`), then release.
