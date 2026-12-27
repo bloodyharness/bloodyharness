@@ -55,6 +55,7 @@ The last three count only in the sandbox. Each comes from the closest level that
   - `xcrun` says that it can't write its cache `xcrun_db` when something isn't in it, and works. That file stays closed because it says which program `git` or `cc` is, also outside of the sandbox.
   - `/usr/bin/mktemp` only knows the shared folder. So a small `mktemp` of ours comes first in `PATH`. A script that calls it by its whole path, or a template in `/tmp`, fails.
 - **`.git/commondir`** makes Git read another folder's configuration. It wasn't on the first list.
+- **`sed -i` fails, an editor doesn't.** `sed -i` rewrites a file in place through a temporary one it makes beside and renames, and inside the box that rename onto a tracked file was refused. An editor that writes its own new file and renames it over the target works, so a `GIT_EDITOR` of that kind rewords a commit (`git commit --amend` → "reworded" in the box, re-checked on the third look). Only `sed`'s own in-place method is caught; everyday editing and commit messages go through.
 
 ### What it doesn't stop
 
