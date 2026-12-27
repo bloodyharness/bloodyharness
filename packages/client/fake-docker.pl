@@ -19,9 +19,11 @@ my $what = shift // '';
 if ($what eq 'ps') {
     my $format = '';
     my $stopped = 0;
-    while (@ARGV) { my $a = shift; if ($a eq '--format') { $format = shift } elsif ($a eq '-a') { $stopped = 1 } elsif ($a ne '--no-trunc') { die "ps $a\n" } }
+    my $filter;
+    while (@ARGV) { my $a = shift; if ($a eq '--format') { $format = shift } elsif ($a eq '-a') { $stopped = 1 } elsif ($a eq '--filter') { ($filter) = shift =~ /^label=(.+)$/ or die "filter\n" } elsif ($a ne '--no-trunc') { die "ps $a\n" } }
     for my $dir (sort glob("$all/*/")) {
         my ($id) = $dir =~ m{([^/]+)/$};
+        next if defined $filter && !-e "$all/$id/label.$filter";
         next if !$stopped && got($id, 'state') ne 'running';
         my $line = $format;
         my %own = (ID => $id, State => got($id, 'state'), Names => got($id, 'names'), Image => got($id, 'image'));
@@ -50,5 +52,13 @@ if ($what eq 'exec') {
     %ENV = (HOME => "$all/$id/home", PATH => '/usr/bin:/bin:/usr/sbin:/sbin', CONTAINER_USER => $user, INSIDE => $id);
     chdir "$all/$id/home";
     exec { $ARGV[0] } @ARGV or die "exec: $!\n";
+}
+if ($what eq 'start') {
+    my $id = shift // '';
+    $id ne '' && -d "$all/$id" or die "no such container: $id\n";
+    if (-e "$all/$id/nostart") { print STDERR "Error response from daemon: port is already allocated\n"; exit 1 }
+    open(my $f, '>', "$all/$id/state"); print $f 'running'; close $f;
+    print "$id\n";
+    exit 0;
 }
 die "never: $what\n";

@@ -51,7 +51,7 @@ test "our scripts pass any login shell unchanged" {
     let i = Inside { which: .DevFolder { folder: "/a b/'c'\n!", config: "\\" }, folder: "/data" }
     let v = Version { major: 1, minor: 2, patch: 3, protocol: 4 }
     let p = Program { version: v, plan: protocol.InstallPlan { system: .LinuxIntel, bytes: 5, ours: v.text() }, path: "x", sha256: std.text.repeat("a", 64) }
-    for script in [enter_script(i, "${inside_script()}; ${look_script()}", about_script()), enter_script(i, connect_script()), enter_script(i, put_script("0f", p, .Some(v))), list_script("", [])] {
+    for script in [enter_script(i, "${inside_script()}; ${look_script()}", about_script()), enter_script(i, connect_script()), enter_script(i, put_script("0f", p, .Some(v))), list_script("", []), start_script(i), mounts_script([i.clone(), i.clone()])] {
         assert !script.contains("'") && !script.contains("\n") && !script.contains("!") && !script.contains("\\\\")
         provide { std.sys.Host } {
             for shell in ["/bin/sh", "/bin/bash", "/bin/zsh", "/bin/tcsh", "/bin/dash", "/bin/ksh", "/usr/bin/fish", "/opt/homebrew/bin/fish"] {
@@ -70,7 +70,7 @@ test "what stays when a container goes is offered first, and only what can be wr
     assert all.has_certificates && !all.has_init && !all.has_socket
     // The home is a volume.
     let own = container_plan(["$MARK_MOUNTS${mounts.replace("/data", "/home")}", "${MARK_HOME}/home/node"])
-    assert own.places[0] == protocol.DataPlace { shown: "~", kind: .Volume } && !own.has_certificates
+    assert own.places[0] == protocol.DataPlace { shown: "~", kind: .Volume, source: "/v" } && !own.has_certificates
     // Nothing else can be written.
     assert container_plan([MARK_READ_ONLY.clone(), "${MARK_HOME}/root"]).places.is_empty()
     assert container_plan(["$MARK_MOUNTS[{\"Type\":\"bind\",\"Source\":\"/var/run/docker.sock\",\"Destination\":\"/var/run/docker.sock\",\"RW\":true}]"]).has_socket
@@ -187,7 +187,7 @@ test "our server goes into a container after a look at what it is" {
                     let answer = news.ask(.PlanInstall { server_id: "c1" })
                     let .Plan { plan, .. } = answer else { std.test.assert_eq("${answer}", 1u64, 0); return }
                     let .Some(inside) = plan.container else { assert false; return }
-                    assert inside.places.len() == 2 && inside.places[0] == protocol.DataPlace { folder: volume.clone(), shown: volume.clone(), kind: .Volume }
+                    assert inside.places.len() == 2 && inside.places[0] == protocol.DataPlace { folder: volume.clone(), shown: volume.clone(), kind: .Volume, source: "/v" }
                     let chosen = protocol.Reach.Container { machine: machine.clone(), args: ["--context", "work"], which: .Name { name: "api" }, user: "node", folder: volume.clone() }
                     assert news.ask(.Save { server: saved("c1", chosen) }) is .Saved { .. }
                     assert news.ask(.Install { server_id: "c1" }) is .Installing { state: .Done { version }, .. } && version == OURS
@@ -203,6 +203,162 @@ test "our server goes into a container after a look at what it is" {
                         assert refusal(news.ask(.Connect { server_id: "c1" })).contains("isn't in your list any more")
                     }
                 }
+            }
+        }
+    }
+}
+
+test "a dev container says who one should be in it, and nothing else of its settings leaves the machine" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        // The settings, and the user.
+        let cases: Vec<(str, str)> = [
+            ("[{\"id\":\"x\"},{\"remoteUser\":\"root\"},{\"remoteUser\":\"node\",\"remoteEnv\":{\"KEY\":\"a|secret\"}}]", "node")
+            ("[{\"remoteUser\": \"my-user.1\"}]", "my-user.1")
+            ("[{\"remoteEnv\":{\"A\":\"b\"}}]", "")
+            ("[{\"remoteUser\":\"a;id\"}]", "")
+            ("[{\"remoteUser\":\"-x\"}]", "")
+            ("x\nbloodyharness:user $API root", "")
+            ("$API|{\"remoteUser\":\"root\"}\n", "root")
+        ]
+        for (settings, user) in cases {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            container(dir, API, "other", [])?
+            container(dir, OTHER, "website", [("label.devcontainer.local_folder", "/w"), ("label.devcontainer.metadata", settings.clone())])?
+            let fleet = fleet_with(dir, RUN_THERE)?
+            defer fleet.close()
+            let asker = fleet.asker("", 1)
+            defer asker.close()
+            let target = script_target(fleet.settings(), Way { host: "box" }, list_script("", [])).ok() ?? return
+            let Said { marks, .. } = run_there(target, asker, [], { _a, _b => false }, MAX_LIST_BYTES)
+            assert !marks.any({ m => m.contains("secret") || m.contains("KEY") })
+            let found = found_in(marks)
+            assert found.len() == 2 && found[0].user.is_empty()
+            std.test.assert_eq(settings, found[1].user, user)
+        }
+    }
+}
+
+test "a stopped container is started when the user wants it, and never another one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        for machine in [protocol.HERE_ID.clone(), "s1"] {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            container(dir, API, "api", [("state", "exited")])?
+            container(dir, OTHER, "api-2", [("state", "exited")])?
+            store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1"), saved("c1", reach_to(.Name { name: "api" }, machine)), saved("c2", reach_to(.Name { name: "ap" }, machine))] })?
+            let fleet = fleet_with(dir, RUN_THERE)?
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    // Neither a test nor a look starts one.
+                    let _ = news.ask(.Test { server: saved("", reach_to(.Name { name: "api" }, machine)) })
+                    let _ = news.ask(.PlanInstall { server_id: "c1" })
+                    assert only_looked(dir)
+                    std.sys.write_text("$dir/containers/$API/nostart", "")?
+                    assert news.ask(.StartContainer { server_id: "c1" }) is .NoContainers { trouble, .. } && trouble.problem is .NotStarted && trouble.said.contains("port is already allocated")
+                    std.sys.write_text("$dir/containers/$API/state", "paused")?
+                    assert news.ask(.StartContainer { server_id: "c1" }) is .NoContainers { trouble, .. } && trouble.problem is .ContainerStopped { paused: true }
+                    assert news.ask(.StartContainer { server_id: "c2" }) is .NoContainers { trouble, .. } && trouble.problem is .NoContainer
+                    assert news.ask(.StartContainer { server_id: "s1" }) is .NoContainers { trouble, .. } && trouble.problem is .NotInstalled { .. }
+                    std.sys.write_text("$dir/containers/$API/state", "exited")?
+                    std.sys.Fs.remove("$dir/containers/$API/nostart")?
+                    for _ in 0..2 { assert news.ask(.StartContainer { server_id: "c1" }) is .Done { .. } }
+                    assert std.sys.Fs.read_text("$dir/containers/$API/state")? == "running" && std.sys.Fs.read_text("$dir/containers/$OTHER/state")? == "exited"
+                    assert [l.clone() for l in calls(dir) if l.starts_with("start ")] == ["start $API", "start $API"]
+                }
+            }
+        }
+    }
+}
+
+test "a volume that another container of the list has too is noted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        for machine in [protocol.HERE_ID.clone(), "s1"] {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            let ours = server_script(OURS, answering())
+            put_programs("$dir/programs", ours, OURS)?
+            container(dir, API, "api", [("mounts", "[{\"Type\":\"volume\",\"Source\":\"/v\",\"Destination\":\"/data\",\"RW\":true},{\"Type\":\"volume\",\"Source\":\"/own\",\"Destination\":\"/own\",\"RW\":true}]")])?
+            // It doesn't have to run.
+            container(dir, OTHER, "web", [("state", "exited"), ("mounts", "[{\"Type\":\"volume\",\"Source\":\"/v\",\"Destination\":\"/srv\",\"RW\":true}]")])?
+            let gone = saved("c3", reach_to(.Name { name: "gone" }, machine))
+            store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1"), saved("c1", reach_to(.Name { name: "api" }, machine)), gone, protocol.SavedServer { id: "c2", name: "Web", reach: reach_to(.Name { name: "web" }, machine) }] })?
+            let fleet = fleet_with(dir, RUN_THERE)?
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    let answer = news.ask(.PlanInstall { server_id: "c1" })
+                    let .Plan { plan, .. } = answer else { std.test.assert_eq("${answer}", 1u64, 0); return }
+                    let .Some(inside) = plan.container else { assert false; return }
+                    assert [(p.folder.clone(), p.used_by.clone()) for p in inside.places] == [("/data", "Web"), ("/own", ""), ("", "")] && only_looked(dir)
+                }
+            }
+        }
+    }
+}
+
+/// How the next attempt to connect ends.
+priv fn outcome(id: str, asks: protocol.ServerRequest) -> protocol.Connection needs { protocol.Servers, std.sys.Clock, std.tasks.Tasks } {
+    let _ = protocol.Servers.receive(id)
+    let _ = protocol.Servers.ask(asks)
+    let until = std.sys.Clock.now() + 20000000000
+    while std.sys.Clock.now() < until {
+        for item in protocol.Servers.receive(id) { if item is .Connection { state } && !(state is .Connecting) { return state.clone() } }
+        std.tasks.sleep(std.time.millis(10)) catch { _ => break }
+    }
+    .Connecting
+}
+
+test "a container that was made anew is told from one that never had our server, and from the same one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+        defer { d.close() ?? () }
+        let dir = folder_of(d)?
+        let ours = server_script(OURS, answering())
+        put_programs("$dir/programs", ours, OURS)?
+        container(dir, API, "api", [])?
+        store.save_servers("$dir/base", protocol.ServerList { servers: [saved("c1", reach_to(.Name { name: "api" }))] })?
+        let fleet = fleet_with(dir, RUN_THERE)?
+        defer fleet.close()
+        scope {
+            let work = fork { fleet.run() }
+            defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+            provide { AllServers(fleet) } {
+                let news = News {}
+                let on = protocol.ServerRequest.Connect { server_id: "c1" }
+                let off = protocol.ServerRequest.Disconnect { server_id: "c1" }
+                let first = outcome("c1", on)
+                assert first is .Lost { trouble: .Some(t), .. } && t.problem is .NoProgram { .. }
+                let _ = news.ask(off)
+                assert news.ask(.Install { server_id: "c1" }) is .Installing { state: .Done { .. }, .. }
+                // Neither after the installation that the user wanted, nor later.
+                for _ in 0..2 { let again = outcome("c1", on); assert again is .Connected { made_anew: false, .. }; let _ = news.ask(off) }
+                assert store.load_container("$dir/base", "c1") == API
+                // Another one with the same name, and nothing of ours.
+                let _ = run("mv '$dir/containers/$API' '$dir/containers/$OTHER'; mv '$dir/containers/$OTHER/home' '$dir/old'; mkdir '$dir/containers/$OTHER/home'")
+                for _ in 0..2 { let anew = outcome("c1", on); assert anew is .Lost { trouble: .Some(t), .. } && t.problem is .MadeAnew { .. }; let _ = news.ask(off) }
+                // It isn't put there without a question, unless the user said so before.
+                assert news.ask(.Install { server_id: "c1", unasked: true }) is .Installing { state: .Failed { .. }, .. } && !std.sys.Fs.exists("$dir/containers/$OTHER/home/.bloodyharness")?
+                assert news.ask(.Install { server_id: "c1", unasked: true, again: true }) is .Installing { state: .Done { version }, .. } && version == OURS
+                // Then the app hears that it is another one, once.
+                let after = outcome("c1", on)
+                assert after is .Connected { made_anew: true, .. }
+                let _ = news.ask(off)
+                let later = outcome("c1", on)
+                assert later is .Connected { made_anew: false, .. } && store.load_container("$dir/base", "c1") == OTHER && only_looked(dir)
+                let _ = news.ask(off)
+                // Somewhere else, nothing is known.
+                assert news.ask(.Save { server: saved("c1", reach_to(.Id { id: OTHER })) }) is .Saved { .. } && store.load_container("$dir/base", "c1") == ""
             }
         }
     }
