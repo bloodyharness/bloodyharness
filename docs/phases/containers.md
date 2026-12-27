@@ -145,6 +145,8 @@ A container that is recreated has a new ID. [`docker compose up` does that](http
 | Not there | "Not there now", with the known list | What to do…, then Find it again… or Remove… |
 | The machine around it isn't there | As for a machine today, once for all its containers | |
 
+**Between the question and the installation** the container may be made anew too. We install only into the ID that the question was about, and otherwise say so and ask again.
+
 The app notes the last ID in `.bloodyharness/app/containers/<server's ID>` on this computer, after a connection or an installation that the user wanted. It looks again when the user asks or a connection ends, at the pace it has for machines. It doesn't watch Docker.
 
 We say "aren't in the new one" and not "went with the old one": a volume that wasn't mounted again still has them.
@@ -227,7 +229,8 @@ As with machines, nothing is copied, neither from this computer nor from the mac
 
 - We run the user's own `docker` with the user's own rights, and never `sudo`. If it isn't allowed, we show its words. We don't advise joining the `docker` group without saying what that means.
 - Only the user's app asks for any of this. No server, model or container can make it run `docker`. A model with a terminal on that machine could always do so, and the permission questions cover that as today.
-- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, the question before installing says so.
+- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, or a folder that has it, the question before installing says so.
+- What the engine says and what is printed inside are kept apart: after the word that marks the way in, nothing counts as said by the engine.
 - Everything a container answers is foreign: names, labels, and what its programs print. It is checked, shortened and shown as plain text, as with machines.
 - We use neither `--privileged` nor root. "User" is empty unless the user fills it in, or the maker of a dev container named one.
 

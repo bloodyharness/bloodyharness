@@ -8,7 +8,8 @@ sub got { my ($id, $what) = @_; open(my $f, '<', "$all/$id/$what") or return '';
 sub json {
     my ($t) = @_;
     $t =~ s/([\\"])/\\$1/g; $t =~ s/\n/\\n/g;
-    $t =~ s/([<>&])/sprintf('\\u%04x', ord $1)/ge;
+    # `<`, `>` and `&` stay as they are: both engines turn Go's escapes for HTML off, see `formatJSON` in
+    # docker/cli/templates/templates.go and `json` in containers/common/pkg/report/template.go.
     "\"$t\"";
 }
 { open(my $f, '>>', "$all/calls"); my $words = join(' ', @ARGV); $words =~ s/\n/ /g; print $f "$words\n"; }
@@ -16,6 +17,10 @@ if (-e "$all/broken") { print STDERR "Cannot connect to the Docker daemon at uni
 # What the user has put before.
 while (@ARGV && $ARGV[0] =~ /^--/) { shift; shift; }
 my $what = shift // '';
+# What happens while we look: `ps-2` is run before the second list, and `after-ps-2` once it was printed.
+my $lists = 0;
+if ($what eq 'ps') { open(my $f, '<', "$all/calls"); $lists = grep { /(^| )ps -a / } <$f>; close $f; system('/bin/sh', "$all/ps-$lists") if -e "$all/ps-$lists"; }
+if (-e "$all/hangs") { open(my $f, '>', "$all/pid"); print $f $$; close $f; sleep 300; exit 1; }
 if ($what eq 'ps') {
     my $format = '';
     my $stopped = 0;
@@ -31,6 +36,8 @@ if ($what eq 'ps') {
         $line =~ s/\{\{(json )?(?:\.(\w+)|\(\.Label "([^"]+)"\))\}\}/my $v = defined $2 ? ($own{$2} \/\/ die "field $2\n") : got($id, "label.$3"); $1 ? json($v) : $v/ge;
         print "$line\n";
     }
+    close STDOUT;
+    system("/bin/sh '$all/after-ps-$lists' >&2") if -e "$all/after-ps-$lists";
     exit 0;
 }
 if ($what eq 'inspect') {
