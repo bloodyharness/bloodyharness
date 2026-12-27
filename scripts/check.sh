@@ -72,6 +72,9 @@ built=$?
 
 report build $built
 if [ $built -eq 0 ]; then
+    # The one for Linux on Intel is about 1 MB larger: scripts/build-servers.sh shows them all.
+    size=$(wc -c <build/bloodyharness-server | tr -d ' ')
+    echo "size: the server for this computer has $size bytes, $(($(sed -n 's/^limit=//p' scripts/build-servers.sh) - size)) left"
     cp build/bloodyharness build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
     BLOODYHARNESS_APP="$work/bloodyharness" BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
