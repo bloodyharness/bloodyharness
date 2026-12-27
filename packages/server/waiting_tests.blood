@@ -211,6 +211,27 @@ test "a question that can't be asked again ends its reply, and says why" {
     }
 }
 
+test "of a harness's calls, those that still asked say that nothing was done, also when the thread was saved before it showed the question" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        // Killed after its question was noted, and before it was saved that the call waits. The other call was at work.
+        let calls: Vec<protocol.Part> = [protocol.Part { body: .ToolCall { id: id.clone(), tool: protocol.HARNESS_TOOL, arguments: "{}", state: .Running } } for id in ["works", "asks"]]
+        let messages: Vec<protocol.Message> = [protocol.Message { id: "m1", role: .User }, protocol.Message { id: "m2", role: .Assistant, status: .Streaming, parts: calls }]
+        protocol.Store.save_thread(protocol.Thread { id: "h", account_id: "claude", harness: .Some(protocol.ThreadHarness { session_id: "s" }), messages })?
+        protocol.Store.save_tool_record("h", "asks", protocol.ToolRecord { waits: .Some(protocol.Waits {}) })?
+        one_server(d.path(), life) { b, mut t =>
+            let reply = t.last(b, "h")
+            assert reply.status == .Failed && results(reply) == ["The server was ended while this call was open. It may have been done, or done partly.", "What the harness asked for wasn't done, because the server was ended before the user answered. What it did before that stays."]
+            assert protocol.Store.waiting_calls()?.is_empty()
+        }?
+    }
+}
+
 test "only servers that end soon after they ask again are counted" {
     let log = std.sync.Shared.new_mutex<Vec<str>>([])
     defer std.sync.Shared.release_mutex(move log)
@@ -272,5 +293,144 @@ test "an edit is asked about again with the change as it would be made now, and 
             assert reply.status == .Stopped && results(reply) == ["Nothing was done, because the user stopped the reply before the user answered whether this may run."] && protocol.Store.waiting_calls()?.is_empty()
         }?
         one_server(d.path(), life) { b, mut t => assert t.last(b, id).status == .Stopped && t.open(b, id).0.queue.paused }?
+    }
+}
+
+/// Holds a save of a thread back until the server is told to stop.
+layer Halting(gate: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        if gate.with_mutex({ mut g => let holds = g.contains("hold"); if holds { g.push("held") }; holds }) {
+            while gate.with_mutex({ mut g => g.contains("hold") }) { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+        }
+        protocol.Store.save_thread(thread)?
+    }
+    ..
+}
+
+test "an older copy of a thread doesn't say that nothing was done of a call that ran since" {
+    for is_taken_up in [false, true] {
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        defer std.sync.Shared.release_mutex(move log)
+        let life = std.sync.Shared.new_mutex<Life>(Life {})
+        defer std.sync.Shared.release_mutex(move life)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Mortal(life), MortalTools(life) } {
+            let d = std.r#test.TempDir.with_prefix("waiting")?
+            defer std.r#test.TempDir.close(move d)?
+            let id = ""
+            one_server(d.path(), life) { b, mut t =>
+                let account = t.account(b, "Work")
+                id = t.project_thread(b, account, t.project(b, d.path()), "ls")
+                assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+            }?
+            let older = protocol.Store.thread(id)?
+            one_server(d.path(), life) { b, mut t =>
+                let call = t.question(b, id)
+                // As it was when this very question was open, or an earlier one of the same call.
+                if !is_taken_up { older = protocol.Store.thread(id)? }
+                assert is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+                assert testkit.lines_of(log).contains("run run ls")
+            }?
+            protocol.Store.save_thread(older)?
+            one_server(d.path(), life) { b, mut t =>
+                assert results(t.last(b, id)) == ["The server was ended while this call was open. It may have been done, or done partly."]
+            }?
+            assert testkit.lines_of(log).count({ x => x == "run run ls" }) == 1
+        }
+    }
+}
+
+test "a server that is told to stop while it takes a question up doesn't count as one that broke" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let life = std.sync.Shared.new_mutex<Life>(Life {})
+    defer std.sync.Shared.release_mutex(move life)
+    let gate = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), Halting(gate) } {
+        let d = std.r#test.TempDir.with_prefix("waiting")?
+        defer std.r#test.TempDir.close(move d)?
+        let id = ""
+        one_server(d.path(), life) { b, mut t =>
+            let account = t.account(b, "Work")
+            id = t.project_thread(b, account, t.project(b, d.path()), "ls")
+            assert is_started(t.say(b, id, "go")) && !t.question(b, id).is_empty()
+        }?
+        for _ in 0..4 {
+            gate.with_mutex { mut g => g.push("hold") }
+            one_server(d.path(), life) { b, mut _t =>
+                while !gate.with_mutex({ mut g => g.contains("held") }) { std.tasks.sleep(std.time.millis(1))? }
+                b.core.stop(.Asked)
+                gate.with_mutex { mut g => g.clear() }
+            }?
+        }
+        one_server(d.path(), life) { b, mut t =>
+            let call = t.question(b, id)
+            assert !call.is_empty() && is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+            assert outline(t.last(b, id)) == "run Done done" && testkit.lines_of(log).count({ x => x == "run run ls" }) == 1
+        }?
+    }
+}
+
+/// Runs a command, which then wants to connect somewhere.
+layer ConnectingHarness: protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    fn kinds() -> Vec<protocol.HarnessKind> { [.AcpCompatible] }
+    fn turn(_turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        on_event(.Session { id: "s1" })
+        on_event(.Call { id: "x", call: protocol.HarnessCall { title: "make", kind: .Run }, state: .Running, output: "", diff: "", cut: false })
+        on_event(.Question { id: "q1", call_id: "x", choices: [protocol.AnswerChoice { id: "yes", name: "Yes", kind: .AllowOnce }], text: "It wants to connect to a.com", diff: "", cut: false })
+        cancel.wait()
+        protocol.HarnessEnding { finish: .Cancelled }
+    }
+    ..
+}
+
+test "nobody says that a harness did nothing in a call that asked while it ran" {
+    for how in ["killed", "ended", "stopped"] {
+        let life = std.sync.Shared.new_mutex<Life>(Life {})
+        defer std.sync.Shared.release_mutex(move life)
+        provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, ConnectingHarness, testkit.NoTools, testkit.ScriptedModels(scripts()), Mortal(life) } {
+            let d = std.r#test.TempDir.with_prefix("waiting")?
+            defer std.r#test.TempDir.close(move d)?
+            let id = ""
+            one_server(d.path(), life) { b, mut t =>
+                let project = t.project(b, d.path())
+                let saved = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } })
+                let .Reply { reply: .Harness { harness }, .. } = saved else { assert false; return }
+                id = t.project_thread(b, harness.harness.id, project, "")
+                assert is_started(t.say(b, id, "go"))
+                for _ in 0..5000 { if state_of(mut t, b, id) == .Some(.Waiting) { break }; std.tasks.sleep(std.time.millis(1))? }
+                assert state_of(mut t, b, id) == .Some(.Waiting)
+                if how == "killed" { life.with_mutex { mut l => l.dead = true } }
+                if how == "stopped" { assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) }
+            }?
+            one_server(d.path(), life) { b, mut t =>
+                let why = match how { "killed" => "the server was ended", "ended" => "the server stopped", _ => "the user stopped the reply" }
+                assert results(t.last(b, id)) == ["What the harness asked for wasn't done, because $why before the user answered. What it did before that stays."]
+            }?
+        }
+    }
+}
+
+/// Notes what a command isn't given of the environment.
+layer NotingSecrets(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.Tools needs { protocol.Tools } {
+    fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun fails { protocol.Error } {
+        log.with_mutex { mut l => l.push("without ${std.text.join(plan.place.secret_variables, " ")}, files ${std.text.join(plan.place.secret_patterns, " ")}") }
+        protocol.Tools.run(plan, cancel, { command => started(command) })?
+    }
+    ..
+}
+
+test "what became secret while a question was open stays secret after a yes" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.PretendTools(log), testkit.ScriptedModels(scripts()), NotingSecrets(log) } {
+        with_tools { b, mut t, account, project =>
+            let id = t.project_thread(b, account, project, "ls")
+            assert is_started(t.say(b, id, "go"))
+            let call = t.question(b, id)
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { tools: protocol.ToolSettings { secret_variables: .Some(["NEW_KEY"]), secret_files: .Some(["*.new"]) } } }))
+            assert is_done(t.reply_with(b, id, call, .Allow)) && t.wait_finished(b, id)
+            assert testkit.lines_of(log).contains("without NEW_KEY, files *.new") && outline(t.last(b, id)) == "run Done done"
+        }?
     }
 }

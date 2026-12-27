@@ -163,7 +163,7 @@ The server is built for size (`--opt s`). On 2026-12-26, with the reading of cha
 | Linux, Intel | 10,435,272 | 8,846,152 | 8,610,824 |
 | Linux, ARM | 8,779,688 | 7,624,232 | not measured |
 
-On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` would save 0.3 to 0.5 MB more, but was 8 % slower there. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
+On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` would save 0.3 to 0.5 MB more, but was 8 % slower there. It is the reserve for when Linux on Intel gets close to the limit: 335,856 bytes less there on 2026-12-27. `--strip-blame` would save 1,033,096, but a crash would no longer say where it happened, so we don't use it. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
 
 To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
 
