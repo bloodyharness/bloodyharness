@@ -127,7 +127,7 @@ The estimate can't know a picture's size from its text, so it needs a number tha
 
 **Built.** Every harness gets the files of a message once, with that message, because it remembers the conversation itself. If a message has to begin a new conversation, as after a restart in the very first reply, its files go once more. In the thread they stay as they are, once. A file that is gone by then is named to the harness, as one that can't be read any more. The limits are those for our own models, and the one for all files counts only those of the message.
 
-The text of the message comes first, so that a command such as `/review` stays at the start. After it come the files in their order.
+The text of the message comes first, so that a command such as `/review` stays at the start. After it come the files in their order. Only for Claude Code the files come first and the text last, because it looks for a command and for `@` only in the last block. Files that the text names with `@` go the same way, see [names in messages](names-in-messages.md#what-is-sent).
 
 - **A text file** goes to all of them as text, in the same words as for a model ("The user attached the file…"). ACP and others have a way of their own for files. But the text itself works everywhere, needs no question about reading outside of the project, and shows the file as it was when it was sent.
 - **A picture** goes as a line with its name and size, and then the picture itself:
@@ -137,7 +137,7 @@ The text of the message comes first, so that a command such as `/review` stays a
 | Codex | `turn/start` with an `image` and its address with the data in it | The kinds that `model/list` gives for each model. Tried with the real program |
 | OpenCode's own server | `files` with the same kind of address, also with a command | The kinds that each model takes. **Not tried** with the real program |
 | ACP | An `image` block | `promptCapabilities.image`, for the whole harness |
-| Claude Code | One line of JSON as its input (`--input-format stream-json`), only when there are pictures | Its models all see. **Not tried** with the real program |
+| Claude Code | One line of JSON as its input (`--input-format stream-json`), when there are files | Its models all see. Tried with the real program and a pretend model |
 
 - **If the harness or its model can't take pictures**, the message box says so and Send waits. "Can it see pictures" in a model's own settings counts before what the harness says.
 - **Before its first message**, an ACP harness may not have said yet what it takes. If it then says no, the message fails as a whole before anything is sent, with the reason. From then on the message box knows.
