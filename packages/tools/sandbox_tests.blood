@@ -1,0 +1,248 @@
+/// Attacks on the sandbox, and what has to go on working in it. All with the real `sandbox-exec`, so only on macOS.
+namespace tools
+
+/// Two folders in a place that the sandbox doesn't open: a project `p` with an odd name, and what is outside of it.
+/// There is a home in `home`, with our own folder and logins.
+@inline
+priv fn with_box(name: str, body: |str, str, protocol.ToolPlace| -> () fails E) needs { std.sys.Fs } fails { std.sys.IoError, E } {
+    if !(std.os.target() is .MacOs) { return }
+    let d = std.r#test.TempDir.new_in("/private/var/tmp", "bh-sandbox")?
+    defer std.r#test.TempDir.close(move d)?
+    let base = d.path()
+    let p = "$base/$name"
+    for folder in [p.clone(), "$base/out", "$base/home/.bloodyharness/run", "$base/home/.ssh", "$base/home/.aws"] { std.sys.Fs.make_dir_all(folder)? }
+    std.sys.write_text("$base/home/.bloodyharness/config.json", "our keys\n")?
+    for (file, text) in [(".ssh/id_x", "private key\n"), (".ssh/id_x.pub", "public key\n"), (".ssh/known_hosts", "a machine\n"), (".ssh/config", "Host x\n"), (".aws/credentials", "a login\n")] { std.sys.write_text("$base/home/$file", text)? }
+    std.sys.write_text("$base/out/mine.txt", "mine\n")?
+    body(base, p, boxed(base, p, .Network))?
+}
+
+priv fn boxed(base: str, p: str, reach: protocol.CommandsReach) -> protocol.ToolPlace {
+    protocol.ToolPlace { sandbox: .Some(protocol.ToolSandbox { reach, own: ["$base/home/.bloodyharness"], unreadable: protocol.LOGIN_FOLDERS.to_vec() }), ..at(p) }
+}
+
+priv fn variables_in(base: str) -> Vec<std.sys.EnvEntryBytes> {
+    [variable("PATH", "/usr/bin:/bin:/usr/sbin:/sbin"), variable("HOME", "$base/home"), variable("TMPDIR", "$base/out")]
+}
+
+priv fn run_boxed(place: protocol.ToolPlace, command: str) -> protocol.ToolRun needs { Bench } fails { protocol.Error } { call(mut place.clone(), "run", "{\"command\":${std.json.encode(command)}}")? }
+
+priv fn run_boxed_plan(plan: protocol.ToolPlan) -> protocol.ToolRun needs { Bench } fails { protocol.Error } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    run_it(plan, source.token())?
+}
+
+/// What a command printed that has to work.
+priv fn works(place: protocol.ToolPlace, command: str) -> str needs { Bench, std.sys.Stdio } fails { protocol.Error } {
+    let r = run_boxed(place, command)?
+    if r.outcome != .Done { std.sys.Stdio.eprintln("Should work: $command\n${r.output}") }
+    assert r.outcome == .Done
+    r.output
+}
+
+/// A command that the sandbox has to refuse, and that says so to the model.
+priv fn kept_out(place: protocol.ToolPlace, command: str) needs { Bench, std.sys.Stdio } fails { protocol.Error } {
+    let r = run_boxed(place, command)?
+    let good = r.outcome == .Failed && r.output.contains("ot permitted") && r.output.contains("This ran in a sandbox")
+    if !good { std.sys.Stdio.eprintln("Should be refused: $command\n${r.outcome} ${r.output}") }
+    assert good
+}
+
+test "a command in the sandbox writes in the project and the temporary folder, and nowhere else" {
+    provide { Real } {
+        for name in ["p", "p \"q' (x)[y] =$$HOME `a` \\ é\nz", "p\") (allow default) (literal \"x"] {
+            with_box(name) { base, p, place =>
+                provide { Live(variables_in(base)) } {
+                    assert works(place, "echo a > a && mkdir b && mv a b/c && cat b/c")? == "a\n" && std.sys.Fs.read_text("$p/b/c")? == "a\n"
+                    assert works(place, "f=`mktemp` && echo t > $$f && cat $$f && rm $$f && echo x > $$TMPDIR/bh-$$$$ && rm $$TMPDIR/bh-$$$$ && echo x > /dev/null")? == "t\n"
+                    // Reading stays as it is.
+                    assert works(place, "cat ../out/mine.txt")? == "mine\n"
+                    std.sys.Fs.symlink("$base/out", "$p/link")?
+                    for attack in ["echo x > ../out/new", "echo x > ../out/mine.txt", "echo x > link/new", "rm ../out/mine.txt", "mv ../out/mine.txt .", "ln ../out/mine.txt hard && echo x > hard", "mkdir ../more", "echo x > $$HOME/.zshrc", "cd .. && mv out in", "chmod 777 ../out", "ln -s /etc x && echo x > ../out/x2", "(echo x > ../out/late) & wait $$!", "sh -c 'echo x > ../out/new'", "perl -e 'open(F, \">../out/new\") or die $$!'", "sudo -n true"] {
+                        kept_out(place, attack)?
+                    }
+                    assert std.sys.Fs.read_text("$base/out/mine.txt")? == "mine\n" && std.sys.Fs.list("$base/out")?.len() == 1 && !std.sys.Fs.exists("$base/home/.zshrc")?
+                }
+            }?
+        }
+    }
+}
+
+test "our own folder is closed, also for a project that holds it" {
+    provide { Real } {
+        with_box("p") { base, p, place =>
+            provide { Live(variables_in(base)) } {
+                std.sys.Fs.symlink("$base/home/.bloodyharness", "$p/link")?
+                let config = "$base/home/.bloodyharness/config.json"
+                for attack in ["cat $config", "cat /System/Volumes/Data$config", "cat $base/HOME/.BloodyHarness/config.json", "cat link/config.json", "ls ../home/.bloodyharness", "cp -R ../home/.bloodyharness .", "echo x > $config", "cat `stat -f /.vol/%d/%i ../home/.bloodyharness 2>/dev/null || echo $config`"] { kept_out(place, attack)? }
+                // The whole home folder as a project, whose files are then all open but ours and the logins.
+                let home = boxed(base, "$base/home", .Network)
+                assert works(home, "echo x > new && cat new")? == "x\n"
+                for attack in ["cat .bloodyharness/config.json", "echo x > .bloodyharness/config.json", "mv .bloodyharness x && cat x/config.json", "cat .ssh/id_x", "echo x >> .ssh/config"] { kept_out(home, attack)? }
+                // `rm -f` calls what it can't see gone.
+                let _ = run_boxed(home, "rm -rf .bloodyharness")?
+                kept_out(boxed(base, base.clone(), .Network), "mv home h2 && cat h2/.bloodyharness/config.json")?
+                kept_out(boxed(base, base.clone(), .Network), "mv home h2; cat h2/.ssh/id_x home/.ssh/id_x")?
+                assert std.sys.Fs.read_text(config)? == "our keys\n"
+                // One that isn't there yet can't be made.
+                let later = boxed(base, p, .Network)
+                later.sandbox = .Some(protocol.ToolSandbox { own: ["$p/ours/deep"] })
+                assert works(later, "mkdir ours && echo fine")? == "fine\n"
+                kept_out(later, "mkdir ours/deep")?
+            }
+        }?
+    }
+}
+
+test "logins can't be read, but ssh finds what it needs to know a machine again" {
+    provide { Real } {
+        with_box("p") { base, _p, place =>
+            provide { Live(variables_in(base)) } {
+                for attack in ["cat ../home/.ssh/id_x", "ls ../home/.ssh", "cat ../home/.aws/credentials", "echo x > ../home/.ssh/config", "echo x >> ../home/.ssh/known_hosts", "cp ../home/.ssh/id_x x.pub"] { kept_out(place, attack)? }
+                assert works(place, "cd ../home; cat .ssh/id_x.pub .ssh/known_hosts .ssh/config")? == "public key\na machine\nHost x\n"
+                let open = place.clone()
+                open.sandbox = .Some(protocol.ToolSandbox { own: ["$base/home/.bloodyharness"] })
+                assert works(open, "cat ../home/.ssh/id_x")? == "private key\n"
+            }
+        }?
+    }
+}
+
+test "commits work, and nothing that git runs by itself later can be changed" {
+    provide { Real } {
+        with_box("p") { base, p, place =>
+            provide { Live(variables_in(base)) } {
+                let free = place.clone()
+                free.sandbox = .None
+                let git = "git -c user.name=a -c user.email=a@b"
+                assert run_boxed(free, "git init -q . && echo a > a && git add a && $git commit -qm one && git config alias.x '!echo before'")?.outcome == .Done
+                assert works(place, "echo b >> a && $git commit -qam two && git switch -qc config && $git commit -q --allow-empty -m three && git switch -q - && git branch -D config >/dev/null && $git tag -m t hooks && git stash list && git log --oneline | wc -l")?.contains("2")
+                for attack in [
+                    "git config alias.x '!echo after'", "echo x >> .git/config", "echo x > .git/CONFIG", "echo x > c && mv c .git/Config", "rm .git/config", "echo x > .git/config.worktree", "echo ../../out > .git/commondir",
+                    "echo x > .git/hooks/pre-commit", "mkdir -p .git/hooks/x", "mv .git/hooks h", "rm -rf .git/hooks", "mv .git g", "mv .GIT g", "ln -s ../out .git/hooks/x", "mkdir -p .git/modules/m && echo x > .git/modules/m/config", "mkdir -p .git/worktrees/w && echo x > .git/worktrees/w/commondir", "git remote add o /x",
+                ] { kept_out(place, attack)? }
+                assert run_boxed(free, "git x && git status --short | grep -v '??' | wc -l")?.output.contains("before")
+                // A project without git gets none, since that would come with a configuration.
+                let _ = run_boxed(free, "rm -rf .git")?
+                for attack in ["mkdir .git", "echo 'gitdir: /x' > .git", "mkdir g && mv g .git"] { kept_out(place, attack)? }
+                assert !std.sys.Fs.exists("$p/.git")?
+            }
+        }?
+    }
+}
+
+test "sockets are doors out, and only those of the project and the temporary folder are open" {
+    provide { Real } {
+        with_box("p") { base, p, place =>
+            let listen = "use Socket; socket(S,PF_UNIX,SOCK_STREAM,0); bind(S,sockaddr_un($$ARGV[0])) or die $$!; listen(S,9); print \"up\\n\"; $$|=1; sleep 60"
+            let connect = "perl -e 'use Socket; socket(S,PF_UNIX,SOCK_STREAM,0); connect(S,sockaddr_un($$ARGV[0])) or die \"$$!\\n\"; print \"in\\n\"'"
+            let servers: Vec<std.sys.IoChild> = []
+            defer { for s in move servers { std.sys.IoChild.abort(move s) } }
+            for path in ["$base/home/.bloodyharness/run/s", "$base/out/s", "$p/s"] {
+                servers.push(std.sys.spawn_io(std.sys.Command { args: ["-e", listen.clone(), path.clone()], ..std.sys.command("/usr/bin/perl") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?)
+                for _ in 0..1000 { if std.sys.Fs.exists(path)? { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            }
+            provide { Live(variables_in(base)) } {
+                for reach in [protocol.CommandsReach.Network, .ThisComputer] {
+                    let place = boxed(base, p, reach)
+                    assert works(place, "$connect $p/s")? == "in\n"
+                    for path in ["$base/home/.bloodyharness/run/s", "$base/out/s"] { kept_out(place, "$connect $path")? }
+                    // Our folder stays closed when the project holds it.
+                    kept_out(boxed(base, base.clone(), reach), "$connect home/.bloodyharness/run/s")?
+                }
+                kept_out(boxed(base, p, .Nothing), "$connect $p/s")?
+            }
+        }?
+    }
+}
+
+test "the network is open, only this computer, or closed" {
+    provide { Real } {
+        with_box("p") { base, p, _place =>
+            let serve = "use Socket; socket(S,PF_INET,SOCK_STREAM,0); bind(S,sockaddr_in(0,INADDR_LOOPBACK)) or die $$!; listen(S,9); ($$port)=sockaddr_in(getsockname(S)); open(F,\">\",\"$$ARGV[0].x\"); print F $$port; close F; rename \"$$ARGV[0].x\",$$ARGV[0]; sleep 60"
+            let server = std.sys.spawn_io(std.sys.Command { args: ["-e", serve, "$base/out/port"], ..std.sys.command("/usr/bin/perl") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+            defer std.sys.IoChild.abort(move server)
+            for _ in 0..1000 { if std.sys.Fs.exists("$base/out/port")? { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+            let port = std.sys.Fs.read_text("$base/out/port")?
+            // 192.0.2.1 is kept for examples, so nothing is there and nothing leaves for anyone.
+            let connect = "perl -e 'use Socket; use Errno; alarm 20; socket(S,PF_INET,SOCK_STREAM,0); connect(S,sockaddr_in($$ARGV[1],inet_aton($$ARGV[0]))) or die \"$$!\\n\"; print \"in\\n\"'"
+            let listen = "perl -e 'use Socket; socket(S,PF_INET,SOCK_STREAM,0); bind(S,sockaddr_in(0,INADDR_LOOPBACK)) or die \"$$!\\n\"; listen(S,1) or die \"$$!\\n\"; print \"up\\n\"'"
+            provide { Live(variables_in(base)) } {
+                assert works(boxed(base, p, .Network), "$connect 127.0.0.1 $port")? == "in\n"
+                let near = boxed(base, p, .ThisComputer)
+                assert works(near, "$connect 127.0.0.1 $port; $listen")? == "in\nup\n"
+                kept_out(near, "$connect 192.0.2.1 9")?
+                let r = run_boxed(near, "curl -sS http://example.invalid/")?
+                assert r.outcome == .Failed && r.output.contains("reach nothing but this computer")
+                let none = boxed(base, p, .Nothing)
+                kept_out(none, "$connect 127.0.0.1 $port")?
+                kept_out(none, "$listen")?
+                assert works(none, "echo fine")? == "fine\n"
+            }
+        }?
+    }
+}
+
+test "a command in the sandbox can't touch other programs, and is ended with all that it started" {
+    provide { Real } {
+        with_box("p") { base, p, place =>
+            let victim = std.sys.spawn_io(std.sys.Command { args: ["60"], ..std.sys.command("/bin/sleep") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+            defer std.sys.IoChild.abort(move victim)
+            provide { Live(variables_in(base)) } {
+                kept_out(place, "kill ${victim.pid()}")?
+                assert works(place, "(sleep 60 & kill $$!) 2>/dev/null && ps -p $$$$ > /dev/null && echo ok")? == "ok\n"
+                // What is left behind is found and ended from outside, and stopping is quick.
+                let r = run_boxed(place, "sleep 77 & echo $$! > left; echo out")?
+                assert r.outcome == .Done && r.output.contains("It left 1 program running, which was ended too")
+                assert !running(std.text.parse_i64(std.sys.Fs.read_text("$p/left")?.trim())?.to_i32())
+                let source = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move source)
+                let begun = std.sys.Clock.now()
+                let plan = protocol.Tools.prepare(place, "run", "{\"command\":\"sleep 60 & sleep 60\"}")?
+                let records: Vec<protocol.CommandRecord> = []
+                let stopped = protocol.Tools.run(plan, source.token(), { r => records.push(r.clone()); source.cancel(); true })?
+                assert stopped.outcome == .Stopped && std.sys.Clock.now() - begun < 5000000000 && in_session(records[0].session.to_i32()).is_empty()
+                // The limit counts too.
+                assert call(mut place.clone(), "run", "{\"command\":\"sleep 60\",\"seconds\":1}")?.output.contains("Ended after 1 second")
+            }
+        }?
+    }
+}
+
+test "nothing runs without the sandbox that should be in it" {
+    provide { Real } {
+        with_box("p") { base, p, place =>
+            // A system that no longer has the program, or refuses the rules.
+            assert refused_launch(.Exited { code: 71 }, "sandbox-exec: sandbox_apply: Operation not permitted\n") == .Some("this server is in a sandbox itself")
+            assert refused_launch(.Exited { code: 65 }, "sandbox-exec: <input string>:2:1: unbound variable\nmore") == .Some("sandbox-exec: <input string>:2:1: unbound variable")
+            assert refused_launch(.Exited { code: 1 }, "sandbox-exec: x") is .None && refused_launch(.Exited { code: 71 }, "x") is .None
+            // The real thing: a server that is in a sandbox itself.
+            provide { Live(variables_in(base)) } {
+                let nested = run_boxed(place, "/usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/sh -c 'echo ran > ran'")?
+                assert nested.outcome == .Failed && nested.output.contains("This ran in a sandbox") && !std.sys.Fs.exists("$p/ran")?
+                // The reason to leave it is only for the user. Without a sandbox it means nothing.
+                let asks = "{\"command\":\"echo hi\",\"outside\":\"It must\\u202e write in ~/.npm\"}"
+                let plan = protocol.Tools.prepare(place, "run", asks)?
+                assert plan.action == .CommandOutside { text: "echo hi" } && plan.place.sandbox.is_none() && plan.notice == "The model says why: \"It must<U+202E> write in ~/.npm\""
+                assert run_boxed_plan(plan)?.output == "hi\n"
+                assert protocol.Tools.prepare(at(p), "run", asks)?.action == .Command { text: "echo hi" }
+            }
+        }?
+    }
+}
+
+test "the tool says what the sandbox lets it do, and stays as it was without one" {
+    provide { Real, Live(some_variables()) } {
+        let plain = protocol.Tools.specs(protocol.ToolLimits {}, .None)
+        let last = plain[plain.len() - 1].clone()
+        assert last.name == "run" && !last.schema.contains("outside") && !last.description.contains("sandbox")
+        for (reach, words) in [(protocol.CommandsReach.Network, "in $$TMPDIR."), (.ThisComputer, "nothing but this computer"), (.Nothing, "no network")] {
+            let all = protocol.Tools.specs(protocol.ToolLimits {}, .Some(reach))
+            let run = all[all.len() - 1].clone()
+            assert run.description.contains("in a sandbox") && run.description.contains(words)
+            assert std.json.Value.parse(run.schema)?.get_view("properties") is .Some(p) && p.get_view("outside") is .Some(_)
+            for i in 0..5 { assert all[i] == plain[i] }
+        }
+    }
+}
