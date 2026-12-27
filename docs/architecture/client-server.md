@@ -169,6 +169,19 @@ On 2026-12-27, reading JSON with [shared code](json.md) took 1,145,728 bytes off
 
 [MCP servers](../phases/mcp.md) took 884,416 bytes on the same day, from 8,760,968 to 9,645,384 for Linux on x86-64: 393,728 for speaking to them, and the rest for pictures, the sandbox and what projects offer. So 354,616 bytes are left. Reading every kind of picture would have taken 799,104 more.
 
+Later on 2026-12-27, four things that the server had many times over became one each. Measured one after the other for Linux on x86-64, with `--lto full`, from 9,171,480 to 8,829,208 bytes:
+
+| What | Bytes less |
+|---|---|
+| One reader for each type | 21,376 |
+| The first mistake is kept [while reading](json.md) instead of handed up through each reader | 144,384 |
+| Shared code for sorting and for loading files of the store | 166,272 |
+| One place that makes BLAKE3 hashes, `protocol.hash_of` | 10,240 |
+
+As we build it, without `--lto full`, that was 9,641,288 to 9,276,424. **What is left to do:** `--lto full` saves another 447,216 there and 546,262 on Apple Silicon, and took no longer to build there (87 s and 89 s, one run each). It needs a run of all end-to-end tests and of the speeds first. Packing the past of terminals takes about 126,000. Folding equal functions (`--icf=all`) would save about 70,000. SHA-256 for BLAKE3 would save about 80,000, but changes hashes that are stored. WebP wasn't measured.
+
+**Parked on 27 December 2026** on `wave30/smaller`: `blood check` and the size of each step are done, all end-to-end tests with it aren't. The tests of the packages it touches (json, protocol, store, mcp, files, tools, harnesses, server) have to run once more too. It meets the MCP repairs (`wave31/mcp-repairs`) in `McpTool.mark` and `make_list`; what is new there (`packages/tools/started.blood`, `Core.start_mark`) should use `protocol.hash_of` as well.
+
 To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
 
 ## Rules to follow from the start
