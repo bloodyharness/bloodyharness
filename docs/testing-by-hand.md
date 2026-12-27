@@ -241,6 +241,10 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
+- [ ] **The limits of your plan in Codex, never tried with a real login:** after a reply, a line beside the message box says how much of 5 hours and of the week is used. Compare it with `/status` in Codex itself. **Settings > Harnesses** has it too, with the time when it begins anew.
+- [ ] **Typed answers:** in a thread of the pretend Codex, send `typed`. The card has a field. Send it empty: the card says "Type something". Type a name and press Enter. With the pretend OpenCode, `number` takes 1 to 10, and its second question can be left out.
+- [ ] **Compact now in Codex:** in the menu of a thread, after some messages. A line says from how much to how much it was shortened, and Codex still knows what the thread is about. It uses your plan, and was only tried with a pretend model.
+- [ ] **Going back in Codex:** the same as in OpenCode, which is the next line. It works for messages that were sent since this version.
 - [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
 - [ ] **Going back with the files:** in a folder with a Git repository, let OpenCode change one file, make another and delete a third. Change one of them yourself. Point at your message and choose the arrow, "Go back to here with the files". The list has all three, and yours isn't ticked. Put the others back: the app says what came of each, and the new file is in the Trash. Then **Bring back replaced files** in the thread's menu. In a folder without Git it says that there is nothing to put back.
 - [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
@@ -259,6 +263,18 @@ Open a thread that belongs to a project. A model never learns what you look at h
 - [ ] Let a model change a file (`mock-tool-steps` writes `mock-openai-demo.txt`). The change shows by itself, the file is marked in the tree, and "1 change" in the file shows what was changed.
 - [ ] Change a file in another editor while it is open here. The new text appears at the same place.
 - [ ] Right-click a file: Finder, your editor and copying its path work. For a server on another machine the first two aren't there.
+
+## New: files by name in a message
+
+In a thread with a project:
+
+1. Type `@` in the message box. The top of the project is offered. Go on typing a part of a name: files from all folders come up. Choose with ↑, ↓ and Enter, with Tab, or with a click. The name gets the colour of a link.
+2. Press Escape while the list is there: the word stays as text, and the list stays away. An address like `me@example.org`, pasted text, and an `@` between backticks never bring it up.
+3. Send it. In the conversation, click the name: the file opens in the files panel. A folder is shown in the tree.
+4. In a thread with Claude Code or OpenCode, the last line of the list says "reads it right away". With Codex, it gets the path.
+5. Choose `.env`: the list says "asks first", and its content doesn't go along.
+6. Queue a message with a name and change the file before it is sent: the model reads the new text.
+7. In Settings > General > "Files named with @", switch the list off, or let the content go along for your own models. The message then shows the file above its text.
 
 ## New: changing files
 
@@ -389,6 +405,8 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
 - [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
+- [ ] In a thread of a harness, add a text file and a picture and ask about both. Codex, OpenCode and Claude Code should know what is in them. **Pictures with the real OpenCode were never tried**, and with the real Claude Code only with a pretend model, so please look there first. With Claude Code, also name a file with `@` in the same message, and start one with a command such as `/review`: both work beside a picture.
+- [ ] Choose a model of OpenCode that can't see, and add a picture. The message box says why it can't be sent.
 - [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## New: a panel over the whole window
