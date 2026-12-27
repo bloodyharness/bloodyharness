@@ -4,12 +4,12 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-As of 2026-12-27, before noon. Joined for the next release: PDF and HEIC in [messages](phases/attachments.md), [containers as machines](phases/containers.md) as a trial, going back with the files in [OpenCode](phases/harnesses.md), and a question that a harness takes back.
+As of 2026-12-27, at noon. Joined for the next release: [files by name in messages](phases/names-in-messages.md), Codex's versions, plan limits, typed answers and compacting, pictures and files for [harnesses](phases/harnesses.md), a [sandbox for commands](phases/sandbox.md) on macOS (off at first), repaired [containers](phases/containers.md) with "Start…", requests that a crash cut off in Reports, and [one reader for JSON](architecture/json.md) that makes the server 1.1 MB smaller.
 
-1. **[Files by name in a message](phases/names-in-messages.md):** typing `@` offers the project's files, for our own models and for harnesses, on every machine. Being tested.
-2. **[Other coding harnesses](phases/harnesses.md):** for Codex, the limits of the plan, typed answers in forms and its own compacting, and pictures and files in messages for all harnesses, are being tested. Then "Add to this reply" for a message in the queue, and going back in Codex.
-3. **[Containers as machines](phases/containers.md):** all of it is built, with the 11 faults of a review repaired, and tested with a pretend Docker only: finding, installing, working, one that was made anew, and "Start…". Whether containers may be called ready depends on [three trials with a real one](testing-by-hand.md#new-containers).
-4. **[A sandbox for commands](phases/sandbox.md)** on macOS: built as a setting that is off at first, being tested. Then folders that may be written too, and Linux.
+1. **"Add to this reply"** for a message in the queue, with OpenCode and Codex. Being tested.
+2. **[Codex](phases/harnesses.md):** saying so when its own terminal went back or on in a conversation, and plain words for a version that is too old. Being tested.
+3. **A chosen data folder that is missing** is never made anew at a start, and on Linux "Keep running after logout". Being tested.
+4. **[MCP](phases/later.md#mcp)** for our own models: a design first.
 5. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
