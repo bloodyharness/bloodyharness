@@ -351,3 +351,96 @@ test "with OpenCode's server, each version of a conversation keeps its own memor
         assert w.c.is_unbroken()
     }
 }
+
+priv fn Workshop.looks_back(mut w: Workshop, id: str, message_id: str) -> protocol.FilesBefore needs { Wire } fails { protocol.Error } {
+    let .FilesBefore { before } = w.c.ask(.LookBack { thread_id: id.clone(), message_id: message_id.clone() })? else { fail told("No list") }
+    before
+}
+
+fn step_of(f: protocol.FileBefore) -> str { "${f.step}".replace("FileStep.", "") }
+
+priv fn said_of(b: protocol.FilesBefore) -> str { std.text.join(["${f.path} ${step_of(f)}${if f.changed_since { " since" } else { "" }}${if f.cant is .Some(_) { " cant" } else { "" }}" for f in b.files], ", ") }
+
+/// Only the first of each word goes back, unless it is in `leave`.
+priv fn chosen(b: protocol.FilesBefore, names: Vec<str>) -> Vec<protocol.FileSeenNow> { [protocol.FileSeenNow { path: f.path.clone(), now: f.now.clone() } for f in b.files if names.contains(f.path)] }
+
+/// Nothing here goes away, because on macOS it would get into the Trash of whoever runs this.
+@tag("e2e")
+test "going back with the files puts back what OpenCode did, and nothing that the user did" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let p = "${home.path}/p"
+        let id = w.thread()?
+        // Without a repository it says so, and never that there was nothing.
+        let _ = w.tell(id, "one")?
+        let first = w.c.open_thread(id)?.messages[0].id.clone()
+        let none = w.looks_back(id, first)?
+        assert ok(none.no_git && none.files.is_empty(), "$none")
+
+        std.sys.Fs.make_dir_all("$p/.git")?
+        for (name, text) in [("a.txt", "one\n"), ("b.txt", "one\n"), ("gone.txt", "gone\n"), ("win.txt", "one\n")] { std.sys.write_text("$p/$name", text)? }
+        let _ = w.tell(id, "change a.txt two")?
+        let from = w.c.open_thread(id)?.messages[2].id.clone()
+        // The user's own, between two replies.
+        std.sys.write_text("$p/mine.txt", "mine\n")?
+        for text in ["change a.txt three", "change b.txt two", "change new.txt new", "change gone.txt", "change short.txt x", "change short.txt"] { assert said(w.tell(id, text)?) == "Changed" }
+        // And after the last one.
+        std.sys.write_text("$p/b.txt", "two\nmine\n")?
+        let list = w.looks_back(id, from)?
+        assert ok(said_of(list) == "a.txt Changes, b.txt Changes since, gone.txt ComesBack, new.txt Goes" && !list.no_git && list.unknown == 0 && list.others.is_empty(), said_of(list))
+        // Without the newest replies.
+        let later = w.c.open_thread(id)?.messages[6].id.clone()
+        assert ok(said_of(w.looks_back(id, later)?) == "b.txt Changes since, gone.txt ComesBack, new.txt Goes", "later")
+
+        // Between the list and the yes, the user goes on.
+        std.sys.write_text("$p/gone.txt", "again\n")?
+        let .FilesPutBack { results } = w.c.ask(.PutFilesBack { thread_id: id.clone(), message_id: from.clone(), files: chosen(list, ["a.txt", "gone.txt"]) })? else { assert false; return }
+        assert ok(results.any({ r => r.path == "a.txt" && r.outcome == .Done }) && results.any({ r => r.path == "gone.txt" && r.outcome == .Changed }) && results.len() == 2, "$results")
+        assert std.sys.Fs.read_text("$p/a.txt")? == "one\n" && std.sys.Fs.read_text("$p/b.txt")? == "two\nmine\n" && std.sys.Fs.read_text("$p/gone.txt")? == "again\n" && std.sys.Fs.read_text("$p/new.txt")? == "new\n" && std.sys.Fs.read_text("$p/mine.txt")? == "mine\n"
+        let t = w.c.open_thread(id)?
+        assert ok(t.files_back.len() == 1 && [f.path.clone() for f in t.files_back[0].files] == ["a.txt"] && t.messages.len() == 16, "${t.files_back}")
+        assert ok(said_of(w.looks_back(id, from)?) == "b.txt Changes since, gone.txt Changes since, new.txt Goes", "after")
+
+        // The user's own change goes only when it was chosen, and comes back.
+        let two = w.looks_back(id, from)?
+        let _ = w.c.ask(.PutFilesBack { thread_id: id.clone(), message_id: from.clone(), files: chosen(two, ["b.txt"]) })?
+        assert std.sys.Fs.read_text("$p/b.txt")? == "one\n"
+        let .FilesPutBack { results: again } = w.c.ask(.BringFilesBack { thread_id: id.clone() })? else { assert false; return }
+        assert ok(again == [protocol.FileResult { path: "b.txt", outcome: .Done }] && std.sys.Fs.read_text("$p/b.txt")? == "two\nmine\n", "$again")
+        // One that was changed since stays, and so does its copy.
+        std.sys.write_text("$p/a.txt", "mine\n")?
+        let .FilesPutBack { results: kept } = w.c.ask(.BringFilesBack { thread_id: id.clone() })? else { assert false; return }
+        assert ok(kept == [protocol.FileResult { path: "a.txt", outcome: .Changed }] && std.sys.Fs.read_text("$p/a.txt")? == "mine\n" && w.c.open_thread(id)?.files_back.len() == 1, "$kept")
+        std.sys.write_text("$p/a.txt", "one\n")?
+        let _ = w.c.ask(.BringFilesBack { thread_id: id.clone() })?
+        assert std.sys.Fs.read_text("$p/a.txt")? == "three\n" && w.c.open_thread(id)?.files_back.is_empty() && std.sys.Fs.list(home.file("data/calls/$id/kept"))?.is_empty()
+        assert (try w.c.ask(.BringFilesBack { thread_id: id.clone() })) is .Err(e) && e.kind == .NotFound
+
+        // Only the right to be run, there and back.
+        std.sys.write_text("$p/tool.sh", "echo\n")?
+        assert said(w.tell(id, "allow tool.sh")?) == "Allowed"
+        let list = w.looks_back(id, from)?
+        assert ok(said_of(list).contains("tool.sh Changes") && home.says("test -x p/tool.sh && echo yes") == "yes", said_of(list))
+        let _ = w.c.ask(.PutFilesBack { thread_id: id.clone(), message_id: from.clone(), files: chosen(list, ["tool.sh"]) })?
+        assert home.says("test -x p/tool.sh || echo no") == "no"
+        let .FilesPutBack { results: runs } = w.c.ask(.BringFilesBack { thread_id: id.clone() })? else { assert false; return }
+        assert ok(runs == [protocol.FileResult { path: "tool.sh", outcome: .Done }] && home.says("test -x p/tool.sh && cat p/tool.sh") == "echo", "$runs")
+
+        // After going back, only what this version did is listed.
+        let _ = w.c.ask(.EditMessage { thread_id: id.clone(), message_id: w.c.open_thread(id)?.messages[4].id.clone(), text: "change b.txt four", attachments: [], id: "" })?
+        w.c.wait_finished(id)?
+        let list = w.looks_back(id, w.c.open_thread(id)?.messages[4].id.clone())?
+        assert ok(said_of(list) == "b.txt Changes", said_of(list))
+
+        // Another thread of the project that worked meanwhile is named.
+        let other = w.thread()?
+        let _ = w.tell(other, "change c.txt c")?
+        let _ = w.tell(id, "change b.txt five")?
+        let list = w.looks_back(id, from)?
+        assert ok(list.others == ["change c.txt c"] && !said_of(list).contains("c.txt"), "$list")
+        assert w.c.is_unbroken()
+    }
+}

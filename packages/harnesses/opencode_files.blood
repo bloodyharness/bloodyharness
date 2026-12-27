@@ -1,0 +1,134 @@
+/// What OpenCode says that a reply changed in files: `GET /api/session/{id}/diff`, made after what version 2.6.3 sent
+/// on 26 December 2026. Without `context`, each patch has the whole text before and after, and Git's hashes to check
+/// them by.
+///
+/// Each reply is asked for by itself. A list over several of them also has what the user did in between.
+namespace harnesses
+
+priv const NO_FILE: str = "0000000"
+
+/// The files of an answer. `inside` is the project's folder in its repository, empty or with a `/` at its end. Others
+/// are left out. `.None` when it isn't such an answer.
+fn read_oc_diff(text: str, inside: str) -> Option<Vec<protocol.HarnessFile>> {
+    let doc = try { std.json.Doc.parse(text)? } catch { _ => return .None }
+    let .Some(list) = doc.root().get("data") else { return .None }
+    if !list.is_array() { return .None }
+    let out: Vec<protocol.HarnessFile> = []
+    for i in 0..list.len() {
+        let .Some(x) = list.at(i) else { continue }
+        let full = whole_text(x, "file")
+        if !full.starts_with(inside) { continue }
+        let path = full[inside.len()..full.len()].clone()
+        if !is_plain_path(path) { continue }
+        out.push(read_oc_patch(path, whole_text(x, "patch"), text_at(x, "status", MAX_ID)))
+    }
+    .Some(out)
+}
+
+/// A name inside of a folder, without ways out of it.
+priv fn is_plain_path(path: str) -> bool { !path.is_empty() && !path.contains("\0") && !path.split("/").any({ n => n.is_empty() || n == "." || n == ".." }) }
+
+priv fn read_oc_patch(path: str, patch: str, status: str) -> protocol.HarnessFile {
+    // It leaves out the patch of what isn't text.
+    let blank = protocol.HarnessText { hash: "", runs: false }
+    let file = protocol.HarnessFile { path: path.clone(), before: if status == "added" { .None } else { .Some(blank.clone()) }, after: if status == "deleted" { .None } else { .Some(blank.clone()) } }
+    if patch.is_empty() { file.cant = .Some(.Binary); return file }
+    let (old, new) = ("", "")
+    let (old_hash, new_hash) = ("", "")
+    let (old_mode, new_mode) = ("", "")
+    let hunks = 0u64
+    // Which text the last line belongs to, for the note that no line end follows.
+    let last: u8 = ' '
+    let lines = patch.split("\n")
+    // What follows the last line end is no line.
+    if lines.len() > 0 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    for l in lines {
+        if hunks == 0 {
+            if l.starts_with("index ") {
+                let words = [w.clone() for w in l.split(" ")]
+                let ids = [x.clone() for x in words[1].split("..")]
+                if ids.len() == 2 { old_hash = ids[0].clone(); new_hash = ids[1].clone() }
+                if words.len() == 3 { old_mode = words[2].clone(); new_mode = words[2].clone() }
+            }
+            for (begin, is_old, is_new) in [("old mode ", true, false), ("deleted file mode ", true, false), ("new mode ", false, true), ("new file mode ", false, true)] {
+                if !l.starts_with(begin) { continue }
+                let mode = l[begin.len()..l.len()].clone()
+                if is_old { old_mode = mode.clone() }
+                if is_new { new_mode = mode.clone() }
+            }
+            if l.starts_with("@@ ") { hunks = 1 }
+            continue
+        }
+        if l.starts_with("@@ ") { hunks += 1; continue }
+        let sign = if l.is_empty() { ' ' } else { l.byte(0) }
+        if sign == '\\' {
+            if last != '+' && old.ends_with("\n") { old = old[0..old.len() - 1].clone() }
+            if last != '-' && new.ends_with("\n") { new = new[0..new.len() - 1].clone() }
+            continue
+        }
+        last = sign
+        let rest: str = if l.is_empty() { "" } else { l[1..l.len()].clone() }
+        if sign != '+' { old.push(rest); old.push("\n") }
+        if sign != '-' { new.push(rest); new.push("\n") }
+    }
+    if [old_mode.clone(), new_mode.clone()].any({ m => !m.is_empty() && !m.starts_with("100") }) { file.cant = .Some(.Special); return file }
+    let (was_run, is_run) = (old_mode == "100755", new_mode == "100755")
+    if old_hash.is_empty() {
+        // Only its right to be run changed.
+        if old_mode.is_empty() || new_mode.is_empty() || hunks > 0 { file.cant = .Some(.Unclear); return file }
+        file.before = .Some(protocol.HarnessText { hash: "", runs: was_run })
+        file.after = .Some(protocol.HarnessText { hash: "", runs: is_run })
+        return file
+    }
+    file.before = oc_side(old, old_hash, was_run)
+    file.after = oc_side(new, new_hash, is_run)
+    // All of it has to be there, exactly.
+    let fits = hunks <= 1 && fits_hash(file.before, old_hash) && fits_hash(file.after, new_hash) && (file.before.is_none() == (status == "added")) && (file.after.is_none() == (status == "deleted"))
+    if !fits { file.cant = .Some(.Unclear) }
+    if file.after is .Some(a) { file.after = .Some(protocol.HarnessText { text: .None, ..a.clone() }) }
+    file
+}
+
+priv fn oc_side(text: str, hash: str, runs: bool) -> Option<protocol.HarnessText> {
+    if hash.starts_with(NO_FILE) { return .None }
+    .Some(protocol.HarnessText { hash: tools.git_hash_of(std.bytes.of_str(text)), runs, text: .Some(text.clone()) })
+}
+
+priv fn fits_hash(side: Option<protocol.HarnessText>, short: str) -> bool { if side is .Some(s) { short.len() >= NO_FILE.len() && s.hash.starts_with(short) } else { true } }
+
+/// Adds what the next reply did.
+fn join_files(mut all: Vec<protocol.HarnessFile>, next: Vec<protocol.HarnessFile>) {
+    for n in next {
+        let Option.Some(i) = all.find_index({ f => f.path == n.path }) else { all.push(n.clone()); continue }
+        let f = all[i].clone()
+        if !is_same_text(f.after, n.before) { f.touched = true }
+        if f.cant.is_none() { f.cant = n.cant }
+        // A reply that changed only the right to be run doesn't say what is in the file.
+        if f.before is .Some(b) && b.hash.is_empty() && n.before is .Some(x) { f.before = .Some(protocol.HarnessText { runs: b.runs, ..x.clone() }) }
+        f.after = match n.after { .Some(x) => if x.hash.is_empty() && f.after is .Some(a) { .Some(protocol.HarnessText { runs: x.runs, ..a.clone() }) } else { .Some(x.clone()) }, .None => .None }
+        all[i] = f
+    }
+}
+
+priv fn is_same_text(a: Option<protocol.HarnessText>, b: Option<protocol.HarnessText>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x.runs == y.runs && (x.hash.is_empty() || y.hash.is_empty() || x.hash == y.hash)
+        _ => false
+    }
+}
+
+/// Without those that are as they were at the beginning.
+fn really_changed(all: Vec<protocol.HarnessFile>) -> Vec<protocol.HarnessFile> { [f.clone() for f in all if f.cant.is_some() || f.touched || !is_same_text(f.before, f.after) || (f.before is .Some(b) && b.hash.is_empty())] }
+
+/// Where the folder is in its repository, as [[read_oc_diff]] wants it. `.None` when it is in none.
+fn inside_repository(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let whole = std.sys.Fs.resolve(folder) ?? folder.clone()
+    let at = whole.clone()
+    loop {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return .Some(if at == whole { "" } else { "${whole[if at == "/" { 1 } else { at.len() + 1 }..whole.len()]}/" }) }
+        let up = std.path.parent(at) ?? return .None
+        if up == at { return .None }
+        at = up.clone()
+    }
+}

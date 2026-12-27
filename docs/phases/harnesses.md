@@ -53,7 +53,7 @@ The harness runs its own loop and its own tools. We show them, and answer its qu
 | Stop, queue, drafts, search, export, pin, archive | Yes. They are ours |
 | Sending during a reply | Stop and send works everywhere. Steering without stopping: OpenCode, Codex, and some through ACP |
 | Edit, regenerate, versions | Only where the harness can fork at a message: OpenCode and Codex. Otherwise only a fork at the end, or nothing |
-| Undo of files | OpenCode can, in Git repositories. Ours doesn't know what a harness changed |
+| Undo of files | With OpenCode, in Git repositories: [going back with the files](#going-back-in-opencode). Ours doesn't know what the others changed |
 | Models, effort | From the harness, when it lists them |
 | Reports | Tokens and time. Cost is marked as an estimate, and kept apart from real API costs, because a subscription isn't paid by request |
 | Its commands, skills, agents, modes | Offered in the message box when typing `/`, and in the header |
@@ -229,7 +229,7 @@ Today it is used through `opencode acp`. Its own server can do more: send someth
 
 ### How we will connect to OpenCode
 
-Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message (the first half of part 2) is built and tested in the same two ways. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
+Status: part 1 of the order below is built, 26 December 2026. Tested with the pretend one (`packages/e2e/opencode_server_tests.blood`) and with the real 2.6.3 and pretend models (`opencode_tests.blood`, tag `real`). Going back to an earlier message, also with the files (part 2), is built and tested in the same two ways. The rest isn't built. Read in the [source of 2.6.3](https://github.com/anomalyco/opencode/tree/v2.6.3/packages) and its [OpenAPI description](https://opencode.ai/openapi.json), and recorded with the real program and pretend models. The code is `packages/harnesses/opencode.blood` (the messages), `opencode_link.blood` (the connection) and `opencode_turn.blood` (a turn).
 
 **Starting it.** `opencode serve --stdio --port 0`, in the thread's folder. OpenCode starts its own private server in the same way for `opencode acp`, so both ways lead to the same program.
 
@@ -326,19 +326,25 @@ What went through ACP has no place. So an earlier message of that time can't be 
 
 Tried with OpenCode 2.6.3 and pretend models on 26 December 2026 (`packages/e2e/opencode_tests.blood`, tag `real`). A copy has new message IDs and keeps the instructions and the model. It can also be made while the first one works. For an unknown message it is refused with 404. Later, OpenCode adds a note for the model to a copy, that it is one.
 
-**Undo with the files,** not built. What the real one does:
+**Undo with the files.** "Go back to here with the files" is on each of your messages in such a thread. It asks OpenCode what it changed since and shows the files with ticks. After "Put back", the app says of each file what came of it. Then "Edit the message" goes on as above. The conversation isn't touched before that.
 
-- It needs a git repository that is there when the program starts, and snapshots, which are on unless the user's settings say `"snapshots": false`. Without them it restores nothing, and doesn't say so: the list of files is empty.
-- `GET …/diff?from=&to=` lists the files with their changes, and changes nothing. `POST …/revert/stage` with `files: true` puts them back, also those that a command made. `DELETE …/revert` takes that back, and `revert/commit` makes it last.
-- **What the user changed since in one of these files is lost without a warning.** Files that only the user made stay.
-- A copy of the whole conversation knows the files' earlier states.
-- By its documentation, new files above 2 MiB, files that git ignores, and files outside the folder aren't kept, and it refuses while anything works. We didn't try these.
+- **We write the files, not OpenCode.** Its own `revert` overwrites what you changed since in the same files, without a word. So we only ask it for the list, and compare each file with what it left.
+- **A file that was changed since isn't ticked,** and the list says so. You can tick it.
+- **Each reply is asked about by itself.** A list over several replies would also have the files that you made between them, and they would go away. A test with the pretend one watches this.
+- **Between the list and the yes** a file can change too. Its hash is compared once more when it is written. If it differs, it is left alone.
+- **Nothing is lost.** The server keeps a copy of every file that it replaces or removes, in the thread's own folder (`calls/<thread>/kept`). New files also go into the Trash of the server's machine. "Bring back replaced files" in the thread's menu, or "Bring them back" right after, reverses the last time. A file that was changed since is left alone there as well. The copies go with the thread.
+- **Other threads** of the same project that worked at that time are named, because their changes can't be told apart. Neither can what you changed yourself while OpenCode was answering.
+- **Only named, without a tick:** files that aren't text, links, and text that isn't UTF-8.
 
-The plan:
+What the real 2.6.3 does, tried in the box with pretend models on 26 December 2026:
 
-1. "Go back to here, with the files" on one of the user's messages. The server asks for the list, and the app shows the files and says that later changes in them are lost. With an empty list there is nothing to agree to, and the app says why.
-2. After a yes, the whole conversation is copied, the files are put back in the copy, and that is made to last. The thread goes on as after editing, with the text of the message in the input.
-3. The version that is left behind stays whole. Choosing it doesn't bring its files back, and the app says so.
+- It needs a Git repository that is there when it starts, and snapshots, which are on unless the settings say `"snapshots": false`. Without them the list is empty and nothing says why. So the app says it, and offers to go back in the conversation only.
+- Not in the list, and left as they are: new files above 2 MiB, files that Git ignores, and files outside the folder. Larger files that Git already has are in the list.
+- `GET …/diff?from=&to=` changes nothing and works while it is busy. Without `context` its patch has the whole text before and after, and Git's hashes. For files that aren't text the patch is empty.
+- Its paths begin at the top of the repository, not at the project's folder.
+- With `core.autocrlf` its text can have other line ends than the file. The file keeps the ones that it has.
+
+The code is `packages/harnesses/opencode_files.blood` (reading the list), `packages/server/file_undo.blood` (comparing, copying, writing) and `packages/app/harnesses/going_back.blood` (the screen).
 
 **Sending during a reply,** not built. `POST …/prompt` with `delivery: "steer"` and `resume: false`. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply". Only for a harness that can `steer`.
 
@@ -554,7 +560,7 @@ Before this starts, these should be released: search and tidying, the user's own
 
 - The shared parts: the protocol, storage and the pretend server (`bloodyharness --demo` has three harnesses). The types are in `packages/protocol/harnesses.blood`.
 - A thread with a harness needs a project, because the harness works in a folder. Changing between an account and a harness is possible only while the thread is empty.
-- A harness decides itself when it asks. "Never asks" answers yes to every question. Our rules for files and commands don't apply to it, and its edits can't be undone here.
+- A harness decides itself when it asks. "Never asks" answers yes to every question. Our rules for files and commands don't apply to it. A single edit of it can't be undone here. With OpenCode, all files can go back to an earlier message.
 - What a harness says a turn cost is an estimate, and is shown apart from real costs.
 
 ### The server

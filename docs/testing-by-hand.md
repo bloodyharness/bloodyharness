@@ -246,6 +246,7 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] **Compact now in Codex:** in the menu of a thread, after some messages. A line says from how much to how much it was shortened, and Codex still knows what the thread is about. It uses your plan, and was only tried with a pretend model.
 - [ ] **Going back in Codex:** the same as in OpenCode, which is the next line. It works for messages that were sent since this version.
 - [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
+- [ ] **Going back with the files:** in a folder with a Git repository, let OpenCode change one file, make another and delete a third. Change one of them yourself. Point at your message and choose the arrow, "Go back to here with the files". The list has all three, and yours isn't ticked. Put the others back: the app says what came of each, and the new file is in the Trash. Then **Bring back replaced files** in the thread's menu. In a folder without Git it says that there is nothing to put back.
 - [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
 
 ## New: the project's files
