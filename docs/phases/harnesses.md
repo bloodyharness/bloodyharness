@@ -532,6 +532,8 @@ Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and 
 - **"Never asks" asks this too,** because trusting a stranger's project is another question than trusting the model.
 - **"Go on without them"** makes Codex and OpenCode leave out the whole project, also kinds of files that we don't know. **They then don't read `AGENTS.md` either, so we give them its text,** in front of your own instructions, when a conversation starts or goes on in a new program. It is text for the model and starts nothing. We take those from the top of the repository down to the project, up to 32 KB each, and none that a link leads to outside of it.
 - **Later:** the same for Claude Code, whose `CLAUDE.md` can take in other files with `@`. Without the project it reads none of them.
+- **Later:** take back the answer for one harness alone. "Forget" takes back all of a project.
+- **Later:** break our own sentences in the list of files between words. In a narrow window they break inside a word, as code does.
 - **What was agreed to is what runs.** The files are read once more after the answer, and again right before Codex or OpenCode gets the first request that names the folder. If they differ, the message isn't sent.
 - **It can only be refused** if a file can't be read or shown whole, as for Claude Code. "Go on without them" still works then.
 - **Nothing of the harness runs to find this out.** We read the files ourselves.
