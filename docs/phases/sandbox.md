@@ -58,7 +58,7 @@ If Apple takes it away, commands must fail with a clear sentence and never run w
 | **Write through a hard link that was there before** | **Goes through.** The lock goes by the path. Some tools link files of a cache into projects, such as pnpm |
 | Connect to a socket in our folder | Refused, but **only with the rule for the network.** Not being allowed to read the folder isn't enough |
 | Have `launchd` run something outside | Refused by `launchd` itself, also without a rule of ours |
-| Open an app that then runs outside | Not known. `open` failed with this trial's app outside of the sandbox as well. The two rules against it are from Apple's own list of operations and did change the error |
+| Open an app that then runs outside | Not known. `open` failed with this trial's app outside of the sandbox as well. With the rules `lsopen` and `appleevent-send` it failed with another error, so they do something. Whether they are enough has to be tried |
 | `sudo` | Refused: programs that change the user can't be started at all |
 | Send a signal to a program outside | Goes through. A rule for signals wasn't tried |
 | Read `~/.ssh` | Goes through, unless there is a rule for it. With one it is refused |
