@@ -104,7 +104,7 @@ Many programs run what lies in the folder where they start. We tried it: `npx` t
 - **One that you add starts in an empty folder of its own,** `~/.cache/bloodyharness/mcp/…`. If that is inside of the project, it is `/`, because programs also look in the folders above. In the sandbox it can still write in the project.
 - **"Start in the project's folder"** is a switch of the server. One that came from a project's `.mcp.json` starts there from the beginning, since your yes was for the project.
 
-**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals. So does one that only names a folder in there, such as `npm --prefix /project run mcp`, since what lies there says what runs. The exception is a folder after the name of a package, as in `npx -y files /project`: the package works there and is itself no part of the project.
+**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals. So does one that only names a folder in there, such as `npm --prefix /project run mcp`, since what lies there says what runs. The exception is a folder after the name of a package, as in `npx -y files /project`: the package works there and is itself no part of the project. That doesn't count where a word before it names something that runs files, such as `node`, `tsx`, `python` or `electron`.
 
 For one that starts in the project, or runs a file of one:
 
@@ -315,5 +315,6 @@ The tests of the second look, where somebody else tried to get around all this, 
 - `app.every control of the settings` and `app.every control in a narrow window` ran longer than 500 seconds on a busy computer. They found nothing until then, but they haven't ended.
 - Nobody has tried it with a real provider or a real MCP server, on Linux, or with a file that is exchanged between our look and the start.
 - A program outside of the project that by itself runs a file in it isn't seen. Neither is a folder that comes from a variable after `npx`, such as `NODE_PATH`.
+- After the yes, a changed file isn't noticed when only a mount names its folder, as in `docker run -v /project:/work …`, or when `NODE_PATH` or `PYTHONPATH` does.
 - A key made of many backslashes in a row makes `read_key` try many ways to read it.
 - The project's page shows only the answers about harnesses. Those about MCP servers go when you choose something there.
