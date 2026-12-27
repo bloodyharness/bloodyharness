@@ -26,16 +26,28 @@ Development mode is on only when `BLOODYHARNESS_DEV=1`. We don't guess it from f
 
 The `data_dir` setting lives outside the data folder, since it has to be read before we know where that is. Changing it takes effect when the server restarts and does not move existing files. The Settings screen says so.
 
+### When the data folder isn't there
+
+A chosen folder may lie on a disk that isn't connected. Beginning anew in its place would look as if all threads were lost, so:
+
+- **A chosen folder is made when it is chosen,** by saving the settings or with the app's page below, and only if the folder it lies in is there. A start never makes it. Only the usual folder is made at the first start, also the one in a container.
+- Every data folder has an ID in its `folder.json`. `data-folders.json` in the base folder remembers which paths were in use. So a folder that is there but empty, such as the place where a disk is usually mounted, is told apart from a new one.
+- If the folder is missing, or is empty though it was in use, the server runs **without data**. It makes nothing there, says so to every client, and looks every 5 seconds. Once the folder is back it goes on by itself. See [a server without its data](client-server.md#a-server-without-its-data).
+- The same happens when the disk goes away while the server runs, after two looks in a row. Until then writing fails: folders inside the data folder are never made together with the data folder itself, and files directly in it are written only while its `folder.json` is there.
+- If `BLOODYHARNESS_HOME` names a folder that isn't there, the server doesn't start.
+
 ## What is stored
 
 ```
 .bloodyharness/
   config.json            settings, including data_dir
+  data-folders.json      the data folders that were in use, with their IDs
   secrets.json           API keys, readable only by you (0600)
   server.lock            held by the running server
   run/server.sock        how clients reach the server
   data/
     lock                 held by the running server
+    folder.json          the ID of this data folder
     providers/<id>.json  one per account: label, settings, custom models, your model changes
     models/<id>.json     synced model lists, safe to delete
     threads/<id>.json    one file per thread
