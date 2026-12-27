@@ -5,7 +5,7 @@
 ## Next, in this order
 
 1. **[MCP](phases/mcp.md)** for our own models: step 1 is in `main`, after a second look that said yes. Never tried with a real server or a real model: the steps are in [testing by hand](testing-by-hand.md). Then questions from a server, and signing in with a browser.
-2. **A smaller server,** needed before MCP leaves room for anything else: begun on `wave30/smaller` (ed3ef04), not yet on top of the MCP repairs. It saves 0.36 MB on Linux, and `--lto full` would save 0.45 MB more. The tests of the packages and end to end haven't run on that state.
+2. **A smaller server** is done: 9,008,408 bytes for Linux on x86-64, so 991,592 are left ([size](architecture/client-server.md#the-size-today), with what could still be saved). `--lto full` was never started on a real Linux.
 3. **Settings in four pages,** and adding files on Linux ([first look](phases/first-look.md), items 2 and 7).
 4. **One OpenCode program for each machine** ([harnesses](phases/harnesses.md)), as a setting that is off at first. Measured: it saves about 300 MB with 3 threads and 1.1 GB with 8.
 5. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.

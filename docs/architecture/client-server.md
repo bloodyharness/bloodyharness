@@ -170,7 +170,7 @@ The server ships in SDKs and runs on remote machines, so small and instant are r
 
 | | Limit | Measured on an Apple Silicon Mac |
 |---|---|---|
-| Program size, for each system | 10 MB, which is 10,000,000 bytes, raised by the user from 5 MB | 9.9 MB for Linux on x86-64, and 8.5 MB for a Mac with Apple Silicon |
+| Program size, for each system | 10 MB, which is 10,000,000 bytes, raised by the user from 5 MB | 9.0 MB for Linux on x86-64, and 7.8 MB for a Mac with Apple Silicon ([each system](#the-size-today)) |
 | Memory when idle | 20 MB | 3 MB, or 6 MB with 1,000 threads |
 | Launch to first reply, with 1,000 saved threads | 100 ms | 12 ms, or 54 ms on the very first run |
 
@@ -185,11 +185,11 @@ The server is built for size (`--opt s`). On 2026-12-26, with the reading of cha
 | Linux, Intel | 10,435,272 | 8,846,152 | 8,610,824 |
 | Linux, ARM | 8,779,688 | 7,624,232 | not measured |
 
-On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` would save 0.3 to 0.5 MB more, but was 8 % slower there. It is the reserve for when Linux on Intel gets close to the limit: 335,856 bytes less there on 2026-12-27. `--strip-blame` would save 1,033,096, but a crash would no longer say where it happened, so we don't use it. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
+On Apple Silicon, `--opt s` was within 6 % for opening a thread of 25 MB, for 2,000 small commands and for the changes of 100,000 files, and took 3 ms more to launch. `--opt z` was 24 % slower with the large thread. `--lto full` was 8 % slower there on that day, so it was kept back until 2026-12-27, see [below](#the-size-today). `--strip-blame` would save 1,033,096, but a crash would no longer say where it happened, so we don't use it. `scripts/build-servers.sh` fails if one of the four programs is over the limit.
 
-On 2026-12-27, reading JSON with [shared code](json.md) took 1,145,728 bytes off the server for Linux on x86-64, from 9,560,456 to 8,414,728. Measured anew after that, `--lto full` saves 428,400 more there and 544,624 on Apple Silicon. Building took 77 s instead of 21 to 59. In two runs each on Apple Silicon it was no longer slower with a thread of 26.6 MB (125 to 130 ms, 126 to 135 without it). It stays the reserve.
+On 2026-12-27, reading JSON with [shared code](json.md) took 1,145,728 bytes off the server for Linux on x86-64, from 9,560,456 to 8,414,728. Measured anew after that, `--lto full` saves 428,400 more there and 544,624 on Apple Silicon. Building took 77 s instead of 21 to 59. In two runs each on Apple Silicon it was no longer slower with a thread of 26.6 MB (125 to 130 ms, 126 to 135 without it).
 
-[MCP servers](../phases/mcp.md) took 884,416 bytes on the same day, from 8,760,968 to 9,645,384 for Linux on x86-64: 393,728 for speaking to them, and the rest for pictures, the sandbox and what projects offer. With the repairs after the second look, and the settings of the same day, it has 9,857,992, so 142,008 bytes are left. Reading every kind of picture would have taken 799,104 more.
+[MCP servers](../phases/mcp.md) took 884,416 bytes on the same day, from 8,760,968 to 9,645,384 for Linux on x86-64: 393,728 for speaking to them, and the rest for pictures, the sandbox and what projects offer. With the repairs after the second look, and the settings of the same day, it had 9,857,992, so 142,008 bytes were left. Reading every kind of picture would have taken 799,104 more.
 
 Later on 2026-12-27, four things that the server had many times over became one each. Measured one after the other for Linux on x86-64, with `--lto full`, from 9,171,480 to 8,829,208 bytes:
 
@@ -200,9 +200,23 @@ Later on 2026-12-27, four things that the server had many times over became one 
 | Shared code for sorting and for loading files of the store | 166,272 |
 | One place that makes BLAKE3 hashes, `protocol.hash_of` | 10,240 |
 
-As we build it, without `--lto full`, that was 9,641,288 to 9,276,424. **What is left to do:** `--lto full` saves another 447,216 there and 546,262 on Apple Silicon, and took no longer to build there (87 s and 89 s, one run each). It needs a run of all end-to-end tests and of the speeds first. Packing the past of terminals takes about 126,000. Folding equal functions (`--icf=all`) would save about 70,000. SHA-256 for BLAKE3 would save about 80,000, but changes hashes that are stored. WebP wasn't measured.
+Without `--lto full` that was 9,641,288 to 9,276,424. With the MCP repairs it went from 9,857,992 to 9,477,512.
 
-**Parked on 27 December 2026** on `wave30/smaller`: `blood check` and the size of each step are done, all end-to-end tests with it aren't. The tests of the packages it touches (json, protocol, store, mcp, files, tools, harnesses, server) have to run once more too. It meets the MCP repairs (`wave31/mcp-repairs`) in `McpTool.mark` and `make_list`; what is new there (`packages/tools/started.blood`, `Core.start_mark`) should use `protocol.hash_of` as well.
+### The size today
+
+Since the evening of 2026-12-27, all servers are built with `--lto full`, by `scripts/build-servers.sh` and `scripts/build.sh`:
+
+| Bytes | Without | `--lto full`, used | Left of 10,000,000 |
+|---|---|---|---|
+| macOS, Apple Silicon | 8,362,396 | 7,766,077 | 2,233,923 |
+| macOS, Intel | can't be built | 9,310,160 | 689,840 |
+| Linux, Intel | 9,477,512 | 9,008,408 | 991,592 |
+| Linux, ARM | 8,080,680 | 7,616,848 | 2,383,152 |
+
+- **Speed:** no clear difference on Apple Silicon with a thread of 15.5 MB, in two rounds each. Opening it took 189 and 191 ms (179 and 191 without), 2,000 commands 388 and 405 ms (358 and 412), and a launch 13 and 18 ms (20 and 11). Linux wasn't measured.
+- **Building again after a small change** takes 44 to 61 s for each system instead of about 14, because Blood then can't reuse the parts that stayed the same. `scripts/check.sh` builds only the server for this computer, so it takes about half a minute longer.
+
+**What could still be saved** for Linux on x86-64: packing the past of terminals about 126,000, folding equal functions (`--icf=all`) about 70,000, and SHA-256 for BLAKE3 about 80,000, but that changes hashes that are stored. WebP wasn't measured.
 
 To stay inside them: no UI, image or font code in the server; a reason for every new dependency; and no slow work before the first reply, such as model sync or reading full threads.
 
