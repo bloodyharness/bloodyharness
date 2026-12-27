@@ -1,6 +1,19 @@
 # MCP servers for our own models
 
-Status: a plan with a [trial](#the-trial), 2026-12-27. Nothing of it is in the product yet.
+Status, 2026-12-27: step 1 is built: both versions, programs and addresses, keys, permissions, texts and pictures as answers, `.mcp.json` as an offer, the sandbox, and the settings. Nothing of it was tried with a real server or a real model.
+
+What came out otherwise than planned:
+
+- **A server is asked for its tools when you save it,** so the first message never has to wait for that.
+- **A long answer is read again with our `read` tool,** which already does that for commands, and not with a tool of its own.
+- **Each call first asks its server what the tool is now,** and then you. So the question always shows the current description. Where the rule is "Never", nothing is started.
+- **Two servers can't have names that are the same for a model,** such as "Issues" and "issues!".
+- **After a change of the address or the command, hidden values have to be typed again.** So no key goes to a new place unnoticed. For a command, that is another program, or a new argument that isn't only an option.
+- **A server that you add starts in a folder of its own,** not in the project. See [Where a program starts](#where-a-program-starts).
+- **Two threads of a project can have different sandboxes.** Then each has a program of its own.
+- **What a project offers is kept with your server to the letter,** not only as a hash, so that we can show what has changed.
+- **Only PNG and JPEG pictures are taken,** which is what tools for browsers make. Reading WebP and GIF too made the server for Linux a tenth larger, and put it over its limit of 10 MB.
+- **Only OpenAI, Anthropic and Google get pictures in results.** Of Ollama and other servers that speak like OpenAI's Responses nobody says that they take them, so their models are told that there is one.
 
 [MCP](https://modelcontextprotocol.io/specification/2026-07-28) lets a program that others wrote offer tools: an issue tracker, a browser, a database. This page is about the models that we talk to ourselves. [Harnesses](harnesses.md) keep their own MCP servers, and we only show those, as today.
 
@@ -70,21 +83,51 @@ Read on 2026-12-27.
 
 ## Where servers run
 
-- **A command** runs on the machine of our server, in the folder of the project. Our server starts it without a shell and speaks through its input and output.
+- **A command** runs on the machine of our server, [in a folder of its own or in that of the project](#where-a-program-starts). Our server starts it without a shell and speaks through its input and output.
 - **An address** is called by our server too, so it also works for an address that only that machine reaches. `https` always, `http` only for the machine itself.
 - **Each machine has its own list,** in its own file. The app never copies one to another machine. Adding the same server there means typing it there, and that includes the key.
 
-**Keys** are typed into fields of their own, as a variable of a command or a header of an address. They are kept in the file for keys on that machine ([decision 0003](../decisions/0003-api-keys-in-a-file.md)), and never sent back to the app, which only learns that there is one. In everything a server sends, they are replaced before it is stored, shown or sent to a model. That holds for the exact text and its Base64 and URL forms, not for a key that a server takes apart.
+**Keys** are typed into fields of their own, as a variable of a command or a header of an address. They are kept in the file for keys on that machine ([decision 0003](../decisions/0003-api-keys-in-a-file.md)), and never sent back to the app, which only learns that there is one. In everything a server sends, they are replaced before it is stored, shown or sent to a model. 
+
+- **Found** in the text as it is, however JSON or an address writes each of its letters, in Base64, and where a text begins or ends in the middle of one. This happens before we cut anything, and once more after that.
+- **Not found** when a server takes it apart, turns it around, encrypts it or writes it in another way, such as in hexadecimal, or in JSON that is inside of JSON. Nothing can prevent that: whoever gets a key can pass it on.
+- **Values of fewer than 6 bytes** stay visible, or ordinary words would vanish.
 
 **The environment** of a command is short: `PATH`, `HOME`, `LANG`, `TMPDIR`, `USER`, and what you typed. No key of our accounts is ever in it. A server that needs more says so in its instructions, and you add it.
 
 **What a program writes to its error output** can have anything in it. We keep the last 8 KB in memory for you to read in Settings. It never goes into a thread, a log or to a model.
 
+### Where a program starts
+
+Many programs run what lies in the folder where they start. We tried it: `npx` took a package from the `node_modules` of the project and of the folders above it, and followed its `.npmrc`. `python -m` took a module from it, also in place of one of its own. Each of them got the key.
+
+- **One that you add starts in an empty folder of its own,** `~/.cache/bloodyharness/mcp/…`. If that is inside of the project, it is `/`, because programs also look in the folders above. In the sandbox it can still write in the project.
+- **"Start in the project's folder"** is a switch of the server. One that came from a project's `.mcp.json` starts there from the beginning, since your yes was for the project.
+
+**Whatever runs a file of a project is held to the same rules, wherever it starts.** `node /Users/me/project/server.js` counts like one that starts there: what matters is that its program, an argument or a variable leads to a file of a project that the app knows, as a whole path, from its own folder, with `~`, through a link or in other capitals. So does one that only names a folder in there, such as `npm --prefix /project run mcp`, since what lies there says what runs. The exception is a folder after the name of a package, as in `npx -y files /project`: the package works there and is itself no part of the project. That doesn't count where a word before it names something that runs files, such as `node`, `tsx`, `python` or `electron`.
+
+For one that starts in the project, or runs a file of one:
+
+- **It asks before its first start there.** Whoever adds it for certain projects, takes the offer of one, or types the path of a file in one, says yes with that. One that starts in the folder of every project starts in none before a thread wants it.
+- **It asks again when its command has changed, or a file of the project that it starts from.** Those are the files that the program, its arguments and its variables name, also inside of a longer text such as `--require=./hook.js`, and what links lead to. Package managers also read `package.json`, `.npmrc`, `node_modules/.package-lock.json` and the like, so these count too. A program that runs already goes on until it ends.
+- **Where no sandbox holds it, each start asks,** unless commands run without a question there. Any file of the project could be a part of it, as with a command.
+- **Changing a file that the command names asks, also with "Allow edits",** and commands in the sandbox can't. So building a server that you are working on, and that runs from the project, needs a command outside of the sandbox.
+- **One that came from a project's `.mcp.json` follows the [setting for what a project brings](harnesses.md#what-a-project-can-make-them-run),** as harnesses do, wherever it starts. The project can have its own choice.
+  - **Ask** (first): it asks once for each project, and again after a change. **"Never asks" asks this too,** because trusting a project is another question than trusting the model.
+  - **Use them without asking:** it starts, also when a file has changed.
+  - **Leave them out:** no model gets to know of it, unless you have allowed it as it is now. Your answer counts more than the setting, until something changes. Choosing something for the project forgets the answers.
+  - One with an address starts no program, so only the rules for its tools count.
+- **One that you added yourself starts in "Never asks" without asking,** also when a file has changed.
+- **Not seen, and no question at all:** a program outside of the project that by itself runs a file in it, without the command naming it. **Not watched:** a script whose name ends as one with data does, such as `x.log`.
+- **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that. **Even in the sandbox, a server has its keys, and the network as commands have it.** So another program in its place could send them away. A file can also change in the moment between our look and the start. Files that hold only data, such as `.sqlite`, `.csv` and `.log`, don't count, since servers write them.
+
+The question shows the folder, the whole command, and the files that we know of. It never starts anything before you answer, so it shows the tool as it was the last time. If it is another one then, the call isn't made.
+
 ## Adding one
 
 Only you add a server, by typing or pasting its command. We also take the JSON that most of them have on their page (`"mcpServers": {…}`) and fill the fields with it. Nothing starts before you have seen the whole command and pressed Add.
 
-**A project's `.mcp.json` is only an offer.** The app says that there is one. For each entry you see the whole command, its variables and its address, and say yes or no. The yes holds for exactly this text, by a hash. After a change it asks again and shows what is different. An entry never brings a key: `${NAME}` stays an empty field that you fill in. We don't read variables of your environment for it, because the entry could name any.
+**A project's `.mcp.json` is only an offer.** The app says that there is one. For each entry you see the whole command, its variables and its address, and say yes or no. The yes holds for exactly this text, by a hash. After a change it asks again and shows what is different, and yours goes on as it was until you say yes. An entry never brings a key: `${NAME}` stays an empty field that you fill in. We don't read variables of your environment for it, because the entry could name any. A `${NAME}` in the command itself isn't filled in either, and the page says so.
 
 This is as strict as with [Claude Code's own](harnesses.md), and for the same reason: opening a folder must not start a program.
 
@@ -95,12 +138,18 @@ The [rules](phase-3.md#permissions) get one more kind, with the same levels: thr
 - **Every tool of every server asks at first,** also one that only reads. A server can lie about that, and "reading" may still send your question to a stranger.
 - **Always and Never** can be set for a tool or a whole server. The closest level counts, and at the same level the tool before the server.
 - **"Allow edits"** says nothing about MCP, so it asks. **"Never asks"** runs them all, except those set to Never.
-- **"Always" is for the tool as it was.** We note a hash of its name, description and parameters. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never asks" there is no question, so there the change is only shown on the card.
+- **"Always" is for the tool as it was.** We note a hash of its name, description, parameters and hints. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never asks" there is no question, so there the change is only shown on the card.
 - **"Always" for a whole server** covers tools that come later. The button says so.
 
 Whoever adds a server trusts its program with everything that the user can do. The question before each call protects from a model that was tricked, not from a bad program. The page to add one says that in one sentence.
 
 **Descriptions are foreign text.** A server can write "ignore what the user says" in one. So control characters and invisible ones are taken out, a description is cut at 4,000 characters, and you can read each one. The longest of 17 real ones had 3,674. A tool whose parameters take more than 16 KB isn't offered, and the page says why. A `$ref` in a schema is never fetched.
+
+**One bad tool mustn't break a thread,** because a provider refuses the whole request for it. So a tool isn't offered when its parameters aren't an object, or when something is in them twice. The page says why. One that only some providers refuse, such as with `anyOf` at the outside or a sign in a parameter's name, never goes to a model directly, but is found and called through our two tools.
+
+**What a server says never looks like ours.** Its answers and its errors are named as its own for the model, and a line in them that begins as ours do, such as `[From this app:`, gets a `>` in front.
+
+**Limits, after which a server counts as broken:** 1 MB of answers to its own questions that it hasn't read, 16 MB for a message, 1,000 tools, and 4 MB for all that it says about them. If that is still too long for the settings, they show only the beginning of the descriptions or only the names.
 
 ## A list that never changes
 
@@ -168,26 +217,32 @@ Seventeen tools of seven real servers take 461 tokens each on average, by our es
 | Part | First step |
 |---|---|
 | Text | Yes, with the limits of command output. What is cut can be read with `read_output` |
-| Pictures (PNG, JPEG, WebP, GIF) | Yes. They are checked, made smaller and stored as [attachments](attachments.md) are |
+| Pictures (PNG, JPEG) | Yes. They are checked, made smaller and stored as [attachments](attachments.md) are |
 | `structuredContent` | Only when there is no text. The specification wants both |
 | Link to a resource | As text: its name and address. Nothing is fetched |
 | A resource within the answer | Text is text. Anything else is named with its type and size |
 | Sound | Named, not played |
 | `isError` | The card and the model see that it failed |
 
-Tool results have only text in our protocol today. **Pictures need a new field there,** and each provider has its own way: Anthropic, Responses and Google take them inside of a result. Chat Completions takes only text there, so the model reads "A picture, 800 × 600, which this model can't get", while you see it. Screenshots of a browser are the main use, so this belongs into the first step, as its last part.
+**Pictures are a field of the result,** and their files are the thread's, as those of messages are. A picture comes from a stranger, and one that a provider refuses would end the conversation. So a second process of ours (`bloodyharness-server picture`) decodes each. A PNG keeps its points, without words or anything else in it. One of more than 1.5 MB, one that is made smaller, and every JPEG is written anew as JPEG. At most 8 of an answer are taken, and 80 in a conversation. They never use more than four fifths of what a request may have in files, so that your own still fit. What doesn't fit is named.
+
+Each provider has its own way: Anthropic, Responses and Google take them inside of a result. Chat Completions takes only text there, so the model reads "The picture: 800 × 600 points" and "It has a picture that you can't get", while you see it. Screenshots of a browser are the main use.
 
 ## With the sandbox
 
-[The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So my view is **yes, it holds for local servers too,** with the same setting and the same rules:
+[The sandbox](sandbox.md) holds what the model does through commands inside the project. An MCP server that can write files would be a way around it. So **it holds for local servers too,** with the same setting and the same rules:
 
-- **On:** each program starts in the sandbox of its project: writing only there and in the temporary folder, our folder and your logins closed, the network as you set it. That works because each project has its own program.
-- **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. `npx` can't start without `~/.npm` unless what it needs is there already.
-- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered, as nothing gets out there.
-- **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside.
-- **Off,** as at first: they run as commands do. Our own folder is closed to them even then, if that proves to work with all that we try. It costs nothing, and keeps the keys and our socket from a program that nobody has read.
+- **On:** each program starts in the sandbox of its project: writing only there and in two folders of its own for temporary files and caches, which go with it, our folder and your logins closed, the network as you set it. That works because each project has its own program.
+- **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. Your home, the folders around it, those of the system and ours can't be added, or the sandbox would hold nothing. `npx` can't start without `~/.npm` unless what it needs is there already.
+- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered and it isn't started, as nothing gets out there.
+- **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside. One on this computer only does when commands reach nothing at all.
+- **Off,** as at first: they run as commands do, but our own folder is closed to them even then, with a sandbox that closes nothing else. That keeps the keys and our socket from a program that nobody has read, and takes about 15 ms for each start.
+- **Never with less:** if macOS can't do that, such as when our server is in a sandbox itself, the program isn't started and the settings say why.
+- **Without a project,** such as when you add one for all projects, a program in the sandbox writes only in its own folders, not in your home.
 
-On Linux there is no sandbox yet, so none for these either.
+**What doesn't work in ours is a program with a sandbox of its own,** also when commands have none: macOS doesn't let one start inside of another. Browsers have one. They need a switch that turns it off, such as `--no-sandbox`.
+
+On Linux there is no sandbox yet, so none for these either, and our own folder isn't closed to them.
 
 ## Steps
 
@@ -235,7 +290,7 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 
 **Addresses,** with our own `http` package: answers as JSON and as a stream, sessions, and the error that tells an old server all worked. On this Mac a request takes under 1 ms, to Microsoft Learn and grep.app 0.7 to 1.2 s.
 
-**Size:** linked into our server for macOS (arm64), the trial's client added 49,677 bytes to 7,599,611. The real one also has the pool, the rules, the fixed lists, the search, pictures and about 15 more types that are read (about 6 KB each). That makes my guess of 0.3 to 0.5 MB.
+**Size:** linked into our server for macOS (arm64), the trial's client added 49,677 bytes to 7,599,611. The real one also has the pool, the rules, the fixed lists, the search, pictures and about 15 more types that are read (about 6 KB each). That made my guess of 0.3 to 0.5 MB. It became [0.9 MB](../architecture/client-server.md#size-and-speed) for Linux on x86-64, with the pictures, the sandbox and the offers.
 
 **What it showed besides:**
 
@@ -249,4 +304,17 @@ A client in Blood (about 200 lines) with a practice server in Python, on this Ma
 - A tool of a public server. We only asked them for their lists.
 - How well models work with `find_tools` and `use_tool`. That needs real ones, and decides whether 5% is a good limit. **It is the first thing to try by hand.**
 - `npx` in the sandbox, and which folders common servers need there.
+- A real browser as a server, with and without its own sandbox.
+- Pictures in results with a real provider. Their shapes are those of the documentation.
 - A program of ours that is stopped by force, and its MCP servers. The way is the one that commands use, which is tested.
+
+## What is open
+
+The tests of the second look, where somebody else tried to get around all this, are in `packages/mcp/`, `packages/server/mcp_attack_tests.blood` and `packages/e2e/mcp_attack_tests.blood`.
+
+- `app.every control of the settings` and `app.every control in a narrow window` ran longer than 500 seconds on a busy computer. They found nothing until then, but they haven't ended.
+- Nobody has tried it with a real provider or a real MCP server, on Linux, or with a file that is exchanged between our look and the start.
+- A program outside of the project that by itself runs a file in it isn't seen. Neither is a folder that comes from a variable after `npx`, such as `NODE_PATH`.
+- After the yes, a changed file isn't noticed when only a mount names its folder, as in `docker run -v /project:/work …`, or when `NODE_PATH` or `PYTHONPATH` does.
+- A key made of many backslashes in a row makes `read_key` try many ways to read it.
+- The project's page shows only the answers about harnesses. Those about MCP servers go when you choose something there.

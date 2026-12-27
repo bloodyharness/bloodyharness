@@ -531,7 +531,7 @@ Summaries of its thinking and its plan are shown already.
 
 Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and ask for Claude Code is in [its own part](#how-we-connect).
 
-**One setting for each machine,** on the page Permissions: "When a project brings programs for harnesses". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
+**One setting for each machine,** on the page Permissions: "When a project brings programs". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
 
 | Choice | What happens |
 |---|---|
@@ -687,7 +687,7 @@ Before this starts, these should be released: search and tidying, the user's own
 
 **Claude Code** is in the same package: `claude.blood` reads its messages and questions, `claude_turn.blood` runs a turn, `ask.blood` is the hook and its socket, and `project_files.blood` finds what a project brings. `bloodyharness-server ask` is the hook program.
 
-`packages/mock_harness` is the pretend harness, `mock-harness`. With `claude` as its first argument it pretends to be Claude Code, as the documentation describes it. The first word of a message says what it does: `think`, `tools`, `ask`, `plan`, `crash`, `endless` and more. The list is `BEHAVIOURS` in its `main.blood`, and `mock-harness --help` shows the ways it can start.
+`packages/mock_harness` is the pretend harness, `mock-harness`. With `mcp` as its first argument it is a server for [MCP](mcp.md) instead. With `claude` as its first argument it pretends to be Claude Code, as the documentation describes it. The first word of a message says what it does: `think`, `tools`, `ask`, `plan`, `crash`, `endless` and more. The list is `BEHAVIOURS` in its `main.blood`, and `mock-harness --help` shows the ways it can start.
 
 ### The screens
 

@@ -12,6 +12,8 @@ namespace server
 priv const MAX_NOTE: u64 = 4000u64
 /// The most commands that one thread or project can allow, and how many bytes they can have together.
 priv const MAX_COMMANDS: u64 = 1000u64
+/// The same for rules about tools of MCP servers.
+priv const MAX_RULES: u64 = 5000u64
 priv const MAX_COMMAND_BYTES: u64 = 262144u64
 /// The most of a call's details that is sent to a client, as JSON. It must fit in one message.
 const MAX_DETAIL: u64 = protocol.MAX_MESSAGE_BYTES - 65536u64
@@ -65,14 +67,14 @@ fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks
         .Some(asked) => if asked.answer is .Some(.No { note }) {
             .Tell { output: if note.is_empty() { "The user refused this call. Nothing was done." } else { "The user refused this call. Nothing was done. They said: $note" }, outcome: .Refused }
         } else { core.answered_plan(reply_id, call.id, asked) }
-        .None => core.judge(reply_id, call)
+        .None => core.judge(reply_id, call, cancel.token())
     }
     core.note_judged(reply_id)
     match judgement {
         .Leave => false
         .Tell { output, outcome } => {
             let asked = core.has_asked(reply_id, call.id)
-            let goes_on = core.add_result(reply_id, call.id, output, outcome, [])
+            let goes_on = core.add_result(reply_id, call.id, output, outcome, [], [])
             // So that a refusal is kept if the server ends now. If it can't be, the user is asked again.
             if asked && goes_on {
                 if (try core.save_reply(reply_id)) is .Ok(_) && core.thread_of(reply_id) is .Some(t) { let _ = try core.end_wait(reply_id, t.id, call.id) }
@@ -84,7 +86,7 @@ fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks
 }
 
 /// The plan that the user agreed to, with what counts as secret by now: they can have added to that since it asked.
-priv fn Core.answered_plan(core: Core, reply_id: str, call_id: str, asked: Asking) -> Judgement needs { protocol.Store } {
+priv fn Core.answered_plan(core: Core, reply_id: str, call_id: str, asked: Asking) -> Judgement needs { protocol.Store, protocol.McpServers, std.sys.Fs } {
     let .Some(thread) = core.thread_of(reply_id) else { return .Leave }
     let now = try { core.place(core.levels(thread)?, thread.seen, call_id)? }
     match now {
@@ -111,7 +113,7 @@ priv fn Core.thread_of(core: Core, reply_id: str) -> Option<protocol.Thread> {
     core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return Option.None }
         let t = s.active[i].thread
-        Option.Some(protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone(), seen: files_known(t) })
+        Option.Some(protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone(), seen: files_known(t), mcp: t.mcp.clone() })
     })
 }
 
@@ -121,14 +123,16 @@ priv fn Core.levels(core: Core, thread: protocol.Thread) -> Levels needs { proto
 }
 
 /// Prepares a call and decides. If it has to ask, the question is shown when this returns.
-priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs { Services } {
+priv fn Core.judge(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks.CancelToken) -> Judgement needs { Services } {
     loop {
         let .Some(thread) = core.thread_of(reply_id) else { break .Leave }
         let prepared = try {
             let levels = core.levels(thread)?
-            (protocol.Tools.prepare(core.place(levels, thread.seen, call.id)?, call.tool, call.arguments)?, levels)
+            let place = core.place(levels, thread.seen, call.id)?
+            let (plan, of_server) = if is_mcp_call(thread, call.tool) { core.prepare_mcp(levels, thread, call, place, cancel)? } else { (protocol.Tools.prepare(place, call.tool, call.arguments)?, Option<protocol.McpCall>.None) }
+            (plan, levels, of_server)
         }
-        let (plan, before) = match prepared { .Ok((p, l)) => (p, l), .Err(e) => break .Tell { output: e.message.clone(), outcome: .Failed } }
+        let (plan, before, of_server) = match prepared { .Ok((p, l, m)) => (p, l, m), .Err(e) => break .Tell { output: e.message.clone(), outcome: .Failed } }
         if plan.action is .ReadOutput { call: of } { plan.stored = core.output_of(reply_id, thread.id, of) }
 
         core.hold(thread.id)
@@ -140,14 +144,15 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
         if now is .Ok(l) && l != before { continue }
         if now is .Err(e) { break .Tell { output: e.message.clone(), outcome: .Failed } }
         let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
-        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut, sandbox: in_sandbox(plan) }
+        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut, sandbox: in_sandbox(plan), mcp: of_server }
         let earlier = core.asked_before(reply_id, thread.id, call.id)
+        if decision.rule == .Allow && !plan.starts.is_empty() { decision = protocol.Decision { rule: .Ask, ..decision } }
         let must_ask = decision.rule == .Allow && earlier is .Some((waits, _)) && !allowed_since(waits, before.thread, before.project.permissions, before.tools.permissions, plan.action)
         break match if must_ask { protocol.Rule.Ask } else { decision.rule } {
             .Allow => .Run { plan, detail }
             .Never => if plan.action is .CommandOutside { .. } && protocol.rule_for(before.thread, before.project.permissions, before.tools.permissions, .Run).rule != .Never {
                 .Tell { output: "Nothing was done. Commands never leave the sandbox here, because nobody is asked. Asking again won't help. Go on without it, and say at the end what the user should run.", outcome: .Refused }
-            } else { .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused } }
+            } else { .Tell { output: "Not allowed: ${if plan.action is .Mcp { .. } { "the user doesn't let you use this tool" } else { never_text(decision.name) }}. Nothing was done, and asking won't help.", outcome: .Refused } }
             .Ask => {
                 detail.reason = if plan.notice.is_empty() { reason_for(decision, plan) } else { "${reason_for(decision, plan)} ${plan.notice}." }
                 detail.asks = rules_that_ask(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
@@ -201,14 +206,15 @@ priv fn Core.wait_for_answer(core: Core, reply_id: str, call_id: str, plan: prot
 /// Where a call happens and what is secret there. In the mode that never asks, the user has chosen that
 /// nothing is held back either, except the keys of accounts. Rules of one's own that allow everything don't say that: each answer to a
 /// question can add one. See decision 0013. In a sandbox, logins and our own folder are held back all the same.
-fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store } fails { protocol.Error } {
+fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store, protocol.McpServers, std.sys.Fs } fails { protocol.Error } {
     let place = protocol.ToolPlace {
         root: l.project.path.clone(), folder: l.project.folder.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
         outside: protocol.rule_for(l.thread, l.project.permissions, l.tools.permissions, .Outside).rule != .Never
     }
+    place.started = started_in(l.project, core.folders.home)
     let box = protocol.sandbox_for(l.thread, l.project.permissions, l.tools.permissions)
     // It stays in every mode: what a command can do isn't a question.
-    if box.on { place.sandbox = .Some(protocol.ToolSandbox { reach: box.reach, own: core.folders.own.clone(), unreadable: if box.keep_logins { logins(l.tools.secret_files) } else { [] } }) }
+    if box.on { place.sandbox = .Some(protocol.ToolSandbox { reach: box.reach, started: place.started.clone(), own: core.folders.own.clone(), unreadable: if box.keep_logins { logins(l.tools.secret_files) } else { [] } }) }
     let is_free = protocol.mode_for(l.thread, l.project.permissions, l.tools.permissions).0 == .NeverAsk
     // The accounts' own keys are held back in every mode.
     let keys: Vec<str> = []
@@ -242,6 +248,8 @@ priv fn logins(own: Option<Vec<str>>) -> Vec<str> {
 /// An app that doesn't know the sandbox says nothing about it, and must not turn it off. A system without one refuses
 /// it, because leaving it out would let commands do more than the user chose.
 fn keep_sandbox(mut new: protocol.Permissions, old: protocol.Permissions) fails { protocol.Error } {
+    // The same for one that doesn't know the rules for MCP servers.
+    if new.mcp.is_none() { new.mcp = old.mcp.clone() }
     if new.sandbox.is_none() { new.sandbox = old.sandbox.clone(); return }
     check_sandbox(new, std.os.target() is .MacOs)?
 }
@@ -261,7 +269,8 @@ priv fn Core.output_of(core: Core, reply_id: str, thread_id: str, call_id: str) 
 }
 
 priv fn result_of_command(t: protocol.Thread, call_id: str) -> Option<str> {
-    let is_command = t.messages.any({ m => m.parts.any({ p => p.body is .ToolCall { id, tool, .. } && id == call_id && tool == "run" }) })
+    // A name that isn't one of ours is that of a server's tool.
+    let is_command = t.messages.any({ m => m.parts.any({ p => p.body is .ToolCall { id, tool, .. } && id == call_id && (tool == "run" || tool == protocol.USE_TOOL || protocol.mcp_words(tool).is_some()) }) })
     if is_command { find_result(t, call_id) } else { .None }
 }
 
@@ -272,13 +281,15 @@ priv fn find_result(t: protocol.Thread, call_id: str) -> Option<str> {
 
 /// See [[protocol.ToolDetail.sandbox]].
 priv fn in_sandbox(plan: protocol.ToolPlan) -> Option<bool> {
-    match plan.action { .Command { .. } => if plan.place.sandbox.is_some() { .Some(true) } else { .None }, .CommandOutside { .. } => .Some(false), _ => .None }
+    match plan.action { .Command { .. } => if plan.place.sandbox.is_some() { .Some(true) } else { .None }, .CommandOutside { .. } | .Mcp { outside: true, .. } => .Some(false), _ => .None }
 }
 
 /// Why a call asks, for people.
 priv fn reason_for(d: protocol.Decision, plan: protocol.ToolPlan) -> str {
     if plan.action is .CommandOutside { .. } { return "This would run outside of the sandbox, where a command can do anything that you can." }
-    let what = match d.name {
+    if plan.action is .Mcp { outside: true, .. } { return "This server isn't in the sandbox that commands have here, so each of its calls asks. It does whatever its server does with it." }
+    if !plan.starts.is_empty() { return "This first starts a program that comes from a project or runs files of one." }
+    let what = if plan.action is .Mcp { .. } { "Tools of MCP servers ask first. This one does whatever its server does with it" } else { match d.name {
         .Read => "Reading files asks first"
         .ReadSecret => "This file may hold secrets"
         .Edit => "Changing files asks first"
@@ -288,7 +299,7 @@ priv fn reason_for(d: protocol.Decision, plan: protocol.ToolPlan) -> str {
             "Commands ask first. This one runs in the sandbox: it can only write in the project and a temporary folder of its own$net"
         } else { "Commands ask first. A command can do anything that you can, and also switch these questions off" }
         .Outside => "This is outside the project folder"
-    }
+    } }
     let whose = match d.from { .Thread => ". That is a setting of this thread", .Project => ". That is a setting of this project", .Settings | .BuiltIn => "" }
     "$what$whose."
 }
@@ -346,7 +357,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
         .Choose { .. } | .Typed { .. } => fail error(.Invalid, "This question has no such answer")
         .Refuse { note } => { let short = note.trim(); verdict = .No { note: short[0..short.floor_char_boundary(std.num.min(short.len(), MAX_NOTE))].clone() } }
         .AllowInThread | .AllowInProject => {
-            if action is .CommandOutside { .. } { fail error(.Invalid, "Running outside of the sandbox can only be allowed once") }
+            if action is .CommandOutside { .. } | .Mcp { outside: true, .. } { fail error(.Invalid, "What is outside of the sandbox can only be allowed once") }
             core.projects.acquire(1)
             defer core.projects.release(1)
             let levels = core.levels(thread)?
@@ -384,6 +395,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             let .Some(a) = s.active[i].asking.clone() else { continue }
             let .Some(p) = projects.find({ p => thread.project_id == .Some(p.id.clone()) }) else { continue }
             if protocol.decide(s.active[i].thread.permissions, p.permissions, settings, a.plan.action, a.plan.outside).rule != .Allow { continue }
+            if !a.plan.starts.is_empty() { continue }
             if s.active[i].asked.any({ q => q.call == a.call && q.waits.again && !allowed_since(q.waits, s.active[i].thread.permissions, p.permissions, settings, a.plan.action) }) { continue }
             s.active[i].asking = .None
             s.go_on(i, a.call, now)
@@ -412,6 +424,12 @@ priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: prot
         check_permissions(level)?
         return
     }
+    if action is .Mcp { server, tool, mark, .. } {
+        // Nobody has seen yet what the tool is.
+        if mark.is_empty() { return }
+        if protocol.decide(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside).rule != .Allow { level.set_mcp(server, tool, .Some(.Allow), mark); check_permissions(level)? }
+        return
+    }
     allow_rules(mut level, [name for name in rules_that_ask(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside) if asked.contains(name)])
 }
 
@@ -422,6 +440,8 @@ fn rules_that_ask(thread: protocol.Permissions, project: protocol.Permissions, s
         .Read | .ReadOutput { .. } => needed.push(.Read)
         .ReadSecret { .. } => { needed.push(.Read); needed.push(.ReadSecret) }
         .Command { .. } | .CommandOutside { .. } => needed.push(.Run)
+        // Those have rules of their own.
+        .Mcp { .. } | .FindTools => return []
         .Edit { hidden, secret, .. } => {
             needed.push(.Edit)
             if hidden { needed.push(.EditHidden) }
@@ -450,6 +470,7 @@ fn allow_rules(mut level: protocol.Permissions, names: Vec<protocol.RuleName>) {
 fn check_permissions(p: protocol.Permissions) fails { protocol.Error } {
     let bytes = 0u64
     for c in p.commands { bytes += c.len() }
+    if (p.mcp ?? []).len() > MAX_RULES || json_size(p.mcp) > MAX_COMMAND_BYTES { fail error(.Invalid, "There are too many rules for tools of MCP servers. Remove some, or allow this one only once") }
     if p.commands.len() > MAX_COMMANDS || bytes > MAX_COMMAND_BYTES { fail error(.Invalid, "There are too many allowed commands, or they are too long. Remove some, or allow this one only once") }
 }
 
@@ -459,8 +480,8 @@ fn check_permissions(p: protocol.Permissions) fails { protocol.Error } {
 priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.ToolPlan, detail: protocol.ToolDetail, cancel: std.tasks.CancelSource) -> bool needs { Services } {
     let .Some(thread) = core.thread_of(reply_id) else { return false }
     // It may have been removed while the question was open.
-    if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, []) }
-    let changes = plan.action is .Edit { .. } | .Command { .. } | .CommandOutside { .. }
+    if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, [], []) }
+    let changes = plan.action is .Edit { .. } | .Command { .. } | .CommandOutside { .. } | .Mcp { .. }
     let record = protocol.ToolRecord { detail: detail.clone() }
     try {
         core.save_reply(reply_id)?
@@ -480,32 +501,32 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
         true
     })
     if !is_on { return false }
-    let result = try protocol.Tools.run(plan, cancel.token(), { command =>
+    let result: Result<protocol.ToolRun, protocol.Error> = if plan.action is .Mcp { .. } | .FindTools { try { core.run_mcp(plan, core.levels(thread)?, thread.id, cancel.token())? } } else { try protocol.Tools.run(plan, cancel.token(), { command =>
         record.running = .Some(command.clone())
         core.know_family(call.id, command)
         (try protocol.Store.save_tool_record(thread.id, call.id, record)).is_ok()
-    })
+    }) }
     record.running = .None
     core.state.with({ mut s => let _ = s.families.remove(call.id) })
-    let (output, outcome, seen): (str, protocol.ToolOutcome, Vec<protocol.SeenFile>) = match move result {
-        .Err(e) => (e.message.clone(), .Failed, [])
+    let (output, outcome, seen, pictures): (str, protocol.ToolOutcome, Vec<protocol.SeenFile>, Vec<protocol.Attachment>) = match move result {
+        .Err(e) => (e.message.clone(), .Failed, [], [])
         .Ok(run) => {
-            let protocol.ToolRun { output, full, outcome, change, seen } = move run
+            let protocol.ToolRun { output, full, outcome, change, seen, pictures } = move run
             record.detail.can_undo = change.is_some()
             record.change = move change
             if move full is .Some(all) { record.detail.output = move all } else if outcome == .Stopped { record.detail.output = output.clone() }
-            (move output, outcome, move seen)
+            (move output, outcome, move seen, move pictures)
         }
     }
     if core.short_result(reply_id, plan.action, call.id, output) is .Some(short) {
-        if (plan.action is .Command { .. } | .CommandOutside { .. }) && record.detail.output.is_empty() { record.detail.output = output }
+        if (plan.action is .Command { .. } | .CommandOutside { .. } | .Mcp { .. }) && record.detail.output.is_empty() { record.detail.output = output }
         output = short
     }
     // Before the result, so that whoever sees that finds the details. Without them the conversation is
     // still complete, so a failure only costs undo and the full output.
     let _ = try protocol.Store.save_tool_record(thread.id, call.id, record)
     core.state.with({ mut s => s.tools_at_work -= 1 })
-    if !core.add_result(reply_id, call.id, output, outcome, seen) {
+    if !core.add_result(reply_id, call.id, output, outcome, seen, pictures) {
         // It was stopped. The details came after that, and a client may have looked already.
         core.state.with({ mut s => s.emit(.ThreadSettingsChanged { thread_id: thread.id.clone() }) })
         core.waker.wake()
@@ -520,8 +541,8 @@ fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.too
 
 /// Adds the result of a call. False when the reply has ended, which also happens here if there is no room
 /// for the result.
-priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>, pictures: Vec<protocol.Attachment>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false, pictures: pictures.clone() } }
     let size = part_size(part)
     let now = std.sys.Clock.now()
     let (is_on, fits) = core.state.with({ mut s =>
@@ -539,7 +560,7 @@ priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, ou
             return (true, false)
         }
         s.active[i].size += size.saturating_sub(RESULT_ROOM)
-        s.push_result(i, call_id, output, outcome)
+        s.push_result(i, call_id, output, outcome, pictures)
         (true, true)
     })
     core.waker.wake()
@@ -548,12 +569,12 @@ priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, ou
 }
 
 /// Adds a result and marks its call as finished.
-fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome) {
+fn State.push_result(mut s: State, i: u64, call_id: str, output: str, outcome: protocol.ToolOutcome, pictures: Vec<protocol.Attachment> = []) {
     s.set_call(i, call_id, .Finished)
     s.touch_project(s.active[i].thread.project_id.clone())
     let last = s.active[i].reply()
     let place = s.active[i].thread.messages[last].parts.len()
-    let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false } }
+    let value = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false, pictures: pictures.clone() } }
     s.active[i].writing = .Nothing
     s.active[i].thread.messages[last].parts.push(value.clone())
     let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: s.active[i].thread.messages[last].id.clone(), part: place, value }

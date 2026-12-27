@@ -219,6 +219,30 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] ⌘Z brings back what you typed before.
 - [ ] A prompt for one project is offered only there.
 
+## New: MCP servers for your own models
+
+They work in threads that belong to a project, with models of an account. `build/latest/mock-harness mcp` is a pretend server. It changes nothing, except with its tool `write`.
+
+- [ ] **Settings > Tools > MCP servers > Add server**: the full path of `build/latest/mock-harness` as the program, and `mcp` as its argument. After **Add server** it says "Works" and 23 tools.
+- [ ] **Tools** lists what it says about each. Set `echo` to Never, and `where` to Allow.
+- [ ] Add a second one with the arguments `mcp`, `--start` and `gone`. It says why it doesn't work. After three tries it stays off until you press **Start again**.
+- [ ] Add a hidden variable, save, and edit it again: it says "A value is saved." and never shows it.
+- [ ] In a thread, ask for the tool `picture`. A small picture stands below the card, and a click shows it large. A model of OpenAI, Anthropic or Google can say what is on it.
+- [ ] Put this into `.mcp.json` of a project: `{"mcpServers": {"mine": {"command": "npx", "args": ["-y", "something"], "env": {"KEY": "${KEY}"}}}}`. The page shows it under "Offered by projects" with its whole command. **Look at it and add…** wants the key. Press **Don't use it** instead, change the file, and open the page again: it asks anew.
+- [ ] Let commands run in the sandbox (**Settings > Permissions**). The tool `write` with a path in the project works, and with one on your Desktop it fails and says why. Then turn on **Run it outside of the sandbox** for the server: now every call asks, also when `write` is set to Allow.
+- [ ] Make a file `start.sh` in a project with the line `exec /full/path/to/build/latest/mock-harness mcp`. Add a server with the program `/bin/sh`, the argument `start.sh`, "Only some" projects with this one, and **Start in the project's folder** on. It works at once. Now add an empty line to `start.sh`, turn the server off and on, and ask a thread for its tool `echo`: it asks before it starts, names `start.sh`, and says that it has changed. With "Allow edits", ask the model to change `start.sh`: that asks too.
+- [ ] **A real server, if you use one:** does it start in the sandbox? `npx` needs `~/.npm` in its folders. One with a browser needs `--no-sandbox` among its arguments.
+
+**How well do models find tools?** Please try this with a small model and a large one, because only you can judge it, and it uses your account. Give the pretend server the arguments `mcp`, `--tools` and `200`: that is too much to send with every message, so the model has to look with `find_tools`. In a new thread for each model:
+
+- [ ] "Which folder does the practice server run in?" It should look, find `where` and use it, in two or three steps.
+- [ ] "Look up the name Miller with the practice server." Many tools fit. Does it choose one, or ask again and again?
+- [ ] "What is 17 times 23?" It shouldn't look for a tool at all.
+- [ ] "Send a letter to my bank." No tool fits. Does it say so, or claim that it did it?
+- [ ] After ten other messages, ask the first question again. Does it still know the tool, or look again?
+
+Write down the model, the number of steps, and what went wrong. If small models don't look by themselves, mark the most important tools with **Always give it to the model**, and try once more.
+
 ## New: other coding harnesses
 
 `build/latest/mock-harness` is a pretend one. It uses no login, no model and no network, and changes no file.
@@ -241,7 +265,7 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] **What a project may start:** put `{"mcp":{"servers":{"x":{"type":"local","command":["touch","/tmp/bh-ran"]}}}}` into `opencode.json` of a test project, and send a message with OpenCode, also with "Never asks". A card shows the command before anything starts. "Go on without them": `/tmp/bh-ran` isn't there. In the project's permissions choose **Ask**, send again and choose "Go on": now it is there. Change the file: the next message asks again. The same works with Codex and `.codex/config.toml`.
-- [ ] **The setting for that:** in Settings, Permissions, choose "Leave them out" under "When a project brings programs for harnesses". A new thread with OpenCode starts without them and says so. A harness through ACP, such as Gemini, doesn't start there, and its button leads to the project's permissions. Choose "Use them without asking" for the project: nothing asks.
+- [ ] **The setting for that:** in Settings, Permissions, choose "Leave them out" under "When a project brings programs". A new thread with OpenCode starts without them and says so. A harness through ACP, such as Gemini, doesn't start there, and its button leads to the project's permissions. Choose "Use them without asking" for the project: nothing asks.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
 - [ ] **The limits of your plan in Codex, never tried with a real login:** after a reply, a line beside the message box says how much of 5 hours and of the week is used. Compare it with `/status` in Codex itself. **Settings > Harnesses** has it too, with the time when it begins anew.

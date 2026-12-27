@@ -75,6 +75,12 @@ A program that answers permission questions by itself removes the person from th
 
 **The plan** is on [its own page](mcp.md).
 
+Left from the second look (December 2026), with tests in `packages/e2e/mcp_attack_tests.blood`:
+
+- Two windows save a whole entry each, and the last one counts. It could turn a tool on again that the other has just turned off.
+- "Never" for one tool in Settings gives way to "Always" for its whole server in a project, because the closest level counts. The page with rules should say so.
+- Variables such as `NODE_OPTIONS`, `PATH` and `PYTHONPATH` in an offer decide what runs. The offer could point them out.
+
 ## Browser
 
 **Value.** Use it from any device without installing anything.

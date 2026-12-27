@@ -27,6 +27,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 - Our own folders, for reading, writing and their sockets, also when the project holds them.
 - **All of the project's `.git`, apart from what everyday work writes there:** `HEAD` and names like `MERGE_MSG`, the index, `objects`, `refs`, `logs`, `info`, the state of a merge, rebase or cherry-pick, and `lfs`. So `config`, `hooks`, `commondir`, `modules` and `worktrees` can't be changed, replaced or renamed, nor `.git` itself. Commits, branches, tags, stashes, merges, rebases, fetching and `git gc` work. `git remote add`, submodules and `git worktree add` have to run outside. So does `git init` in the project's own folder: it fails there with "Operation not permitted" and leaves everything as it was, with a `.git` there or without. In a subfolder it works, see [what the sandbox doesn't stop](#what-it-doesnt-stop).
 - Right in the project's folder: **what harnesses and editors start programs from**, such as `.claude`, `.mcp.json`, `.codex`, `.opencode`, `opencode.json` and `.vscode`. See [the table](#files-that-others-run). They can be read. `git switch` to a branch where they differ goes through, and leaves them as they were.
+- **The files of the project that an MCP server of yours starts from,** if it [starts in the project](mcp.md#where-a-program-starts): the ones that its command and its variables name. They can be read. So a build that writes such a file fails in the sandbox.
 - Sockets, apart from those in the project and in the command's own temporary folder, the SSH agent's and the one that looks up names. So Docker and tmux can't be reached.
 - What we keep in the temporary folders that all your programs share, for reading, writing and sockets, whenever it was made. All of these names begin with `bh-` or `bloodyharness-`.
 - Signals to programs outside. Opening apps and controlling them with Apple events are closed as well, but whether nothing gets around that wasn't tried.
@@ -254,6 +255,7 @@ A mode says **whether to ask**. The sandbox says **what a command can do** once 
 - **Folders that may be written too** are a list for each project, such as `~/.npm` and `~/.cargo`. We offer the usual ones and add none by ourselves. A shared cache is also a way out: something put there runs in another project later. A cache of our own for each project would be safer, and costs disk space and time.
 - Our own **file tools** are kept in the project by the server, except in "Never asks". This page first said that they are in every mode, which was wrong. With the sandbox on, they now are.
 - **Terminals** are the user's own and stay outside.
+- **Programs of [MCP servers](mcp.md#with-the-sandbox)** run in the sandbox of their project too. Each server can have folders of its own there, or be let out. Then each of its calls asks.
 
 ## What comes next
 

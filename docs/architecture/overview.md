@@ -27,7 +27,8 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
 | `tools` | Reading, searching and changing files, and running commands, for models. Not connected yet | `protocol` | |
 | `harnesses` | Runs other coding harnesses and speaks their protocols | `protocol`, `tools` | |
-| `server` | Conversations, active replies, connections | `protocol`, `store`, `providers`, `tools`, `harnesses` | `bloodyharness-server` |
+| `mcp` | [MCP servers](../phases/mcp.md) for our own models: runs or connects to them, and hides the user's keys in what they say | `protocol`, `tools`, `http` | |
+| `server` | Conversations, active replies, connections | `protocol`, `store`, `providers`, `tools`, `harnesses`, `mcp` | `bloodyharness-server` |
 | `client` | Connects to a server, starts one if needed, reconnects | `protocol`, `store` (only to find the folders) | |
 | `app` | Views, view state, settings screens | `protocol`, `ui` | |
 | `desktop` | Native window, connects `app` to `client` | `app`, `client`, `ui.app` | `bloodyharness` |

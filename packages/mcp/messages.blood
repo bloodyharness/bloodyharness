@@ -1,0 +1,325 @@
+/// What goes to an MCP server and what comes from it, for both kinds of the protocol: the new one, in which every
+/// request says its version, and the old one, which begins with `initialize`. No I/O.
+namespace mcp
+
+const NEW: str = "2026-07-28"
+/// What we ask an old one for. It answers with the version that it has.
+const OLD: str = "2025-11-25"
+const OLD_VERSIONS: [str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+priv const META: str = "io.modelcontextprotocol/"
+/// Errors that only the new kind has, such as for a version that it doesn't speak.
+priv const NEW_ERRORS_FROM: i64 = -32099
+priv const NEW_ERRORS_TO: i64 = -32020
+
+/// The longest message, and the most that all pages of a list may have together.
+/// Of one answer. Nobody looks at more.
+priv const MOST_PICTURES: u64 = 20
+const MOST_MESSAGE: u64 = 16777216u64
+const MOST_TOOLS: u64 = 1000
+const MOST_PAGES: u64 = 100
+/// A server can write anything in here, and all of it costs the user tokens.
+const MOST_DESCRIPTION: u64 = 4000
+/// All that a server says of its tools goes into one message to an app, and into our memory.
+const MOST_ABOUT: u64 = 4194304
+priv const MOST_SCHEMA: u64 = 16384
+const MOST_NAME: u64 = 128
+/// Of what isn't a text for the model, such as an error.
+const MOST_WORDS: u64 = 2000
+
+/// Of the ID of a request to us, which goes back with the answer.
+priv const MOST_ID: u64 = 1000
+
+/// What came of a request.
+enum Got {
+    Result { json: str },
+    Refused { code: i64, message: str },
+    /// The connection or the program is gone, whether or not it had begun with this.
+    Gone { why: str },
+    /// It wants a key, or another one.
+    Login { status: u64 },
+    /// The session isn't known any more, and nothing was done.
+    NoSession,
+    Late,
+    Stopped,
+}
+
+fn is_new_error(code: i64) -> bool { code >= NEW_ERRORS_FROM && code <= NEW_ERRORS_TO }
+
+priv fn client_info() -> str { "{\"name\":\"BloodyHarness\",\"version\":${std.json.encode(protocol.RELEASE)}}" }
+
+/// The parameters of a request. `more` is what it says of its own, as JSON fields. With `token`, the server can report
+/// progress under it.
+fn params_of(is_new: bool, more: str, token: Option<u64>) -> str {
+    let meta: Vec<str> = []
+    if is_new {
+        meta.push("\"${META}protocolVersion\":\"$NEW\"")
+        meta.push("\"${META}clientInfo\":${client_info()}")
+        meta.push("\"${META}clientCapabilities\":{}")
+    }
+    if token is .Some(t) { meta.push("\"progressToken\":$t") }
+    let fields: Vec<str> = []
+    if !meta.is_empty() { fields.push("\"_meta\":{${std.text.join(meta, ",")}}") }
+    if !more.is_empty() { fields.push(more.clone()) }
+    "{${std.text.join(fields, ",")}}"
+}
+
+fn request_text(id: u64, method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}" }
+fn initialize_fields() -> str { "\"protocolVersion\":\"$OLD\",\"capabilities\":{},\"clientInfo\":${client_info()}" }
+const INITIALIZED: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+fn cancelled_text(id: u64) -> str { "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id,\"reason\":\"The user stopped it, or it took too long\"}}" }
+fn call_fields(tool: str, arguments: str) -> str { "\"name\":${std.json.encode(tool)},\"arguments\":${if arguments.trim().is_empty() { "{}" } else { arguments }}" }
+
+/// What a line or an event of the server's is.
+enum Heard {
+    Answer { id: u64, got: Got },
+    /// Of the request with this number.
+    Progress { token: u64 },
+    ToolsChanged,
+    /// It asks us something. `answer` is what to say to that.
+    Asks { answer: str },
+    /// A notice that says nothing to us, or an answer to nothing that we asked.
+    Other,
+    /// Not a message.
+    Nonsense,
+}
+
+fn text_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(t) { t.as_str() ?? "" } else { "" } }
+fn raw_at(n: std.json.DocNode, key: str) -> str { if n.get(key) is .Some(t) { std.text.from_utf8_lossy(t.raw_bytes()) } else { "" } }
+
+/// Nothing in it is cut or hidden yet. See [[hide_and_cut]].
+fn hear(bytes: [u8]) -> Heard {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => return .Nonsense }
+    let n = doc.root()
+    if !n.is_object() { return .Nonsense }
+    let method = text_at(n, "method")
+    if method == "notifications/tools/list_changed" { return .ToolsChanged }
+    if method == "notifications/progress" {
+        if n.get("params") is .Some(p) && p.get("progressToken") is .Some(t) && t.as_u64() is .Some(token) { return .Progress { token } }
+        return .Other
+    }
+    if !method.is_empty() {
+        let .Some(id) = n.get("id") else { return .Other }
+        // Our answer is a message too, so the ID can't be just anything.
+        if (id.as_str() is .None && id.as_i64() is .None) || id.raw_bytes().len() > MOST_ID { return .Other }
+        let raw = std.text.from_utf8_lossy(id.raw_bytes())
+        return .Asks { answer: if method == "ping" { "{\"jsonrpc\":\"2.0\",\"id\":$raw,\"result\":{}}" } else { "{\"jsonrpc\":\"2.0\",\"id\":$raw,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}" } }
+    }
+    let id: Option<u64> = if n.get("id") is .Some(i) { i.as_u64() } else { .None }
+    let .Some(id) = id else { return if n.get("error").is_some() || n.get("result").is_some() { .Other } else { .Nonsense } }
+    if n.get("error") is .Some(e) && !e.is_null() { return .Answer { id, got: .Refused { code: if e.get("code") is .Some(c) { c.as_i64() ?? 0 } else { 0 }, message: text_at(e, "message") } } }
+    if n.get("result") is .Some(r) { return .Answer { id, got: .Result { json: std.text.from_utf8_lossy(r.raw_bytes()) } } }
+    .Nonsense
+}
+
+fn short(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+/// Its name, its version, and which version of the protocol it speaks. `.None` when we have none in common.
+fn read_greeting(json: str, is_new: bool) -> Option<(str, str, str)> {
+    let doc = std.json.Doc.parse(json) catch { _ => return .None }
+    let n = doc.root()
+    let speaks = if is_new {
+        let .Some(all) = n.get("supportedVersions") else { return .None }
+        let knows = false
+        let versions = all.elems()
+        while versions.next(all) is .Some(v) { if v.as_str() == .Some(NEW) { knows = true } }
+        if !knows { return .None }
+        NEW.clone()
+    } else { text_at(n, "protocolVersion") }
+    if !is_new && !OLD_VERSIONS.to_vec().contains(speaks) { return .None }
+    let .Some(about) = n.get("serverInfo") else { return .Some(("", "", speaks)) }
+    let title = text_at(about, "title")
+    .Some((one_line(if title.is_empty() { text_at(about, "name") } else { title }), one_line(text_at(about, "version")), speaks))
+}
+
+/// One line, with codes for what can't be seen.
+fn clean_name(text: str, secrets: Vec<str>) -> str { one_line(hide_and_cut(text.trim(), MOST_NAME, secrets)) }
+priv fn one_line(text: str) -> str { tools.visible_name(text.trim()) }
+
+/// The tools of one page, and where the next begins. `.None` when it isn't a list. What they say is as long as it came,
+/// until [[hide_in_tools]].
+fn read_tools(json: str) -> Option<(Vec<protocol.McpTool>, str)> {
+    let doc = std.json.Doc.parse(json) catch { _ => return .None }
+    let n = doc.root()
+    let .Some(list) = n.get("tools") else { return .None }
+    if !list.is_array() { return .None }
+    let all: Vec<protocol.McpTool> = []
+    let items = list.elems()
+    while items.next(list) is .Some(t) {
+        let name = text_at(t, "name")
+        if name.is_empty() || !t.is_object() { continue }
+        let tool = protocol.McpTool { name: name.clone(), title: one_line(text_at(t, "title")), description: tools.visible(text_at(t, "description").trim()) }
+        let given = raw_at(t, "inputSchema")
+        if tools.visible_name(name) != name || name.len() > MOST_NAME { tool.name = one_line(name); tool.problem = "Its name is too long, or has something in it that can't be seen" }
+        else if given.len() > MOST_SCHEMA { tool.problem = "The description of its parameters is too long: ${given.len()} bytes. The most is $MOST_SCHEMA" }
+        else if !given.is_empty() && schema_problem(given) is .Some(why) { tool.problem = why }
+        else {
+            tool.schema = whole_schema(given)
+            if headers_of(tool.schema) is .None { tool.problem = "It wants a parameter in a header whose name can't be one"; tool.schema = "" }
+        }
+        if t.get("annotations") is .Some(a) {
+            tool.only_reads = a.get("readOnlyHint") is .Some(h) && h.as_bool() == .Some(true)
+            tool.destroys = a.get("destructiveHint") is .Some(h) && h.as_bool() == .Some(true)
+        }
+        all.push(tool)
+    }
+    .Some((all, text_at(n, "nextCursor")))
+}
+
+/// Why no model can be given these parameters. Providers refuse a whole request because of one of them, and with it every
+/// message of the thread.
+fn schema_problem(schema: str) -> Option<str> {
+    let bad = "Its parameters aren't described in a way that models can use"
+    let doc = std.json.Doc.parse(schema) catch { _ => return .Some("$bad: it isn't valid JSON") }
+    let n = doc.root()
+    if !n.is_object() { return .Some("$bad: it isn't an object") }
+    if has_twice(n) { return .Some("$bad: something is there twice") }
+    if n.get("type") is .Some(t) && t.as_str() != .Some("object") { return .Some("$bad: they aren't an object") }
+    if n.get("properties") is .Some(p) && !p.is_object() { return .Some("$bad: \"properties\" isn't an object") }
+    if n.get("required") is .Some(r) && !is_words(r) { return .Some("$bad: \"required\" isn't a list of names") }
+    .None
+}
+
+priv fn is_words(n: std.json.DocNode) -> bool {
+    if !n.is_array() { return false }
+    let items = n.elems()
+    while items.next(n) is .Some(i) { if i.as_str().is_none() { return false } }
+    true
+}
+
+/// Whether an object in it has the same name twice. Each reader would take another one of them.
+priv fn has_twice(n: std.json.DocNode) -> bool {
+    if n.is_array() {
+        let items = n.elems()
+        while items.next(n) is .Some(i) { if has_twice(i) { return true } }
+    }
+    if !n.is_object() { return false }
+    let names: Set<str> = Set.new()
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) { if !names.insert(f.key_str().clone()) || has_twice(f.value) { return true } }
+    false
+}
+
+/// Whether every provider takes this schema for a tool of its own. Some don't want these words at the outside, or other
+/// letters in the names of parameters. Such a tool can still be called with [[protocol.USE_TOOL]].
+pub fn is_for_all(schema: str) -> bool {
+    let doc = std.json.Doc.parse(schema) catch { _ => return false }
+    let n = doc.root()
+    for word in ["oneOf", "anyOf", "allOf", "not", "enum", "$$ref"] { if n.get(word) is .Some(_) { return false } }
+    let .Some(all) = n.get("properties") else { return true }
+    let fields = all.fields()
+    while fields.next(all) is .Some(f) {
+        let name = f.key_str()
+        if name.is_empty() || name.len() > 64 || !std.bytes.of_str(name).all({ b => std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' }) { return false }
+    }
+    true
+}
+
+/// Some providers refuse a schema that doesn't say that it is an object with properties.
+priv fn whole_schema(given: str) -> str {
+    if given.is_empty() { return "{\"type\":\"object\",\"properties\":{}}" }
+    let doc = std.json.Doc.parse(given) catch { _ => return "{\"type\":\"object\",\"properties\":{}}" }
+    let missing: Vec<str> = []
+    if doc.root().get("type") is .None { missing.push("\"type\":\"object\"") }
+    if doc.root().get("properties") is .None { missing.push("\"properties\":{}") }
+    let clean = seen_codes(tools.visible(given.trim()))
+    if missing.is_empty() { return clean }
+    let rest = clean[1..clean.len()].clone()
+    "{${std.text.join(missing, ",")}${if rest.trim() == "}" { "" } else { "," }}$rest"
+}
+
+/// JSON can also write a character that nobody can see as a code of its own. Those become codes that can be seen.
+fn seen_codes(json: str) -> str {
+    if !json.contains("\\u") { return json.clone() }
+    let out = ""
+    let from = 0u64
+    let at = 0u64
+    while at < json.len() {
+        if json.byte(at) != '\\' { at += 1; continue }
+        if at + 6 > json.len() || json.byte(at + 1) != 'u' { at += 2; continue }
+        let hex = std.text.from_utf8_lossy(std.bytes.of_str(json)[at + 2..at + 6])
+        let code = std.num.parse_u64_radix(hex, 16u8) ?? 0
+        let is_half = code >= 0xD800 && code <= 0xDFFF
+        if !is_half && code > 0 && code != 9 && code != 10 && code != 13 {
+            let one = std.text.from_scalar(code.to_u32())
+            if tools.visible(one) != one { out.push(json[from..at]); out.push(tools.visible(one)); from = at + 6 }
+        }
+        at += 6
+    }
+    out.push(json[from..json.len()])
+    out
+}
+
+/// Which arguments also go into a header over HTTP: their names, and those of the headers. `.None` when one of those
+/// can't be a header.
+fn headers_of(schema: str) -> Option<Vec<(str, str)>> {
+    let found: Vec<(str, str)> = []
+    if !schema.contains("x-mcp-header") { return .Some(found) }
+    let doc = std.json.Doc.parse(schema) catch { _ => return .None }
+    let .Some(all) = doc.root().get("properties") else { return .Some(found) }
+    let fields = all.fields()
+    while fields.next(all) is .Some(f) {
+        let .Some(header) = f.value.get("x-mcp-header") else { continue }
+        let word = header.as_str() ?? ""
+        let is_fine = !word.is_empty() && word.len() <= 64 && std.bytes.of_str(word).all({ b => std.text.is_ascii_alnum(b) || b == '-' || b == '_' })
+        if !is_fine || found.any({ f => std.text.lower(f.1) == std.text.lower(word) }) { return .None }
+        found.push((f.key_str().clone(), word))
+    }
+    .Some(found)
+}
+
+/// An argument as the value of a header. One that a header can't have as it is goes as Base64, as the specification
+/// says. `.None` when it isn't there, or no single value.
+fn header_value(arguments: str, name: str) -> Option<str> {
+    let doc = std.json.Doc.parse(arguments) catch { _ => return .None }
+    let v = doc.root().get(name) ?? return .None
+    if v.is_null() || v.is_object() || v.is_array() { return .None }
+    let text = v.as_str() ?? std.text.from_utf8_lossy(v.raw_bytes())
+    let is_plain = text.trim() == text && !text.starts_with("=?base64?") && std.bytes.of_str(text).all({ b => b >= 32 && b < 127 })
+    .Some(if is_plain { text } else { "=?base64?${std.enc.base64_str(std.bytes.of_str(text), .Standard)}?=" })
+}
+
+/// What the model gets to read of the result of a call. `secrets` are hidden in what is cut here, and not yet elsewhere.
+fn read_result(json: str, secrets: Vec<str> = []) -> protocol.McpAnswer {
+    let doc = std.json.Doc.parse(json) catch { _ => return protocol.McpAnswer { text: "It answered with something that isn't a result", outcome: .Failed } }
+    let n = doc.root()
+    if text_at(n, "resultType") == "input_required" { return protocol.McpAnswer { text: "It wants to ask the user something before it does this, and that isn't possible here yet. It did nothing, or not all.", outcome: .Failed } }
+    let outcome: protocol.ToolOutcome = if n.get("isError") is .Some(e) && e.as_bool() == .Some(true) { .Failed } else { .Done }
+    let said: Vec<str> = []
+    let pictures: Vec<protocol.McpPicture> = []
+    if n.get("content") is .Some(list) && list.is_array() {
+        let items = list.elems()
+        while items.next(list) is .Some(c) {
+            if text_at(c, "type") == "image" && pictures.len() < MOST_PICTURES { pictures.push(protocol.McpPicture { data: text_at(c, "data") }) }
+            said.push(part_text(c, secrets))
+        }
+    }
+    said.retain({ s => !s.is_empty() })
+    // The specification wants both, so this is only for those that leave the text out.
+    if said.is_empty() && n.get("structuredContent") is .Some(data) && !data.is_null() { said.push(std.text.from_utf8_lossy(data.raw_bytes())) }
+    protocol.McpAnswer { text: if said.is_empty() { "[It answered without any text]" } else { std.text.join(said, "\n\n") }, outcome, pictures }
+}
+
+priv fn part_text(c: std.json.DocNode, secrets: Vec<str>) -> str {
+    let kind = text_at(c, "type")
+    match kind {
+        "text" => text_at(c, "text")
+        "image" => "[A picture, ${what_it_is(c, "data", secrets)}]"
+        "audio" => "[A sound, ${what_it_is(c, "data", secrets)}, which can't be played here]"
+        "resource_link" => "[A link: ${text_at(c, "uri")}${named(clean_name(text_at(c, "name"), secrets))}]"
+        "resource" => {
+            let .Some(r) = c.get("resource") else { return "" }
+            let text = text_at(r, "text")
+            if !text.is_empty() { return "[From ${text_at(r, "uri")}]\n$text" }
+            "[A file, ${what_it_is(r, "blob", secrets)}: ${text_at(r, "uri")}]"
+        }
+        _ => "[Something else that this version doesn't know: ${clean_name(kind, secrets)}]"
+    }
+}
+
+priv fn named(name: str) -> str { if name.is_empty() { "" } else { " ($name)" } }
+
+/// The type and the size of something in Base64.
+priv fn what_it_is(n: std.json.DocNode, data: str, secrets: Vec<str>) -> str {
+    let kind = clean_name(text_at(n, "mimeType"), secrets)
+    "${if kind.is_empty() { "of an unknown type" } else { kind }}, ${raw_at(n, data).len().saturating_sub(2) / 4 * 3} bytes"
+}
