@@ -60,6 +60,14 @@ enum {
     // The most pages that are looked at, and the longest side of one, in points of colour.
     PDF_PAGES = 10000,
     PDF_SIDE = 4096,
+    // The longest side of a photo.
+    PHOTO_SIDE = 8000,
+    // In place of the number of a page: the size of a photo, the photo itself, and the text of a PDF.
+    PHOTO_SIZE = -1,
+    PHOTO_DRAW = -2,
+    PDF_TEXT = -3,
+    // The longest text of a PDF, in bytes.
+    PDF_TEXT_ROOM = 4194304,
 };
 
 // These may be called from any thread. The first two work in this process, so only for a PDF that is
@@ -71,12 +79,21 @@ int64_t bloodyharness_system_pdf_sizes(const uint8_t *data, size_t len, uint8_t 
 // Draws page `number`, counted from 1, as `w` by `h` points of 4 bytes: red, green, blue and 255.
 int64_t bloodyharness_system_pdf_draw(const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h, uint8_t *out, size_t cap);
 
-// Does either, for page 0 the sizes, in a new process of `program` that calls the helper below. It is ended
+#ifdef __APPLE__
+// The same for a photo that only macOS can read, such as HEIC: its size the way it is looked at, and its points.
+int64_t bloodyharness_system_photo_size(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
+int64_t bloodyharness_system_photo_draw(const uint8_t *data, size_t len, int32_t w, int32_t h, uint8_t *out, size_t cap);
+
+// The text of each page in UTF-8, with a form feed after each.
+int64_t bloodyharness_system_pdf_text(const uint8_t *data, size_t len, uint8_t *out, size_t cap);
+#endif
+
+// Does one of these, for page 0 the sizes, in a new process of `program` that calls the helper below. It is ended
 // when it takes more time or memory than given, or when `job` is cancelled.
 int64_t bloodyharness_system_pdf_run(const uint8_t *program, size_t program_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
                                      uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap);
 
-// The same for Linux: there `pdfinfo` and `pdftoppm` do it, locked in by `bwrap`. They are looked for only in
+// The same for Linux, but no photos: there `pdfinfo`, `pdftoppm` and `pdftotext` do it, locked in by `bwrap`. They are looked for only in
 // `folders`, which have a colon between them, and aren't started without `bwrap`.
 int64_t bloodyharness_system_pdf_tools(const uint8_t *folders, size_t folders_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
                                        uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap);

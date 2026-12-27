@@ -157,10 +157,11 @@ static int64_t read_picture(const uint8_t *from, size_t len, int32_t w, int32_t 
 
 int64_t bloodyharness_system_pdf_tools(const uint8_t *folders, size_t folders_len, const uint8_t *data, size_t len, int32_t number, int32_t w, int32_t h,
                                        uint32_t most_ms, uint32_t most_mb, uint32_t job, uint8_t *out, size_t cap) {
-    if (number < 0 || (number > 0 && (w < 1 || h < 1 || w > PDF_SIDE || h > PDF_SIDE || cap < (size_t)w * (size_t)h * 4))) return -PDF_TOO_LARGE;
+    if (number == PHOTO_SIZE || number == PHOTO_DRAW) return -PDF_NOBODY;
+    if (number < PDF_TEXT || (number > 0 && (w < 1 || h < 1 || w > PDF_SIDE || h > PDF_SIDE || cap < (size_t)w * (size_t)h * 4))) return -PDF_TOO_LARGE;
     char lock[PATH_ROOM], tool[PATH_ROOM], page[16], side[16], last[16];
     bool has_lock = find_tool(folders, folders_len, "bwrap", lock);
-    bool has_tool = find_tool(folders, folders_len, number > 0 ? "pdftoppm" : "pdfinfo", tool);
+    bool has_tool = find_tool(folders, folders_len, number > 0 ? "pdftoppm" : number == 0 ? "pdfinfo" : "pdftotext", tool);
     // Never one without the other.
     if (!has_lock || !has_tool) return has_tool ? -PDF_NO_BWRAP : has_lock ? -PDF_NO_DRAWER : -PDF_NEITHER;
     snprintf(page, sizeof page, "%d", number);
@@ -177,11 +178,13 @@ int64_t bloodyharness_system_pdf_tools(const uint8_t *folders, size_t folders_le
     ADD(tool);
     // The longer side decides the size. Asking for both would mix them up on a page that is turned.
     if (number > 0) { ADD("-f"); ADD(page); ADD("-l"); ADD(page); ADD("-cropbox"); ADD("-scale-to"); ADD(side); ADD("-"); }
+    // From its input to its output. It ends each page with a form feed.
+    else if (number < 0) { ADD("-l"); ADD(last); ADD("-enc"); ADD("UTF-8"); ADD("-"); ADD("-"); }
     else { ADD("-f"); ADD("1"); ADD("-l"); ADD(last); ADD("-"); }
     args[n] = NULL;
 #undef ADD
     size_t most_side = (size_t)(w > h ? w : h) + 1;
-    size_t room = number > 0 ? most_side * most_side * 3 + 64 : (size_t)PDF_PAGES * 100 + 1000000;
+    size_t room = number > 0 ? most_side * most_side * 3 + 64 : number < 0 ? cap : (size_t)PDF_PAGES * 100 + 1000000;
     uint8_t *raw = malloc(room + 1);
     if (!raw) return -PDF_MEMORY;
     struct pdf_child child;
@@ -191,6 +194,7 @@ int64_t bloodyharness_system_pdf_tools(const uint8_t *folders, size_t folders_le
         raw[got] = 0;
         if (!WIFEXITED(child.status) || WEXITSTATUS(child.status) != 0) got = problem_of(&child);
         else if (number > 0) got = read_picture(raw, (size_t)got, w, h, out);
+        else if (number < 0) memcpy(out, raw, (size_t)got);
         else got = read_sizes((char *)raw, out, cap);
     }
     free(raw);
