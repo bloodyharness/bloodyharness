@@ -3,6 +3,7 @@
 # end-to-end tests of the real server (packages/e2e). Prints PASS or FAIL last.
 set -u
 cd "$(dirname "$0")/.."
+export BLOOD_CC="$PWD/scripts/blood-cc"
 
 # Short, because socket paths have a limit of about 100 bytes. Every server the end-to-end tests
 # start runs from inside this folder, so its path tells them from any other server.

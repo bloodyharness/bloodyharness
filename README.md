@@ -6,7 +6,7 @@ A native app for chatting with AI models, written in [Blood](docs/reference/bloo
 
 ## Run it
 
-You need Blood 0.0.22.
+You need Blood 0.0.23. On Linux, the desktop app also needs a Vulkan driver and `wgpu-native` v29: unpack [the Linux x86_64 release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) into `$HOME/.local/wgpu-native` (so it has `include/webgpu/` and `lib/libwgpu_native.so`), or install those into `/usr/local`.
 
 ```sh
 scripts/build.sh

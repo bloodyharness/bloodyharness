@@ -2,8 +2,30 @@
 # Builds both programs into build/. They must stay together: the app starts the server beside it.
 set -eu
 cd "$(dirname "$0")/.."
+# pkg/ui's Linux shell uses GNU inline asm for ELF .deplibs, which Blood's -fno-gnu-inline-asm
+# hardening refuses. See scripts/blood-cc.
+export BLOOD_CC="$PWD/scripts/blood-cc"
 mkdir -p build
 root=$PWD
+
+# pkg/ui's Linux renderer needs wgpu-native v29 headers in /usr/local/include (Blood clears CPATH
+# and checks that fetched packages' headers live inside their root or a system include dir). On
+# Linux without root, show $WGPU_PREFIX/include there for the build using a user namespace; the
+# compiler wrapper puts $WGPU_PREFIX/lib on the link and runtime search paths.
+blood_build() {
+    if [ "$(uname -s)" = Linux ] && [ ! -f /usr/local/include/webgpu/wgpu.h ]; then
+        prefix=${WGPU_PREFIX:-$HOME/.local/wgpu-native}
+        if [ -f "$prefix/include/webgpu/wgpu.h" ] && [ -f "$prefix/lib/libwgpu_native.so" ] \
+                && command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
+            stage=$(mktemp -d /tmp/bh-include.XXXXXX) || exit 1
+            trap 'rm -rf "$stage"' EXIT
+            cp -R "$prefix/include/." "$stage/"
+            unshare -rm sh -c 'mount --bind "$1" /usr/local/include && shift && "$@"' sh "$stage" "$@"
+            return
+        fi
+    fi
+    "$@"
+}
 
 # What the programs in build/ were made from: the committed files, the number of the server's build and the
 # compiler, and what the programs are. If all of that is still so, there is nothing to build, also when they were
@@ -28,6 +50,6 @@ source=$(scripts/server-build.sh folder)
 # once, and the program that is tested is the one that goes to other machines.
 if [ "$(uname -sm)" = "Darwin arm64" ]; then set -- env BLOOD_CPU=generic blood build packages/server --lto full --target aarch64-apple-darwin
 else set -- blood build packages/server; fi
-(cd "$source" && "$root/scripts/timed.sh" server "$@" --release --opt s -o "$root/build/bloodyharness-server")
-scripts/timed.sh desktop blood build packages/desktop --release -o build/bloodyharness
+blood_build sh -c 'cd "$1" && root="$2" && shift 2 && "$root/scripts/timed.sh" server "$@" --release --opt s -o "$root/build/bloodyharness-server"' sh "$source" "$root" "$@"
+blood_build scripts/timed.sh desktop blood build packages/desktop --release -o build/bloodyharness
 if [ -n "$from" ] && [ "$(made_from)" = "$from" ]; then printf '%s\n%s\n' "$from" "$(programs)" >"$mark"; fi
