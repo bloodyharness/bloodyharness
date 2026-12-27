@@ -9,7 +9,7 @@ priv const LIST_NAMES: [str; 1] = ["path"]
 priv const SEARCH_NAMES: [str; 3] = ["pattern", "path", "files"]
 priv const EDIT_NAMES: [str; 3] = ["path", "old", "new"]
 priv const WRITE_NAMES: [str; 2] = ["path", "text"]
-priv const RUN_NAMES: [str; 2] = ["command", "seconds"]
+priv const RUN_NAMES: [str; 3] = ["command", "seconds", "outside"]
 
 /// Linux allows 128 KB for one argument of a program.
 priv const MAX_COMMAND: u64 = 100000
@@ -20,7 +20,7 @@ priv const MAX_COMMAND: u64 = 100000
 pub layer Live(variables: Vec<std.sys.EnvEntryBytes>): protocol.Tools needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let locks: FileLocks = FileLocks.new()
 
-    fn specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> { all_specs(limits) }
+    fn specs(limits: protocol.ToolLimits, sandbox: Option<protocol.CommandsReach>) -> Vec<protocol.ToolSpec> { all_specs(limits, sandbox) }
     fn prepare(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan fails { protocol.Error } { prepare_call(place, tool, arguments)? }
     fn run(plan: protocol.ToolPlan, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun fails { protocol.Error } {
         run_plan(locks, variables, plan, cancel, started)?
@@ -43,9 +43,14 @@ priv fn spec(name: str, description: str, properties: str, needed: str) -> proto
 
 priv fn property(name: str, kind: str, description: str) -> str { "\"$name\":{\"type\":\"$kind\",\"description\":\"$description\"}" }
 
-priv fn all_specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> {
+priv fn all_specs(limits: protocol.ToolLimits, sandbox: Option<protocol.CommandsReach>) -> Vec<protocol.ToolSpec> {
     let file = property("path", "string", "The file, relative to the project folder")
     let folder = property("path", "string", "The folder, relative to the project folder. The whole project if left out")
+    // Without a sandbox nothing here changes, or older threads would lose their reasoning.
+    let (box, outside) = if sandbox is .Some(reach) {
+        let net = match reach { .Network => "", .ThisComputer => " It reaches nothing but this computer.", .Nothing => " It has no network." }
+        (" It runs in a sandbox and can only write in the project and in $$TMPDIR.$net", ",${property("outside", "string", "Only when the sandbox keeps a command from working: why it has to run outside. The user is asked, and sees this")}")
+    } else { ("", "") }
     [
         spec("read", "Read a text file, or the whole output of an earlier command. Each line comes with its number and a tab, which aren't part of the text. At most ${limits.read_lines} lines at a time.",
             "$file,${property("call", "string", "Instead of path: the call whose output to read, as its result named it")},${property("from_line", "integer", "The first line to read, counting from 1")},${property("lines", "integer", "How many lines to read")}", "")
@@ -56,8 +61,8 @@ priv fn all_specs(limits: protocol.ToolLimits) -> Vec<protocol.ToolSpec> {
             "$file,${property("old", "string", "The exact text to replace, without line numbers")},${property("new", "string", "The text to put there")}", "\"path\",\"old\",\"new\"")
         spec("write", "Create a file, with the folders it needs, or replace all text of a file that you have read. Use edit for smaller changes.",
             "$file,${property("text", "string", "The whole text of the file")}", "\"path\",\"text\"")
-        spec("run", "Run a command with /bin/sh in the project folder and wait for it. It gets no input. Programs it leaves in the background are ended with it.",
-            "${property("command", "string", "The command")},${property("seconds", "integer", "Stop it after this time. ${limits.command_seconds} if left out, and at most ${limits.max_command_seconds}")}", "\"command\"")
+        spec("run", "Run a command with /bin/sh in the project folder and wait for it. It gets no input. Programs it leaves in the background are ended with it.$box",
+            "${property("command", "string", "The command")},${property("seconds", "integer", "Stop it after this time. ${limits.command_seconds} if left out, and at most ${limits.max_command_seconds}")}$outside", "\"command\"")
     ]
 }
 
@@ -74,14 +79,14 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
                 if !is_call_id(call) { fail wrong("\"call\" isn't the ID of a call. Use the one that the command's result named.") }
                 return protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .ReadOutput { call: call.clone() }, question: "The output of $call" }
             }
-            let target = find_target(place, needed_text(a, "path")?)?
+            let target = find_open(place, needed_text(a, "path")?, false)?
             // Its size and text are only looked at when it may be read.
             if !check_file(target.path, target.shown)? { fail missing_file(target.shown) }
             look_plan(place, tool, arguments, target, target.secret)
         }
         "list" => {
             let a = read_arguments(tool, arguments, LIST_NAMES.to_vec(), most)?
-            let target = find_target(place, text_argument(a, "path")? ?? ".")?
+            let target = find_open(place, text_argument(a, "path")? ?? ".", false)?
             check_folder(target)?
             look_plan(place, tool, arguments, target, false)
         }
@@ -89,7 +94,7 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
             let a = read_arguments(tool, arguments, SEARCH_NAMES.to_vec(), most)?
             let _ = compile_pattern(needed_text(a, "pattern")?)?
             let _ = filter_of(a)?
-            let target = find_target(place, text_argument(a, "path")? ?? ".")?
+            let target = find_open(place, text_argument(a, "path")? ?? ".", false)?
             if !(std.sys.Fs.exists(target.path) ?? false) { fail missing_folder(target) }
             look_plan(place, tool, arguments, target, target.secret)
         }
@@ -97,15 +102,26 @@ priv fn prepare_call(place: protocol.ToolPlace, tool: str, arguments: str) -> pr
             let a = read_arguments(tool, arguments, (if tool == "edit" { EDIT_NAMES.to_vec() } else { WRITE_NAMES.to_vec() }), most)?
             let path = needed_text(a, "path")?
             if path.ends_with("/") { fail wrong("\"path\" must be a file, not a folder.") }
-            prepare_change(place, tool, arguments, find_target(place, path)?)?
+            prepare_change(place, tool, arguments, find_open(place, path, true)?)?
         }
         "run" => {
-            let (command, seconds) = command_of(arguments, place.limits)?
+            let (command, seconds, outside) = command_of(arguments, place.limits)?
             let root = real_root(place)?
-            protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .Command { text: command.clone() }, path: root, question: visible(command), notice: time_notice(seconds, place.limits) }
+            let plan = protocol.ToolPlan { tool: tool.clone(), arguments: arguments.clone(), place: place.clone(), action: .Command { text: command.clone() }, path: root, question: visible(command), notice: time_notice(seconds, place.limits) }
+            if place.sandbox.is_some() && !outside.is_empty() { leave_sandbox(mut plan, outside) }
+            plan
         }
         _ => fail wrong("There is no tool \"${visible_name(shortened(tool, 60))}\". The tools are: read, list, search, edit, write and run.")
     }
+}
+
+/// [[find_target]], and closed for what a command in the sandbox couldn't do either, if nobody is asked.
+priv fn find_open(place: protocol.ToolPlace, path: str, changes: bool) -> Target needs { std.sys.Fs } fails { protocol.Error } {
+    let target = find_target(place, path)?
+    if place.sandbox is .Some(s) && s.alone && (target.secret || (changes && is_in_repository(target.path))) {
+        fail wrong("${visible_name(target.shown)} is closed here, for commands and for files, because nobody is asked. Go on without it, and say at the end what the user should do.")
+    }
+    target
 }
 
 priv fn look_plan(place: protocol.ToolPlace, tool: str, arguments: str, target: Target, secret: bool) -> protocol.ToolPlan {
@@ -122,14 +138,24 @@ priv fn is_call_id(call: str) -> bool {
     true
 }
 
+/// Takes the command of `plan` out of the sandbox. The caller asks the user. `why` is what the model said, or empty.
+pub fn leave_sandbox(mut plan: protocol.ToolPlan, why: str) {
+    let .Command { text } = plan.action.clone() else { return }
+    plan.action = .CommandOutside { text }
+    plan.place.sandbox = .None
+    if why.is_empty() { return }
+    if !plan.notice.is_empty() { plan.notice.push(". ") }
+    plan.notice.push("The model says why: \"${visible_name(shortened(why, 300))}\"")
+}
+
 /// Says so when a command asks for more than the usual time.
 priv fn time_notice(seconds: u64, limits: protocol.ToolLimits) -> str {
     if seconds <= limits.command_seconds { return "" }
     "It may run for ${plural(seconds, "second")} instead of the usual ${limits.command_seconds}"
 }
 
-/// The command and its time limit in seconds.
-priv fn command_of(arguments: str, limits: protocol.ToolLimits) -> (str, u64) fails { protocol.Error } {
+/// The command, its time limit in seconds, and why it has to run outside of the sandbox, if the model says so.
+priv fn command_of(arguments: str, limits: protocol.ToolLimits) -> (str, u64, str) fails { protocol.Error } {
     let a = read_arguments("run", arguments, RUN_NAMES.to_vec(), limits.arguments)?
     let command = needed_text(a, "command")?
     if command.trim().is_empty() { fail wrong("\"command\" is empty.") }
@@ -137,7 +163,7 @@ priv fn command_of(arguments: str, limits: protocol.ToolLimits) -> (str, u64) fa
     if command.len() > MAX_COMMAND { fail wrong("\"command\" is too long: at most $MAX_COMMAND bytes are allowed. Write a script file and run that.") }
     let seconds = number_argument(a, "seconds")? ?? std.num.min(limits.command_seconds, limits.max_command_seconds)
     if seconds > limits.max_command_seconds { fail wrong("\"seconds\" can be at most ${limits.max_command_seconds}.") }
-    (command, seconds)
+    (command, seconds, (text_argument(a, "outside")? ?? "").trim().clone())
 }
 
 // -------------------------------------------------------------------- running
@@ -149,7 +175,7 @@ priv fn run_plan(locks: FileLocks, variables: Vec<std.sys.EnvEntryBytes>, plan: 
     let root = real_root(plan.place)?
     if plan.tool == "run" { return run_shell(plan, root, variables, cancel, started)? }
     // The same checks again, in case a folder became a link while someone was deciding.
-    let target = find_target(plan.place, plan.path)?
+    let target = find_open(plan.place, plan.path, plan.action is .Edit { .. })?
     if target.path != plan.path || target.outside != plan.outside { fail wrong("${visible_name(target.shown)} leads somewhere else than before. Try again.") }
     // A plan for an ordinary file never reads a secret one. Edits and lists don't show what is in it.
     let reads = plan.tool == "read" || plan.tool == "search"
@@ -166,14 +192,25 @@ priv fn run_plan(locks: FileLocks, variables: Vec<std.sys.EnvEntryBytes>, plan: 
 priv fn run_shell(plan: protocol.ToolPlan, root: str, variables: Vec<std.sys.EnvEntryBytes>, cancel: std.tasks.CancelToken, started: |protocol.CommandRecord| -> bool) -> protocol.ToolRun
     needs { SystemCalls, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
     let limits = plan.place.limits
-    let (command, seconds) = command_of(plan.arguments, limits)?
-    if root != plan.path || !(plan.action is .Command { text } && text == command) { fail wrong("The project folder changed in the meantime. Try again.") }
+    let (command, seconds, _) = command_of(plan.arguments, limits)?
+    if root != plan.path || !is_command(plan.action, command) { fail wrong("The project folder changed in the meantime. Try again.") }
     let times = CommandLimits { time_ns: std.num.min(seconds, 1000000000) * 1000000000, output: limits.full_output, grace_ns: std.num.min(limits.grace_ms, 60000) * 1000000 }
     times.kill_ns = times.grace_ns + 2000000000
-    let done = try { run_command(command, root, passed_on(variables, plan.place.secret_variables), times, cancel, started)? } catch { e => fail problem("Can't run a command in", root, e.kind) }
+    let environment = passed_on(variables, plan.place.secret_variables)
+    let launch = if plan.place.sandbox is .Some(s) { sandbox_launch(s, root, variables)? } else { Launch {} }
+    if !launch.temporary.is_empty() { environment.retain({ v => !v.starts_with("TMPDIR=") }); environment.push("TMPDIR=${launch.temporary}/") }
+    let done = try { run_with(launch.program, command, root, environment, times, cancel, started)? } catch { e => fail problem("Can't run a command in", root, e.kind) }
     if !done.recorded { fail protocol.Error { kind: .Storage, message: "The command didn't run, because the server couldn't note it." } }
     let all = done.output.text()
     let notes = notes_on(done.outcome, done.ended, seconds, limits)
+    if plan.place.sandbox is .Some(s) {
+        // A program that the command starts can say the same of a sandbox of its own, so the empty command is tried too.
+        if refused_launch(done.outcome, all) is .Some(why) {
+            let empty = try run_with(launch.program, "exit 0", root, environment, CommandLimits { time_ns: 10000000000 }, cancel, { _ => true })
+            if !(empty is .Ok(e) && e.outcome is .Exited { code: 0 }) { fail no_sandbox(why) }
+        }
+        if !(done.outcome is .Exited { code: 0 } | .Stopped) && sandbox_note(s, all) is .Some(note) { notes.push(note) }
+    }
     if all.len() + note_of(notes).len() + 1 > limits.output && is_call_id(plan.place.call) { notes.push("Use read with \"call\": \"${plan.place.call}\" to see all output") }
     if all.is_empty() && notes.is_empty() { notes.push("Done, without output") }
     let note = note_of(notes)
@@ -187,6 +224,8 @@ priv fn run_shell(plan: protocol.ToolPlan, root: str, variables: Vec<std.sys.Env
         outcome: match done.outcome { .Exited { code } => if code == 0 { .Done } else { .Failed }, .Stopped => .Stopped, _ => .Failed },
     }
 }
+
+priv fn is_command(a: protocol.Action, command: str) -> bool { match a { .Command { text } | .CommandOutside { text } => text == command, _ => false } }
 
 priv fn note_of(notes: Vec<str>) -> str { if notes.is_empty() { "" } else { "[${std.text.join(notes, ". ")}]\n" } }
 

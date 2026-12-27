@@ -1,6 +1,6 @@
 # Containers as machines
 
-Status: steps 1 to 4 are built, 2026-12-27, and tested with a pretend `docker` only. Steps 5 and 6 are open. No Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
+Status: all steps are built, 2026-12-27, and tested with a pretend `docker` only. It is for trying, not ready, until the [three trials](../testing-by-hand.md#new-containers) are done. No Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
 
 ## Goal
 
@@ -138,16 +138,22 @@ A container that is recreated has a new ID. [`docker compose up` does that](http
 |---|---|---|
 | Runs, same ID as last time | Nothing special | |
 | Runs, new ID, our server and data are there (a volume) | Nothing special | |
-| Runs, new ID, our server isn't there | "shop · api was made anew. Its threads went with the old one" | Install again… |
-| Runs, new ID, our server is there, but its threads aren't | The same words | |
+| Runs, new ID, our server isn't there | "Was made anew", with the known list. The question says "Our server and its threads aren't in the new one" | Install again… |
+| Runs, new ID, our server is there, but its threads aren't | A notice: "shop · api was made anew. Its threads aren't in the new one." | |
 | Paused | "Paused" | |
-| Stopped | "Stopped", with the known list | Start…, in step 6 |
-| Not there | "There is no such container now", with the known list | Find it again…, Remove… |
+| Stopped | "Stopped", with the known list | Start… |
+| Not there | "Not there now", with the known list | What to do…, then Find it again… or Remove… |
 | The machine around it isn't there | As for a machine today, once for all its containers | |
 
-The app notes the last ID and looks again when the user asks or a connection ends, at the pace it has for machines. It doesn't watch Docker.
+**Between the question and the installation** the container may be made anew too. We install only into the ID that the question was about, and otherwise say so and ask again.
 
-`docker exec` on a paused container [fails](https://docs.docker.com/reference/cli/docker/container/exec/), and we don't offer to unpause it. "Start…" asks: "Start the container shop · api on build-box? Its own program starts with it."
+The app notes the last ID in `.bloodyharness/app/containers/<server's ID>` on this computer, after a connection or an installation that the user wanted. It looks again when the user asks or a connection ends, at the pace it has for machines. It doesn't watch Docker.
+
+We say "aren't in the new one" and not "went with the old one": a volume that wasn't mounted again still has them.
+
+A problem with the machine around several containers has one row in the list that asks the user for something. Once one of them is connected, the others are tried again.
+
+`docker exec` on a paused container [fails](https://docs.docker.com/reference/cli/docker/container/exec/), and we don't offer to unpause it. "Start…" asks: "Start this container? shop · api on build-box. Its own program starts with it." Only that yes sends a start, of that ID, and only if it is stopped by then. If it can't be started, Docker's own words are shown.
 
 ## 4. Our server inside
 
@@ -158,7 +164,7 @@ The app notes the last ID and looks again when the user asks or a connection end
 | System | `uname` inside. A container on a Mac is Linux. We have programs for arm64 and x86-64 |
 | libc | None is needed: our Linux servers are linked statically with musl. So Debian and Alpine take the same program |
 | No shell (distroless, scratch) | Not possible. Our script and the models' commands need `/bin/sh`. We say so before anything is sent |
-| Another user than root | The default is the container's own user. The [`remoteUser`](https://containers.dev/implementors/spec/) of a dev container isn't read yet. The field "User" takes any other |
+| Another user than root | The default is the container's own user. The [`remoteUser`](https://containers.dev/implementors/spec/) of a dev container is offered instead, and shown in the list. Only that name is read out of its settings, on the machine itself, since they may have secrets. The field "User" takes any other |
 | No home, or none that can be written | Docker [sets `HOME` by the user](https://docs.docker.com/engine/containers/run/), but the folder may not exist or belong to root. We test by writing, and then ask for a folder |
 | [Read-only file system](https://docs.docker.com/reference/cli/docker/container/run/) | Only a writable volume works, and we offer those. A `tmpfs` is [empty after each stop](https://docs.docker.com/engine/storage/), so it isn't offered by itself |
 | Folder that lets no program run (`noexec`) | The trial run fails, and we say that this folder can't hold programs |
@@ -188,8 +194,9 @@ Before installing, one question says everything that matters:
 
 - **If there is a volume and the user has chosen a place without one, the first "Install" doesn't install.** It says what would be lost and puts the keyboard on the volume. Only a second "Install anyway" does. Enter alone never installs there.
 - Without a volume, the second choice is the only one, and the sentence stays. We never add a volume: that needs a new container.
+- A volume whose path in the container has a space or another character that our script can't take isn't offered, and the question doesn't say so.
 - Volumes [keep their data](https://docs.docker.com/engine/storage/) when a container is removed. A folder of the host (a bind mount) does too, but our files would then lie among the user's own, perhaps in a repository. It is offered below the volumes, with its path on the host.
-- A volume that two containers share would have two servers on one folder. The lock lets only one win if the lock reaches across containers (to try). We don't say it yet when a mount's source is already used by a container in our list.
+- A volume that two containers share would have two servers on one folder. The lock lets only one win if the lock reaches across containers (to try). So the question says it when a container of our list on the same machine has it too, and offers another volume first. Only containers in our list are looked at.
 
 **Updates** work as on a machine, with the same switch, and go to the same folder.
 
@@ -223,9 +230,10 @@ As with machines, nothing is copied, neither from this computer nor from the mac
 
 - We run the user's own `docker` with the user's own rights, and never `sudo`. If it isn't allowed, we show its words. We don't advise joining the `docker` group without saying what that means.
 - Only the user's app asks for any of this. No server, model or container can make it run `docker`. A model with a terminal on that machine could always do so, and the permission questions cover that as today.
-- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, the question before installing says so.
+- **A container isn't a safe cage because we work in it.** A mounted folder is the real one, and a mounted socket leads out. If Docker's socket is among the mounts, or a folder that has it, the question before installing says so.
+- What the engine says and what is printed inside are kept apart: after the word that marks the way in, nothing counts as said by the engine.
 - Everything a container answers is foreign: names, labels, and what its programs print. It is checked, shortened and shown as plain text, as with machines.
-- We use neither `--privileged` nor root. "User" is empty unless the user fills it in.
+- We use neither `--privileged` nor root. "User" is empty unless the user fills it in, or the maker of a dev container named one.
 
 ## Settings
 
@@ -233,7 +241,7 @@ As with machines, nothing is copied, neither from this computer nor from the mac
 |---|---|---|
 | Program and its arguments | Each container | Found by itself, none |
 | How to find it again | Each container | By what it has |
-| User | Each container | The container's own |
+| User | Each container | The `remoteUser` of a dev container, else the container's own |
 | Folder for our data | Each container | A volume if there is one, else home. Always asked |
 | Connects when the app starts | Each container, as for machines | On |
 | Updates our server there by itself | Each container, as for machines | On |

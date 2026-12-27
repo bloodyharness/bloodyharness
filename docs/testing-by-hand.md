@@ -242,6 +242,10 @@ You need a machine that takes SSH connections. On a Mac, that is **System Settin
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
+- [ ] **The limits of your plan in Codex, never tried with a real login:** after a reply, a line beside the message box says how much of 5 hours and of the week is used. Compare it with `/status` in Codex itself. **Settings > Harnesses** has it too, with the time when it begins anew.
+- [ ] **Typed answers:** in a thread of the pretend Codex, send `typed`. The card has a field. Send it empty: the card says "Type something". Type a name and press Enter. With the pretend OpenCode, `number` takes 1 to 10, and its second question can be left out.
+- [ ] **Compact now in Codex:** in the menu of a thread, after some messages. A line says from how much to how much it was shortened, and Codex still knows what the thread is about. It uses your plan, and was only tried with a pretend model.
+- [ ] **Going back in Codex:** the same as in OpenCode, which is the next line. It works for messages that were sent since this version.
 - [ ] **Going back in OpenCode:** with "OpenCode's own server", tell it a word, then a second one, and then ask for both. Edit the second message to another word and ask again: it knows the first word and the new one, not the old one. Choose the first version again and ask: it knows the old one. Files stay as they are in all of this.
 - [ ] **Going back with the files:** in a folder with a Git repository, let OpenCode change one file, make another and delete a third. Change one of them yourself. Point at your message and choose the arrow, "Go back to here with the files". The list has all three, and yours isn't ticked. Put the others back: the app says what came of each, and the new file is in the Trash. Then **Bring back replaced files** in the thread's menu. In a folder without Git it says that there is nothing to put back.
 - [ ] While a thread of it writes a reply, the choice can't be changed, and the page says why.
@@ -390,6 +394,8 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
 - [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
+- [ ] In a thread of a harness, add a text file and a picture and ask about both. Codex, OpenCode and Claude Code should know what is in them. **Pictures with the real OpenCode and Claude Code were never tried**, so please look there first.
+- [ ] Choose a model of OpenCode that can't see, and add a picture. The message box says why it can't be sent.
 - [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 
 ## New: a panel over the whole window
@@ -526,7 +532,13 @@ docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
 - [ ] The same through a machine in between, if you have one.
 - [ ] A user who may not use Docker: "The containers can't be looked at", with Docker's own words below it.
 
-- [ ] `docker stop bh-far`: the app says "bh-far doesn't run" and never starts it. After `docker start bh-far` it connects by itself.
+- [ ] `docker stop bh-far`: the app says "Stopped" and never starts it by itself. After `docker start bh-far` it connects.
+- [ ] Stop it again, then "Start…" in the list. It asks first. After "Start" it runs and the app connects. *Wrong: it starts without a question.*
+- [ ] `docker pause bh-far`: "Paused", without a button that changes it. `docker unpause bh-far` brings it back.
+- [ ] `docker rm -f bh-far`: "Not there now", and its threads stay in the list. Make it anew with the command from above: "Was made anew" and "Install again…".
+- [ ] `docker rm -f bh-debian` and make it anew with the same volume: it connects, and says nothing. *Wrong: it asks to install, or the threads are gone.*
+- [ ] Add a second container with `-v bh-data:/data`. Before installing, the question says that `bh-debian` has the volume too.
+- [ ] A dev container of VS Code with a `remoteUser`: the list says "as" and that name.
 - [ ] Machines > "Only for its containers" shows and hides the machine around them.
 
 **Afterwards**, if you want to remove all of it with its threads:
@@ -534,6 +546,16 @@ docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
 ```sh
 docker rm -f bh-debian bh-alpine && docker volume rm bh-data
 ```
+
+## New: a sandbox for commands (macOS)
+
+Settings > Permissions > Sandbox. It is off at first.
+
+- [ ] "In the project" shows three more choices. Ask a model in a project to run `touch ~/bh-test`. The question says "in the sandbox". After "Allow", it fails, and the model says that it ran in a sandbox. *Wrong: the file is there.*
+- [ ] Again, with "Run outside of the sandbox". The file is there. Remove it.
+- [ ] Let the model build and test a project of yours, commit, and `git fetch` over SSH. *Wrong: something fails that you think should work. Please say which program.*
+- [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
+- [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
 
 ## Not in this version
 
