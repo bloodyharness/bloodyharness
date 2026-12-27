@@ -27,7 +27,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Difficulty.** Medium to large. macOS has `sandbox-exec`, which works but is marked as deprecated. Linux has namespaces, Landlock and tools such as bubblewrap. Compilers and package managers need caches and the network, so every project needs its own exceptions, and a sandbox that is too strict gets switched off. Start with one rule: write only in the project and in temporary folders, and don't read our own folder. Decide the network separately.
 
-**Built for our own commands on macOS:** [what it does, and what it doesn't stop](sandbox.md). Linux is left.
+**Built for our own commands on macOS:** [what it does, and what it doesn't stop](sandbox.md). For Linux there is [a plan](linux.md#a-sandbox-for-commands-a-plan).
 
 ## Token and cost tracking
 
@@ -74,6 +74,12 @@ A program that answers permission questions by itself removes the person from th
 **Value.** Connect tools that others have written, such as issue trackers.
 
 **The plan** is on [its own page](mcp.md).
+
+Left from the second look (December 2026), with tests in `packages/e2e/mcp_attack_tests.blood`:
+
+- Two windows save a whole entry each, and the last one counts. It could turn a tool on again that the other has just turned off.
+- "Never" for one tool in Settings gives way to "Always" for its whole server in a project, because the closest level counts. The page with rules should say so.
+- Variables such as `NODE_OPTIONS`, `PATH` and `PYTHONPATH` in an offer decide what runs. The offer could point them out.
 
 ## Browser
 

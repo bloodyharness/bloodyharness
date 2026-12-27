@@ -22,7 +22,7 @@ fn Core.queue_message(core: Core, work: Work, id: str, text: str, attachments: V
 }
 
 /// `own` is the client's ID for it, or empty. Nothing starts when that had arrived before.
-priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str, attachments: Vec<str>, own: str, names: Vec<protocol.NamedFile>) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str, attachments: Vec<str>, own: str, names: Vec<protocol.NamedFile>) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     if attachments.is_empty() { check_queued_text(text)? }
     core.hold(id)
     defer core.let_go(id)
@@ -41,7 +41,7 @@ priv fn Core.queue_or_start(core: Core, work: Work, id: str, text: str, attachme
     .None
 }
 
-priv fn Core.push_queued(core: Core, work: Work, id: str, text: str, attachments: Vec<str>, own: str, names: Vec<protocol.NamedFile>) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+priv fn Core.push_queued(core: Core, work: Work, id: str, text: str, attachments: Vec<str>, own: str, names: Vec<protocol.NamedFile>, first: bool = false) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
     let files: Vec<protocol.Attachment> = []
     if !attachments.is_empty() {
         let thread = core.held_thread(id)?
@@ -51,7 +51,7 @@ priv fn Core.push_queued(core: Core, work: Work, id: str, text: str, attachments
         keep_attachments(id, files, known)?
     }
     let queued = protocol.Queued { id: if own.is_empty() { new_id("q")? } else { own.clone() }, text: text.clone(), attachments: files, names: protocol.names_in(text, names) }
-    core.change_queue(work, id, { mut q => q.messages.push(queued.clone()); .None })?
+    core.change_queue(work, id, { mut q => if first { q.messages.insert(0, queued.clone()) ?? () } else { q.messages.push(queued.clone()) }; .None })?
 }
 
 priv fn check_queued_text(text: str) fails { protocol.Error } { if text.trim().is_empty() { fail error(.Invalid, "The message is empty") } }
@@ -63,6 +63,7 @@ fn Core.edit_queued(core: Core, work: Work, id: str, queued_id: str, text: str, 
         if q.messages[at].adding { return .Some(being_added()) }
         if q.messages[at].attachments.is_empty() && text.trim().is_empty() { return .Some(error(.Invalid, "The message is empty")) }
         q.messages[at].text = text.clone()
+        q.messages[at].refused = .None
         q.messages[at].names = protocol.names_in(text, names)
         .None
     }, .Err(e) => .Some(e.clone()) } })?
@@ -88,7 +89,7 @@ fn Core.add_to_reply(core: Core, work: Work, id: str, queued_id: str) needs { pr
     defer core.let_go(id)
     let text = core.state.with({ mut s => try s.begin_adding(id, queued_id) })?
     let is_taken = protocol.OtherHarnesses.add(id, queued_id, text)
-    if !is_taken { core.state.with({ mut s => if s.find(id) is .Some(i) { s.set_adding(i, queued_id, false) } }) }
+    if !is_taken { core.state.with({ mut s => if s.find(id) is .Some(i) { s.set_adding(i, queued_id, false, .None) } }) }
     core.waker.wake()
     if !is_taken { fail error(.Busy, "The harness is still starting. Try again in a moment") }
     core.answer(work, .Done)
@@ -105,7 +106,7 @@ priv fn State.begin_adding(mut s: State, id: str, queued_id: str) -> str fails {
     if !s.active[i].by_harness || !h.can.steer { fail error(.Invalid, "This reply can't take another message") }
     if !q.attachments.is_empty() || !q.names.is_empty() { fail error(.Invalid, "A message with files can't be added to a reply") }
     if is_command_of(h, q.text) { fail error(.Invalid, "A command can't be added to a reply") }
-    s.set_adding(i, queued_id, true)
+    s.set_adding(i, queued_id, true, .None)
     q.text
 }
 
@@ -116,11 +117,12 @@ priv fn is_command_of(h: protocol.ThreadHarness, text: str) -> bool {
     h.commands.any({ c => c.name == name })
 }
 
-/// Marks a queued message, and tells clients.
-priv fn State.set_adding(mut s: State, i: u64, queued_id: str, adding: bool) {
+/// Marks a queued message, and tells clients. `refused` as in [[protocol.Queued]].
+priv fn State.set_adding(mut s: State, i: u64, queued_id: str, adding: bool, refused: Option<str>) {
     let .Some(at) = s.active[i].thread.queue.messages.find_index({ q => q.id == queued_id }) else { return }
     if s.active[i].thread.queue.messages[at].adding == adding { return }
     s.active[i].thread.queue.messages[at].adding = adding
+    s.active[i].thread.queue.messages[at].refused = refused.clone()
     s.tell_queue(i)
 }
 
@@ -131,19 +133,19 @@ priv fn State.tell_queue(mut s: State, i: u64) {
 }
 
 /// The harness didn't get it, so it waits as before.
-fn Core.take_not_added(core: Core, reply_id: str, queued_id: str) {
-    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.set_adding(i, queued_id, false) } })
+fn Core.take_not_added(core: Core, reply_id: str, queued_id: str, why: Option<str>) {
+    core.state.with({ mut s => if s.find_unended(reply_id) is .Some(i) { s.set_adding(i, queued_id, false, why) } })
     core.waker.wake()
 }
 
 /// The harness has it, so it moves from the queue into the reply. Answers with the problem when the reply would get
 /// too long.
 fn Core.take_added(core: Core, reply_id: str, queued_id: str, now: u64) -> Option<protocol.Error> needs { protocol.Store, std.sys.Random } {
-    let found = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) && s.active[i].thread.queue.messages.find({ q => q.id == queued_id }) is .Some(q) { Option.Some(q.clone()) } else { Option.None } })
+    let found = core.state.with({ mut s => if s.find_unended(reply_id) is .Some(i) && s.active[i].thread.queue.messages.find({ q => q.id == queued_id }) is .Some(q) { Option.Some(q.clone()) } else { Option.None } })
     let .Some(q) = found else { return .None }
     if core.add_piece(reply_id, .Whole { part: protocol.Part { body: .Added { id: q.id.clone(), text: q.text.clone() } } }, now) is .Some(problem) { return .Some(problem) }
     core.state.with({ mut s =>
-        let .Some(i) = s.find_reply(reply_id) else { return }
+        let .Some(i) = s.find_unended(reply_id) else { return }
         s.active[i].thread.queue.messages.retain({ x => x.id != queued_id })
         if s.active[i].thread.queue.messages.is_empty() { s.active[i].thread.queue.paused = false }
         s.tell_queue(i)
@@ -154,8 +156,8 @@ fn Core.take_added(core: Core, reply_id: str, queued_id: str, now: u64) -> Optio
 
 /// A reply that ends leaves nothing behind that is being added. Whoever ends it tells clients of the thread.
 fn State.stop_adding(mut s: State, i: u64) {
-    if !s.active[i].thread.queue.messages.any({ q => q.adding }) { return }
-    for q in mut s.active[i].thread.queue.messages { q.adding = false }
+    if !s.active[i].thread.queue.messages.any({ q => q.adding || q.refused.is_some() }) { return }
+    for q in mut s.active[i].thread.queue.messages { q.adding = false; q.refused = .None }
     s.tell_queue(i)
 }
 
@@ -236,7 +238,7 @@ fn Core.next_queued(core: Core, reply_id: str) -> Option<str> {
 
 /// Sends the next message after a reply that ended well. If that can't be, the queue waits, and whoever then
 /// sends the message by hand is told why. The caller holds the thread and has its place.
-fn Core.start_next(core: Core, ended: str, thread: protocol.Thread, queued_id: str) needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+fn Core.start_next(core: Core, ended: str, thread: protocol.Thread, queued_id: str) needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     // It couldn't be saved, so the next one can't either.
     let is_saved = thread.messages[thread.messages.len() - 1].status == .Complete
     let started = try { if !is_saved { fail error(.Storage, "") }; core.launch(.None, core.prepare_reply(thread, .Queued { queued_id: queued_id.clone() })?)? }
@@ -259,17 +261,53 @@ fn Core.send_now(core: Core, work: Work, id: str, start: Start) needs { Services
     if core.stop_and_start(work, id, start)? is .Some(reply_id) { core.work_on(reply_id) }
 }
 
-priv fn Core.stop_and_start(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+priv fn Core.stop_and_start(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     core.hold(id)
     defer core.let_go(id)
-    core.take_place(id, true)?
-    let started = try { core.replace_reply(work, id, start)? } catch { e => { core.give_place_back(id); fail e } }
+    if core.waits_for_harness(work, id, start)? { return .None }
+    try { core.take_place(id, true)? } catch { e => { core.end_halted(id); fail e } }
+    let started = try { core.replace_reply(work, id, start)? } catch { e => { core.give_place_back(id); core.end_halted(id); fail e } }
     if started.is_none() { core.give_place_back(id); core.answer(work, .Done) }
     started
 }
 
+/// Stops a harness that works on this thread. True when what was to start comes only after that: then it is noted, and a new
+/// message waits in the queue, where it is safe. Nothing is stopped for a message that can't be sent. The caller holds the
+/// thread.
+priv fn Core.waits_for_harness(core: Core, work: Work, id: str, start: Start) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+    let found = core.state.with({ mut s =>
+        if !s.turns.any({ t => t.0 == id }) { return Option.None }
+        if s.find(id) is .Some(i) { if s.active[i].ended { Option.None } else { Option.Some((Option.Some(s.active[i].thread.clone()), s.refusal(id, true))) } }
+        else if s.find_idle(id).is_some() { Option.Some((Option<protocol.Thread>.None, s.refusal(id, true))) }
+        else { Option.None }
+    })
+    let .Some((active, refused)) = found else { return false }
+    if refused is .Some(message) { fail error(.Busy, message) }
+    let now = match active { .Some(t) => t.clone(), .None => load_thread(id)? }
+    if has_message(now, start.own_id()) { return false }
+    if start is .Queued { queued_id } && now.queue.messages.any({ q => q.id == queued_id && q.adding }) { fail being_added() }
+    let _ = core.prepare_reply(now, start)?
+    let is_noted = false
+    if start is .Send { text, attachments, id: own, names } {
+        let queued_id = if own.is_empty() { new_id("q")? } else { own.clone() }
+        let next = core.state.with({ mut s => let w = s.unasked(.SendQueued { thread_id: id.clone(), queued_id: queued_id.clone() }); if s.put_off(id, .Some(w.clone()), .Some(work.clone())) { Option.Some(w) } else { Option.None } })
+        let .Some(noted) = next else { fail error(.Busy, "The server is stopping") }
+        // This answers the client. It can't begin before we let the thread go.
+        is_noted = (try core.push_queued(work, id, text, attachments, queued_id, names, true)).is_ok()
+        if !is_noted { core.state.with({ mut s => s.forget_later(noted) }) }
+    }
+    if !is_noted && !core.state.with({ mut s => s.put_off(id, .Some(work.clone())) }) { fail error(.Busy, "The server is stopping") }
+    let _ = core.halt(id)
+    true
+}
+
+/// A reply that was stopped for a message that then couldn't be sent. The caller holds the thread.
+priv fn Core.end_halted(core: Core, id: str) needs { protocol.Store, std.sys.Clock } {
+    if core.state.with({ mut s => if s.find(id) is .Some(i) { s.active[i].halted } else { false } }) { let _ = core.stop_held(id) }
+}
+
 /// The caller holds the thread and has its place. `.None` when the message had arrived before.
-priv fn Core.replace_reply(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+priv fn Core.replace_reply(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let active = core.state.with({ mut s => match s.find(id) { .Some(i) => Option.Some((s.active[i].thread.clone(), s.active[i].thread.messages[s.active[i].reply()].id.clone())), .None => Option.None } })
     let .Some((now, reply_id)) = active else {
         let thread = load_thread(id)?

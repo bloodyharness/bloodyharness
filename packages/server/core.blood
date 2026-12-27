@@ -70,6 +70,8 @@ enum Job {
     LookAfterMcp,
     /// End the program of a thread that is gone.
     CloseHarness { thread_id: str },
+    /// See [[Core.do_later]].
+    DoLater { thread_id: str },
 }
 
 /// Folders that the server has to know about.
@@ -247,6 +249,12 @@ struct State {
     /// Replies that the queue started when another ended, by the ID of that one, until its task goes on
     /// with them.
     next_replies: Map<str, str> = Map.new()
+    /// The threads for which a harness has a turn, each with the ID of its reply or compaction. That goes on after a
+    /// Stop until the harness has confirmed it or was ended. See [[Core.turn_ended]].
+    turns: Vec<(str, str)> = []
+    /// What comes next in threads whose harness still has to confirm a Stop.
+    later: Vec<Later> = []
+    unasked: u64 = 0
     settings: protocol.Settings
     /// When gathered text is due to be sent, on the monotonic clock.
     flush_at: Option<u64> = .None
@@ -483,14 +491,22 @@ pub fn Core.begin(core: Core, client: u64, id: u64, move command: protocol.Comma
         let .Some(i) = s.outbox(client) else { return }
         if s.begin_in_terminal(i, id, command) { return }
         if command is .Files { .. } { s.outboxes[i].unanswered += 1; s.begin_files(Work { client, id, command: move command }); return }
-        let slow = is_slow(command)
+        let work = Work { client, id, command: move command }
+        // Its reply is being stopped, so this one is sent as soon as that has ended.
+        if work.command is .SendMessage { thread_id, text, attachments, id: own, names } && s.waits_for_stop(thread_id) { work = Work { client, id, command: .SendNow { thread_id: thread_id.clone(), text: text.clone(), attachments: attachments.clone(), id: own.clone(), names: names.clone() } } }
+        match s.wait_in_line(work) {
+            .Ok(waits) => if waits { s.outboxes[i].unanswered += 1; return }
+            .Err(_) => { s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too much is waiting. Try again soon") }); return }
+        }
+        let slow = is_slow(work.command)
         if slow && s.slow >= MAX_SLOW_COMMANDS {
             s.outboxes[i].items.push(.Failed { id: .Some(id), error: error(.Busy, "Too many tests and syncs are running. Try again soon") })
             return
         }
-        if slow { s.slow += 1 } else { s.outboxes[i].current = .Some(id) }
+        // What a client asks next doesn't wait for the user's shell either.
+        if slow { s.slow += 1 } else if !(work.command is .ListHarnesses { .. }) { s.outboxes[i].current = .Some(id) }
         s.outboxes[i].unanswered += 1
-        s.add_job(.Run { work: Work { client, id, command: move command } })
+        s.add_job(.Run { work: move work })
     })
 }
 
@@ -513,6 +529,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
             if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
         }
         .GoOn { reply_id } => core.work_on(reply_id)
+        .DoLater { thread_id } => core.do_later(thread_id)
         .FindPrices => core.find_prices()
         .SaveDrafts => core.save_drafts(true)
         .SaveTerminals => core.save_terminals()
@@ -537,7 +554,7 @@ pub fn Core.run_next(core: Core) needs { Services } {
     }
 }
 
-priv fn Core.run(core: Core, work: Work) needs { Services } {
+fn Core.run(core: Core, work: Work) needs { Services } {
     try {
         match work.command {
             .Hello { .. } => core.answer(work, welcome_reply(core.folders.no_data))
@@ -594,7 +611,8 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .ListNewDrafts => core.answer(work, .NewDrafts { drafts: core.state.with({ mut s => s.new_drafts.clone() }) })
             .Search { text, project_id, archived, from } => core.search(work, text, project_id, archived, from)?
             .SetThreadInstructions { thread_id, instructions } => core.set_thread_instructions(work, thread_id, instructions)?
-            .SetProjectFiles { project_id, ask } => core.set_project_files(work, project_id, ask)?
+            .SetProjectFiles { project_id, ask } => core.set_project_programs(work, project_id, .Some(if ask { .Ask } else { .LeaveOut }))?
+            .SetProjectPrograms { project_id, programs } => core.set_project_programs(work, project_id, programs)?
             .SetProjectInstructions { project_id, instructions } => core.set_project_instructions(work, project_id, instructions)?
             .CompactNow { thread_id, hint } => core.compact_now(work, thread_id, hint)?
             .ListAccounts => core.answer(work, .Accounts { accounts: account_views()? })
@@ -610,7 +628,11 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             // See [[State.begin_in_terminal]].
             .LookAtTerminal { .. } | .TypeInTerminal { .. } => fail error(.Internal, "This doesn't get here")
             .Files { project_id, ask } => core.show_files(work, project_id, ask)?
-            .ListHarnesses => core.answer(work, .Harnesses { harnesses: harness_views()?, kinds: protocol.OtherHarnesses.kinds(), known: protocol.OtherHarnesses.known() })
+            .ListHarnesses { again } => {
+                // First, because it may wait for the user's shell, and the entries can change meanwhile.
+                let (known, unsure) = protocol.OtherHarnesses.known(again)
+                core.answer(work, .Harnesses { harnesses: harness_views()?, kinds: protocol.OtherHarnesses.kinds(), known, unsure })
+            }
             .SaveHarness { harness } => core.save_harness(work, harness)?
             .DeleteHarness { harness_id } => core.delete_harness(work, harness_id)?
             .TestHarness { harness_id } => core.check_harness(work, harness_id, false)?
@@ -631,7 +653,7 @@ priv fn Core.run(core: Core, work: Work) needs { Services } {
             .SavePrompt { prompt } => core.save_prompt(work, prompt)?
             .DeletePrompt { prompt_id } => core.delete_prompt(work, prompt_id)?
             .GetSettings => { let _ = try core.look_for_threads(); core.answer(work, core.shown_settings()) }
-            .SaveSettings { settings } => core.save_settings(work, settings)?
+            .SaveSettings { settings, was } => core.save_settings(work, settings, was)?
             .Status => core.answer(work, core.status())
             .RestoreFile { path } => core.restore_file(work, path)?
             .GetAfterLogout => core.answer(work, .AfterLogout { now: protocol.Tools.after_logout(.None)? })
@@ -667,10 +689,11 @@ priv fn Core.status(core: Core) -> protocol.Reply needs { std.sys.Clock } {
 
 pub fn Core.settings(core: Core) -> protocol.Settings { core.state.with({ mut s => s.settings.clone() }) }
 
-priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
-    if settings.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
+priv fn Core.save_settings(core: Core, work: Work, sent: protocol.Settings, was: Option<protocol.Settings>) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
     core.projects.acquire(1)
     defer core.projects.release(1)
+    let settings = if was is .Some(start) { protocol.merge_settings(core.settings(), start, sent) } else { sent.clone() }
+    if settings.idle_minutes == 0 { fail error(.Invalid, "The idle time must be at least one minute") }
     check_instructions(settings.instructions ?? "")?
     if settings.terminal is .Some(t) { check_terminal_settings(t)? }
     let new = settings.clone()
@@ -681,6 +704,7 @@ priv fn Core.save_settings(core: Core, work: Work, settings: protocol.Settings) 
     if new.titles.is_none() { new.titles = core.settings().titles }
     if new.attachments.is_none() { new.attachments = core.settings().attachments }
     if new.names.is_none() { new.names = core.settings().names }
+    if new.project_programs.is_none() { new.project_programs = core.settings().project_programs }
     if new.updates.is_none() { new.updates = core.settings().updates }
     let moves = new.data_dir != core.settings().data_dir
     if moves && !core.folders.is_fixed { protocol.Store.take_data_folder(new.data_dir, core.folders.home, new_id("d")?)? }
@@ -717,6 +741,7 @@ pub fn Core.stop(core: Core, reason: protocol.StopReason) {
         for a in s.active { a.cancel.cancel() }
         for i in s.idle { i.cancel.cancel() }
         for c in s.update_cancels { c.cancel() }
+        s.drop_later()
         s.end_terminals(reason)
         s.emit(.ServerStopping { reason })
     })
@@ -748,7 +773,7 @@ priv fn welcome_reply(no_data: Option<protocol.NoData>) -> protocol.Reply { .Wel
 pub fn Core.is_stopping(core: Core) -> bool { core.state.with({ mut s => s.stopping }) }
 
 /// When [[Core.flush]] next has something to do, if ever.
-pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(earliest(s.close_at, s.mcp_at), s.copies_at), earliest(s.calm_at, s.panels_at()))) }) }
+pub fn Core.flush_at(core: Core) -> Option<u64> { core.state.with({ mut s => earliest(earliest(s.flush_at, s.drafts_at), earliest(earliest(earliest(s.close_at, s.mcp_at), s.copies_at), earliest(s.calm_at, earliest(s.later_at(), s.panels_at())))) }) }
 
 /// Sends the text gathered so far, and has the drafts saved, once their time has come.
 pub fn Core.flush(core: Core, now: u64) {
@@ -759,6 +784,7 @@ pub fn Core.flush(core: Core, now: u64) {
         }
         if s.drafts_at is .Some(at) && now >= at { s.drafts_at = .None; s.add_job(.SaveDrafts) }
         s.look_if_due(now)
+        s.give_up_waiting(now)
         if s.close_at is .Some(at) && now >= at { s.close_at = .None; s.add_job(.LookAfter) }
         if s.mcp_at is .Some(at) && now >= at { s.mcp_at = .None; s.add_job(.LookAfterMcp) }
         if s.calm_at is .Some(at) && now >= at { s.calm_at = .None; s.add_job(.NoteCalm) }
@@ -785,6 +811,7 @@ fn State.answer(mut s: State, work: Work, reply: protocol.Reply) { s.settle(work
 
 /// Queues the one answer a command gets and lets the client's next command start.
 fn State.settle(mut s: State, work: Work, outgoing: Outgoing) {
+    s.done_later(.Some(work.clone()), .None)
     let .Some(i) = s.outbox(work.client) else { return }
     s.outboxes[i].items.push(for_client(outgoing))
     s.outboxes[i].unanswered = s.outboxes[i].unanswered.saturating_sub(1)

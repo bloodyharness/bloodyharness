@@ -10,36 +10,100 @@ const ASKING: str = "BLOODYHARNESS_ASKS_PATH"
 /// A shell may wait for something forever.
 const SHELL_NS: u64 = 5000000000
 
-/// `path` for `PATH`, and all else as it is.
-pub layer WithPath(path: str): std.sys.Env needs { std.sys.Env } {
-    fn var(name: str) -> Option<str> { if name == "PATH" { .Some(path.clone()) } else { std.sys.Env.var(name) } }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { if name == "PATH" { .Some(raw(path)) } else { std.sys.Env.var_bytes(name) } }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
-        let all = std.sys.Env.vars_bytes()
-        all.retain({ v => (v.key.to_str() ?? "") != "PATH" })
-        all.push(std.sys.EnvEntryBytes { key: raw("PATH"), value: raw(path) })
-        all
+/// What our `PATH` was made to be. Asking a shell can take seconds, so it happens only when something is to be started,
+/// and once: whoever comes meanwhile waits for the same answer.
+pub struct SearchPath {
+    priv own: Vec<std.sys.EnvEntryBytes>
+    priv asks: bool
+    priv found: Option<str> = .None
+    /// Why the shell gave no answer, or empty.
+    priv trouble: str = ""
+    /// Someone missed a program because of that.
+    priv again: bool = false
+}
+
+/// `own` are our variables as they are. With `asks` the user's shell says where programs are, see [[full_path]].
+/// Release it with `std.sync.Shared.release_mutex`.
+pub fn new_search_path(own: Vec<std.sys.EnvEntryBytes>, asks: bool) -> std.sync.Shared<std.sync.Mutex<SearchPath>> { std.sync.Shared.new_mutex(SearchPath { own: own.clone(), asks }) }
+
+/// The folders where programs are looked for. The first call may take as long as the user's shell.
+pub fn path_of(path: std.sync.Shared<std.sync.Mutex<SearchPath>>) -> str needs { std.sys.Fs, std.sys.Process } {
+    path.with_mutex({ mut p =>
+        if p.found.is_none() || p.again {
+            let own = p.own.clone()
+            let (found, trouble) = provide { Only(own) } { if p.asks { full_path() } else { (searched_path(), "") } }
+            p.found = .Some(found)
+            p.trouble = trouble
+            p.again = false
+        }
+        p.found.clone() ?? ""
+    })
+}
+
+/// Whether the user's shell has to be asked.
+pub fn asks_shell(path: std.sync.Shared<std.sync.Mutex<SearchPath>>) -> bool { path.with_mutex({ mut p => p.asks }) }
+
+/// Our variables as they are.
+fn own_variables(path: std.sync.Shared<std.sync.Mutex<SearchPath>>) -> Vec<std.sys.EnvEntryBytes> { path.with_mutex({ mut p => p.own.clone() }) }
+
+/// Our variables, with that `PATH`.
+fn variables_with(path: std.sync.Shared<std.sync.Mutex<SearchPath>>) -> Vec<std.sys.EnvEntryBytes> needs { std.sys.Fs, std.sys.Process } {
+    let found = path_of(path)
+    let all = own_variables(path)
+    all.retain({ v => (v.key.to_str() ?? "") != "PATH" })
+    all.push(std.sys.EnvEntryBytes { key: raw("PATH"), value: raw(found) })
+    all
+}
+
+/// For all that a server starts.
+pub layer LateVariables(path: std.sync.Shared<std.sync.Mutex<SearchPath>>): protocol.Variables needs { std.sys.Fs, std.sys.Process } {
+    fn own() -> Vec<std.sys.EnvEntryBytes> { own_variables(path) }
+    fn all() -> Vec<std.sys.EnvEntryBytes> { variables_with(path) }
+    fn is_unsure() -> bool { path.with_mutex({ mut p => !p.trouble.is_empty() }) }
+    fn missed() -> Option<str> {
+        path.with_mutex({ mut p =>
+            if p.trouble.is_empty() { return .None }
+            p.again = true
+            .Some("The shell on the server's machine didn't say where your programs are: ${p.trouble}. It is asked again the next time.")
+        })
     }
+}
+
+/// That one for `PATH`, and all else as it is.
+pub layer WithPath(path: std.sync.Shared<std.sync.Mutex<SearchPath>>): std.sys.Env needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn var(name: str) -> Option<str> { if name == "PATH" { .Some(path_of(path)) } else { std.sys.Env.var(name) } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { if name == "PATH" { .Some(raw(path_of(path))) } else { std.sys.Env.var_bytes(name) } }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { variables_with(path) }
     fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
     fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
     fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+/// An environment of only these variables.
+priv layer Only(all: Vec<std.sys.EnvEntryBytes>): std.sys.Env {
+    fn var(name: str) -> Option<str> { for v in all { if (v.key.to_str() ?? "") == name { return .Some(v.value.to_str() ?? return .None) } }; .None }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { for v in all { if (v.key.to_str() ?? "") == name { return .Some(v.value.clone()) } }; .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { all.clone() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
 }
 
 fn raw(text: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(text); b }
 
 /// For an app or a server whose own `PATH` isn't the user's: the folders of the user's shell, then those that only our
 /// `PATH` has, then the usual ones. The shell's come first, so that a name means the same program as in a terminal:
-/// ours begins with the system's folders, where an older one may be.
-pub fn full_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// ours begins with the system's folders, where an older one may be. Then why the shell gave none, or nothing.
+fn full_path() -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let shell = std.sys.Env.var("SHELL") ?? ""
     let now = std.sys.Env.var("PATH") ?? ""
-    let asked: Option<str> = if shell.starts_with("/") { shell_path(shell) } else { .None }
-    with_usual(whole_folders("${asked ?? ""}:$now"))
+    let (asked, trouble) = if shell.starts_with("/") { shell_path(shell) } else { ("", "") }
+    (with_usual(whole_folders("$asked:$now")), trouble)
 }
 
 /// Our `PATH` as it is, then the usual folders. The server searches this for all that it starts: commands of tools,
 /// terminals, sign-in programs and other harnesses.
-pub fn searched_path() -> str needs { std.sys.Env, std.sys.Fs } { with_usual(std.sys.Env.var("PATH") ?? "") }
+fn searched_path() -> str needs { std.sys.Env, std.sys.Fs } { with_usual(std.sys.Env.var("PATH") ?? "") }
 
 priv fn with_usual(path: str) -> str needs { std.sys.Env, std.sys.Fs } { with_folders(path, usual_folders(std.sys.Env.var("HOME") ?? "", std.sys.Env.var("NPM_CONFIG_PREFIX") ?? "")) }
 
@@ -79,13 +143,15 @@ priv fn node_version(name: str) -> u64 {
     n
 }
 
-/// What `PATH` is in a new terminal. `env` prints it the same way for every shell.
-priv fn shell_path(shell: str) -> Option<str> needs { std.sys.Env, std.sys.Process } {
+/// What `PATH` is in a new terminal, or why it isn't known. `env` prints it the same way for every shell.
+priv fn shell_path(shell: str) -> (str, str) needs { std.sys.Env, std.sys.Process } {
     let env = [v.clone() for v in protocol.whole_environment(std.sys.Env.vars_bytes()) if !v.starts_with("$ASKING=")]
     env.push("$ASKING=1")
     let command = std.sys.Command { args: ["-l", "-i", "-c", "/usr/bin/env"], env: .Some(env), timeout_ns: SHELL_NS, stderr: .Null, ..std.sys.command(shell) }
-    let done = try std.sys.Process.run_status(command)
-    if done is .Ok(out) { path_in(out.stdout) } else { .None }
+    match try std.sys.Process.run_status(command) {
+        .Ok(out) => if path_in(out.stdout) is .Some(path) { (path, "") } else { ("", "it ended without an answer") }
+        .Err(e) => ("", if e.kind is .TimedOut { "it took longer than ${SHELL_NS / 1000000000} seconds" } else { "it couldn't be started" })
+    }
 }
 
 /// The last one counts, since the shell's files may print anything before.

@@ -116,7 +116,7 @@ Starting at login through launchd or systemd is for later. It matters most on re
 - It reconnects after 0.25 seconds, then waits longer each time, up to 5 seconds. After "Stop server now" it starts a server only when there is a new command.
 - If the app doesn't collect events for a while, they are replaced by one `Reload`. Answers are always kept.
 - It looks for `bloodyharness-server` beside the app, then on the `PATH`. `BLOODYHARNESS_SERVER` overrides both.
-- Started from Finder, the app asks your login shell for its `PATH`, and gives that to the server. See [where programs are looked for](#where-programs-are-looked-for).
+- Started from Finder, the app tells the server to ask your login shell for its `PATH`. Neither the window nor the list of threads waits for that. See [where programs are looked for](#where-programs-are-looked-for).
 
 The app starts `ssh` with `ServerAliveInterval=15` and `ServerAliveCountMax=2`, so a dead link is noticed after about 45 seconds: `ssh` asks after 15 and 30 seconds of silence, and gives up when it would ask a third time. With a command of your own, that is up to the command.
 
@@ -124,11 +124,33 @@ The app starts `ssh` with `ServerAliveInterval=15` and `ServerAliveCountMax=2`, 
 
 One rule for commands of models, terminals, sign-in programs and other harnesses, in `packages/tools/search_path.blood`. It is the server's `PATH`, and what it starts gets the same one. In order, and nothing twice:
 
-1. **What a terminal has.** A server started in a terminal has that already. The app started from Finder, and `connect` through SSH, have only the system's folders. So they ask the login shell on their machine, for at most 5 seconds. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files. No other variables are taken over.
+1. **What a terminal has.** A server started in a terminal has that already. The app started from Finder, and `connect` through SSH, have only the system's folders. So they start the server with `BLOODYHARNESS_ASK_SHELL`, and it asks the login shell on its machine, for at most 5 seconds. It does so when something first needs a program, once, and only that waits for the answer: a command, a terminal, a sign-in program, a harness or the list of known harnesses. The app asks by itself for its own `ssh` and for editors. `BLOODYHARNESS_ASKS_PATH` is set meanwhile, so you can skip slow parts of your shell's files. No other variables are taken over.
 2. **What only the `PATH` of the app or of `connect` has.** It comes second, because it begins with the system's folders. Otherwise `git` or `python3` could be another program than in your terminal.
 3. **The usual folders of installers,** which the server adds itself however it was started: `~/.local/bin`, `~/.opencode/bin`, `~/.cargo/bin`, those of npm (also with `nvm`), Bun, Volta, pnpm and Homebrew, and the system's.
 
-It is made once, when the server starts. A folder that is new since then, such as one for another version of Node, counts after a restart. A harness entry with a `PATH` of its own uses only that. A shell in a terminal reads its own files besides.
+If the shell gives no answer, because it fails or hangs, the usual folders have to do. Nobody waits for it a second time until a program is missed: then the error says that the shell didn't answer and why, and the next message or command asks it again. Until it has answered, the page where a harness is added says "Not found" instead of "Not installed", with the reason and "Look again". The app fetches that list anew after every reply, so it corrects itself.
+
+It is made once for each server. A folder that is new since then, such as one for another version of Node, counts after a restart. A harness entry with a `PATH` of its own uses only that. A shell in a terminal reads its own files besides.
+
+### How fast it starts
+
+Measured on 2026-12-27 on a busy Mac (load 13 to 22), with release builds in a temporary folder, from the start of the app until the window is open with its list, in ms. Each is the middle one of three to six starts, and of two for the shell that hangs.
+
+| | Before | Now |
+|---|---|---|
+| 28 threads, no server running | 958 | 257 |
+| 28 threads, server running | 707 | 216 |
+| 1,000 threads, no server running | 783 | 253 |
+| 1,000 threads, server running | 1,010 | 308 |
+| A machine in the list that doesn't answer | 702 | 302 |
+| A login shell that hangs | 5,230 | 260 |
+| `connect` without a server, until `hello` | 464 | 18 |
+
+- **The login shell took the time:** some 265 ms here, up to 600. Its limit of 5 seconds was added to every start if it hung. Now it is asked beside everything else.
+- **macOS looks at each new copy of a program when it first starts:** 0.35 to 0.6 s each for the app and the server, once 1.5 s, and only the first time. We can't avoid that. For the app there is no window yet. For the server the window is there and the list says "Reading your threads…".
+- **Most of the rest is the window itself,** some 200 ms from macOS and `ui`.
+- **What must not come back:** waiting in long steps, or for another program, before the first answer. Two tests in `packages/e2e/bridge_tests.blood` fail then, and one in `packages/client/fleet_tests.blood` when `ssh` keeps this computer's own server waiting.
+- Quitting within the first 5 seconds while the shell hangs closes the window at once. The process ends when the shell's time is over.
 
 ### Several servers
 
@@ -255,6 +277,15 @@ Every list may grow. In an event or an answer, a name that the app doesn't know 
 A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiece` and `EndAttachment` send a file, one piece of at most 1 MB after the other, and messages, the queue and drafts name it by its ID. A window that lost its connection starts again with the same hash and hears how much is there. Whoever changes a draft without knowing about files leaves `attachments` out, and they stay. See [the design](../phases/attachments.md).
 
 `pictures` means that some of them may be PNG or JPEG. The app makes them small enough and says so in `StartAttachment`, and the server checks the start and end of the file, its size and its kind without decoding it. `ModelInfo.sees` and `ModelSettings.sees` say whether a model takes them, and `Error.is_blind` that the provider refused them for that reason.
+
+## Two windows and the settings
+
+`SaveSettings` has all settings, and can carry `was`: those that the app started from. The server then takes over only what differs between the two, and keeps the rest as it is by now, so two windows don't undo each other's changes. If both changed the same setting, the later one counts, and the other window learns of it from `SettingsChanged`. A list is one setting. So are the permissions, and a model with its account, because half of each could be something that nobody chose. `merge_settings` in `packages/protocol/merging.blood` does it.
+
+- **An older app** sends no `was`. All that it sends counts, as before.
+- **An older server** skips `was` and takes over all it gets. So two windows can still undo each other there.
+
+A new setting needs a line in `merge_settings`. A test fails until it has one.
 
 ## Your own instructions
 

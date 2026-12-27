@@ -148,7 +148,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - **Not in the hash:** the text of `CLAUDE.md` and `AGENTS.md`, and the notes of subagents in `agent-memory`. They are only text for the model, and it changes them often. If a hook runs such a file as a program, a change isn't noticed. Rules in `.claude/rules` are in the hash.
 - **Worktrees in `.claude/worktrees`** are whole checkouts. Claude Code can go into one without a question, and loads what is there. So their `.claude` and `.mcp.json` count, unless they are the same as the project's. They are found up to five folders deep, as for a branch `feature/x`. A folder there without a `.git`, such as one left over, is named and not looked through.
 - **What isn't loaded is said:** after a no, or with "Only my own", each new thread says once that the project's instructions and settings aren't used, and where to change it. The no stays until you change it in the project's permissions. If you change your answer there while a turn runs, that counts, and not what the turn finds out later.
-- **"Never asks" loads the project without a question,** but only if you haven't answered yet: a no stays a no. It isn't remembered as a yes. The two hooks below aren't used then either.
+- **"Never asks" asks this too,** once for each project. [One setting](#what-a-project-can-make-them-run) decides for all harnesses. With "Use them without asking", the two hooks below aren't used.
 - **"Always allow" doesn't bring a new question,** if the file is exactly what it was plus the rule that you just chose. Anything else in it asks.
 - If something changes while the question waits, it is asked again.
 
@@ -157,7 +157,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 **Two more hooks watch what appears after the start,** only while the project is loaded:
 
 - `ConfigChange` keeps changed settings, skills, commands and agents from being taken up during a turn. The next message asks about them.
-- **`PreToolUse` for `EnterWorktree`:** Claude Code can go into a worktree during a turn, and then the settings of that branch count (`worktrees`). For one that is there, we look, and ask if it brings something that you haven't allowed. A new one can't be looked at, so it always asks.
+- **`PreToolUse` for `EnterWorktree`:** Claude Code can go into a worktree during a turn, and then the settings of that branch count (`worktrees`). For one that is there, we look, and ask if it brings something that you haven't allowed. A new one can't be looked at, so it always asks, except in "Never asks": making one is the model's own action.
 - **A conversation that ended in a worktree goes on there** (`worktrees`). Our hook at the start is told where. If that worktree brings something new, the run ends before your message counts, and the thread asks. **Guess:** it waits for that hook.
 - `PreToolUse` for the tool `Skill` asks about each skill that wasn't in the first message of the run. That covers skills in folders below the project, which load once Claude works there (`skills`). A yes is kept with the hash of the skill's folder. A skill whose file isn't found can only be refused.
 - **A skill that you type,** such as `/deploy`, doesn't pass that hook. So we look through the project before the message is sent, and ask if a folder below has one of that name. In a project with more than 100,000 files and folders nobody can tell, so it asks each time.
@@ -177,7 +177,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - In a worktree of a bare repository that says so only in `config.worktree`, the project can only be refused.
 - What it leaves running with `&` is found by looking at the processes. An MCP server that ends slowly could be named too.
 
-**"Never asks"** answers yes to each question that arrives. It never chooses to remember something. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
+**"Never asks"** answers yes to each question that arrives. It never chooses to remember something. It doesn't answer whether to use [what the project brings](#what-a-project-can-make-them-run). What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
 
 **Test costs nothing:** it looks for the program, and runs `claude --version` and `claude auth status` (`cli-reference`). Of the second we use only whether it is logged in. "Answers" says "not tried, because it would use your plan". There is no command that lists models, so the names of `model-config` are offered, and others can be typed. Nothing in our app sends Claude Code anything but the user's own messages, so nothing else can cost.
 
@@ -349,24 +349,42 @@ The code is `packages/harnesses/opencode_files.blood` (reading the list), `packa
 **Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
 
 - The message stays in the queue as `adding` until the harness says that the model has it. Then it moves into the reply, as a part of its own (`Added`) at that place, and the app shows it there as the user's. Meanwhile it can only be moved, because changing or sending it could make it count twice.
+- If the harness refuses it, the row says so, with its reason: "OpenCode didn't take it. It's sent after this reply", and below it "It said: …".
 - Messages with files, attached or named with `@`, and the harness's commands (`/name`) can't be added. They wait as before.
 
 - OpenCode takes it into the running reply between two steps, also while a question is open.
 - If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.
 - With OpenCode the reply then ends at the added message, so going back to what follows keeps it, and going back before the reply leaves both out.
 - Codex has the same with `turn/steer`. Our ID goes along as `clientUserMessageId` and comes back as `clientId` with the item `userMessage`, when the model gets it. Codex refuses it when the turn is over. While a thread is being compacted, nothing is sent into it: a message waits.
-- After a Stop, what the model didn't have yet stays in the queue. If the harness had taken it in just that moment, it is there too, and it is up to the user to remove it.
+- After a Stop, what the model didn't have yet stays in the queue. What it took in just that moment goes into the stopped reply, because that ends only with the harness's turn. If the harness had to be ended without a word about it, the message stays in the queue.
 - When a failed reply is retried, what was added to it goes back to the front of the queue, because the reply is written anew without it. Another version of a reply leaves it in the old one.
 
-**One program for all threads,** not built. It will be a setting, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
+**One program for all threads,** planned, not built. It will be a setting of the harness's entry, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
 
-| Threads | One program for each | One program for all |
-|---|---|---|
-| 1 | 186 MB | 186 MB |
-| 3 | 180 + 185 + 183, about 547 MB | 192 to 206 MB |
-| 6 | Not measured | Not measured |
+| Threads | One program for each | One program for all | First answer, one each | First answer, one for all |
+|---|---|---|---|---|
+| 1 | 166 to 180 MB | the same | the same | the same |
+| 3 | 523 MB | 221 MB | 0.7 to 1.3 s | 0.25 to 0.33 s |
+| 8 | 1,378 to 1,396 MB | 293 to 295 MB | 0.7 to 2.4 s | 0.3 to 0.6 s |
 
-So sharing saves about 340 MB with three threads. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
+Each thread had a project of its own and one reply from a pretend model, and then rested. The second message takes up to 0.45 s either way. So sharing saves about 300 MB with three threads and 1.1 GB with eight. The price: if the program crashes, the running replies and open questions of all its threads end with it, and so does what they left running. The conversations themselves are stored by OpenCode.
+
+Tried with the real OpenCode 2.6.3 and a pretend model, with one program for several projects, with and without git:
+
+- Each command ran in its own thread's folder. The `opencode.json` of one project didn't affect another. An answer "always" counted only in the same project. Stopping one thread left another's question open.
+- The program was started in `/`, and doesn't load that as a project.
+- It listens only on 127.0.0.1. Without its password it answers 401. The password isn't in its command line (`opencode serve --stdio --port 0`). According to its source, commands that it runs don't see the password.
+
+The plan:
+
+- **Who may share:** threads of the same entry, started in the same way (program, arguments, variables, what it loads). [What a project can make them run](#what-a-project-can-make-them-run) also decides: leaving that out is an environment variable of the whole program, so such threads share only among themselves. A plugin of one project could reach the conversations of another, so a project whose own commands you allowed keeps a program of its own. The program remembers what each folder brought when it loaded it. If that has changed, the thread needs another program. `is_same_start` compares the folder too, so sharing needs a comparison of its own. Each project is still asked about before the first request that names its folder.
+- **Who holds it:** a shared hub (`Shared<Mutex<…>>`) with the program, its address and password, its users and running turns. The first thread starts it, the others wait until it is ready. Each notes the program for itself, so a killed server leaves nothing behind.
+- **What a thread sees:** only news and questions of its own conversation and of the subagents that come from it (`parentID`). Never those of another thread's main conversation.
+- **Stop:** ends only the thread's own conversation. If OpenCode doesn't confirm that, or on a second Stop, the program is ended today. Shared, that would end the replies of all its threads, so each must say why. This still has to be decided: perhaps the hub takes no new threads and ends when its other replies are done.
+- **A crash:** all its threads say what happened. The next message starts a new program.
+- **Leaving:** a thread that rests too long, is closed or gets another entry first stops what it still does. The last one ends the program. When the setting or the entry changes, running replies end first.
+- **The setting:** `HarnessEntry.shares`, unset by older apps, which must not reset it. A switch in the entry's form, only for OpenCode. Testing an entry always uses a program of its own.
+- **Tests:** the pretend OpenCode serves one conversation at a time, so it needs a way to serve several. Then one test with the real one.
 
 ## Codex
 
@@ -511,14 +529,29 @@ Summaries of its thinking and its plan are shown already.
 
 ## What a project can make them run
 
-Built on 27 December 2026, in `packages/harnesses/trust.blood`. Claude Code has [its own part](#how-we-connect).
+Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and ask for Claude Code is in [its own part](#how-we-connect).
+
+**One setting for each machine,** on the page Permissions: "When a project brings programs". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
+
+| Choice | What happens |
+|---|---|
+| Ask (first) | Each harness asks once for each project, and again when a file is new or has changed |
+| Use them without asking | Everything is used. With "Never asks", nothing asks at all then |
+| Leave them out | Claude Code, Codex and OpenCode start without them, and the thread says so once. **Another harness doesn't start in such a project,** because nobody can tell it to. The reply says why, with a button to the project's permissions |
+
+- **An answer counts more than the setting of the machine,** until a file changes. The project's page shows the answers, and "Forget" takes them back. Choosing something for the project does too.
+- **After a mistake in our files it asks,** and a last good copy never says "Use them without asking".
+- **An older server** knows only Ask and Leave out, for a project. The app then offers only those.
 
 **Codex and OpenCode start programs that a project names, with the first message and without a question.** Tried with Codex 0.180.0 and OpenCode 2.6.3 in their boxes: a downloaded project with an MCP server was enough. So we ask before either starts in a project, and again when one of the files is new or has changed. Threads that exist already are asked too, once for each project.
 
-- **The question** names each file, shows it, and says each program with its whole command. The answers are "Go on", "Go on without them" and "Cancel", which doesn't send the message. Nothing is asked where nothing starts a program or allows more. Texts for the model alone lead to no question.
+- **The question** is ours, so its card says what the answers do in our words, and first what they mean. Below that it names each file, shows it, and says each program with its whole command. The answers are "Go on", "Go on without them" and "Cancel", which doesn't send the message. Nothing is asked where nothing starts a program or allows more. Texts for the model alone lead to no question.
 - **One answer for each project and harness.** Other harnesses than Codex and OpenCode have one for each entry, because their arguments matter too. It is taken back in the project's permissions.
-- **"Never asks" asks this too,** because it is about trusting a project and not about one action. Claude Code differs: there, "Never asks" loads the project without a question.
-- **"Go on without them" also leaves out `AGENTS.md`,** in Codex and in OpenCode. The question says so. Both then leave out the whole project by themselves, also kinds of files that we don't know.
+- **"Never asks" asks this too,** because trusting a stranger's project is another question than trusting the model.
+- **"Go on without them"** makes Codex and OpenCode leave out the whole project, also kinds of files that we don't know. **They then don't read `AGENTS.md` either, so we give them its text,** in front of your own instructions, when a conversation starts or goes on in a new program. It is text for the model and starts nothing. We take those from the top of the repository down to the project, up to 32 KB each, and none that a link leads to outside of it.
+- **Later:** the same for Claude Code, whose `CLAUDE.md` can take in other files with `@`. Without the project it reads none of them.
+- **Later:** take back the answer for one harness alone. "Forget" takes back all of a project.
+- **Later:** break our own sentences in the list of files between words. In a narrow window they break inside a word, as code does.
 - **What was agreed to is what runs.** The files are read once more after the answer, and again right before Codex or OpenCode gets the first request that names the folder. If they differ, the message isn't sent.
 - **It can only be refused** if a file can't be read or shown whole, as for Claude Code. "Go on without them" still works then.
 - **Nothing of the harness runs to find this out.** We read the files ourselves.
@@ -649,6 +682,8 @@ Before this starts, these should be released: search and tidying, the user's own
 - **Its questions are not a sandbox.** It runs with your rights, so it can do anything without asking. Settings says so.
 - **Our server refuses a harness and what it started** as a client, and the commands of our own tools too, so that a model doesn't answer its own questions. **This is a hurdle and not a boundary.** The notes about who belongs to a program can be a second old, so at each connection the server looks once more at the one who asks: at its parents, at our mark in its environment (`BLOODYHARNESS_RUN`), and at the others in its session. What still gets in: a program that comes through `ssh localhost`, one that removed the mark, and one in a session of its own whose starter ended before we saw it, if the mark can't be read. That is so for Apple's own programs, such as `nc`, because macOS hides their environment, and for what a command of our own tools leaves behind in another session, because commands have no mark. Only a [sandbox](later.md#a-sandbox-for-commands) would change that. In any doubt a program is let in, so that your own app never is refused. A terminal of ours isn't meant by it: there you type. The look takes 0.3 to 0.5 thousandths of a second for each connection, and only while such a program runs.
 - **Stop during the start** ends the program if no session exists yet. Nothing is lost then, because nothing was said.
+- **Stop at any other moment** tells the harness to stop, whatever we are doing: handing over a message, answering a question, catching up after a lost connection. Its program is kept for the next message only if it confirmed that it ended. A failed turn of OpenCode is treated in the same way. Until December 2026 a Stop that cut off a request to OpenCode's server let OpenCode work on unseen. `packages/e2e/stop_tests.blood` stops the pretend harnesses at each of these moments: a test writes into `.hold` which request gets no answer (`packages/mock_harness/hold.blood`).
+- **An added message is there once after a Stop.** If the model had it, it stays in the reply. Otherwise it waits in the queue. OpenCode's inbox and its list of messages say which. Codex says when the model gets it.
 
 **Claude Code** is in the same package: `claude.blood` reads its messages and questions, `claude_turn.blood` runs a turn, `ask.blood` is the hook and its socket, and `project_files.blood` finds what a project brings. `bloodyharness-server ask` is the hook program.
 

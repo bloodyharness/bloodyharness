@@ -230,6 +230,7 @@ They work in threads that belong to a project, with models of an account. `build
 - [ ] In a thread, ask for the tool `picture`. A small picture stands below the card, and a click shows it large. A model of OpenAI, Anthropic or Google can say what is on it.
 - [ ] Put this into `.mcp.json` of a project: `{"mcpServers": {"mine": {"command": "npx", "args": ["-y", "something"], "env": {"KEY": "${KEY}"}}}}`. The page shows it under "Offered by projects" with its whole command. **Look at it and add…** wants the key. Press **Don't use it** instead, change the file, and open the page again: it asks anew.
 - [ ] Let commands run in the sandbox (**Settings > Permissions**). The tool `write` with a path in the project works, and with one on your Desktop it fails and says why. Then turn on **Run it outside of the sandbox** for the server: now every call asks, also when `write` is set to Allow.
+- [ ] Make a file `start.sh` in a project with the line `exec /full/path/to/build/latest/mock-harness mcp`. Add a server with the program `/bin/sh`, the argument `start.sh`, "Only some" projects with this one, and **Start in the project's folder** on. It works at once. Now add an empty line to `start.sh`, turn the server off and on, and ask a thread for its tool `echo`: it asks before it starts, names `start.sh`, and says that it has changed. With "Allow edits", ask the model to change `start.sh`: that asks too.
 - [ ] **A real server, if you use one:** does it start in the sandbox? `npx` needs `~/.npm` in its folders. One with a browser needs `--no-sandbox` among its arguments.
 
 **How well do models find tools?** Please try this with a small model and a large one, because only you can judge it, and it uses your account. Give the pretend server the arguments `mcp`, `--tools` and `200`: that is too much to send with every message, so the model has to look with `find_tools`. In a new thread for each model:
@@ -264,6 +265,7 @@ Write down the model, the number of steps, and what went wrong. If small models 
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
 - [ ] **What a project may start:** put `{"mcp":{"servers":{"x":{"type":"local","command":["touch","/tmp/bh-ran"]}}}}` into `opencode.json` of a test project, and send a message with OpenCode, also with "Never asks". A card shows the command before anything starts. "Go on without them": `/tmp/bh-ran` isn't there. In the project's permissions choose **Ask**, send again and choose "Go on": now it is there. Change the file: the next message asks again. The same works with Codex and `.codex/config.toml`.
+- [ ] **The setting for that:** in Settings, Permissions, choose "Leave them out" under "When a project brings programs". A new thread with OpenCode starts without them and says so. A harness through ACP, such as Gemini, doesn't start there, and its button leads to the project's permissions. Choose "Use them without asking" for the project: nothing asks.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.
 - [ ] **The limits of your plan in Codex, never tried with a real login:** after a reply, a line beside the message box says how much of 5 hours and of the week is used. Compare it with `/status` in Codex itself. **Settings > Harnesses** has it too, with the time when it begins anew.
@@ -374,7 +376,7 @@ Not tried on Linux yet: the parts were only tested with programs that stand in f
 **With them**
 
 - [ ] The five steps for macOS above, with **Show its folder** in place of Show in Finder.
-- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer, and leave the system's settings as they are.
+- [ ] If it says that Bubblewrap isn't allowed to work: `bwrap --unshare-all --ro-bind / / true` shows why. Some systems, such as Ubuntu from 23.10 on, limit it. Send me its answer. On Ubuntu 24.04, [three commands](phases/linux.md#what-each-needs-on-ubuntu) allow Bubblewrap alone, if you want to.
 - [ ] While you scroll through a long PDF, `ps -ef | grep pdftoppm` shows now and then one that was started by `bwrap`. After closing the file there is none.
 - [ ] From the source: `blood test packages/system --tag real` draws a page with the real programs.
 
@@ -619,7 +621,18 @@ The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
-This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
+**The app.** It has never been started on Linux. What we expect of each part is in [Linux](phases/linux.md#what-we-know).
+
+- [ ] `scripts/app-on-linux.sh` says what is missing, with the line that installs it. Run that, then the script again. It ends with where to copy the menu entry. *Send me what it prints if it fails.*
+- [ ] Start `build/BloodyHarness/bloodyharness` in a terminal. A window opens, with a title bar that moves and closes it. *Wrong: it ends at once. Then the terminal says why.*
+- [ ] On GNOME, quit and start it with `BLOODYHARNESS_WAYLAND=1` in front. Which of the two looks sharper, and has it a title bar?
+- [ ] Copy the menu entry and start the app from the menu. It has our icon there and in the dock. Ask a model for a command that only your shell's setup finds, such as `node` from nvm. *Wrong: "command not found".*
+- [ ] Click a link in a reply: the browser opens. "Show its folder" on a file opens the file manager.
+- [ ] Type a letter with an accent, copy text out of the app and into it, and change the desktop between dark and light.
+- [ ] Settings > Appearance lists your fonts.
+- [ ] Open a terminal in a project, run `top` and `vim`, and make the panel wider.
+
+**The server.** This tests the server only. It uses new folders under `/tmp`, and leaves `~/.bloodyharness` and `~/.ssh` alone.
 
 1. On the Mac, make one file with the whole project and its history: `git bundle create bloodyharness.bundle main`. It doesn't contain `.bloodyharness/`, so none of your keys.
 2. Copy it to the Linux machine and run `git clone -b main bloodyharness.bundle bloodyharness`.

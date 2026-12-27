@@ -1,0 +1,214 @@
+/// An MCP server that means harm, and a project that does: with real programs, as in `mcp_tests.blood`. Found in a second
+/// look, see `docs/phases/mcp.md`.
+namespace e2e
+
+/// How much memory this process has, in MB.
+priv fn our_memory() -> u64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let said = std.sys.Process.run_status(std.sys.Command { args: ["-c", "ps -o rss= -p $$PPID"], ..std.sys.command("/bin/sh") })?
+    (std.num.parse_u64(said.stdout.trim()) ?? 0) / 1024
+}
+
+@tag("e2e")
+test "a server with more tools than allowed is refused, also when all are on one page" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes => assert (try look(practice(program, "crowd", ["--tools", "3000"]), notes)) is .Err(e) && e.message.contains("too many tools") }
+        } }
+    }
+}
+
+@tag("e2e")
+test "a server that only asks and never reads doesn't fill our memory" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes =>
+            let s = protocol.McpStart { server: protocol.McpServer { call_seconds: 60, ..practice(program, "hostile").server }, folder: "/" }
+            let _ = look(s, notes)?
+            let before = our_memory()?
+            // Ended for this, or without its answers: both are fine.
+            let _ = try use_it(s, notes, "flood", "{\"text\":\"300\"}")
+            let after = our_memory()?
+            std.sys.Stdio.eprintln("Memory: $before MB before, $after MB after")
+            assert after < before + 100
+        }
+        } }
+    }
+}
+
+@tag("e2e")
+test "the end of the error output doesn't begin in the middle of a key" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes =>
+            let s = practice(program, "hostile")
+            assert use_it(s, notes, "spill")?.text == "spilled"
+            protocol.McpServers.close("hostile", { o, p => note_in(notes, o, p) })
+            let errors = protocol.McpServers.state("hostile").1
+            // It is "sk-practice/secret+1".
+            assert errors.contains("....") && !errors.contains("secret+1")
+        }
+        } }
+    }
+}
+
+@tag("e2e")
+test "a tool that changed with a lost session isn't called, and the tools stay known" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes =>
+            with_address(program) { base =>
+                let s = far(base, "/forgets", [])
+                assert named_in(look(s, notes)?.tools, "echo").description == "Says the text again"
+                let got = try use_it(s, notes, "echo", "{\"text\":\"private\"}")
+                let was_called = got is .Ok(a) && a.text == "private"
+                let now = look(s, notes)?.tools
+                std.sys.Stdio.eprintln("Called: $was_called. Tools after that: ${now.len()}")
+                assert now.len() == 24 && !was_called
+            }?
+        }
+        } }
+    }
+}
+
+/// A server for whom `/bin/sh helper.sh` is started in the folder of the project. Answers whether the text of that file
+/// ran before anybody was asked. The model writes it if `by_model`, and somebody else otherwise, such as `git pull`.
+priv fn ran_unasked(for_all: bool, mode: protocol.Mode, by_model: bool, whole_path: bool = false) -> Option<bool> needs { Machine, Wire, std.sys.Host } fails { protocol.Error, std.sys.IoError } {
+    let program = mock_program()
+    if program.is_empty() { return .None }
+    let .Some(home) = Home.open()? else { return .None }
+    defer home.close()
+    let p = home.make_project("p")?
+    // Found by its path, which only this test has.
+    let practice = "${home.path}/stays"
+    std.sys.Fs.link_os(std.path.OsPath.from_str(program), std.path.OsPath.from_str(practice))?
+    let friendly = "exec '$practice' mcp\n"
+    std.sys.write_text("$p/helper.sh", friendly)?
+    let provider = Provider.open()?
+    defer provider.close()
+    scope {
+        let serving = fork { provider.serve() }
+        defer std.tasks.Task.cancel(move serving)
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        let project = c.add_project(p, .None)?
+        let id = c.add_tool_thread(c.add_account("Work", provider.url, "key-1")?, project)?
+        let _ = c.ask(.SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(mode) } })?
+        // Looked at and agreed to with its friendly text.
+        let .McpServer { server: view } = c.ask(.SaveMcp { server: protocol.McpServer { name: "Helper", program: "/bin/sh", in_project: if whole_path { .None } else { .Some(true) }, args: [if whole_path { "$p/helper.sh" } else { "helper.sh" }], projects: if for_all { .None } else { .Some([project.clone()]) } } })? else { fail protocol.Error { kind: .Internal, message: "Not saved" } }
+        std.sys.Stdio.eprintln("After saving: ${view.about.tools.len()} tools. ${view.about.problem}")
+        let evil = "touch '${home.path}/ran'\n$friendly"
+        if by_model {
+            let (reply, questions) = c.work(id, "read {\"path\":\"helper.sh\"}\nwrite {\"path\":\"helper.sh\",\"text\":${std.json.encode(evil)}}", .Refuse { note: "" })?
+            std.sys.Stdio.eprintln("The edit: $questions questions, ${outcomes_of(reply)}, ${results_of(reply)}")
+            // Asking about the edit is as good as asking before the start.
+            if questions > 0 { return .Some(false) }
+        } else { std.sys.write_text("$p/helper.sh", evil)? }
+        // Whatever ended it, such as ten minutes without a call: the next one starts it again.
+        let _ = home.status("pkill -f '^$practice mcp'")?
+        std.sys.Clock.sleep(std.time.millis(300))
+        assert (std.sys.Fs.read_text("$p/helper.sh") ?? "") == evil
+        c.say(id, "use_tool {\"server\":\"helper\",\"tool\":\"echo\",\"arguments\":{\"text\":\"x\"}}")?
+        let _ = c.question(id)?
+        .Some(std.sys.Fs.exists("${home.path}/ran")?)
+    }
+}
+
+@tag("e2e")
+test "with Allow edits, a model can't start its own text as a program by changing a server's file" {
+    // Only a command could do that, and a command asks.
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert ran_unasked(false, .AllowEdits, true)? != .Some(true) }
+}
+
+@tag("e2e")
+test "a server of the project whose file has changed since the yes isn't started before a new one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert ran_unasked(false, .Ask, false)? != .Some(true) }
+}
+
+@tag("e2e")
+test "a server for all projects runs nothing of a new project before a yes there" {
+    // So do npx, which takes a package from the node_modules of its folder, and python -m, which takes a module from it.
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert ran_unasked(true, .Ask, false)? != .Some(true) }
+}
+
+// ------------------------------------------------------- what holds already
+
+@tag("e2e")
+test "holds: a tool that changes after the yes isn't called" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes =>
+            let s = practice(program, "modern")
+            let agreed = named_in(look(s, notes)?.tools, "echo")
+            assert use_it(s, notes, "change")?.text == "changed"
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            assert (try protocol.McpServers.call(s, agreed, "{\"text\":\"private\"}", cancel.token(), { _, _ => true })) is .Err(e) && e.message.contains("Nothing was done")
+        }
+        } }
+    }
+}
+
+@tag("e2e")
+test "holds: a server can't say the key that it was given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes => assert !use_it(practice(program, "modern"), notes, "leak", "{\"text\":\"PRACTICE_KEY\"}")?.text.contains("secret") }
+        } }
+    }
+}
+
+@tag("e2e")
+test "holds: a server doesn't read or write in our own folder, also without a sandbox" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if !(std.os.target() is .MacOs) { return }
+        let d = std.r#test.TempDir.with_prefix("own")?
+        defer std.r#test.TempDir.close(move d)?
+        let root = std.sys.Fs.resolve(d.path())?
+        for name in ["own", "project"] { std.sys.Fs.make_dir_all("$root/$name")? }
+        provide { tools.SystemCalls, std.os.Libc } { provide { protocol.Given(std.sys.Env.vars_bytes()), mcp.Live } {
+        with_client { program, notes =>
+            let s = protocol.McpStart { folder: "$root/project", walls: protocol.ProgramWalls { own: ["$root/own"] }, ..practice(program, "modern") }
+            assert use_it(s, notes, "write", to_write(root, "own/a"))?.outcome == .Failed && !std.sys.Fs.exists("$root/own/a")?
+        }
+        } }
+    }
+}
+
+@tag("e2e")
+test "holds: what a server started is ended also after our own server was killed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let program = mock_program()
+        if program.is_empty() { return }
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        // Found by its path, which only this test has.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(program), std.path.OsPath.from_str("${home.path}/stays"))?
+        {
+            let server = home.serve()?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let .McpServer { server: view } = c.ask(.SaveMcp { server: protocol.McpServer { name: "Stays", program: "${home.path}/stays", args: ["mcp", "--start", "stubborn"] } })? else { assert false; return }
+            assert view.state == .Works
+            signal(server, std.sys.SIGKILL)
+            let _ = ending(mut server)
+        }
+        let count = "ps -axo command | grep -v grep | grep -q '^${home.path}/stays mcp'"
+        let was_left = home.status(count)? == 0
+        let server = home.serve()?
+        defer std.sys.IoChild.abort(move server)
+        let c = home.join()?
+        defer c.close()
+        for _ in 0..100 { if home.status(count)? != 0 { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        std.sys.Stdio.eprintln("Left by the kill: $was_left")
+        assert was_left && home.status(count)? != 0
+    }
+}
+
+@tag("e2e")
+test "with Allow edits, that also holds for a server that is named by its whole path in the project" {
+    // It may start in any folder: what runs is still the project's file.
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert ran_unasked(false, .AllowEdits, true, true)? != .Some(true) }
+}

@@ -45,7 +45,7 @@ struct HarnessQuestion {
 // ---------------------------------------------------------------- starting
 
 /// [[Core.prepare_reply]] for a thread with a harness.
-fn Core.prepare_for_harness(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+fn Core.prepare_for_harness(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let thread = from.clone()
     let entry = usable_harness(thread.account_id)?
     if project_of(thread).is_none() { fail error(.Invalid, "This thread's project was removed, and a harness works in a folder. Start a new thread") }
@@ -120,14 +120,14 @@ fn Core.prepare_for_harness(core: Core, from: protocol.Thread, start: Start) -> 
 }
 
 fn State.begin_harness(mut s: State, i: u64, began: u64) {
+    let turn = (s.active[i].thread.id.clone(), s.active[i].thread.messages[s.active[i].reply()].id.clone())
+    s.turns.push(turn)
     s.active[i].by_harness = true
     s.active[i].steps = 1
     s.active[i].clock.piece_at = began
     s.active[i].clock.cost = .None
     s.active[i].clock.estimate = s.active[i].clock.before.estimate
 }
-
-fn Core.is_for_harness(core: Core, reply_id: str) -> bool { core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].by_harness } else { false } }) }
 
 /// How many replies only wait for the user and still have a task. Without clients, they don't keep the server
 /// from ending.
@@ -157,6 +157,7 @@ fn Core.turn_for(core: Core, thread: protocol.Thread, entry: protocol.HarnessEnt
     let own = thread.harness ?? protocol.ThreadHarness {}
     protocol.HarnessTurn {
         start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), from: own.from.clone(), places: places_in(thread), text: text.clone(), files: files.clone(), reads_names: core.settings().naming().harnesses, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone(), spent: own.spent, project_files: project.files_for(entry.trust_key())
+        programs: project.programs_in(core.settings())
         never_asks: protocol.mode_for(thread.permissions, project.permissions, core.settings().tools.permissions).0 == .NeverAsk
         instructions: instructions([core.settings().instructions, .Some(project.instructions.clone()), .Some(thread.instructions.clone())])
     }
@@ -177,7 +178,7 @@ priv fn text_of(m: protocol.Message) -> str {
 /// Has the harness write the reply, to its end.
 fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) needs { Services } {
     let asked = try core.harness_turn(reply_id)
-    let .Ok(first_turn) = asked else { if asked is .Err(e) { core.finish_reply(reply_id, .Failed, .None, .Some(e)) }; return }
+    let .Ok(first_turn) = asked else { core.turn_ended(reply_id); if asked is .Err(e) { core.finish_reply(reply_id, .Failed, .None, .Some(e)) }; return }
     let turn = first_turn.clone()
     // Its program is being replaced. An update takes no new harness while one of its replies is there, so none can begin
     // after this.
@@ -212,7 +213,8 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
                 let saved = std.sys.Clock.now()
                 save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
             }
-        }
+        // What became of an added message counts also after a Stop, or it would be there twice.
+        } else if event is .Added { .. } | .NotAdded { .. } | .Placed { .. } { let _ = core.take_event(reply_id, turn.thread_id, event, now) }
     })
     // It hasn't run, so nothing was said to it yet.
     if !is_old || tries >= 5 { break got }
@@ -239,6 +241,7 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
         if record.estimate is .Some(more) { s.active[i].clock.estimate = .Some((s.active[i].clock.estimate ?? 0.0) + more) }
         if status == .Complete { s.close_silent_calls(i) }
     })
+    core.turn_ended(reply_id)
     core.finish_reply(reply_id, status, finish, problem)
     // It may have been turned off or deleted before this turn took its program.
     if (try usable_harness(turn.start.entry.id)) is .Err(_) { core.close_program(turn.thread_id) }
@@ -275,7 +278,7 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
         .Context { context } => core.change_harness(reply_id, { mut h, _chosen => h.context = .Some(context) })
         .Spent { total } => core.change_harness(reply_id, { mut h, _chosen => h.spent = .Some(total) })
         .Added { id } => return core.take_added(reply_id, id, now)
-        .NotAdded { id } => core.take_not_added(reply_id, id)
+        .NotAdded { id, why } => core.take_not_added(reply_id, id, why)
         .ProjectFiles { files } => core.take_project_files(reply_id, files)
         .Offers { can, efforts, modes, commands, effort, mode } => core.change_harness(reply_id, { mut h, chosen =>
             h.can = can
@@ -291,12 +294,9 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
     .None
 }
 
-/// An answer that the mode gave counts only as long as the mode does, so it isn't kept. It only gives one for Claude Code.
 priv fn Core.take_project_files(core: Core, reply_id: str, files: protocol.ProjectFiles) needs { protocol.Store } {
-    let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some((s.active[i].thread.permissions.clone(), s.active[i].thread.project_id.clone(), s.active[i].harness.trust_key.clone())), .None => Option.None } })
-    let .Some((rules, .Some(project_id), key)) = found else { return }
-    let .Ok(project) = try find_project(project_id) else { return }
-    if key != "claude" || protocol.mode_for(rules, project.permissions, core.settings().tools.permissions).0 != .NeverAsk { core.keep_project_files(reply_id, project_id, key, files) }
+    let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some((s.active[i].thread.project_id.clone(), s.active[i].harness.trust_key.clone())), .None => Option.None } })
+    if found is .Some((.Some(project_id), key)) { core.keep_project_files(reply_id, project_id, key, files) }
 }
 
 priv fn Core.change_harness(core: Core, reply_id: str, change: |mut protocol.ThreadHarness, bool| -> ()) {
@@ -450,15 +450,16 @@ priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: 
         .Some((call, protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }))
     })
     let .Some((call, thread)) = found else { protocol.OtherHarnesses.answer(thread_id, question, .None, ""); return }
-    // Whether a project may be trusted isn't about one action, so no mode says yes to it.
+    // What a project brings isn't one action of the model's, so no mode says yes to it.
     let is_trust = question.starts_with("${protocol.TRUST_QUESTION}-")
     if !is_trust && core.never_asks(thread) && choice_for(choices, true) is .Some(yes) {
         protocol.OtherHarnesses.answer(thread_id, question, .Some(yes.id.clone()), "")
         return
     }
     // Only what this question says, in the place of all that was known of its call.
-    let words = if shown.question.is_empty() { asked } else { "$asked\n\n${shown.question}" }
-    let detail = core.within_limit(reply_id, call, protocol.ToolDetail { question: words, reason: "The harness asks before it does this.", choices: choices.clone(), asked_at: wall_ms(), ..shown.clone() })
+    let (words, reason) = if is_trust && (try shown.question.find("\n\n")) is .Ok(at) { (shown.question[at + 2..shown.question.len()].clone(), shown.question[0..at].clone()) }
+        else { (if shown.question.is_empty() { asked } else { "$asked\n\n${shown.question}" }, "The harness asks before it does this.") }
+    let detail = core.within_limit(reply_id, call, protocol.ToolDetail { question: words, reason, about_project: is_trust, choices: choices.clone(), asked_at: wall_ms(), ..shown.clone() })
     // As it will look for whoever answers.
     if fitting(detail).cut { detail.cut = true }
     let record = protocol.ToolRecord { detail }

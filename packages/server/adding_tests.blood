@@ -2,7 +2,7 @@
 namespace server
 
 /// A turn waits for something to be added, and takes it, unless it begins with `no`. With `hold` it is never settled,
-/// and with `fail` the turn fails after it was taken.
+/// and with `fail` the turn fails after it was taken. It refuses what begins with `refused`.
 layer Steered(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
     fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
         if !note(.Runs { record: protocol.CommandRecord { session: 4000000, started: "then" } }) { fail error(.Storage, "not noted") }
@@ -13,6 +13,7 @@ layer Steered(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.
             if cancel.wait_timeout(1000000) { return protocol.HarnessEnding { finish: .Cancelled } }
             for (id, text) in std.sync.Shared.with_mutex(adds, { mut a => std.mem.take(mut a) }) {
                 if text.starts_with("hold") { continue }
+                if text.starts_with("refused") { on_event(.NotAdded { id: id.clone(), why: .Some("not now") }); continue }
                 if text.starts_with("no") { on_event(.NotAdded { id: id.clone() }); return protocol.HarnessEnding { finish: .Complete } }
                 on_event(.Added { id: id.clone() })
                 // A second word about it changes nothing.
@@ -93,6 +94,18 @@ test "a queued message goes into the running reply of a harness, once" {
             assert refused_with(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "own-3" })) == .Some(.Invalid)
             for own in ["own-3", "own-4"] { assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: own.clone() })) }
 
+            // Refused, which is said at the message until it is given again, changed, or the reply ends.
+            t.begins(b, id, "wait")
+            assert is_done(t.adds(b, id, "refused", "own-10"))
+            for _ in 0..5000 { if queue_words(t.open(b, id).0) == "refused" { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert t.open(b, id).0.queue.messages[0].refused == .Some("not now")
+            assert is_done(t.ask(b, .EditQueued { thread_id: id.clone(), queued_id: "own-10", text: "refused again" })) && t.open(b, id).0.queue.messages[0].refused.is_none()
+            assert is_done(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "own-10" }))
+            for _ in 0..5000 { if queue_words(t.open(b, id).0) == "refused again" { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert t.open(b, id).0.queue.messages[0].refused.is_some()
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_quiet(b, id).queue.messages[0].refused.is_none()
+            assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: "own-10" }))
+
             // What can't be added, and when.
             t.begins(b, id, "wait")
             assert refused_with(t.adds(b, id, "/review it", "own-5")) == .Some(.Invalid)
@@ -105,7 +118,7 @@ test "a queued message goes into the running reply of a harness, once" {
             assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: "own-9" }))
             // One with a slash that is no command.
             assert is_done(t.adds(b, id, "/tmp is full", "own-7"))
-            assert words(t.wait_quiet(b, id).messages[9]).ends_with("+/tmp is full After.")
+            assert words(t.wait_quiet(b, id).messages[11]).ends_with("+/tmp is full After.")
             t.begins(b, id, "deaf")
             assert refused_with(t.adds(b, id, "more", "own-8")) == .Some(.Invalid)
             assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && queue_words(t.wait_quiet(b, id)) == "more (paused)"
@@ -137,4 +150,38 @@ test "what was added to a reply that failed waits again when it is retried" {
             assert queue_words(t.wait_quiet(b, id)) == "fail now later (paused)"
         }?
     }
+}
+
+test "a Stop right after a harness's reply began doesn't wait for a turn that never came" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoServers, testkit.NoTools, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            for n in 0..300u64 {
+                let _ = t.send(b, .SendMessage { thread_id: id.clone(), text: "wait" })
+                // In the moment when it is there, before its task has looked at it.
+                let until = std.sys.Clock.now() + 2000000000
+                while std.sys.Clock.now() < until && !b.core.halt(id) { }
+                let stop = t.send(b, .StopReply { thread_id: id.clone() })
+                let from = std.sys.Clock.now()
+                assert t.wait(b, { o => answered(o, stop) })
+                while b.core.state.with({ mut s => s.find(id).is_some() }) { assert std.sys.Clock.now() - from < 3000000000 || b.is_stuck(n); std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+                if n % 10 == 0 { t.log = [] }
+            }
+        }?
+    }
+}
+
+/// Says why a Stop isn't over yet. Always false.
+priv fn Bench.is_stuck(b: Bench, n: u64) -> bool needs { std.sys.Stdio } {
+    let how = b.core.state.with({ mut s => "Round $n: turns ${s.turns}, halted ${[(a.halted, a.ended) for a in s.active]}, streams ${s.streams}, jobs ${s.jobs.len()}, starts ${s.starts}, later ${[(l.begun, l.work.is_some(), l.until) for l in s.later]}, locks ${[l.users for l in s.locks]}" })
+    std.sys.Stdio.eprintln(how)
+    false
 }

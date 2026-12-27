@@ -13,10 +13,12 @@ priv const MOST_PROGRAMS: u64 = 16
 /// So many ends in so much time, and it isn't started any more.
 priv const MOST_ENDS: u64 = 3
 priv const ENDS_WITHIN: u64 = 60 * SECOND
+/// So many bytes of answers to its own questions may wait for it to read them.
+priv const MOST_OWED: u64 = 1048576
 /// How often to note what a program has started.
 priv const NOTE_NS: u64 = 5 * SECOND
 
-bundle Runs = { tools.SystemCalls, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+bundle Runs = { protocol.Variables, tools.SystemCalls, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks }
 
 @derive(Copy, Eq)
 enum Phase { Starting, Ready, Gone }
@@ -44,6 +46,8 @@ struct Talk {
     answers: Map<u64, Got> = Map.new()
     /// How often a call has reported progress.
     moved: Map<u64, u64> = Map.new()
+    /// How many bytes of answers to its own questions it hasn't read yet.
+    owed: u64 = 0
     /// Who uses it now, and since when nobody does.
     users: u64 = 0
     since: u64 = 0
@@ -98,10 +102,12 @@ fn program_after(left: Option<protocol.CommandRecord>) -> protocol.HarnessProgra
 fn start_held(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart, variables: Vec<std.sys.EnvEntryBytes>, note: |str, protocol.HarnessProgram| -> bool) needs { Runs } fails { protocol.Error } {
     let s = start.server
     let environment = environment_for(variables, s)
-    let path = tools.find_program(s.program, environment)?
+    let path = try { tools.find_program(s.program, environment)? } catch { e => fail problem(e.kind, if e.kind == .NotFound && protocol.Variables.missed() is .Some(why) { "${e.message}. $why" } else { e.message.clone() }) }
     // Fails when it can't be held as it should be. Then it isn't started at all.
     let walls = try { tools.walls_for(start.walls, start.folder, variables)? } catch { e => fail problem(e.kind, "${s.name}: ${e.message}") }
     walls.fit(mut environment)
+    let folder = if start.starts_in.is_empty() { walls.folder.clone() } else { start.starts_in.clone() }
+    if !start.starts_in.is_empty() && !(std.sys.Fs.exists(folder) ?? false) { if (try std.sys.Fs.make_dir_all(folder)) is .Err(e) { tools.clear_walls(walls.temporary); fail problem(.Storage, "${s.name} has no folder to start in: ${e.kind.message()}") } }
     // The user's own choice counts more.
     for v in s.variables { if v.name == "TMPDIR" && value_of(v) is .Some(theirs) { environment.retain({ e => !e.starts_with("TMPDIR=") }); environment.push("TMPDIR=$theirs") } }
     let owner = owner_of(serial)
@@ -112,7 +118,7 @@ fn start_held(pool: std.sync.Mutex<Pool>, serial: u64, start: protocol.McpStart,
         more.append_cloned(s.args)
         (walls.before[0].clone(), more)
     }
-    let started = try { tools.start_program(first, all, walls.folder, environment, { record => note(owner, .Runs { record: record.clone() }) }, walls.temporary)? } catch { e => { tools.clear_walls(walls.temporary); fail problem(.Provider, "${s.name} can't be started: ${e.kind.message()}") } }
+    let started = try { tools.start_program(first, all, folder, environment, { record => note(owner, .Runs { record: record.clone() }) }, walls.temporary)? } catch { e => { tools.clear_walls(walls.temporary); fail problem(.Provider, "${s.name} can't be started: ${e.kind.message()}") } }
     let .Some(program) = move started else { tools.clear_walls(walls.temporary); fail problem(.Storage, "${s.name} wasn't started, because our server couldn't note it") }
     let held = Held { serial, server_id: s.id.clone(), secrets: secrets_of(s), temporary: walls.temporary.clone(), program: move program, noted_at: std.sys.Clock.now() }
     pool.with({ mut p => p.programs.push_linear(move held) })
@@ -164,6 +170,7 @@ fn look_at(pool: std.sync.Mutex<Pool>, serial: u64, wait_ns: u64, note: |str, pr
         if count == 0 { break }
         h.output.consume(count)
     }
+    let has_read_all = h.output.is_empty()
     let state = h.program.read(mut h.input, wait_ns)
     let said: Vec<Heard> = []
     let from = 0u64
@@ -186,8 +193,10 @@ fn look_at(pool: std.sync.Mutex<Pool>, serial: u64, wait_ns: u64, note: |str, pr
     let back = pool.with({ mut p =>
         let at = p.find(serial)
         if at is .Some(i) {
+            if has_read_all { p.talks[i].owed = 0 }
             for one in said { p.talks[i].take(one) }
-            if why is .Some(text) {
+            if why.is_none() && p.talks[i].phase == .Gone { why = .Some(p.talks[i].why.clone()); p.note_end(server_id, now) }
+            else if why is .Some(text) {
                 // One that is starting may have to be asked in another way, which is no failure of its own.
                 if p.talks[i].phase == .Ready { p.note_end(server_id, now) }
                 p.talks[i].phase = .Gone
@@ -209,12 +218,17 @@ priv fn ending_of(outcome: Option<tools.Outcome>, errors: str) -> str {
     match outcome { .Some(.Exited { code }) => "It ended with status $code", .Some(.Killed { signal }) => "It was ended by signal $signal", _ => "It ended" }
 }
 
-priv fn Talk.take(mut t: Talk, heard: Heard) {
+fn Talk.take(mut t: Talk, heard: Heard) {
     match heard {
         .Answer { id, got } => if t.waiting.remove(id) { t.answers.insert(id, got.clone()) }
-        .Progress { token } => t.moved.insert(token, (t.moved.lookup(token) ?? 0) + 1)
+        .Progress { token } => if t.waiting.contains(token) { t.moved.insert(token, (t.moved.lookup(token) ?? 0) + 1) }
         .ToolsChanged => t.stale = true
-        .Asks { answer } => t.unsent.push(answer.clone())
+        .Asks { answer } => {
+            t.owed += answer.len()
+            if t.owed <= MOST_OWED { t.unsent.push(answer.clone()); return }
+            t.phase = .Gone
+            t.why = "It asks again and again without reading the answers, so it was ended"
+        }
         .Other => ()
         .Nonsense => t.other_lines += 1
     }

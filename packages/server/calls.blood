@@ -86,7 +86,7 @@ fn Core.handle_call(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks
 }
 
 /// The plan that the user agreed to, with what counts as secret by now: they can have added to that since it asked.
-priv fn Core.answered_plan(core: Core, reply_id: str, call_id: str, asked: Asking) -> Judgement needs { protocol.Store } {
+priv fn Core.answered_plan(core: Core, reply_id: str, call_id: str, asked: Asking) -> Judgement needs { protocol.Store, protocol.McpServers, std.sys.Fs } {
     let .Some(thread) = core.thread_of(reply_id) else { return .Leave }
     let now = try { core.place(core.levels(thread)?, thread.seen, call_id)? }
     match now {
@@ -146,6 +146,7 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall, cancel: std.tasks.
         let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
         let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut, sandbox: in_sandbox(plan), mcp: of_server }
         let earlier = core.asked_before(reply_id, thread.id, call.id)
+        if decision.rule == .Allow && !plan.starts.is_empty() { decision = protocol.Decision { rule: .Ask, ..decision } }
         let must_ask = decision.rule == .Allow && earlier is .Some((waits, _)) && !allowed_since(waits, before.thread, before.project.permissions, before.tools.permissions, plan.action)
         break match if must_ask { protocol.Rule.Ask } else { decision.rule } {
             .Allow => .Run { plan, detail }
@@ -205,14 +206,15 @@ priv fn Core.wait_for_answer(core: Core, reply_id: str, call_id: str, plan: prot
 /// Where a call happens and what is secret there. In the mode that never asks, the user has chosen that
 /// nothing is held back either, except the keys of accounts. Rules of one's own that allow everything don't say that: each answer to a
 /// question can add one. See decision 0013. In a sandbox, logins and our own folder are held back all the same.
-fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store } fails { protocol.Error } {
+fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store, protocol.McpServers, std.sys.Fs } fails { protocol.Error } {
     let place = protocol.ToolPlace {
         root: l.project.path.clone(), folder: l.project.folder.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
         outside: protocol.rule_for(l.thread, l.project.permissions, l.tools.permissions, .Outside).rule != .Never
     }
+    place.started = started_in(l.project, core.folders.home)
     let box = protocol.sandbox_for(l.thread, l.project.permissions, l.tools.permissions)
     // It stays in every mode: what a command can do isn't a question.
-    if box.on { place.sandbox = .Some(protocol.ToolSandbox { reach: box.reach, own: core.folders.own.clone(), unreadable: if box.keep_logins { logins(l.tools.secret_files) } else { [] } }) }
+    if box.on { place.sandbox = .Some(protocol.ToolSandbox { reach: box.reach, started: place.started.clone(), own: core.folders.own.clone(), unreadable: if box.keep_logins { logins(l.tools.secret_files) } else { [] } }) }
     let is_free = protocol.mode_for(l.thread, l.project.permissions, l.tools.permissions).0 == .NeverAsk
     // The accounts' own keys are held back in every mode.
     let keys: Vec<str> = []
@@ -286,6 +288,7 @@ priv fn in_sandbox(plan: protocol.ToolPlan) -> Option<bool> {
 priv fn reason_for(d: protocol.Decision, plan: protocol.ToolPlan) -> str {
     if plan.action is .CommandOutside { .. } { return "This would run outside of the sandbox, where a command can do anything that you can." }
     if plan.action is .Mcp { outside: true, .. } { return "This server isn't in the sandbox that commands have here, so each of its calls asks. It does whatever its server does with it." }
+    if !plan.starts.is_empty() { return "This first starts a program that comes from a project or runs files of one." }
     let what = if plan.action is .Mcp { .. } { "Tools of MCP servers ask first. This one does whatever its server does with it" } else { match d.name {
         .Read => "Reading files asks first"
         .ReadSecret => "This file may hold secrets"
@@ -392,6 +395,7 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
             let .Some(a) = s.active[i].asking.clone() else { continue }
             let .Some(p) = projects.find({ p => thread.project_id == .Some(p.id.clone()) }) else { continue }
             if protocol.decide(s.active[i].thread.permissions, p.permissions, settings, a.plan.action, a.plan.outside).rule != .Allow { continue }
+            if !a.plan.starts.is_empty() { continue }
             if s.active[i].asked.any({ q => q.call == a.call && q.waits.again && !allowed_since(q.waits, s.active[i].thread.permissions, p.permissions, settings, a.plan.action) }) { continue }
             s.active[i].asking = .None
             s.go_on(i, a.call, now)
@@ -421,6 +425,8 @@ priv fn allow_like(mut level: protocol.Permissions, levels: Levels, action: prot
         return
     }
     if action is .Mcp { server, tool, mark, .. } {
+        // Nobody has seen yet what the tool is.
+        if mark.is_empty() { return }
         if protocol.decide(levels.thread, levels.project.permissions, levels.tools.permissions, action, outside).rule != .Allow { level.set_mcp(server, tool, .Some(.Allow), mark); check_permissions(level)? }
         return
     }
@@ -535,7 +541,7 @@ fn Core.has_tools_at_work(core: Core) -> bool { core.state.with({ mut s => s.too
 
 /// Adds the result of a call. False when the reply has ended, which also happens here if there is no room
 /// for the result.
-priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>, pictures: Vec<protocol.Attachment>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn Core.add_result(core: Core, reply_id: str, call_id: str, output: str, outcome: protocol.ToolOutcome, seen: Vec<protocol.SeenFile>, pictures: Vec<protocol.Attachment>) -> bool needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let part = protocol.Part { body: .ToolResult { id: call_id.clone(), output: output.clone(), outcome, cut: false, pictures: pictures.clone() } }
     let size = part_size(part)
     let now = std.sys.Clock.now()

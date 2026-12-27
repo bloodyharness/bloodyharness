@@ -1,20 +1,21 @@
 # Where we stopped
 
-Work goes on since the evening of 2026-12-25. This page holds the open problems.
+**Parked in the evening of 2026-12-27,** with everything that is finished in `main` and in `build/latest`. This page holds what comes next and the open problems.
 
 ## Next, in this order
 
-As of 2026-12-27, in the afternoon. Joined for the next release: "Add to this reply" with OpenCode and Codex ([harnesses](phases/harnesses.md)), the repairs from the second look at the [sandbox](phases/sandbox.md), and the first improvements from a [first look at the app](phases/first-look.md).
+1. **[MCP](phases/mcp.md)** for our own models, step 1: built, on the branch `wave31/mcp-repairs` (a78c335), not in `main`. A second look found many holes. All 23 of its tests pass now, but the reviewer hasn't read the last repairs. Begin with that: it joins `main` only after somebody who didn't write it says yes. The page on that branch says where it stopped. To decide: in "Never asks" a project's MCP servers start without a question, while harnesses still ask about what a project brings. The Linux server has 9.85 of 10 MB with it.
+2. **A smaller server,** needed before MCP leaves room for anything else: begun on `wave30/smaller` (ed3ef04), not yet on top of the MCP repairs. It saves 0.36 MB on Linux, and `--lto full` would save 0.45 MB more. The tests of the packages and end to end haven't run on that state.
+3. **Settings in four pages,** and adding files on Linux ([first look](phases/first-look.md), items 2 and 7).
+4. **One OpenCode program for each machine** ([harnesses](phases/harnesses.md)), as a setting that is off at first. Measured: it saves about 300 MB with 3 threads and 1.1 GB with 8.
+5. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.
+6. **To be tried with the real thing:** a Stop in the middle of a real OpenCode or Codex reply, the settings without Save in a real window, the app on a real Linux, a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
-1. **A question before Codex and OpenCode run what a project names** ([harnesses](phases/harnesses.md)), as for Claude Code. Being tested. Until then, both run such programs without asking.
-2. **[MCP](phases/mcp.md)** for our own models, step 1: tools with text and pictures. Being built. Questions from a server and signing in with a browser follow.
-3. **The order of Settings** ([first look](phases/first-look.md)): four pages, everything counts at once, "Limits…", the same switches, and adding files on Linux.
-4. **How fast the app is there.** Asking the login shell takes some 0.27 s, and macOS checks a new copy of the program at its first start for 0.35 to 0.6 s. Being worked on.
-5. **One OpenCode program for each machine**, as a setting that is off at first, if measuring shows that it saves enough.
-6. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+**Waits for the user's word:** a test that compares the old and the new way of removing a command's temporary folder. It makes and deletes folders of its own in the Mac's temporary folder. Until then the [sandbox](phases/sandbox.md) says "not measured" there.
 
 ## Open problems
 
+- **Tests that failed once and passed alone:** "a Codex that goes on after its reply shows as working, and Stop ends it", in a full run on the MCP branch on 2026-12-27. The cause isn't known.
 - **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
