@@ -15,7 +15,7 @@
 
 ## Open problems
 
-- **Tests that failed once and passed alone:** "a Codex that goes on after its reply shows as working, and Stop ends it", in a full run on the MCP branch on 2026-12-27. The cause isn't known.
+- **A late piece of Codex's old text can begin the next reply.** Text that comes before the new turn has an ID isn't compared with a turn, so what is left of the old one is taken for the new (`packages/harnesses/codex_turn.blood`, `Codex.pass_on` with an empty `g.turn`). It made "a Codex that goes on after its reply shows as working, and Stop ends it" fail once in a full run. Alone and with load it passed 48 of 48 times. With a practice Codex that sends one more piece just before it takes the new message, it fails each time. **The repair:** drop such text until the new turn is known.
 - **After a crash of the server during a command**, the next start now ends all of it on a Mac, also what is just being started. Two gaps remain. On Linux, a process that starts another one while it is being ended can leave that one running. And if the command's shell is already gone, the rest isn't recognised, only named in the call's result.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 - **HTTPS** brings the server to 18 to 19 MB of memory, close to the limit of 20 MB.
