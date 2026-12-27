@@ -13,8 +13,7 @@ priv const SANDBOX_PROGRAM: str = "/usr/bin/sandbox-exec"
 ///   in the project and in the command's own temporary folder are open. See [[Box]].
 /// - What we keep in the folders that all programs share is closed, whenever it was made: a harness reads its settings
 ///   from there and asks its questions through a socket in it. The names of all of these begin like that.
-/// - Git runs programs that its configuration names, and so would the user's next `git log`. The folder itself is
-///   closed too, or it could be renamed, changed and put back. What is in it stays open, for commits.
+/// - Git runs programs that its configuration names, and so would the user's next `git log`. See [[git_rule]].
 /// - Harnesses and editors start programs that a project names. See [[started_with_rule]].
 /// - `ps` belongs to root and changes the user, which can't be done in here. Outside it only shows what commands can
 ///   find out anyway.
@@ -27,10 +26,6 @@ priv const RULES: str = r#"(version 1)
   (require-all (subpath (param "THEIRS")) (regex #"/([bB][hH]|[bB][lL][oO][oO][dD][yY][hH][aA][rR][nN][eE][sS][sS])-")))
 (allow file-read* file-write* (subpath (param "TEMPORARY")) (subpath (param "CACHE")))
 (deny file-write* (literal (param "TEMPORARY")) (literal (param "CACHE")))
-(deny file-write* (literal (string-append (param "PROJECT") "/.git"))
-  (require-all (subpath (string-append (param "PROJECT") "/.git"))
-    (regex #"/\.[gG][iI][tT]/(.*/)?([cC][oO][nN][fF][iI][gG][^/]*|[cC][oO][mM][mM][oO][nN][dD][iI][rR]|[hH][oO][oO][kK][sS](/.*)?)$")
-    (require-not (regex #"/\.[gG][iI][tT]/(refs|logs|objects|rr-cache)/"))))
 (deny signal)
 (allow signal (target same-sandbox))
 (deny mach-priv-task-port)
@@ -38,6 +33,19 @@ priv const RULES: str = r#"(version 1)
 (deny lsopen appleevent-send user-preference-write)
 (allow process-exec* (literal "/bin/ps") (with no-sandbox))
 "#
+
+/// All that commits, branches, merges and fetching write right in `.git`, with their locks and an editor's copies. So
+/// what isn't here is closed, whatever it is called and even if Git learns to read it only later: `config`, `hooks`,
+/// `commondir`, and whole repositories in `modules` and `worktrees`.
+priv const GIT_FILES: str = "\\.?(HEAD|[A-Z]+_[A-Z_]+|index|sharedindex|next-index-[0-9]+|packed-refs|shallow|addp-hunk-edit|gc|gitk|fsmonitor--daemon)([.~][^/]*)?"
+priv const GIT_FOLDERS: str = "(objects|refs|reftable|logs|info|rr-cache|rebase-merge|rebase-apply|sequencer|lfs|fsmonitor--daemon)(/.*)?"
+
+/// The folder itself is closed too, or it could be renamed, changed and put back. A folder that was made elsewhere can
+/// be moved to a name, and nothing sees what is in it, so the names of whole folders count.
+priv fn git_rule(root: str) -> str {
+    let git = "${folders_before(root)}\\.[gG][iI][tT]"
+    "(deny file-write* (require-all (regex #\"$git(/.*)?$$\") (require-not (regex #\"$git/($GIT_FILES|$GIT_FOLDERS)$$\"))))\n"
+}
 
 priv const SOCKETS: str = r#"(allow network-outbound (remote unix-socket (subpath (param "PROJECT"))))
 (deny network-outbound (remote unix-socket (regex #"^/private/(tmp|var/folders/[^/]+/[^/]+/[^/]+)/([bB][hH]|[bB][lL][oO][oO][dD][yY][hH][aA][rR][nN][eE][sS][sS])-"))
@@ -96,7 +104,7 @@ fn find_box(name: str) -> Option<Box> needs { SystemCalls, std.sys.Fs } {
 }
 
 /// Nobody else can have made these folders: making one fails if it is there.
-priv fn make_box() -> Box needs { SystemCalls, std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+priv fn make_box() -> Box needs { SystemCalls, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
     for i in 0..20u64 {
         let name = std.bytes.of_str(BOX)
         name.push_hex((std.sys.Clock.now() + i) % 281474976710656, 12, .Lower)
@@ -117,21 +125,30 @@ priv fn make_box() -> Box needs { SystemCalls, std.sys.Fs, std.sys.Clock } fails
 }
 
 /// After the command and all that it started. Links in there aren't followed.
-fn remove_box(b: Box) needs { SystemCalls, std.sys.Fs } {
+fn remove_box(b: Box) needs { std.os.Libc, std.sys.Fs } {
     for folder in [b.temporary.clone(), b.cache.clone()] {
         if (try std.sys.Fs.remove_tree(folder)) is .Ok(_) || !(std.sys.Fs.exists(folder) ?? false) { continue }
-        open_folders(folder, 0)
+        open_folders(folder)
         std.sys.Fs.remove_tree(folder) ?? ()
     }
 }
 
-/// Some programs, such as Go, leave folders that nobody may write, and nothing in those can be removed.
-priv fn open_folders(path: str, depth: u64) needs { SystemCalls, std.sys.Fs } {
+/// Some programs, such as Go, leave folders that nobody may write, and nothing in those can be removed. A program that we
+/// lost sight of may still run and put links in their place, so this never goes by a path: only what was opened, without
+/// following a link, is changed. One that nobody may read can't be opened, and stays.
+priv fn open_folders(path: str) needs { std.os.Libc } {
+    let opened = try std.os.DirFd.open_dir_nofollow(path)
+    if move opened is .Ok(folder) { open_below(folder, 0); folder.close_quiet() }
+}
+
+priv fn open_below(folder: std.os.DirFd, depth: u64) needs { std.os.Libc } {
+    std.os.fchmod(folder.raw_fd(), 0o700) ?? ()
     if depth > 100 { return }
-    let name: Vec<u8> = [b for b in std.bytes.of_str(path)]
-    name.push(0)
-    let _ = SystemCalls.chmod(name, 0o700)
-    for e in std.sys.Fs.list(path) ?? [] { if e.kind is .Dir { open_folders(std.path.join(path, e.name), depth + 1) } }
+    for e in folder.list_dir() ?? [] {
+        if !(e.kind is .Dir) { continue }
+        let opened = try folder.open_dir_at_nofollow(e.name)
+        if move opened is .Ok(next) { open_below(next, depth + 1); next.close_quiet() }
+    }
 }
 
 /// `NAME=value` as the command gets them.
@@ -145,13 +162,15 @@ fn Box.fit(b: Box, mut environment: Vec<str>) {
 }
 
 /// Fails with a sentence for people and the model. A command that should be in the sandbox never runs without it.
-priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sys.EnvEntryBytes>) -> Launch needs { SystemCalls, std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
+priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sys.EnvEntryBytes>) -> Launch needs { SystemCalls, std.os.Libc, std.sys.Fs, std.sys.Clock } fails { protocol.Error } {
     if system_folders().is_none() { fail no_sandbox("this server's system has none") }
     if !(std.sys.Fs.exists(SANDBOX_PROGRAM) ?? false) { fail no_sandbox("macOS has no $SANDBOX_PROGRAM any more") }
     let theirs = value_of(variables, "TMPDIR")
     let box = make_box()?
     let given: Vec<(str, str)> = [("PROJECT", root.clone()), ("TEMPORARY", box.temporary.clone()), ("CACHE", box.cache.clone()), ("THEIRS", if theirs.starts_with("/") { real_path(theirs) } else { "/private/tmp" })]
-    let rules = "$RULES${started_with_rule(root)}"
+    let rules = "$RULES${git_rule(root)}${started_with_rule(root)}"
+    // Ours in there are closed by their names, and those only count as long as the folder keeps its own.
+    if is_inside(root, given[3].1) { keep_place(mut rules, mut given, "${given[3].1}/x") }
     match s.reach {
         .Nothing => rules.push("(deny network*)\n")
         .Network => {
@@ -185,6 +204,11 @@ priv fn sandbox_launch(s: protocol.ToolSandbox, root: str, variables: Vec<std.sy
 priv fn close(mut rules: str, mut given: Vec<(str, str)>, name: str, path: str) {
     rules.push("(deny file-read* file-write* (subpath (param \"$name\")))\n(deny network-outbound (remote unix-socket (subpath (param \"$name\"))))\n")
     given.push((name.clone(), path.clone()))
+    keep_place(mut rules, mut given, path)
+}
+
+/// No folder around `path` can be renamed.
+priv fn keep_place(mut rules: str, mut given: Vec<(str, str)>, path: str) {
     let around = path.clone()
     while (try std.path.parent(around)) is .Ok(next) && next.len() > 1 && next.len() < around.len() {
         around = next

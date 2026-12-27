@@ -85,6 +85,7 @@ Use `mock-slow` to have time.
 - [ ] Pointing at Send shows the keys.
 - [ ] Edit, move, copy, delete and send a waiting message. Move by dragging `⠿`, too.
 - [ ] After Stop or an error the queue waits and says why.
+- [ ] With OpenCode's own server or Codex: while it works on something longer, add a message with ⌘Enter, and press the plus on it, "Add to this reply". The reply isn't stopped. After its next step the message stands inside of it, on the right, and the reply goes on below and minds it.
 - [ ] Close the window with messages waiting. They are answered anyway.
 
 ## New: appearance

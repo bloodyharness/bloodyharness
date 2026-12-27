@@ -68,6 +68,8 @@ priv struct OcTurn {
     ours: str = ""
     /// The model has it, so what is said now belongs to it.
     is_ours: bool = false
+    /// What the user added that the model doesn't have yet: our ID, and that of the message there.
+    adding: Vec<(str, str)> = []
     open: Vec<OcOpen> = []
     /// Questions that are over.
     settled: Set<str> = Set.new()
@@ -310,7 +312,7 @@ priv fn OpenCode.open(mut c: OpenCode, session: str, is_copy: bool, instructions
 
 priv fn is_same_folder(a: str, b: str) -> bool needs { std.sys.Fs } { a == b || (std.sys.Fs.resolve(a) ?? a.clone()) == (std.sys.Fs.resolve(b) ?? b.clone()) }
 
-priv fn OpenCode.can(c: OpenCode) -> protocol.HarnessCan { protocol.HarnessCan { fork_at_message: true, fork_at_end: true, models: true, efforts: true, modes: true, commands: !c.commands.is_empty(), resume: true, instructions: true, pictures: .Some(true) } }
+priv fn OpenCode.can(c: OpenCode) -> protocol.HarnessCan { protocol.HarnessCan { steer: true, fork_at_message: true, fork_at_end: true, models: true, efforts: true, modes: true, commands: !c.commands.is_empty(), resume: true, instructions: true, pictures: .Some(true) } }
 
 priv fn OpenCode.efforts(c: OpenCode) -> Vec<str> { if c.models.find({ m => m.info.id == c.model }) is .Some(m) { m.info.efforts.clone() } else { [] } }
 
@@ -347,7 +349,7 @@ priv fn OpenCode.set_up(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std
 // -------------------------------------------------------------------- a turn
 
 /// Makes it ready, if it isn't, and has it answer.
-fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds, Wire } fails { Trouble } {
+fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { AgentNeeds, Wire } fails { Trouble } {
     provide { http.tls.Live, http.DnsLookup } {
         if c.door.address.is_empty() { c.greet(cancel)? }
         let door = c.door.clone()
@@ -355,7 +357,7 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
         let done = std.tasks.CancelSource.new()
         let result = scope {
             let reader = fork { follow_oc(door, feed, done.token()) }
-            let ending = try c.run(turn, feed, cancel, answers, note, on_event)
+            let ending = try c.run(turn, feed, cancel, answers, adds, note, on_event)
             done.cancel()
             std.tasks.Task.join_ok(move reader)
             ending
@@ -366,7 +368,7 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
     }
 }
 
-priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
+priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync.Mutex<OcFeed>, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<(str, str)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
     // Otherwise we would miss how it begins.
     while feed.with({ mut f => f.lost.is_some() }) {
         if is_stopped(cancel) { fail .Stopped }
@@ -410,6 +412,8 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
             c.answer(mut g, q, choice, now, cancel, on_event)?
             quiet_since = now
         }
+        // Before it has our message, it could take both in the wrong order.
+        for (id, text) in if g.is_ours { adds(0) } else { [] } { c.add(mut g, id, text, cancel, on_event)?; quiet_since = now }
         if g.t.due is .Some(at) && now >= at { c.tell(mut g, on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let heard = take_heard(feed)
@@ -432,6 +436,7 @@ priv fn OpenCode.run(mut c: OpenCode, turn: protocol.HarnessTurn, feed: std.sync
         }
         if move over is .Some(o) { break o }
     }
+    c.settle_added(mut g, on_event)?
     c.tell(mut g, on_event)
     c.note_others(note)
     c.tended_at = 0
@@ -459,11 +464,7 @@ priv fn OpenCode.send_text(mut c: OpenCode, mut g: OcTurn, turn: protocol.Harnes
             return
         }
     }
-    // Like its own: the time first, then what makes it the only one.
-    let ms = (std.sys.Clock.wall().ns / 1000000).to_u64() * 4096 + 1
-    let id = std.bytes.Bytes.new()
-    id.push_hex(ms & 0xffffffffffff, 12, .Lower)
-    g.ours = "msg_${std.text.from_utf8_lossy(id.view_of())}${random_hex(7)}"
+    g.ours = oc_message_id()
     // With the same ID it counts once, so it can be sent again when an answer got lost.
     let (status, said) = c.ask(.Post, c.at("/prompt"), oc_prompt(g.ours, whole_words(text, turn.files), oc_files(turn, turn.files, true)), 3, cancel)?
     // One that it can't read, such as a damaged picture, would cost the message. What is only named has its path in
@@ -471,6 +472,45 @@ priv fn OpenCode.send_text(mut c: OpenCode, mut g: OcTurn, turn: protocol.Harnes
     let given = turn.files.filter({ f => f.name.is_none() })
     if status >= 400 && status < 500 && given.len() < turn.files.len() { let again = c.ask(.Post, c.at("/prompt"), oc_prompt(g.ours, whole_words(text, given), oc_files(turn, given, true)), 3, cancel)?; status = again.0; said = again.1 }
     if status >= 300 { fail .Refused { code: 0, message: read_oc_error(said, "It answered with status $status") } }
+}
+
+/// Like its own: the time first, then what makes it the only one.
+priv fn oc_message_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ms = (std.sys.Clock.wall().ns / 1000000).to_u64() * 4096 + 1
+    let id = std.bytes.Bytes.new()
+    id.push_hex(ms & 0xffffffffffff, 12, .Lower)
+    "msg_${std.text.from_utf8_lossy(id.view_of())}${random_hex(7)}"
+}
+
+/// Gives the running reply something more from the user. It says when the model has it.
+priv fn OpenCode.add(mut c: OpenCode, mut g: OcTurn, id: str, text: str, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    let message = oc_message_id()
+    g.adding.push((id.clone(), message.clone()))
+    let refused = c.put(.Post, c.at("/prompt"), oc_steer(message, text), 3, cancel)?
+    if refused.is_some() { g.adding.retain({ a => a.1 != message }); on_event(.NotAdded { id: id.clone() }) }
+}
+
+/// The model has a message now, which may be one that the user added.
+priv fn OpenCode.take_added(c: OpenCode, mut g: OcTurn, message: str, on_event: |protocol.HarnessEvent| -> ()) {
+    let .Some(i) = g.adding.find_index({ a => a.1 == message }) else { return }
+    let .Some((id, _)) = g.adding.try_remove(i) else { return }
+    c.tell(mut g, on_event)
+    g.t.message = .None
+    on_event(.Added { id })
+    // Going back to what follows this reply has to leave it in.
+    on_event(.Placed { message_id: message.clone() })
+}
+
+/// The turn is over. Takes back what it didn't get to, or the next turn would answer it.
+priv fn OpenCode.settle_added(mut c: OpenCode, mut g: OcTurn, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    if g.adding.is_empty() { return }
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    for (id, message) in g.adding.clone() {
+        let (status, _) = c.ask(.Delete, c.at("/inbox/$message"), "", 3, never.token())?
+        if status < 300 { on_event(.NotAdded { id: id.clone() }) } else { c.take_added(mut g, message, on_event) }
+    }
+    g.adding.clear()
 }
 
 /// Ends all that works there. Fails when something goes on, so that the program is ended.
@@ -534,7 +574,8 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .Created { title, .. } => { if g.names.len() < MAX_CALLS { g.names.insert(said.session.clone(), title.clone()) }; return .None }
         .Notice { message, child } => { if ours { let _ = g.children.remove(child); let _ = g.came_back.insert(child.clone()); let _ = g.notices.insert(message.clone()) }; return .None }
         .Delivered { message } => {
-            if ours && !g.notices.remove(message) && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true; on_event(.Placed { message_id: message.clone() }) }
+            if ours { c.take_added(mut g, message, on_event) }
+            if ours && !g.notices.remove(message) && !g.is_ours && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true; on_event(.Placed { message_id: message.clone() }) }
             return .None
         }
         .Call { call, .. } => if !ours { c.show_call(mut g, said.session, call, now, on_event)?; return .None }
