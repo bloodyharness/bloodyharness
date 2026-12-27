@@ -132,7 +132,7 @@ It is made once for each server. A folder that is new since then, such as one fo
 
 ### How fast it starts
 
-Measured on 2026-12-27 on a busy Mac (load 13 to 22), with release builds in a temporary folder, from the start of the app until the window is open with its list, in ms. Each is the middle one of four or five starts.
+Measured on 2026-12-27 on a busy Mac (load 13 to 22), with release builds in a temporary folder, from the start of the app until the window is open with its list, in ms. Each is the middle one of three to six starts, and of two for the shell that hangs.
 
 | | Before | Now |
 |---|---|---|
@@ -142,7 +142,7 @@ Measured on 2026-12-27 on a busy Mac (load 13 to 22), with release builds in a t
 | 1,000 threads, server running | 1,010 | 308 |
 | A machine in the list that doesn't answer | 702 | 302 |
 | A login shell that hangs | 5,230 | 260 |
-| `connect` without a server, until `hello` | 442 | 17 |
+| `connect` without a server, until `hello` | 464 | 18 |
 
 - **The login shell took the time:** some 265 ms here, up to 600. Its limit of 5 seconds was added to every start if it hung. Now it is asked beside everything else.
 - **macOS looks at each new copy of a program when it first starts:** 0.35 to 0.6 s each for the app and the server, once 1.5 s, and only the first time. We can't avoid that. For the app there is no window yet. For the server the window is there and the list says "Reading your threads…".
