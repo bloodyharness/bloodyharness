@@ -4,13 +4,14 @@ Work goes on since the evening of 2026-12-25. This page holds the open problems.
 
 ## Next, in this order
 
-As of 2026-12-27, at noon. Joined for the next release: [files by name in messages](phases/names-in-messages.md), Codex's versions, plan limits, typed answers and compacting, pictures and files for [harnesses](phases/harnesses.md), a [sandbox for commands](phases/sandbox.md) on macOS (off at first), repaired [containers](phases/containers.md) with "Start…", requests that a crash cut off in Reports, and [one reader for JSON](architecture/json.md) that makes the server 1.1 MB smaller.
+As of 2026-12-27, in the afternoon. Joined for the next release: "Add to this reply" with OpenCode and Codex ([harnesses](phases/harnesses.md)), the repairs from the second look at the [sandbox](phases/sandbox.md), and the first improvements from a [first look at the app](phases/first-look.md).
 
-1. **"Add to this reply"** for a message in the queue, with OpenCode and Codex. Being tested.
-2. **[Codex](phases/harnesses.md):** saying so when its own terminal went back or on in a conversation, and plain words for a version that is too old. Being tested.
-3. **A chosen data folder that is missing** is never made anew at a start, and on Linux "Keep running after logout". Being tested.
-4. **[MCP](phases/mcp.md)** for our own models: designed and tried, waits for a yes to the plan.
-5. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+1. **A question before Codex and OpenCode run what a project names** ([harnesses](phases/harnesses.md)), as for Claude Code. Being tested. Until then, both run such programs without asking.
+2. **[MCP](phases/mcp.md)** for our own models, step 1: tools with text and pictures. Being built. Questions from a server and signing in with a browser follow.
+3. **The order of Settings** ([first look](phases/first-look.md)): four pages, everything counts at once, "Limits…", the same switches, and adding files on Linux.
+4. **How fast the app is there.** Asking the login shell takes some 0.27 s, and macOS checks a new copy of the program at its first start for 0.35 to 0.6 s. Being worked on.
+5. **One OpenCode program for each machine**, as a setting that is off at first, if measuring shows that it saves enough.
+6. **To be tried with the real thing:** a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
 
 ## Open problems
 
