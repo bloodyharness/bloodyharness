@@ -125,13 +125,25 @@ The estimate can't know a picture's size from its text, so it needs a number tha
 
 ## What a harness gets
 
-ACP has three ways ([content](https://agentclientprotocol.com/protocol/content)):
+**Built.** Every harness gets the files of a message once, with that message, because it remembers the conversation itself. If a message has to begin a new conversation, as after a restart in the very first reply, its files go once more. In the thread they stay as they are, once. A file that is gone by then is named to the harness, as one that can't be read any more. The limits are those for our own models, and the one for all files counts only those of the message.
 
-- **Pictures** as an `image` block with base64, if the harness announces `image`.
-- **Text files** as a `resource` with its text, if it announces `embeddedContext`.
-- **Otherwise a `resource_link`** to the file in our data folder. Every harness must take these, and it runs on the server's computer, so it can read the file. But it reads outside its project and may ask you for that.
+The text of the message comes first, so that a command such as `/review` stays at the start. After it come the files in their order.
 
-A harness that can take none of it in a useful way gets the same refusal as a model that can't see. Tools of a harness that return pictures are out of scope.
+- **A text file** goes to all of them as text, in the same words as for a model ("The user attached the file…"). ACP and others have a way of their own for files. But the text itself works everywhere, needs no question about reading outside of the project, and shows the file as it was when it was sent.
+- **A picture** goes as a line with its name and size, and then the picture itself:
+
+| Harness | How a picture goes | Where we learn whether it can |
+|---|---|---|
+| Codex | `turn/start` with an `image` and its address with the data in it | The kinds that `model/list` gives for each model. Tried with the real program |
+| OpenCode's own server | `files` with the same kind of address, also with a command | The kinds that each model takes. **Not tried** with the real program |
+| ACP | An `image` block | `promptCapabilities.image`, for the whole harness |
+| Claude Code | One line of JSON as its input (`--input-format stream-json`), only when there are pictures | Its models all see. **Not tried** with the real program |
+
+- **If the harness or its model can't take pictures**, the message box says so and Send waits. "Can it see pictures" in a model's own settings counts before what the harness says.
+- **Before its first message**, an ACP harness may not have said yet what it takes. If it then says no, the message fails as a whole before anything is sent, with the reason. From then on the message box knows.
+- **Try again** sends the files again. Going on with a reply that was stopped doesn't.
+- An app or server from before this says no to files for a harness, as it did.
+- A tool of a harness that returns a picture shows only its text.
 
 ## Safety
 
@@ -163,7 +175,7 @@ Each can be released by itself.
 1. **Text files**, with paths, choosing and pasting. No API changes, but all of the protocol, storage, versions, forks, deleting and export. **Built.**
 2. **Pictures:** making them ready, the providers, what models can see, the estimate, the summary. **Built.**
 3. **PDF:** the providers, the first page, the text for models that take none. And HEIC on macOS. **Built.**
-4. **Harnesses**, once the first real one runs.
+4. **Harnesses:** text files and pictures for all of them. **Built.**
 5. **Dropping**, once Blood has it.
 
 Before 2, someone with keys should send one small picture to each provider that you use.
@@ -179,7 +191,7 @@ Before 2, someone with keys should send one small picture to each provider that 
 - **The user's computer:** choosing, pasting and a written path mean files of the computer with the app. With a server on another machine, an offered path says "On this computer".
 - **Send waits** for files that are on their way, and says what stands in its way.
 - **A message can have only files.** Its title then comes from their names.
-- **Harnesses** refuse files until step 4, and the app shows no way to add them there.
+- **Harnesses** get them too, see [what a harness gets](#what-a-harness-gets).
 - **A queued message** keeps its files. Its text can be changed, its files can't.
 - **An export** names files. One with the files in a folder isn't built.
 
@@ -192,7 +204,7 @@ Before 2, someone with keys should send one small picture to each provider that 
 - The desktop program decodes, turns, makes smaller and writes anew in a task of its own, one picture at a time, with the same helper that shows pictures in the files panel (`packages/desktop/pictures.blood`). The `app` package only says which side is allowed.
 - **"Keep the original size"** still has the providers' limits. A picture above 7 MB or 8,000 points is made smaller in steps to 70% until it fits, and the tile says "made smaller".
 - A copied picture without a file, such as a part of the screen, is pasted as "Pasted picture.png". If the clipboard has text too, the text is pasted.
-- A file of the files panel goes with the message when it is dragged onto the conversation or by "Add to message" in its menu. The app reads it from this computer, so with a server on another machine, with a harness, and for a folder, only its name goes into the text. A file that was copied with ⌘C in the panel isn't on the clipboard of the computer, so it can only be pasted in the panel.
+- A file of the files panel goes with the message when it is dragged onto the conversation or by "Add to message" in its menu. The app reads it from this computer, so with a server on another machine, with a harness, and for a folder, only its name goes into the text (a harness reads the file there itself). A file that was copied with ⌘C in the panel isn't on the clipboard of the computer, so it can only be pasted in the panel.
 
 - **Memory**, measured in a release build with the largest that is allowed (a JPEG of 6,720 × 4,480 points and 20 MB, turned): 75 MB at 2,000 points, and 147 MB with "Keep the original size". A usual photo of 12 million points takes 55 to 83 MB. macOS takes some of it back only later, so several of the largest in a row at their own size reach 180 to 200 MB, and that doesn't grow further. It takes 0.1 to 1 second, and up to 3 when a large one is turned at its own size.
 - When a large JPEG and its smaller copy don't fit in memory together, half the size is taken, even if that is less than asked for. A PNG like that is refused as too large.
@@ -229,7 +241,7 @@ Before 2, someone with keys should send one small picture to each provider that 
 
 **Know this about OpenRouter:** for a model that doesn't take PDFs itself, OpenRouter reads the PDF with a service of its own, by default for $2 per 1,000 pages. Its list says which models do, and our "Ask the provider" goes by that. Only your own "Yes" for such a model can lead to that charge.
 
-**Not built, or not tried:** no real provider has got a PDF from us. The text on Linux was tried only with a stand-in for `pdftotext`. Harnesses get no PDFs. The number of pages is the word of the app, since the server doesn't open the file.
+**Not built, or not tried:** no real provider has got a PDF from us. The text on Linux was tried only with a stand-in for `pdftotext`. Harnesses get no PDFs: Send is refused, and **Use text** is offered as for a model that takes none. The number of pages is the word of the app, since the server doesn't open the file.
 
 ## Questions
 

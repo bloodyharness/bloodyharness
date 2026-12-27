@@ -51,7 +51,7 @@ The server compares what the next request needs with what the model can take:
 | Undo of an edit from before the mark | Works. The model is told, as today |
 | Files the model had read before the mark | It must read a file again before changing it, because it no longer knows the text |
 | Several threads at once | Independent of each other |
-| A [harness](harnesses.md) such as Claude Code | It compacts by itself, so we never do. Compact now isn't offered there, and is refused |
+| A [harness](harnesses.md) such as Claude Code | It compacts by itself, so we never do. **Compact now** asks Codex to do it now ([how](harnesses.md#its-own-compaction)). The other harnesses can't be asked, so it isn't offered there, and is refused |
 | Ollama | See below |
 
 ### Ollama
