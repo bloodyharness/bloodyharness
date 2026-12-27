@@ -525,7 +525,13 @@ docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
 - [ ] The same through a machine in between, if you have one.
 - [ ] A user who may not use Docker: "The containers can't be looked at", with Docker's own words below it.
 
-- [ ] `docker stop bh-far`: the app says "bh-far doesn't run" and never starts it. After `docker start bh-far` it connects by itself.
+- [ ] `docker stop bh-far`: the app says "Stopped" and never starts it by itself. After `docker start bh-far` it connects.
+- [ ] Stop it again, then "Start…" in the list. It asks first. After "Start" it runs and the app connects. *Wrong: it starts without a question.*
+- [ ] `docker pause bh-far`: "Paused", without a button that changes it. `docker unpause bh-far` brings it back.
+- [ ] `docker rm -f bh-far`: "Not there now", and its threads stay in the list. Make it anew with the command from above: "Was made anew" and "Install again…".
+- [ ] `docker rm -f bh-debian` and make it anew with the same volume: it connects, and says nothing. *Wrong: it asks to install, or the threads are gone.*
+- [ ] Add a second container with `-v bh-data:/data`. Before installing, the question says that `bh-debian` has the volume too.
+- [ ] A dev container of VS Code with a `remoteUser`: the list says "as" and that name.
 - [ ] Machines > "Only for its containers" shows and hides the machine around them.
 
 **Afterwards**, if you want to remove all of it with its threads:
