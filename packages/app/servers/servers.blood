@@ -21,6 +21,12 @@ pub struct Room {
     /// The old server on this computer has ended for a newer one, which is about to answer.
     renews: bool = false
     kept: Option<Kept> = .None
+    /// It was connected the last time we looked.
+    there: bool = false
+    /// The threads that a container had before it was out of reach.
+    had: Option<Vec<str>> = .None
+    /// It is connected to another container than the last time.
+    is_other: bool = false
 }
 
 /// Installing or updating the server on one machine.
@@ -42,7 +48,7 @@ struct Job {
 fn State.build_for(d: State, i: u64) -> u64 { if d.rooms[i].server_id == protocol.HERE_ID { d.own_build } else { d.build } }
 
 /// The version that this app has for a machine, as [[app.settings.Local.failed_updates]] has it.
-priv fn State.our_version(d: State, i: u64) -> str { "${protocol.RELEASE}/${protocol.VERSION}/${d.build_for(i)}" }
+fn State.our_version(d: State, i: u64) -> str { "${protocol.RELEASE}/${protocol.VERSION}/${d.build_for(i)}" }
 
 /// Whether the server there is ours to replace. One that is reached through a command of the user's isn't.
 fn State.can_replace(d: State, i: u64) -> bool { d.rooms[i].server_id == protocol.HERE_ID || (d.server(d.rooms[i].server_id) is .Some(s) && s.reach is .Ssh { .. } | .Container { .. }) }
@@ -64,6 +70,8 @@ enum Step { Looking, Question { plan: protocol.InstallPlan }
 /// What lies over the window. Only one thing at a time.
 @derive(Copy, Eq, Show)
 pub enum Panel { Closed, Form, Advice, Job, Login
+    /// Asks before a container is started.
+    Start
     /// Asks on which machine something should be.
     Where
     Machines
@@ -104,6 +112,7 @@ enum Why {
     Look
     /// Where our folder goes in a container. Then it is installed.
     Place { server_id: str }
+    Start { server_id: str }
     Disconnect { server_id: str }, Move { server_id: str }, Other,
 }
 
@@ -130,6 +139,7 @@ pub struct State {
     pub form: Form = Form {}
     pub picker: Picker = Picker {}
     pub data: DataChoice = DataChoice {}
+    start: Starting = Starting {}
     /// What `ssh` asks now, for any server. The field is for the one that is shown.
     questions: Vec<protocol.ServerQuestion> = []
     answer: app.settings.KeyField = app.settings.KeyField.new()
@@ -183,6 +193,16 @@ pub enum Msg {
     StayOff { server_id: str, on: bool }
     /// Whether the server there is only updated after a question.
     AskUpdates { server_id: str, on: bool }
+    /// Whether our server goes into a container again without a question after it was made anew.
+    InstallAgain { server_id: str, on: bool }
+    /// Asks whether to start the container that this is about.
+    AskStart
+    /// The answer is yes.
+    Start
+    /// Chooses the container again, for the same place in the list.
+    FindAgain
+    /// Asks whether to remove it from the list.
+    AskGone
     /// Closes whatever lies over the window. An installation goes on.
     Close
     FocusOn { id: ui.Id }
@@ -314,7 +334,7 @@ priv fn State.layer_over(d: State) -> Option<app.Layer> {
         .Connecting => return .Some(app.asking("connecting"))
         .Form => return .Some(app.Layer { name: "server form", root: "server form", starts: if asked is .Some(q) { [first_of(q, true)] } else { [form_button_id("keep"), field_id(.Name), field_id(.Host), field_id(.Program)] } })
         .Advice => return .Some(app.asking("server advice"))
-        .Job | .Login => return if asked is .Some(q) { .Some(app.Layer { name: "login ${q.id}", root: "login", starts: [first_of(q, false)] }) } else { .Some(app.asking("server job")) }
+        .Job | .Login | .Start => return if asked is .Some(q) { .Some(app.Layer { name: "login ${q.id}", root: "login", starts: [first_of(q, false)] }) } else { .Some(app.asking("server job")) }
     }
     if d.over_room() is .Some(i) && !d.rooms[d.at].app.is_covered() && d.rooms[i].app.layer_of_list() is .Some(l) { return .Some(app.Layer { name: "${d.rooms[i].server_id} ${l.name}", ..l }) }
     .None
@@ -487,7 +507,10 @@ priv fn State.look(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Se
     let explain: Option<u64> = .None
     let updates: Vec<u64> = []
     let ready = false
+    let again: Vec<u64> = []
+    let came: Vec<u64> = []
     for i in 0..d.rooms.len() {
+        if d.follow_container(i) { came.push(i) }
         if d.rooms[i].app.connection is .Connected { .. } {
             d.rooms[i].trouble = .None
             d.rooms[i].asked = false
@@ -503,12 +526,15 @@ priv fn State.look(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Se
         d.rooms[i].trouble = .Some(t.clone())
         if !t.problem.may_pass() { d.rooms[i].renews = false }
         if d.may_update(i) { updates.push(i); continue }
+        if d.may_install_again(i) { again.push(i); continue }
         if !d.rooms[i].asked { continue }
         if t.problem.may_pass() { continue }
         d.rooms[i].asked = false
         if explain is .None && d.rooms[i].server_id != protocol.HERE_ID && d.has_room_for(i) && d.rooms[i].job is .None { explain = .Some(i) }
     }
     for i in updates { d.begin_update(i, mut cmds) }
+    for i in again { d.install_again(i, mut cmds) }
+    for i in came { if i > 0 { d.try_others(i) } }
     if explain is .Some(i) { d.about = d.rooms[i].server_id.clone(); d.explain(mut cmds) }
     // Now the folder, unless the user is busy with something else by now.
     if ready && std.mem.take(mut d.adding) is .Some(a) {
@@ -531,7 +557,7 @@ fn State.mark(mut d: State) {
         let is_here = id == protocol.HERE_ID
         let name = if d.server(id) is .Some(s) { s.name } else { "This computer" }
         let job: Doing = if d.rooms[i].job is .Some(j) { j.doing() } else if d.rooms[i].renews { .Updating } else { .Nothing }
-        let place = Place { id, name, is_here, is_only, is_shown: i == d.at, is_off: d.rooms[i].is_off, trouble: d.rooms[i].trouble.clone(), job, is_behind: d.is_behind(i), container: d.container_words(id) }
+        let place = Place { id, name, is_here, is_only, is_shown: i == d.at, is_off: d.rooms[i].is_off, trouble: d.rooms[i].trouble.clone(), job, is_behind: d.is_behind(i), container: d.container_words(id), around: if d.server(id) is .Some(s) && s.reach is .Container { machine, .. } { machine.clone() } else { "" } }
         d.rooms[i].app.settings.server_name = if is_only { "" } else { app.printable(place.name) }
         d.rooms[i].app.settings.is_far = !is_here
         d.rooms[i].app.settings.lists_machines = true
@@ -699,6 +725,11 @@ fn State.act(mut d: State, move msg: Msg, mut cmds: ui.Cmds<app.Msg>) needs { pr
             // Nothing has changed there yet.
             if on && d.find(server_id) is .Some(i) && d.rooms[i].job is .Some(j) && j.step is .Working { state: .WaitingForWork } { d.drop_update(i) }
         }
+        .InstallAgain { server_id, on } => d.set_install_again(server_id, on)
+        .AskStart => d.ask_start(mut cmds)
+        .Start => d.start_container(mut cmds)
+        .FindAgain => { d.act(.Change, mut cmds); if d.form.inside.is_some() { d.act(.AddContainer, mut cmds) } }
+        .AskGone => { d.act(.Change, mut cmds); if d.panel is .Form { d.act(.AskRemove { on: true }, mut cmds) } }
         // Back to what this was asked for.
         .Close if d.panel is .Where && d.purpose is .Around => { d.panel = .Containers; if d.picker.found is .None { d.look_inside() }; cmds.focus(picker_id(.Name)) }
         .Close if d.panel is .Containers && d.picker.for_form => { d.leave_picker(); d.panel = .Form; cmds.focus(field_id(.Name)) }
@@ -818,14 +849,14 @@ priv fn State.reach(mut d: State, i: u64, mut cmds: ui.Cmds<app.Msg>) needs { pr
     cmds.focus(app.confirm_id("cancel"))
 }
 
-priv fn State.try_now(mut d: State, i: u64) needs { protocol.Servers } {
+fn State.try_now(mut d: State, i: u64) needs { protocol.Servers } {
     d.rooms[i].asked = true
     d.forget_trouble(i)
     let _ = d.ask(.TryNow { server_id: d.rooms[i].server_id.clone() }, .Other)
 }
 
 /// What the last attempt ran into says nothing about the next one, which the client is about to begin.
-priv fn State.forget_trouble(mut d: State, i: u64) {
+fn State.forget_trouble(mut d: State, i: u64) {
     d.rooms[i].trouble = .None
     if i > 0 && d.rooms[i].app.connection is .Lost { .. } { d.rooms[i].app.connection = .Connecting }
 }
@@ -852,6 +883,8 @@ priv fn State.leave_panel(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { prot
 
 priv fn State.close(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol.Servers } {
     if d.panel is .Login { d.reply(.Cancel, mut cmds) }
+    // Nobody would answer what `ssh` asks for it.
+    if d.panel is .Start { if d.start.request != 0 && d.question().is_some() { let _ = d.ask(.Cancel { request: d.start.request }, .Other) }; d.start.request = 0 }
     if d.panel is .Form { d.end_test(); d.form = Form {} }
     if d.panel is .Containers | .Form | .Where { d.leave_picker() }
     // A question that is closed is answered with no, and a failure that was read is done with.
@@ -945,7 +978,7 @@ priv fn State.explain(mut d: State, mut cmds: ui.Cmds<app.Msg>) needs { protocol
     let .Some(server) = d.current() else { return }
     d.close_menus()
     // Only this looks at the machine. Nothing changes before the user says yes.
-    if server.reach is .Ssh { .. } | .Container { .. } && t.problem is .NoProgram { .. } | .ServerIsOlder { d.prepare(mut cmds); return }
+    if server.reach is .Ssh { .. } | .Container { .. } && t.problem is .NoProgram { .. } | .MadeAnew { .. } | .ServerIsOlder { d.prepare(mut cmds); return }
     d.panel = .Advice
     cmds.focus(app.confirm_id("cancel"))
 }
@@ -1063,6 +1096,7 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
         .Done { request } => match d.asks.remove(request) ?? .Other {
             .Disconnect { server_id } => { if d.find(server_id) is .Some(i) && d.rooms[i].is_off { d.cut(server_id, mut cmds) } }
             .Move { server_id } => d.begin_anew(server_id, mut cmds)
+            .Start { server_id } => d.has_started(request, server_id, mut cmds)
             .Protect => match d.panel { .Form => d.act(.Test, mut cmds), .Job => { let id = d.rooms[d.about_at()].server_id.clone(); d.close(mut cmds); d.about = id; d.prepare(mut cmds) }, .Advice => d.act(.TryNow, mut cmds), _ => () }
             _ => ()
         }
@@ -1071,6 +1105,7 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
             match why {
                 .Look => { if d.picker.request == request { d.picker.request = 0; d.picker.error = .Some(message); d.picker.found = .Some([]) } }
                 .Place { .. } => d.job_news(request, .Failed { trouble: protocol.Trouble { problem: .NotInstalled { why: message } } })
+                .Start { server_id } => d.not_started(request, server_id, protocol.Trouble { problem: .NotStarted, said: message }, mut cmds)
                 .Save => { d.form.saving = false; d.form.error = .Some(message) }
                 .Test => { if d.form.testing == request { d.form.result = .None; d.form.error = .Some(message) } }
                 .Plan => d.job_news(request, .Failed { trouble: protocol.Trouble { problem: .NotInstalled { why: message } } })
@@ -1096,7 +1131,7 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
         .Asks { question } => d.hear_question(move question, mut cmds)
         .AskedEnough { question } => d.forget_question(question, mut cmds)
         .Containers { request, found } => { let _ = d.asks.remove(request); if d.picker.request == request { d.picker.request = 0; d.picker.found = .Some(found) } }
-        .NoContainers { request, trouble } => { let _ = d.asks.remove(request); if d.picker.request == request { d.picker.request = 0; d.picker.trouble = .Some(trouble) } }
+        .NoContainers { request, trouble } => { if d.asks.remove(request) is .Some(.Start { server_id }) { d.not_started(request, server_id, trouble, mut cmds); return }; if d.picker.request == request { d.picker.request = 0; d.picker.trouble = .Some(trouble) } }
         .Plan { request, plan } => { let _ = d.asks.remove(request); if d.rooms[d.about_at()].job is .Some(j) && j.request == request { d.first_choice(plan) }; d.job_news(request, .Question { plan }) }
         .NoPlan { request, trouble } => { let _ = d.asks.remove(request); d.job_news(request, .Failed { trouble }) }
         .Installing { request, state } => {
@@ -1104,7 +1139,11 @@ priv fn State.hear(mut d: State, move news: protocol.ServerNews, mut cmds: ui.Cm
             match move state {
                 .Done { version } => {
                     let .Some(i) = d.rooms.find_index({ r => r.job is .Some(j) && j.request == request }) else { return }
-                    if std.mem.take(mut d.rooms[i].job) is .Some(j) && j.by_itself && !version.is_empty() { d.rooms[d.at].app.saved = .Some("The server on ${if i == 0 { "this computer" } else { d.name_of(i) }} was updated to ${version_in(version)}.") }
+                    // The user knows that the thread that is open went with the old container.
+                    let was_open = d.rooms[i].app.open.clone()
+                    let is_agreed = d.rooms[i].trouble is .Some(t) && t.problem is .MadeAnew { .. } && d.rooms[i].job is .Some(j) && !j.by_itself
+                    if is_agreed && was_open is .Some(id) { d.rooms[i].app.forget(id) }
+                    if std.mem.take(mut d.rooms[i].job) is .Some(j) && j.by_itself && j.is_update && !version.is_empty() { d.rooms[d.at].app.saved = .Some("The server on ${if i == 0 { "this computer" } else { d.name_of(i) }} was updated to ${version_in(version)}.") }
                     d.forget_failed(d.rooms[i].server_id.clone())
                     // It connects by itself now.
                     d.forget_trouble(i)

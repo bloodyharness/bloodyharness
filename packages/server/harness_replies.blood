@@ -43,7 +43,7 @@ struct HarnessQuestion {
 // ---------------------------------------------------------------- starting
 
 /// [[Core.prepare_reply]] for a thread with a harness.
-fn prepare_for_harness(from: protocol.Thread, start: Start, settings: protocol.Settings) -> Prepared needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+fn Core.prepare_for_harness(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let thread = from.clone()
     let entry = usable_harness(thread.account_id)?
     if project_of(thread).is_none() { fail error(.Invalid, "This thread's project was removed, and a harness works in a folder. Start a new thread") }
@@ -55,24 +55,25 @@ fn prepare_for_harness(from: protocol.Thread, start: Start, settings: protocol.S
     let now = wall_ms()
     let began = std.sys.Clock.now()
     let replaces: Option<str> = .None
+    let new_files: Vec<protocol.Attachment> = []
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: entry.id.clone(), model: thread.model.clone(), created_at: now }
     match start {
         .Send { text, attachments, id, names } => {
-            check_attachments(thread, attachments)?
-            if thread.title.is_empty() { thread.title = tidy(text, TITLE_CHARS) }
-            add_message(mut thread, text, [], id, now, names_for(thread, settings, text, names))?
+            new_files = find_attachments(attachments, core.known_files(thread))?
+            if thread.title.is_empty() { thread.title = tidy(if text.trim().is_empty() { names_of(new_files) } else { text.clone() }, TITLE_CHARS) }
+            add_message(mut thread, text, new_files, id, now, names_for(thread, core.settings(), text, names))?
         }
         .Queued { queued_id } => {
             let next = thread.queue.messages.try_remove(find_queued(thread.queue, queued_id)?) ?? fail error(.Internal, "No message")
             thread.queue.paused = false
-            add_message(mut thread, next.text, [], next.id, now, names_for(thread, settings, next.text, next.names))?
+            add_message(mut thread, next.text, next.attachments, next.id, now, names_for(thread, core.settings(), next.text, next.names))?
         }
         .Edit { message_id, text, attachments, id, names } => {
-            check_attachments(thread, attachments)?
+            new_files = find_attachments(attachments, core.known_files(thread))?
             let at = shown_message(thread, message_id, .User)?
             go_back(mut thread, at)?
             branch_off(mut thread, at, new_id("b")?)
-            add_message(mut thread, text, [], id, now, names_for(thread, settings, text, names))?
+            add_message(mut thread, text, new_files, id, now, names_for(thread, core.settings(), text, names))?
         }
         // The same message is sent once more, in a conversation without the first one.
         .Again { message_id } => {
@@ -103,13 +104,16 @@ fn prepare_for_harness(from: protocol.Thread, start: Start, settings: protocol.S
     }
     thread.archived = false
     if json_size(thread) > MAX_THREAD_BYTES { fail error(.Invalid, "This thread is getting too large. Start a new one, or send a shorter message") }
+    if !(start is .Continue) { check_harness_files(thread, thread.messages[thread.messages.len() - 1].attachments, core.settings())? }
     let size = 0u64
     for p in reply.parts { size += part_size(p) }
     thread.messages.push(reply)
     thread.updated_at = now
     // Nothing is ever sent with it.
     let base = protocol.ChatRequest { account: protocol.Account { id: entry.id.clone(), label: entry.name.clone(), api: .Custom }, key: .None, model: thread.model.clone(), messages: [] }
-    Prepared { queue_changed: thread.queue != from.queue, new_files: [], thread, base, size, began, replaces, is_rewritten: goes_back }
+    let known = protocol.attachments_of(from)
+    new_files.retain({ a => !known.any({ k => k.id == a.id }) })
+    Prepared { queue_changed: thread.queue != from.queue, new_files, thread, base, size, began, replaces, is_rewritten: goes_back }
 }
 
 fn State.begin_harness(mut s: State, i: u64, began: u64) {
@@ -127,21 +131,29 @@ fn Core.is_for_harness(core: Core, reply_id: str) -> bool { core.state.with({ mu
 fn Core.waiting_harnesses(core: Core) -> u64 { core.state.with({ mut s => s.active.count({ a => a.by_harness && a.stage == .Waiting && !a.ended }) }) }
 
 /// What to ask of the harness.
-priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn needs { protocol.Store, protocol.OtherHarnesses } fails { protocol.Error } {
+priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs } fails { protocol.Error } {
     let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].thread.clone()), .None => Option.None } })
     let .Some(thread) = found else { fail error(.Busy, "The reply had ended") }
     let entry = usable_harness(thread.account_id)?
     let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
     core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].harness.files = project.harness_files.clone() } })
-    let own = thread.harness ?? protocol.ThreadHarness {}
     let last = thread.messages.len() - 1
+    let own = thread.harness ?? protocol.ThreadHarness {}
     // One that goes on after a pause has parts already. A harness that never told us of a conversation begins a new one.
     let begins = thread.messages[last].parts.is_empty() || (own.session_id.is_empty() && own.from.is_none())
     let text = if begins { text_of(thread.messages[last - 1]) } else if was_left_waiting(thread.messages[last]) { ASK_AGAIN } else { "Continue" }
-    let names: Vec<protocol.NamedFile> = if begins { thread.messages[last - 1].names.clone() } else { [] }
+    // As it is now, so a message that is sent again finds a file that became a secret.
+    let names = if begins { names_for(thread, core.settings(), text, thread.messages[last - 1].names) } else { [] }
+    let files: Vec<protocol.SentFile> = if begins { files_for_harness(thread.id, thread.messages[last - 1].attachments) } else { [] }
+    files.append_move(core.named_for_harness(thread, entry, project, names, thread.messages[last - 1].attachments))
+    protocol.HarnessTurn { names, ..core.turn_for(thread, entry, project, text, files)? }
+}
+
+/// The same for any text.
+fn Core.turn_for(core: Core, thread: protocol.Thread, entry: protocol.HarnessEntry, project: protocol.Project, text: str, files: Vec<protocol.SentFile>) -> protocol.HarnessTurn needs { protocol.Store } fails { protocol.Error } {
+    let own = thread.harness ?? protocol.ThreadHarness {}
     protocol.HarnessTurn {
-        names, reads_names: core.settings().naming().harnesses
-        start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), from: own.from.clone(), text, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone(), spent: own.spent, project_files: project.harness_files.clone()
+        start: core.harness_start(entry, project.path)?, thread_id: thread.id.clone(), session_id: own.session_id.clone(), from: own.from.clone(), text: text.clone(), files: files.clone(), reads_names: core.settings().naming().harnesses, model: thread.model.clone(), effort: own.effort.clone(), mode: own.mode.clone(), spent: own.spent, project_files: project.harness_files.clone()
         never_asks: protocol.mode_for(thread.permissions, project.permissions, core.settings().tools.permissions).0 == .NeverAsk
         instructions: instructions([core.settings().instructions, .Some(project.instructions.clone()), .Some(thread.instructions.clone())])
     }
@@ -244,6 +256,10 @@ priv fn Core.take_event(core: Core, reply_id: str, thread_id: str, event: protoc
         .Withdrawn { id } => core.withdraw_question(reply_id, thread_id, id, now)
         .Plan { steps } => core.set_plan(reply_id, steps)
         .Session { id } => core.change_harness(reply_id, { mut h, _chosen => h.session_id = id.clone(); h.from = .None })
+        .Limits { limits } => {
+            let id = core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].thread.account_id.clone() } else { "" } })
+            if !id.is_empty() { core.keep_limits(id, limits) }
+        }
         .Placed { message_id } => core.place_reply(reply_id, message_id)
         .Context { context } => core.change_harness(reply_id, { mut h, _chosen => h.context = .Some(context) })
         .Spent { total } => core.change_harness(reply_id, { mut h, _chosen => h.spent = .Some(total) })
@@ -420,9 +436,9 @@ priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: 
         for p in t.messages[s.active[i].reply()].parts { if p.body is .ToolCall { id, arguments, .. } && id == call { asked = asked_words(protocol.harness_call(arguments)) } }
         .Some((call, protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }))
     })
-    let .Some((call, thread)) = found else { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
+    let .Some((call, thread)) = found else { protocol.OtherHarnesses.answer(thread_id, question, .None, ""); return }
     if core.never_asks(thread) && choice_for(choices, true) is .Some(yes) {
-        protocol.OtherHarnesses.answer(thread_id, question, .Some(yes.id.clone()))
+        protocol.OtherHarnesses.answer(thread_id, question, .Some(yes.id.clone()), "")
         return
     }
     // Only what this question says, in the place of all that was known of its call.
@@ -433,7 +449,7 @@ priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: 
     let record = protocol.ToolRecord { detail }
     // Before anyone can see that it waits, so that they find what to answer, and the next server finds what was asked.
     let noted = try { core.begin_wait(reply_id, thread_id, call, record.detail, .None)?; core.save_reply(reply_id)? }
-    if noted is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
+    if noted is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None, ""); return }
     let is_shown = core.with_projects({ =>
         // It may have been switched to never asking while that was saved.
         if core.never_asks(thread) && choice_for(choices, true).is_some() { return false }
@@ -442,8 +458,8 @@ priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: 
     })
     if !is_shown {
         // As it is allowed now, it may begin.
-        if (try core.end_wait(reply_id, thread_id, call)) is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None); return }
-        protocol.OtherHarnesses.answer(thread_id, question, if choice_for(choices, true) is .Some(yes) { .Some(yes.id.clone()) } else { .None })
+        if (try core.end_wait(reply_id, thread_id, call)) is .Err(_) { protocol.OtherHarnesses.answer(thread_id, question, .None, ""); return }
+        protocol.OtherHarnesses.answer(thread_id, question, if choice_for(choices, true) is .Some(yes) { .Some(yes.id.clone()) } else { .None }, "")
         return
     }
     core.waker.wake()
@@ -496,8 +512,8 @@ priv fn asked_words(c: protocol.HarnessCall) -> str {
 /// The first answer that says yes, or no, preferring one that counts only this time.
 priv fn choice_for(choices: Vec<protocol.AnswerChoice>, yes: bool) -> Option<protocol.AnswerChoice> {
     let (once, always): (protocol.ChoiceKind, protocol.ChoiceKind) = if yes { (.AllowOnce, .AllowAlways) } else { (.RefuseOnce, .RefuseAlways) }
-    let first = choices.find({ c => c.kind == once })
-    if first.is_some() { first } else { choices.find({ c => c.kind == always }) }
+    let first = choices.find({ c => c.kind == once && c.typed.is_none() })
+    if first.is_some() { first } else { choices.find({ c => c.kind == always && c.typed.is_none() }) }
 }
 
 /// Takes the question about this call off the list, and lets the reply go on when no other one is open.
@@ -520,11 +536,19 @@ fn Core.answer_harness(core: Core, work: Work, thread_id: str, call_id: str, ans
     let .Some(questions) = asked else { return false }
     let .Some(q) = questions.find({ q => q.call == call_id }) else { fail not_open() }
     let choice: Option<protocol.AnswerChoice> = match answer {
+        .Typed { id, text } => {
+            let c = q.choices.find({ c => c.id == id }) ?? fail error(.Invalid, "The harness doesn't offer this answer")
+            let typed = c.typed ?? fail error(.Invalid, "This answer takes no text")
+            if typed.problem(text) is .Some(why) { fail error(.Invalid, why) }
+            .Some(c)
+        }
         .Choose { id } => .Some(q.choices.find({ c => c.id == id }) ?? fail error(.Invalid, "The harness doesn't offer this answer"))
         .Allow => .Some(choice_for(q.choices, true) ?? fail error(.Invalid, "The harness offers no way to allow this"))
         .Refuse { .. } => choice_for(q.choices, false)
         .AllowInThread | .AllowInProject | .AllowOutside => fail error(.Invalid, "The harness has its own answers. Choose one of them")
     }
+    // An app from before there were such answers shows it as a button.
+    if choice is .Some(c) && c.typed.is_some() && !(answer is .Typed { .. }) { fail error(.Invalid, "This answer has to be typed. Update the app to do that") }
     if q.cut && choice is .Some(c) && (c.kind == .AllowOnce || c.kind == .AllowAlways) { fail error(.Invalid, "Not all of this question can be shown, so it can only be refused") }
     let is_refused = if choice is .Some(c) { c.kind == .RefuseOnce || c.kind == .RefuseAlways } else { true }
     let now = std.sys.Clock.now()
@@ -539,12 +563,12 @@ fn Core.answer_harness(core: Core, work: Work, thread_id: str, call_id: str, ans
     let noted = try { core.save_reply(reply_id)?; core.end_wait(reply_id, thread_id, call_id)? }
     if noted is .Err(e) && !is_refused {
         core.state.with({ mut s => if s.find(thread_id) is .Some(i) { s.active[i].harness.refused.push(call_id.clone()) } })
-        protocol.OtherHarnesses.answer(thread_id, q.id, .None)
+        protocol.OtherHarnesses.answer(thread_id, q.id, .None, "")
         core.waker.wake()
         fail error(.Storage, "Your answer couldn't be noted, so the harness didn't get it and nothing was done: ${e.message}")
     }
     core.answer(work, .Done)
-    protocol.OtherHarnesses.answer(thread_id, q.id, if choice is .Some(c) { .Some(c.id.clone()) } else { .None })
+    protocol.OtherHarnesses.answer(thread_id, q.id, if choice is .Some(c) { .Some(c.id.clone()) } else { .None }, if answer is .Typed { text, .. } { text.clone() } else { "" })
     core.waker.wake()
     true
 }

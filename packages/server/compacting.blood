@@ -52,6 +52,8 @@ struct Idle {
     id: str
     thread_id: str
     cancel: std.tasks.CancelSource
+    /// The harness that does it, or empty.
+    harness_id: str = ""
     /// Its queue began while this worked, and goes on after it.
     queue_goes_on: bool = false
     /// As for [[Active]].
@@ -473,8 +475,14 @@ priv fn split_to(text: str, most: u64) -> Vec<str> {
 
 fn Core.compact_now(core: Core, work: Work, id: str, hint: str) needs { Services } fails { protocol.Error } {
     if hint.len() > MAX_HINT { fail error(.Invalid, "This hint is too long") }
-    let job = core.begin_idle(work, id)?
-    let next = core.compact_idle(job, hint)
+    let next = if (load_thread(id)?).harness.is_some() {
+        if !hint.trim().is_empty() { fail error(.Invalid, "A harness decides by itself what matters. Leave this empty") }
+        let job = core.begin_harness_idle(work, id)?
+        core.compact_with_harness(job)
+    } else {
+        let job = core.begin_idle(work, id)?
+        core.compact_idle(job, hint)
+    }
     core.state.with({ mut s => s.streams -= 1; s.start_ready() })
     core.waker.wake()
     if next is .Some(reply_id) { core.work_on(reply_id) }
@@ -492,7 +500,6 @@ priv fn Core.begin_idle(core: Core, work: Work, id: str) -> IdleJob needs { prot
 
 priv fn Core.begin_idle_held(core: Core, work: Work, id: str) -> IdleJob needs { protocol.Store, protocol.Tools, std.sys.Random } fails { protocol.Error } {
     let thread = load_thread(id)?
-    if thread.harness.is_some() { fail error(.Invalid, "The program that writes the replies of this thread compacts it by itself") }
     let (account, key) = core.usable_account(thread.account_id)?
     if thread.model.is_empty() { fail error(.Invalid, "Choose a model") }
     let settings = core.settings().compacting()
@@ -502,16 +509,21 @@ priv fn Core.begin_idle_held(core: Core, work: Work, id: str) -> IdleJob needs {
     let keep = std.num.min(kept_tokens(thread, base, m, settings, needed, 0, true), needed / 100 * settings.keep_percent)
     let cut = cut_for(thread.messages, m.weight(keep), 0, true, takes_of(base)) ?? fail error(.Invalid, "There is nothing to compact yet")
     let job = IdleJob { id: new_id("k")?, thread, base, measure: m, needed, cut, settings }
+    core.show_idle(work, job.id, job.thread, "")
+    job
+}
+
+/// Has the thread compacted from now on, and tells clients.
+priv fn Core.show_idle(core: Core, work: Work, job_id: str, thread: protocol.Thread, harness_id: str) {
     core.state.with({ mut s =>
-        s.idle.push_linear(Idle { id: job.id.clone(), thread_id: id.clone(), cancel: std.tasks.CancelSource.new() })
-        s.leave_place(id)
+        s.idle.push_linear(Idle { id: job_id.clone(), thread_id: thread.id.clone(), cancel: std.tasks.CancelSource.new(), harness_id: harness_id.clone() })
+        s.leave_place(thread.id)
         s.streams += 1
         s.answer(work, .Done)
-        s.emit(.Compacting { thread_id: id.clone(), on: true, error: .None })
-        s.emit(.ThreadChanged { thread: s.current(summary(job.thread)) })
+        s.emit(.Compacting { thread_id: thread.id.clone(), on: true, error: .None })
+        s.emit(.ThreadChanged { thread: s.current(summary(thread)) })
     })
     core.waker.wake()
-    job
 }
 
 /// Answers with the reply that the queue started after it.
@@ -537,17 +549,114 @@ priv fn Core.compact_idle(core: Core, job: IdleJob, hint: str) -> Option<str> ne
         core.state.with({ mut s => s.emit(.Compacted { thread_id: thread.id.clone(), message_id: thread.messages[at].id.clone(), mark: mark.clone() }) })
         thread
     }
-    let goes_on = core.end_idle(job.thread.id, if saved is .Err(e) { .Some(e.clone()) } else { .None }, saved.is_ok())
+    core.after_idle(job.thread.id, saved)
+}
+
+/// Lets the thread go, and starts its queue if that is to go on.
+priv fn Core.after_idle(core: Core, thread_id: str, saved: Result<protocol.Thread, protocol.Error>) -> Option<str> needs { Services } {
+    let goes_on = core.end_idle(thread_id, if saved is .Err(e) { .Some(e.clone()) } else { .None }, saved.is_ok())
     if goes_on {
         if saved is .Ok(thread) && !thread.queue.messages.is_empty() {
             let next = try { core.launch(.None, core.prepare_reply(thread, .Queued { queued_id: thread.queue.messages[0].id.clone() })?)? }
             if next is .Ok(reply_id) { core.after_end(); return .Some(reply_id) }
             core.tell_waiting(thread)
         }
-        core.give_place_back(job.thread.id)
+        core.give_place_back(thread_id)
     }
     core.after_end()
     .None
+}
+
+// -------------------------------------------------------------- by a harness
+
+/// The same for a thread whose harness keeps the conversation, and shortens it by itself.
+priv struct HarnessJob { id: str, thread: protocol.Thread, turn: protocol.HarnessTurn }
+
+priv fn Core.begin_harness_idle(core: Core, work: Work, id: str) -> HarnessJob needs { protocol.Store, protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
+    core.hold(id)
+    defer core.let_go(id)
+    core.take_place(id)?
+    let made: Result<HarnessJob, protocol.Error> = try {
+        let thread = load_thread(id)?
+        let own = thread.harness ?? fail error(.Internal, "No harness")
+        if !own.can.compact { fail error(.Invalid, "The program that writes the replies of this thread compacts it by itself") }
+        // A copy that wasn't made yet is as short as it will be.
+        if own.session_id.is_empty() || thread.messages.is_empty() { fail error(.Invalid, "There is nothing to compact yet") }
+        let entry = usable_harness(thread.account_id)?
+        let project = project_of(thread) ?? fail error(.NotFound, "This thread's project was removed")
+        let turn = core.turn_for(thread, entry, project, "", [])?
+        turn.compacts = true
+        HarnessJob { id: new_id("k")?, thread, turn }
+    }
+    match made {
+        .Ok(job) => { core.show_idle(work, job.id, job.thread, job.thread.account_id); job.clone() }
+        .Err(e) => { core.give_place_back(id); fail e.clone() }
+    }
+}
+
+/// Answers with the reply that the queue started after it.
+priv fn Core.compact_with_harness(core: Core, job: HarnessJob) -> Option<str> needs { Services } {
+    let cancel = core.state.with({ mut s =>
+        let .Some(i) = s.idle.find_index({ i => i.id == job.id }) else { return Option.None }
+        // So that a server that ends waits for its program, and then kills it.
+        s.tools_at_work += 1
+        Option.Some(s.idle[i].cancel.share())
+    })
+    let .Some(cancel) = move cancel else { return .None }
+    let id = job.thread.id.clone()
+    let harness_id = job.thread.account_id.clone()
+    while core.is_being_updated(harness_id) && !cancel.token().is_cancelled() { let _ = cancel.token().wait_timeout(100000000) }
+    let old = job.thread.harness.clone() ?? protocol.ThreadHarness {}
+    let session = old.session_id.clone()
+    let context = old.context
+    let began = std.sys.Clock.now()
+    let is_old = false
+    let got = try protocol.OtherHarnesses.turn(job.turn, cancel.token(), { program =>
+        if program is .Runs { .. } && !core.is_current(job.turn.start) { is_old = true; return false }
+        core.note_program(id, program)
+    }, { event => match event {
+        .Session { id: now } => session = now.clone()
+        .Context { context: now } => context = .Some(now)
+        .Limits { limits } => core.keep_limits(harness_id, limits)
+        // Nobody looks at this as at a reply, so nobody could answer.
+        .Question { id: question, .. } => protocol.OtherHarnesses.answer(id, question, .None, "")
+        _ => ()
+    } })
+    let was_stopped = cancel.token().is_cancelled()
+    cancel.close()
+    let record = protocol.UsageRecord { at: wall_ms(), account_id: harness_id.clone(), account_label: job.turn.start.entry.name.clone(), model: job.turn.model.clone(), thread_id: id.clone(), project_id: job.thread.project_id.clone(), harness: true }
+    record.failed = got is .Err(_) && !was_stopped
+    if got is .Ok(ending) { record.usage = ending.usage; record.estimate = ending.estimate }
+    core.set_loose(id, false)
+    note_request(mut record, began, .None)
+    core.state.with({ mut s => s.tools_at_work -= 1 })
+
+    core.hold(id)
+    defer core.let_go(id)
+    let saved: Result<protocol.Thread, protocol.Error> = try {
+        if !core.state.with({ mut s => s.idle.any({ i => i.id == job.id && !i.halted }) }) { return .None }
+        if is_old { fail error(.Busy, "The harness was changed just now. Try again") }
+        match got { .Err(e) => fail e.clone(), .Ok(ending) => if ending.finish == .Cancelled { fail error(.Provider, "The harness stopped before it was done") } }
+        let thread = load_thread(id)?
+        let last = thread.messages.len() - 1
+        if thread.messages[last].id != job.thread.messages[job.thread.messages.len() - 1].id { fail error(.Internal, "The thread changed") }
+        let own = protocol.ThreadHarness { session_id: session, context, ..thread.harness ?? protocol.ThreadHarness {} }
+        // Without news of it, nobody knows how much is left.
+        let (before, after): (u64, u64) = if old.context is .Some(a) && context is .Some(b) && a != b { (a.used, b.used) } else { (0, 0) }
+        let mark = protocol.Mark { id: new_id("k")?, part: thread.messages[last].parts.len(), summary: "", before_tokens: before, after_tokens: after, account_id: harness_id.clone(), model: thread.model.clone(), usage: record.usage, asked: true, created_at: wall_ms() }
+        thread.harness = .Some(own.clone())
+        thread.messages[last].marks.push(mark.clone())
+        protocol.Store.save_thread(thread)?
+        core.state.with({ mut s =>
+            s.emit(.Compacted { thread_id: id.clone(), message_id: thread.messages[last].id.clone(), mark: mark.clone() })
+            s.emit(.ThreadHarnessChanged { thread_id: id.clone(), harness: own.clone() })
+        })
+        thread
+    }
+    let next = core.after_idle(id, saved)
+    if (try usable_harness(harness_id)) is .Err(_) { core.close_program(id) }
+    core.look_after_programs()
+    next
 }
 
 /// Ends what `CompactNow` began, if there is something. Its task then changes nothing any more. Answers
