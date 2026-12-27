@@ -140,14 +140,16 @@ priv fn Core.judge(core: Core, reply_id: str, call: OpenCall) -> Judgement needs
         if now is .Ok(l) && l != before { continue }
         if now is .Err(e) { break .Tell { output: e.message.clone(), outcome: .Failed } }
         let decision = protocol.decide(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
-        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut }
+        let detail = protocol.ToolDetail { question: plan.question.clone(), diff: plan.diff.clone(), cut: plan.cut, sandbox: in_sandbox(plan) }
         let earlier = core.asked_before(reply_id, thread.id, call.id)
         let must_ask = decision.rule == .Allow && earlier is .Some((waits, _)) && !allowed_since(waits, before.thread, before.project.permissions, before.tools.permissions, plan.action)
         break match if must_ask { protocol.Rule.Ask } else { decision.rule } {
             .Allow => .Run { plan, detail }
-            .Never => .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused }
+            .Never => if plan.action is .CommandOutside { .. } && protocol.rule_for(before.thread, before.project.permissions, before.tools.permissions, .Run).rule != .Never {
+                .Tell { output: "Nothing was done. Commands never leave the sandbox here, because nobody is asked. Asking again won't help. Go on without it, and say at the end what the user should run.", outcome: .Refused }
+            } else { .Tell { output: "Not allowed: ${never_text(decision.name)}. Nothing was done, and asking won't help.", outcome: .Refused } }
             .Ask => {
-                detail.reason = if plan.notice.is_empty() { reason_for(decision) } else { "${reason_for(decision)} ${plan.notice}." }
+                detail.reason = if plan.notice.is_empty() { reason_for(decision, plan) } else { "${reason_for(decision, plan)} ${plan.notice}." }
                 detail.asks = rules_that_ask(before.thread, before.project.permissions, before.tools.permissions, plan.action, plan.outside)
                 detail.asked_at = wall_ms()
                 if earlier is .Some((_, old)) {
@@ -197,21 +199,55 @@ priv fn Core.wait_for_answer(core: Core, reply_id: str, call_id: str, plan: prot
 }
 
 /// Where a call happens and what is secret there. In the mode that never asks, the user has chosen that
-/// nothing is held back either. Rules of one's own that allow everything don't say that: each answer to a
-/// question can add one. See decision 0013.
+/// nothing is held back either, except the keys of accounts. Rules of one's own that allow everything don't say that: each answer to a
+/// question can add one. See decision 0013. In a sandbox, logins and our own folder are held back all the same.
 fn Core.place(core: Core, l: Levels, seen: Vec<protocol.SeenFile>, call_id: str) -> protocol.ToolPlace needs { protocol.Store } fails { protocol.Error } {
     let place = protocol.ToolPlace {
         root: l.project.path.clone(), folder: l.project.folder.clone(), call: call_id.clone(), seen: seen.clone(), limits: l.tools.limits.clone()
         outside: protocol.rule_for(l.thread, l.project.permissions, l.tools.permissions, .Outside).rule != .Never
     }
-    if protocol.mode_for(l.thread, l.project.permissions, l.tools.permissions).0 == .NeverAsk {
-        return protocol.ToolPlace { secret_patterns: [], secret_folders: [], secret_variables: [], ..place }
-    }
+    let box = protocol.sandbox_for(l.thread, l.project.permissions, l.tools.permissions)
+    // It stays in every mode: what a command can do isn't a question.
+    if box.on { place.sandbox = .Some(protocol.ToolSandbox { reach: box.reach, own: core.folders.own.clone(), unreadable: if box.keep_logins { logins(l.tools.secret_files) } else { [] } }) }
+    let is_free = protocol.mode_for(l.thread, l.project.permissions, l.tools.permissions).0 == .NeverAsk
+    // The accounts' own keys are held back in every mode.
+    let keys: Vec<str> = []
+    for a in protocol.Store.accounts()? { if a.sign_in is .Env { name } { keys.push(name.clone()) } }
+    if is_free && place.sandbox.is_none() { return protocol.ToolPlace { secret_patterns: [], secret_folders: [], secret_variables: keys, ..place } }
     place.secret_folders = core.folders.own.clone()
     if l.tools.secret_files is .Some(own) { place.secret_patterns = own.clone() }
     if l.tools.secret_variables is .Some(own) { place.secret_variables = own.clone() }
-    for a in protocol.Store.accounts()? { if a.sign_in is .Env { name } { place.secret_variables.push(name.clone()) } }
+    if !is_free { place.secret_variables.append_move(keys); return place }
+    // With a sandbox and nobody to ask, no other tool may do what commands can't, or it would be worth nothing.
+    if is_free && place.sandbox is .Some(s) {
+        for name in s.unreadable { place.secret_folders.push(std.path.join(core.folders.home, name)) }
+        if box.keep_logins { place.secret_variables.append_move(keys) } else { place.secret_variables = keys }
+        return protocol.ToolPlace { secret_patterns: [], outside: false, sandbox: .Some(protocol.ToolSandbox { alone: true, ..s.clone() }), ..place }
+    }
     place
+}
+
+/// What commands in the sandbox can't read: our list, and what the user has added to the secret names that is a path.
+/// A name with `*` in it isn't one.
+priv fn logins(own: Option<Vec<str>>) -> Vec<str> {
+    let all = protocol.LOGIN_FOLDERS.to_vec()
+    for name in own ?? [] {
+        let path = name.trim().strip_prefix("~/") ?? name.trim()
+        if path.is_empty() || path.contains("*") || path.contains("..") || protocol.SECRET_PATTERNS.to_vec().contains(path) || all.any({ a => a == path }) { continue }
+        all.push(path.clone())
+    }
+    all
+}
+
+/// An app that doesn't know the sandbox says nothing about it, and must not turn it off. A system without one refuses
+/// it, because leaving it out would let commands do more than the user chose.
+fn keep_sandbox(mut new: protocol.Permissions, old: protocol.Permissions) fails { protocol.Error } {
+    if new.sandbox.is_none() { new.sandbox = old.sandbox.clone(); return }
+    check_sandbox(new, std.os.target() is .MacOs)?
+}
+
+priv fn check_sandbox(p: protocol.Permissions, is_mac: bool) fails { protocol.Error } {
+    if !is_mac && p.sandbox is .Some(s) && s.write == .Some(.Project) { fail error(.Invalid, "On Linux there is no sandbox for commands yet") }
 }
 
 /// The stored output of a command of this thread. Any other ID, also a real one of another thread, gives
@@ -234,14 +270,23 @@ priv fn find_result(t: protocol.Thread, call_id: str) -> Option<str> {
     .None
 }
 
+/// See [[protocol.ToolDetail.sandbox]].
+priv fn in_sandbox(plan: protocol.ToolPlan) -> Option<bool> {
+    match plan.action { .Command { .. } => if plan.place.sandbox.is_some() { .Some(true) } else { .None }, .CommandOutside { .. } => .Some(false), _ => .None }
+}
+
 /// Why a call asks, for people.
-priv fn reason_for(d: protocol.Decision) -> str {
+priv fn reason_for(d: protocol.Decision, plan: protocol.ToolPlan) -> str {
+    if plan.action is .CommandOutside { .. } { return "This would run outside of the sandbox, where a command can do anything that you can." }
     let what = match d.name {
         .Read => "Reading files asks first"
         .ReadSecret => "This file may hold secrets"
         .Edit => "Changing files asks first"
         .EditHidden => "Other programs may run or follow this file by themselves, because of its name or its place"
-        .Run => "Commands ask first. A command can do anything that you can, and also switch these questions off"
+        .Run => if plan.place.sandbox is .Some(s) {
+            let net = match s.reach { .Network => "", .ThisComputer => ", and reaches only this computer", .Nothing => ", and has no network" }
+            "Commands ask first. This one runs in the sandbox: it can only write in the project and the temporary folder$net"
+        } else { "Commands ask first. A command can do anything that you can, and also switch these questions off" }
         .Outside => "This is outside the project folder"
     }
     let whose = match d.from { .Thread => ". That is a setting of this thread", .Project => ". That is a setting of this project", .Settings | .BuiltIn => "" }
@@ -275,6 +320,7 @@ priv fn never_text(name: protocol.RuleName) -> str {
 ///   that edit needs. For a path outside the project, file tools anywhere outside it. See
 ///   [[rules_that_ask]] and [[allow_rules]]. Only rules that the question named, in case
 ///   others ask since then.
+/// - A command outside of the sandbox can only be allowed once.
 /// - `AllowInProject` also changes the thread where the thread's own rules would go on asking.
 ///
 /// Then the calls of other threads in the project that are allowed now go on as well. They are judged
@@ -288,16 +334,19 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
         if s.active[i].stage != .Waiting || s.active[i].halted { return Option.None }
         if s.active[i].asking is .Some(a) && a.call == call_id {
             let t = s.active[i].thread
-            Option.Some((protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }, a.plan.action.clone(), a.plan.outside, a.detail.asks.clone()))
+            Option.Some((protocol.Thread { id: t.id.clone(), project_id: t.project_id.clone(), permissions: t.permissions.clone() }, a.plan.clone(), a.detail.asks.clone()))
         } else { Option.None }
     })
-    let .Some((thread, action, outside, asked)) = found else { fail not_open() }
+    let .Some((thread, asked_plan, asked)) = found else { fail not_open() }
+    let (action, outside) = (asked_plan.action.clone(), asked_plan.outside)
     let verdict: Verdict = .Yes
     match answer {
         .Allow => ()
+        .AllowOutside => if in_sandbox(asked_plan) != Option.Some(true) { fail error(.Invalid, "This wouldn't run in the sandbox anyway") }
         .Choose { .. } | .Typed { .. } => fail error(.Invalid, "This question has no such answer")
         .Refuse { note } => { let short = note.trim(); verdict = .No { note: short[0..short.floor_char_boundary(std.num.min(short.len(), MAX_NOTE))].clone() } }
         .AllowInThread | .AllowInProject => {
+            if action is .CommandOutside { .. } { fail error(.Invalid, "Running outside of the sandbox can only be allowed once") }
             core.projects.acquire(1)
             defer core.projects.release(1)
             let levels = core.levels(thread)?
@@ -324,7 +373,9 @@ fn Core.answer_tool(core: Core, work: Work, thread_id: str, call_id: str, answer
     core.state.with({ mut s =>
         // An answer for the whole project, or a Stop, needn't wait for this thread and may have come first.
         if s.find(thread_id) is .Some(i) && s.active[i].stage == .Waiting && !s.active[i].halted && s.active[i].asking is .Some(a) && a.call == call_id {
-            s.active[i].asking = .Some(Asking { answer: .Some(verdict.clone()), ..a.clone() })
+            let answered = Asking { answer: .Some(verdict.clone()), ..a.clone() }
+            if answer is .AllowOutside { tools.leave_sandbox(mut answered.plan, ""); answered.detail.sandbox = .Some(false) }
+            s.active[i].asking = .Some(answered)
             s.answer(work, .Done)
             s.go_on(i, call_id, now)
         } else { s.settle(work, .Failed { id: .Some(work.id), error: not_open() }) }
@@ -370,14 +421,14 @@ fn rules_that_ask(thread: protocol.Permissions, project: protocol.Permissions, s
     match action {
         .Read | .ReadOutput { .. } => needed.push(.Read)
         .ReadSecret { .. } => { needed.push(.Read); needed.push(.ReadSecret) }
-        .Command { .. } => needed.push(.Run)
+        .Command { .. } | .CommandOutside { .. } => needed.push(.Run)
         .Edit { hidden, secret, .. } => {
             needed.push(.Edit)
             if hidden { needed.push(.EditHidden) }
             if secret { needed.push(.ReadSecret) }
         }
     }
-    if outside && !(action is .Command { .. }) { needed.push(.Outside) }
+    if outside && !(action is .Command { .. } | .CommandOutside { .. }) { needed.push(.Outside) }
     [name for name in needed if protocol.rule_for(thread, project, settings, name).rule == .Ask]
 }
 
@@ -409,7 +460,7 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
     let .Some(thread) = core.thread_of(reply_id) else { return false }
     // It may have been removed while the question was open.
     if project_of(thread).is_none() { return core.add_result(reply_id, call.id, "Nothing was done, because this thread's project was removed.", .Failed, []) }
-    let changes = plan.action is .Edit { .. } | .Command { .. }
+    let changes = plan.action is .Edit { .. } | .Command { .. } | .CommandOutside { .. }
     let record = protocol.ToolRecord { detail: detail.clone() }
     try {
         core.save_reply(reply_id)?
@@ -447,7 +498,7 @@ priv fn Core.run_plan(core: Core, reply_id: str, call: OpenCall, plan: protocol.
         }
     }
     if core.short_result(reply_id, plan.action, call.id, output) is .Some(short) {
-        if plan.action is .Command { .. } && record.detail.output.is_empty() { record.detail.output = output }
+        if (plan.action is .Command { .. } | .CommandOutside { .. }) && record.detail.output.is_empty() { record.detail.output = output }
         output = short
     }
     // Before the result, so that whoever sees that finds the details. Without them the conversation is

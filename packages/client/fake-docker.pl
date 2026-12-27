@@ -8,7 +8,8 @@ sub got { my ($id, $what) = @_; open(my $f, '<', "$all/$id/$what") or return '';
 sub json {
     my ($t) = @_;
     $t =~ s/([\\"])/\\$1/g; $t =~ s/\n/\\n/g;
-    $t =~ s/([<>&])/sprintf('\\u%04x', ord $1)/ge;
+    # `<`, `>` and `&` stay as they are: both engines turn Go's escapes for HTML off, see `formatJSON` in
+    # docker/cli/templates/templates.go and `json` in containers/common/pkg/report/template.go.
     "\"$t\"";
 }
 { open(my $f, '>>', "$all/calls"); my $words = join(' ', @ARGV); $words =~ s/\n/ /g; print $f "$words\n"; }
@@ -16,12 +17,18 @@ if (-e "$all/broken") { print STDERR "Cannot connect to the Docker daemon at uni
 # What the user has put before.
 while (@ARGV && $ARGV[0] =~ /^--/) { shift; shift; }
 my $what = shift // '';
+# What happens while we look: `ps-2` is run before the second list, and `after-ps-2` once it was printed.
+my $lists = 0;
+if ($what eq 'ps') { open(my $f, '<', "$all/calls"); $lists = grep { /(^| )ps -a / } <$f>; close $f; system('/bin/sh', "$all/ps-$lists") if -e "$all/ps-$lists"; }
+if (-e "$all/hangs") { open(my $f, '>', "$all/pid"); print $f $$; close $f; sleep 300; exit 1; }
 if ($what eq 'ps') {
     my $format = '';
     my $stopped = 0;
-    while (@ARGV) { my $a = shift; if ($a eq '--format') { $format = shift } elsif ($a eq '-a') { $stopped = 1 } elsif ($a ne '--no-trunc') { die "ps $a\n" } }
+    my $filter;
+    while (@ARGV) { my $a = shift; if ($a eq '--format') { $format = shift } elsif ($a eq '-a') { $stopped = 1 } elsif ($a eq '--filter') { ($filter) = shift =~ /^label=(.+)$/ or die "filter\n" } elsif ($a ne '--no-trunc') { die "ps $a\n" } }
     for my $dir (sort glob("$all/*/")) {
         my ($id) = $dir =~ m{([^/]+)/$};
+        next if defined $filter && !-e "$all/$id/label.$filter";
         next if !$stopped && got($id, 'state') ne 'running';
         my $line = $format;
         my %own = (ID => $id, State => got($id, 'state'), Names => got($id, 'names'), Image => got($id, 'image'));
@@ -29,6 +36,8 @@ if ($what eq 'ps') {
         $line =~ s/\{\{(json )?(?:\.(\w+)|\(\.Label "([^"]+)"\))\}\}/my $v = defined $2 ? ($own{$2} \/\/ die "field $2\n") : got($id, "label.$3"); $1 ? json($v) : $v/ge;
         print "$line\n";
     }
+    close STDOUT;
+    system("/bin/sh '$all/after-ps-$lists' >&2") if -e "$all/after-ps-$lists";
     exit 0;
 }
 if ($what eq 'inspect') {
@@ -50,5 +59,13 @@ if ($what eq 'exec') {
     %ENV = (HOME => "$all/$id/home", PATH => '/usr/bin:/bin:/usr/sbin:/sbin', CONTAINER_USER => $user, INSIDE => $id);
     chdir "$all/$id/home";
     exec { $ARGV[0] } @ARGV or die "exec: $!\n";
+}
+if ($what eq 'start') {
+    my $id = shift // '';
+    $id ne '' && -d "$all/$id" or die "no such container: $id\n";
+    if (-e "$all/$id/nostart") { print STDERR "Error response from daemon: port is already allocated\n"; exit 1 }
+    open(my $f, '>', "$all/$id/state"); print $f 'running'; close $f;
+    print "$id\n";
+    exit 0;
 }
 die "never: $what\n";
