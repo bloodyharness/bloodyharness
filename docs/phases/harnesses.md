@@ -349,7 +349,7 @@ The code is `packages/harnesses/opencode_files.blood` (reading the list), `packa
 **Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
 
 - The message stays in the queue as `adding` until the harness says that the model has it. Then it moves into the reply, as a part of its own (`Added`) at that place, and the app shows it there as the user's. Meanwhile it can only be moved, because changing or sending it could make it count twice.
-- Messages with files and the harness's commands (`/name`) can't be added. They wait as before.
+- Messages with files, attached or named with `@`, and the harness's commands (`/name`) can't be added. They wait as before.
 
 - OpenCode takes it into the running reply between two steps, also while a question is open.
 - If the reply ends first, the message waits in `GET …/inbox` and starts nothing. Then it is taken back (`DELETE …/inbox/{id}`) and stays in the queue, so it is never lost and never sent twice.

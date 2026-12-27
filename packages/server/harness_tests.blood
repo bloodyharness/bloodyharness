@@ -26,7 +26,8 @@ layer PretendHarness(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.
     }
     fn check(_start: protocol.HarnessStart, _cancel: std.tasks.CancelToken, _note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessFound { protocol.HarnessFound { checks: [] } }
     fn turn(turn: protocol.HarnessTurn, _cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
-        seen.with_mutex { mut s => s.push("turn ${turn.session_id} ${turn.text}${std.text.join([" + ${f.words}${f.media_type}${f.data}" for f in turn.files], "")}") }
+        seen.with_mutex { mut s => s.push("turn ${turn.session_id} ${turn.text}${std.text.join([" + ${if f.name is .Some(n) { "@${n.path} " } else { "" }}${f.words}${f.media_type}${f.data}" for f in turn.files], "")}") }
+        if !turn.names.is_empty() { seen.with_mutex { mut s => s.push("names ${std.text.join(["${n.path}${if n.secret { "!" } else { "" }}" for n in turn.names], " ")} ${turn.reads_names}") } }
         // Someone changes the entry in this moment.
         if seen.with_mutex({ mut s => s.contains("change it") && !s.contains("changed") }) {
             seen.with_mutex { mut s => s.push("changed") }
@@ -300,6 +301,73 @@ test "a harness gets the files of each message, and no picture that it or its mo
             protocol.Store.save_thread(kept)?
             let after = t.told(b, ask, id)
             assert turns_in(seen)[2].starts_with("turn s1 Look + ${picture_words(picture)}image/png") && after.messages[4].attachments == [picture]
+        }
+    }
+}
+
+priv fn named(at: u64, path: str) -> protocol.NamedFile { protocol.NamedFile { at, path: path.clone() } }
+priv fn last_turn(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { let all = turns_in(seen); all[all.len() - 1].clone() }
+
+test "a harness gets a file that a message names in one way with attached ones, and never a secret one" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let d = std.r#test.TempDir.with_prefix("harness")?
+        defer std.r#test.TempDir.close(move d)?
+        let png = a_png(9, 9)
+        std.sys.Fs.write("${d.path()}/a.png", png)?
+        std.sys.Fs.write("${d.path()}/a.pdf", a_pdf())?
+        std.sys.Fs.write("${d.path()}/.env", std.bytes.of_str("KEY=very-secret"))?
+        std.sys.Fs.write("${d.path()}/b.txt", std.bytes.of_str("words"))?
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            // Attached and named, the same picture is the same but for its place in the project.
+            let picture = t.attach_picture(b, "a.png", protocol.PNG, png)
+            let sent = "${picture_words(picture)}image/png${std.enc.base64_str(png, .Standard)}"
+            let text = "@a.png @a.pdf @.env @b.txt @a.png @no.c"
+            let names: Vec<protocol.NamedFile> = [named(0, "a.png"), named(7, "a.pdf"), named(14, ".env"), named(20, "b.txt"), named(27, "a.png"), named(34, "no.c")]
+            let done = t.told(b, .SendMessage { thread_id: id.clone(), text: text.clone(), attachments: [picture.id.clone()], names: names.clone() }, id)
+            assert done.messages[0].names.len() == 6 && done.messages[0].names[2].secret && done.messages[0].attachments == [picture.clone()]
+            let want = " + $sent + @a.png $sent + @a.pdf  + @b.txt  + @no.c "
+            assert last_turn(seen) == "turn  $text$want"
+
+            // Sent again as the files are then. One that leads to a secret by now has become one.
+            std.sys.Fs.remove("${d.path()}/b.txt")?
+            std.sys.Fs.symlink(".env", "${d.path()}/b.txt")?
+            let left = done.clone()
+            left.messages[1].status = .Failed
+            protocol.Store.save_thread(left)?
+            let _ = t.told(b, .RetryReply { thread_id: id.clone() }, id)
+            assert last_turn(seen) == "turn s1 $text${want.replace(" + @b.txt ", "")}"
+
+            // One that goes on in a conversation that the harness has gets none again, and one without gets all.
+            for (session, asks) in [("s1", ASK_AGAIN.clone()), ("", text.clone())] {
+                let paused = done.clone()
+                paused.messages[1].status = .Failed
+                paused.messages[1].finish = .Some(.StepLimit)
+                if paused.harness.clone() is .Some(h) { paused.harness = .Some(protocol.ThreadHarness { session_id: session.clone(), ..h }) }
+                protocol.Store.save_thread(paused)?
+                let _ = t.told(b, .ContinueReply { thread_id: id.clone() }, id)
+                assert last_turn(seen) == "turn $session $asks${if session.is_empty() { want.replace(" + @b.txt ", "") } else { "" }}"
+            }
+
+            // A harness that can't see gets the place, and no refusal.
+            let kept = protocol.Store.thread(id)?
+            let h = kept.harness.clone() ?? protocol.ThreadHarness {}
+            protocol.Store.save_thread(protocol.Thread { harness: .Some(protocol.ThreadHarness { can: protocol.HarnessCan { pictures: .Some(false), ..h.can.clone() }, ..h.clone() }), ..kept.clone() })?
+            let _ = t.told(b, .SendMessage { thread_id: id.clone(), text: "@a.png", names: [named(0, "a.png")] }, id)
+            assert last_turn(seen).ends_with("@a.png + @a.png ")
+            // None is read if the user wants that.
+            assert is_done(t.ask(b, .SaveSettings { settings: protocol.Settings { names: .Some(protocol.NameSettings { harnesses: false, content: true }) } }))
+            let quiet = t.told(b, .SendMessage { thread_id: id.clone(), text: "@a.pdf", names: [named(0, "a.pdf")] }, id)
+            assert last_turn(seen).ends_with(" @a.pdf") && quiet.messages[quiet.messages.len() - 2].names.len() == 1
         }
     }
 }

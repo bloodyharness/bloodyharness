@@ -1,0 +1,133 @@
+/// Files of the project that a message names with `@`. See `docs/phases/names-in-messages.md`.
+namespace server
+
+/// Those that count, with the server's own word about which are secret. Whoever never wants to be asked isn't asked
+/// here either, as in [[Core.place]].
+fn names_for(t: protocol.Thread, s: protocol.Settings, text: str, named: Vec<protocol.NamedFile>) -> Vec<protocol.NamedFile> needs { protocol.Store, std.sys.Fs } {
+    if named.is_empty() { return [] }
+    let .Some(project) = project_of(t) else { return [] }
+    let free = protocol.mode_for(t.permissions, project.permissions, s.tools.permissions).0 == .NeverAsk
+    let patterns = s.tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec()
+    [protocol.NamedFile { secret: !free && is_secret_file(project, n.path, patterns), ..n.clone() } for n in protocol.names_in(text, named)]
+}
+
+/// Also what a link leads to, and anything outside the project.
+priv fn is_secret_file(p: protocol.Project, path: str, patterns: Vec<str>) -> bool needs { std.sys.Fs } {
+    if tools.is_secret_path(path, patterns) { return true }
+    match (try tools.locate(protocol.ToolPlace { root: p.path.clone(), folder: p.folder.clone(), secret_patterns: patterns.clone() }, path)) {
+        .Ok(found) => found.secret
+        // One that is gone has nothing to hide.
+        .Err(_) => (try std.sys.Fs.stat(std.path.join(p.path, path))).is_ok()
+    }
+}
+
+/// What our own models get before the text. These words must never change for a thread that has them: see decision
+/// 0011.
+priv fn names_words(names: Vec<protocol.NamedFile>) -> str {
+    let all: Vec<str> = []
+    for n in names {
+        let one = if n.folder { "${std.json.encode("${n.path}/")} (a folder)" } else { std.json.encode(n.path) }
+        if !all.contains(one) { all.push(one) }
+    }
+    "[The user named these files of the project: ${std.text.join(all, ", ")}.]"
+}
+
+/// `parts` of `m` from its beginning, as a model gets them.
+fn with_names(m: protocol.Message, parts: Vec<protocol.Part>) -> Vec<protocol.Part> {
+    if m.names.is_empty() || parts.is_empty() { return parts.clone() }
+    let out = [protocol.text_part(names_words(m.names))]
+    out.append_cloned(parts)
+    out
+}
+
+fn weight_of_names(names: Vec<protocol.NamedFile>) -> u64 { if names.is_empty() { 0 } else { weight_of(names_words(names)) } }
+
+/// The content of those files as it is now, as attachments, if the user wants that. What can't go along is only named:
+/// a folder, a secret file, one that is too large, isn't text or is gone. `have` is how many files the message has
+/// already.
+fn Core.content_of_names(core: Core, t: protocol.Thread, names: Vec<protocol.NamedFile>, have: u64) -> Vec<protocol.Attachment> needs { protocol.Store, std.sys.Fs, std.sys.Random } fails { protocol.Error } {
+    let out: Vec<protocol.Attachment> = []
+    let settings = core.settings()
+    if !settings.naming().content || names.is_empty() { return out }
+    let project = project_of(t) ?? return out
+    let place = core.files_of(project.id)?
+    let free = protocol.mode_for(t.permissions, project.permissions, settings.tools.permissions).0 == .NeverAsk
+    for n in names {
+        if n.folder || n.secret || have + out.len() >= protocol.MAX_ATTACHMENTS || out.any({ a => a.path == n.path }) { continue }
+        let text = whole_text(place, n.path, settings.attaching().text_kb * 1024, free) ?? continue
+        let bytes = std.bytes.of_str(text)
+        let name = if n.path.len() <= 200 { n.path.clone() } else { protocol.attachment_name(n.path) }
+        let a = protocol.Attachment { id: new_id("f")?, bytes: bytes.len(), tokens: weight_of(file_words(name, text)), name, path: n.path.clone() }
+        let at = 0u64
+        while at < bytes.len() {
+            let to = std.num.min(at + protocol.ATTACHMENT_PIECE, bytes.len())
+            protocol.Store.write_attachment(a.id, at, bytes[at..to].to_vec())?
+            at = to
+        }
+        protocol.Store.finish_attachment(a)?
+        out.push(a)
+    }
+    out
+}
+
+/// `.None` for anything but a text file in the project of at most `most` bytes. Where it really is decides whether it
+/// is secret, and not only the name that was asked for.
+priv fn whole_text(place: files.Place, path: str, most: u64, free: bool) -> Option<str> needs { std.sys.Fs } {
+    let text = ""
+    let from = 0u64
+    let version = ""
+    loop {
+        let answer = files.read(place, path, from, version) ?? return .None
+        let .Piece { piece } = answer else { return .None }
+        if piece.content != .Text || piece.damaged || (piece.secret && !free) || piece.size > most || text.len() + piece.text.len() > most { return .None }
+        text.push(piece.text)
+        version = piece.version.clone()
+        from = piece.next ?? break
+    }
+    if text.is_empty() || !protocol.is_plain_text(std.bytes.of_str(text)) { .None } else { .Some(text) }
+}
+
+/// What the text of a message names, as a harness gets it: each file once, and no secret one. A picture goes like an
+/// attached one if the harness can see. Of anything else it learns the place, and reads it by itself if it wants. So a
+/// PDF, a folder and a file that is gone never cost the message.
+fn Core.named_for_harness(core: Core, t: protocol.Thread, entry: protocol.HarnessEntry, p: protocol.Project, names: Vec<protocol.NamedFile>, attached: Vec<protocol.Attachment>) -> Vec<protocol.SentFile> needs { protocol.Store, std.sys.Fs } {
+    let out: Vec<protocol.SentFile> = []
+    let settings = core.settings()
+    if names.is_empty() || !settings.naming().harnesses { return out }
+    // Claude Code looks at them by itself, and gets the same picture.
+    let sees = !(entry.kind is .ClaudeCode) && why_blind(t, entry).is_none()
+    let left = settings.attaching().request_mb * 1048576
+    for a in attached { left = left.saturating_sub(a.bytes) }
+    let place = files.Place { root: p.path.clone(), folder: p.folder.clone(), secret_patterns: settings.tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec(), own: core.folders.own.clone() }
+    let free = protocol.mode_for(t.permissions, p.permissions, settings.tools.permissions).0 == .NeverAsk
+    let pictures = attached.count({ a => a.is_picture() })
+    for n in names {
+        if n.secret || out.any({ f => f.name is .Some(x) && x.path == n.path }) { continue }
+        let one = protocol.SentFile { name: .Some(n.clone()) }
+        if sees && !n.folder && pictures < protocol.MAX_ATTACHMENTS && whole_picture(place, n.path, std.num.min(left, protocol.MOST_PICTURE), free) is .Some((a, data)) {
+            one = protocol.SentFile { words: picture_words(a), media_type: a.media_type.clone(), data, ..one }
+            left -= a.bytes
+            pictures += 1
+        }
+        out.push(one)
+    }
+    out
+}
+
+/// `.None` for anything but a picture that can be sent as it is, of at most `most` bytes.
+priv fn whole_picture(place: files.Place, path: str, most: u64, free: bool) -> Option<(protocol.Attachment, str)> needs { std.sys.Fs } {
+    let all: Vec<u8> = []
+    let from = 0u64
+    let version = ""
+    loop {
+        let answer = files.read(place, path, from, version) ?? return .None
+        let .Piece { piece } = answer else { return .None }
+        if !(piece.content is .Image { .. }) || (piece.secret && !free) || piece.size > most || piece.data.is_empty() { return .None }
+        all.append_move(std.enc.base64_decode_vec(std.bytes.of_str(piece.data), .Standard) ?? return .None)
+        version = piece.version.clone()
+        from = piece.next ?? break
+    }
+    let (kind, w, h) = protocol.sent_kind(all) ?? return .None
+    if w == 0 || std.num.max(w, h) > protocol.MOST_PICTURE_SIDE { return .None }
+    .Some((protocol.Attachment { id: "", name: path.clone(), media_type: kind, bytes: all.len(), w, h }, std.enc.base64_str(all, .Standard)))
+}

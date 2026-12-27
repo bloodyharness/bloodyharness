@@ -265,6 +265,18 @@ Open a thread that belongs to a project. A model never learns what you look at h
 - [ ] Change a file in another editor while it is open here. The new text appears at the same place.
 - [ ] Right-click a file: Finder, your editor and copying its path work. For a server on another machine the first two aren't there.
 
+## New: files by name in a message
+
+In a thread with a project:
+
+1. Type `@` in the message box. The top of the project is offered. Go on typing a part of a name: files from all folders come up. Choose with ↑, ↓ and Enter, with Tab, or with a click. The name gets the colour of a link.
+2. Press Escape while the list is there: the word stays as text, and the list stays away. An address like `me@example.org`, pasted text, and an `@` between backticks never bring it up.
+3. Send it. In the conversation, click the name: the file opens in the files panel. A folder is shown in the tree.
+4. In a thread with Claude Code or OpenCode, the last line of the list says "reads it right away". With Codex, it gets the path.
+5. Choose `.env`: the list says "asks first", and its content doesn't go along.
+6. Queue a message with a name and change the file before it is sent: the model reads the new text.
+7. In Settings > General > "Files named with @", switch the list off, or let the content go along for your own models. The message then shows the file above its text.
+
 ## New: changing files
 
 Try this in a folder that you can lose.
@@ -394,7 +406,7 @@ You need a thread in a project. On Linux the keys are Ctrl+Shift+J, Ctrl+Alt+J a
 - [ ] Scroll through a thread with many pictures. Nothing jumps while they load.
 - [ ] Settings > General > Files in messages: another size, and "Keep the original size".
 - [ ] Settings > the model > "Can it see pictures": No. A new picture is refused with a hint, and a line says that earlier ones aren't shown to the model.
-- [ ] In a thread of a harness, add a text file and a picture and ask about both. Codex, OpenCode and Claude Code should know what is in them. **Pictures with the real OpenCode and Claude Code were never tried**, so please look there first.
+- [ ] In a thread of a harness, add a text file and a picture and ask about both. Codex, OpenCode and Claude Code should know what is in them. **Pictures with the real OpenCode were never tried**, and with the real Claude Code only with a pretend model, so please look there first. With Claude Code, also name a file with `@` in the same message, and start one with a command such as `/review`: both work beside a picture.
 - [ ] Choose a model of OpenCode that can't see, and add a picture. The message box says why it can't be sent.
 - [ ] **With a real model:** ask what is in the picture. Then with a model that can't see: "Try without the pictures" answers.
 

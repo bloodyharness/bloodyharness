@@ -15,7 +15,7 @@ const TITLE_CHARS: u64 = 60u64
 /// How a reply begins.
 enum Start {
     /// `id` is the client's own, or empty.
-    Send { text: str, attachments: Vec<str> = [], id: str = "" },
+    Send { text: str, attachments: Vec<str> = [], id: str = "", names: Vec<protocol.NamedFile> = [] },
     /// Sends one from the queue, which then goes on.
     Queued { queued_id: str },
     /// Replaces the last one.
@@ -23,7 +23,7 @@ enum Start {
     /// Goes on with one that paused after many steps.
     Continue,
     /// Puts another message in place of one of the user's. What was there becomes a branch.
-    Edit { message_id: str, text: str, attachments: Vec<str> = [], id: str = "" },
+    Edit { message_id: str, text: str, attachments: Vec<str> = [], id: str = "", names: Vec<protocol.NamedFile> = [] },
     /// Makes another version of a reply, which becomes a branch.
     Again { message_id: str },
 }
@@ -64,7 +64,7 @@ fn Core.already_has(core: Core, thread_id: str, id: str) -> bool { core.state.wi
 
 /// Starts a reply on a thread that has none. Answers with the ID of the reply, or with `.None` when the message
 /// had arrived before.
-priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+priv fn Core.start_reply(core: Core, work: Work, id: str, start: Start) -> Option<str> needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     core.hold(id)
     defer core.let_go(id)
     let own = start.own_id()
@@ -91,7 +91,7 @@ struct Prepared {
 }
 
 /// Changes nothing, so it can also be used to see whether a reply could start. The caller holds the thread.
-fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
+fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepared needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { protocol.Error } {
     let thread = from.clone()
     if thread.harness.is_some() { return core.prepare_for_harness(thread, start)? }
     let (account, key) = core.usable_account(thread.account_id)?
@@ -103,22 +103,31 @@ fn Core.prepare_reply(core: Core, from: protocol.Thread, start: Start) -> Prepar
     let new_files: Vec<protocol.Attachment> = []
     let reply = protocol.Message { id: new_id("m")?, role: .Assistant, status: .Streaming, account_id: account.id.clone(), model: thread.model.clone(), created_at: now }
     match start {
-        .Send { text, attachments, id } => {
+        .Send { text, attachments, id, names } => {
             new_files = find_attachments(attachments, core.known_files(thread))?
             if thread.title.is_empty() { thread.title = tidy(if text.trim().is_empty() { names_of(new_files) } else { text.clone() }, TITLE_CHARS); thread.title_by = .Message }
-            add_message(mut thread, text, new_files, id, now)?
+            let known_names = names_for(thread, core.settings(), text, names)
+            new_files.append_move(core.content_of_names(thread, known_names, new_files.len())?)
+            add_message(mut thread, text, new_files, id, now, known_names)?
         }
         .Queued { queued_id } => {
             let at = find_queued(thread.queue, queued_id)?
             let next = thread.queue.messages.try_remove(at) ?? fail error(.Internal, "No message")
             // In the same save as the message, so that it is never in both places or in none.
             thread.queue.paused = false
-            add_message(mut thread, next.text, next.attachments, next.id, now)?
+            let known_names = names_for(thread, core.settings(), next.text, next.names)
+            new_files = next.attachments.clone()
+            new_files.append_move(core.content_of_names(thread, known_names, new_files.len())?)
+            add_message(mut thread, next.text, new_files, next.id, now, known_names)?
         }
-        .Edit { message_id, text, attachments, id } => {
+        .Edit { message_id, text, attachments, id, names } => {
             new_files = find_attachments(attachments, core.known_files(thread))?
+            // Those of its names are read anew.
+            new_files.retain({ a => a.path.is_empty() })
             branch_off(mut thread, shown_message(thread, message_id, .User)?, new_id("b")?)
-            add_message(mut thread, text, new_files, id, now)?
+            let known_names = names_for(thread, core.settings(), text, names)
+            new_files.append_move(core.content_of_names(thread, known_names, new_files.len())?)
+            add_message(mut thread, text, new_files, id, now, known_names)?
         }
         .Again { message_id } => branch_off(mut thread, shown_message(thread, message_id, .Assistant)?, new_id("b")?)
         .Retry => {
@@ -181,12 +190,12 @@ fn Core.launch(core: Core, work: Option<Work>, p: Prepared) -> str needs { proto
 }
 
 /// Adds a message of the user's at the end, with what the model has to know besides. Without an `id` it gets one.
-fn add_message(mut thread: protocol.Thread, text: str, attachments: Vec<protocol.Attachment>, id: str, now: i64) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
+fn add_message(mut thread: protocol.Thread, text: str, attachments: Vec<protocol.Attachment>, id: str, now: i64, names: Vec<protocol.NamedFile>) needs { protocol.Store, std.sys.Random } fails { protocol.Error } {
     if text.trim().is_empty() && attachments.is_empty() { fail error(.Invalid, "The message is empty") }
     let parts: Vec<protocol.Part> = [protocol.text_part(text)]
     let told = untold(thread)
     if undo_note(thread.id, told) is .Some(note) { parts.push(protocol.text_part("\n\n$note")) }
-    thread.messages.push(protocol.Message { id: if id.is_empty() { new_id("m")? } else { id.clone() }, role: .User, parts, attachments: attachments.clone(), told, created_at: now })
+    thread.messages.push(protocol.Message { id: if id.is_empty() { new_id("m")? } else { id.clone() }, role: .User, parts, attachments: attachments.clone(), names: names.clone(), told, created_at: now })
 }
 
 /// What the user set for a model, and what is known of it.
@@ -352,10 +361,13 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
     let first: Option<u64> = .None
     let began = std.sys.Clock.now()
     let record = protocol.UsageRecord { at: wall_ms(), account_id: request.account.id.clone(), account_label: request.account.label.clone(), api: request.account.api, model: request.model.clone(), project_id: project_id.clone(), thread_id: thread_id.clone(), message_id: reply_id.clone(), cost: cost_of(request, .None) }
+    let note = core.is_under_way(protocol.UsageRecord { cost: cost_of(request, .None), ..record.clone() })
+    defer core.request_ended(note)
+    let counted: Option<protocol.Usage> = .None
     let (status, finish, problem): (protocol.MessageStatus, Option<protocol.Finish>, Option<protocol.Error>) = try {
         let ending = protocol.Provider.stream(with_files(request, thread_id), cancel.token(), { piece =>
             let now = std.sys.Clock.now()
-            if first.is_none() { first = .Some(now) }
+            if piece is .Counted { usage } { counted = .Some(usage) } else if first.is_none() { first = .Some(now) }
             // Stopped by the user, who doesn't wait for it, but this is still coming.
             if piece is .Whole { part } && part.body is .Reasoning { .. } && !core.is_on(reply_id) { late = .Some(part.clone()) }
             if core.add_piece(reply_id, piece, now) is .Some(problem) {
@@ -363,6 +375,7 @@ priv fn Core.take_step(core: Core, reply_id: str, request: protocol.ChatRequest,
                 core.finish_reply(reply_id, .Failed, .None, .Some(problem))
             } else if now >= save_at {
                 let _ = try core.save_reply(reply_id)
+                if std.mem.replace(mut counted, .None) is .Some(usage) { core.note_counts(note, usage) }
                 let saved = std.sys.Clock.now()
                 save_at = saved + std.num.max(SAVE_EVERY_NS, saved.saturating_sub(now) * SAVE_REST)
             }
@@ -467,13 +480,14 @@ priv fn piece_size(piece: protocol.Piece) -> u64 {
         .Text { text } | .Reasoning { text } => json_size(text) - 2 // Without the quotes around it.
         .EndText { extra } => if extra is .Some(e) { json_size(e) } else { 0 }
         .Whole { part } => json_size(part)
+        .Counted { .. } => 0
     }
 }
 
 /// Adds a piece from the provider. The connection loop sends text on in groups. Answers with the problem,
 /// adding nothing, when the reply would get too long.
 fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) -> Option<protocol.Error> needs { std.sys.Random } {
-    if given is .Text { text } && text.is_empty() { return .None }
+    if (given is .Text { text } && text.is_empty()) || given is .Counted { .. } { return .None }
     let piece = given.clone()
     if given is .Whole { part } {
         // Results are ours to give.
@@ -491,7 +505,7 @@ fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) ->
         if !(piece is .EndText { .. }) { s.active[i].clock.piece(is_thinking, is_thinking || piece is .Text { .. }, now) }
         // The complete part takes the place of what was shown of it until now.
         let shown: Option<(u64, u64)> = if piece is .Whole { .. } && is_thinking { s.active[i].thinking } else { .None }
-        let starts = match piece { .Whole { .. } => true, .Text { .. } => s.active[i].writing != .Text, .Reasoning { .. } => s.active[i].writing != .Thinking, .EndText { .. } => false }
+        let starts = match piece { .Whole { .. } => true, .Text { .. } => s.active[i].writing != .Text, .Reasoning { .. } => s.active[i].writing != .Thinking, .EndText { .. } | .Counted { .. } => false }
         let more = if starts && !(piece is .Whole { .. }) { size + PART_BYTES } else { size }
         let freed = if shown is .Some(old) { old.1 } else { 0 }
         if s.active[i].size - freed + more > MAX_REPLY_BYTES { return (false, false) }
@@ -503,7 +517,7 @@ fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) ->
             // Clients get a part only after everything before it. What the complete part replaces they
             // needn't get any more.
             if s.active[i].text_part != .Some(place) { s.send_text(i) }
-            let part = match piece { .Whole { part } => part.clone(), .Text { .. } => protocol.text_part(""), .Reasoning { text } => protocol.Part { body: .Reasoning { text: text.clone() } }, .EndText { .. } => return (true, false) }
+            let part = match piece { .Whole { part } => part.clone(), .Text { .. } => protocol.text_part(""), .Reasoning { text } => protocol.Part { body: .Reasoning { text: text.clone() } }, .EndText { .. } | .Counted { .. } => return (true, false) }
             if shown.is_some() { s.active[i].thread.messages[last].parts[place] = part.clone() } else { s.active[i].thread.messages[last].parts.push(part.clone()) }
             if piece is .Text { .. } {
                 s.active[i].text_part = .Some(place)
@@ -538,7 +552,7 @@ fn Core.add_piece(core: Core, reply_id: str, given: protocol.Piece, now: u64) ->
                 s.active[i].thread.messages[last].parts[place].add_text(text)
                 if s.active[i].thinking is .Some(old) { s.active[i].thinking = .Some((old.0, old.1 + more)) }
             }
-            .Whole { .. } => ()
+            .Whole { .. } | .Counted { .. } => ()
         }
         if s.flush_at.is_some() { return (true, false) }
         s.flush_at = .Some(now + TEXT_GROUP_NS)
@@ -579,7 +593,7 @@ fn Core.save_waiting(core: Core, thread_id: str) needs { protocol.Store } {
 
 /// Ends a reply from its own task, and starts the next one if the queue goes on. That happens only after a
 /// reply that ended well: after any other, the next message may not make sense any more.
-fn Core.finish_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>) needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Clock, std.sys.Random } {
+fn Core.finish_reply(core: Core, reply_id: str, status: protocol.MessageStatus, finish: Option<protocol.Finish>, problem: Option<protocol.Error>) needs { protocol.Store, protocol.Tools, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let .Some(id) = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].thread.id.clone()), .None => Option.None } }) else { return }
     core.hold(id)
     defer core.let_go(id)
