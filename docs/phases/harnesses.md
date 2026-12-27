@@ -421,12 +421,23 @@ The same as [in OpenCode](#going-back-in-opencode), with the same code in our se
 
 - **A place is a turn** (`turn/start` answers with its ID), and not a message. If Codex begins another turn by itself in a reply, the reply ends with that one.
 - **`thread/fork` with `lastTurnId`** copies up to a turn and with it. So for editing a message we look for the turn before it, in Codex's own list (`thread/turns/list`): there may be turns that we have no reply for. If there is none before it, a new conversation begins.
-- **An older Codex** may not know `lastTurnId`, and then copies everything. So we look at the last turn of the copy, and refuse one that has more.
+- **It needs Codex 0.151 or newer.** `lastTurnId` came with 0.143, and `thread/turns/list` was an experiment until 0.150, which a program has to ask for. An older one gets "This version of Codex can't go back to an earlier message. Update it". One that doesn't know `lastTurnId` would copy everything. So we also look at the last turn of the copy, and refuse one that has more.
+- **Not `thread/rollback`,** which is gone since 0.156, and not `thread/revert`, which took its place. That one cuts the conversation itself, and afterwards no copy can be made up to a turn that was cut. `thread/fork` keeps the old version, and is neither deprecated nor experimental in 0.180.0.
 - A copy keeps the IDs of the turns, the model, the instructions, and also the rights of the last turn. So "Default" is handled as when an old conversation goes on.
 - It can be made while the first conversation is at work, also from another program, but not up to a turn that is still running. A stopped turn is fine.
 - **One program for all versions of a thread.** It stays, with what earlier replies left running. What an old version still says isn't shown, and its questions get a no.
 
+- **Files stay as they are.** Codex has no undo for them: its old setting `undo` still exists, but does nothing. Editing a message says "Changed files stay changed", and the list of permissions names our **Changes** tab, which can undo what was changed in a file of a Git project.
+
 Replies from before this was built have no place, so only the first message of such a thread can be edited, and everything after the next message.
+
+**Outside of this app.** `codex resume` in a terminal goes on with the same conversation, and Escape, Escape and Enter there go back in it (`thread/revert`). Tried with the real terminal of 0.180.0 in the box.
+
+- **The thread still shows everything,** because it is our own copy. Codex doesn't remember what was cut, and it can't be brought back. So when Codex goes on with a conversation after a start, we compare its list of turns with the places of our replies. A card before the next reply says "Codex doesn't remember the last 2 replies", and how many messages it has that the thread doesn't show. If only something was added, it says "Codex's conversation went on outside of this app". Each is said once.
+- **An earlier message can still be edited.** If it was cut as well, the copy goes up to our reply before it, if Codex still has that one.
+- **Only one program at a time can have a conversation.** A second one is refused with "already has an active writer". So a message of ours can fail with "This conversation is open in another program, such as Codex's own terminal. Close it there, wait a minute, and try again". The minute is there because Codex's terminal uses a program in the background, which lets go after 60 seconds (`thread_unload_delay_secs`).
+- **The other way round** Codex's terminal is refused as long as our program for the thread runs: 10 minutes after the last reply, or what the entry says. Copies can be made at any time.
+- Not built: showing the messages from there in our thread.
 
 ### The limits of the plan
 

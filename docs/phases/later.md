@@ -55,6 +55,8 @@ Built on the server's side, and [fast enough without an index](../architecture/c
 
 ## Start at login
 
+Not built, except for **Keep running after logout**. [Its own page](start-at-login.md) says why.
+
 **Value.** A remote server is ready after a restart, and isn't ended when you log out.
 
 **Difficulty.** A small file for launchd on macOS or systemd on Linux. Both start programs without your shell's environment variables, so accounts that use them would stop working. The app must explain that. The idle setting has to become "never".
@@ -71,7 +73,7 @@ A program that answers permission questions by itself removes the person from th
 
 **Value.** Connect tools that others have written, such as issue trackers.
 
-**Difficulty.** [MCP](https://modelcontextprotocol.io/specification/latest) uses JSON-RPC, as we do. The version from 2026-07-28 is current. Its own text says tools can run any code and that their descriptions shouldn't be trusted. So every MCP tool must ask, under its own server's name. Projects must not be able to add MCP servers. A changed tool list also breaks [the rule that history only grows](../decisions/0011-history-only-grows.md), so fix the list when a thread starts. Begin with local programs. Remote ones need a login flow.
+**The plan** is on [its own page](mcp.md).
 
 ## Browser
 

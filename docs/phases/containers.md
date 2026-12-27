@@ -147,13 +147,17 @@ A container that is recreated has a new ID. [`docker compose up` does that](http
 
 **Between the question and the installation** the container may be made anew too. We install only into the ID that the question was about, and otherwise say so and ask again.
 
-The app notes the last ID in `.bloodyharness/app/containers/<server's ID>` on this computer, after a connection or an installation that the user wanted. It looks again when the user asks or a connection ends, at the pace it has for machines. It doesn't watch Docker.
+**A question never becomes one about something else.** Start, Install, Update, Remove and saving a changed server carry the way to the server that was on screen, and Start and Install also the container's ID. The client compares both with the list on disk and with what the engine says now, and otherwise does nothing. If the list changes under an open question, by another window for example, the question closes and a notice says so.
+
+The app notes the last ID in `.bloodyharness/app/containers/<server's ID>` on this computer, after a connection or an installation that the user wanted. An installation adds how our folder was mounted there: `volume`, `shared` or `inside`. It looks again when the user asks or a connection ends, at the pace it has for machines. It doesn't watch Docker.
+
+**"Install again without asking" means the same place again.** If our folder isn't mounted in the new container as it was in the old one, nothing is installed. The list says "Was made anew", and the question says "The folder that you chose isn't mounted in it as before." Where the app doesn't know how it was mounted, only a volume goes without a question.
 
 We say "aren't in the new one" and not "went with the old one": a volume that wasn't mounted again still has them.
 
 A problem with the machine around several containers has one row in the list that asks the user for something. Once one of them is connected, the others are tried again.
 
-`docker exec` on a paused container [fails](https://docs.docker.com/reference/cli/docker/container/exec/), and we don't offer to unpause it. "Start…" asks: "Start this container? shop · api on build-box. Its own program starts with it." Only that yes sends a start, of that ID, and only if it is stopped by then. If it can't be started, Docker's own words are shown.
+`docker exec` on a paused container [fails](https://docs.docker.com/reference/cli/docker/container/exec/), and we don't offer to unpause it. "Start…" asks: "Start this container? shop · api on build-box. Its own program starts with it." If it has another ID than the last time, it adds: "It was made anew since the last time." Only that yes sends a start, of the ID that was found before the question, and only if it still has the name or labels and is stopped. If another one has its place by then, the app says "shop was made anew meanwhile" and starts nothing. If it can't be started, Docker's own words are shown.
 
 ## 4. Our server inside
 

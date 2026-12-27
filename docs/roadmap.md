@@ -11,7 +11,8 @@
 | [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Built, needs a real network, Linux and tests by hand. [One list for all machines](phases/one-list.md) is agreed, in place of switching |
 | [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | ACP programs work, tried with a pretend harness and with the real OpenCode. Claude Code is built and tested with a pretend one, and waits for a review and a first real try |
 | [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Files being built. The terminal is built and needs tests by hand |
-| [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, MCP, browser, AWS | Notes |
+| [MCP servers](phases/mcp.md) | Tools that others wrote, for our own models | Designed and tried, not built |
+| [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, browser, AWS | Notes |
 
 ## Order
 
