@@ -11,7 +11,7 @@ What came out otherwise than planned:
 - **After a change of the address, hidden values have to be typed again.** So no key goes to a new place unnoticed.
 - **Two threads of a project can have different sandboxes.** Then each has a program of its own.
 - **What a project offers is kept with your server to the letter,** not only as a hash, so that we can show what has changed.
-- **WebP and GIF become PNG,** or JPEG above 1.5 MB. Of a GIF that moves you see the first picture.
+- **Only PNG and JPEG pictures are taken,** which is what tools for browsers make. Reading WebP and GIF too made the server for Linux a tenth larger, and put it over its limit of 10 MB.
 - **Only OpenAI, Anthropic and Google get pictures in results.** Of Ollama and other servers that speak like OpenAI's Responses nobody says that they take them, so their models are told that there is one.
 
 [MCP](https://modelcontextprotocol.io/specification/2026-07-28) lets a program that others wrote offer tools: an issue tracker, a browser, a database. This page is about the models that we talk to ourselves. [Harnesses](harnesses.md) keep their own MCP servers, and we only show those, as today.
@@ -180,14 +180,14 @@ Seventeen tools of seven real servers take 461 tokens each on average, by our es
 | Part | First step |
 |---|---|
 | Text | Yes, with the limits of command output. What is cut can be read with `read_output` |
-| Pictures (PNG, JPEG, WebP, GIF) | Yes. They are checked, made smaller and stored as [attachments](attachments.md) are |
+| Pictures (PNG, JPEG) | Yes. They are checked, made smaller and stored as [attachments](attachments.md) are |
 | `structuredContent` | Only when there is no text. The specification wants both |
 | Link to a resource | As text: its name and address. Nothing is fetched |
 | A resource within the answer | Text is text. Anything else is named with its type and size |
 | Sound | Named, not played |
 | `isError` | The card and the model see that it failed |
 
-**Pictures are a field of the result,** and their files are the thread's, as those of messages are. A picture comes from a stranger, and one that a provider refuses would end the conversation. So a second process of ours (`bloodyharness-server picture`) decodes each and writes it anew. At most 8 of an answer are taken, and 80 in a conversation. They never use more than four fifths of what a request may have in files, so that your own still fit. What doesn't fit is named.
+**Pictures are a field of the result,** and their files are the thread's, as those of messages are. A picture comes from a stranger, and one that a provider refuses would end the conversation. So a second process of ours (`bloodyharness-server picture`) decodes each. A PNG keeps its points, without words or anything else in it. One of more than 1.5 MB, one that is made smaller, and every JPEG is written anew as JPEG. At most 8 of an answer are taken, and 80 in a conversation. They never use more than four fifths of what a request may have in files, so that your own still fit. What doesn't fit is named.
 
 Each provider has its own way: Anthropic, Responses and Google take them inside of a result. Chat Completions takes only text there, so the model reads "The picture: 800 × 600 points" and "It has a picture that you can't get", while you see it. Screenshots of a browser are the main use.
 

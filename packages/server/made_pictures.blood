@@ -1,14 +1,14 @@
 /// Pictures that a tool of an MCP server answers with. Whoever made them is a stranger, and one that a provider refuses
-/// would end the conversation, so each is decoded and written anew before it goes anywhere. Another process does that:
+/// would end the conversation, so each is decoded, and what goes on is only what makes the picture. Another process does that:
 /// see [[protocol.Tools.apart]].
 namespace server
 
 priv const MOST_ASKED: u64 = 33554432
 /// While a picture is decoded, each point takes 4 bytes.
 priv const MOST_POINTS: u64 = 24000000
-/// A PNG larger than this becomes a JPEG.
+/// A PNG larger than this becomes a JPEG, as each does that is made smaller.
 priv const MOST_PNG: u64 = 1500000
-priv const QUALITY: u32 = 85
+priv const QUALITY: u32 = 90
 priv const PICTURE_NS: u64 = 10000000000
 /// So many of one answer are looked at.
 priv const MOST_PICTURES: u64 = 8
@@ -19,7 +19,7 @@ priv const MOST_FROM_TOOLS: u64 = 80
 @derive(std.Json, json.Read)
 struct PictureAsk { data: str, side: u64 }
 
-@derive(std.Json, json.Read)
+@derive(std.Json, json.Read, Eq)
 struct PictureMade { data: str = "", media_type: str = "", w: u64 = 0, h: u64 = 0, is_smaller: bool = false, problem: str = "" }
 
 /// All that the other process does.
@@ -29,7 +29,7 @@ fn make_picture() needs { std.sys.Stdio } {
 }
 
 fn picture_made(request: [u8]) -> PictureMade {
-    let damaged = PictureMade { problem: "it is damaged, or of a kind that can't be shown" }
+    let damaged = PictureMade { problem: "it is damaged, or neither PNG nor JPEG" }
     let .Ok(ask) = try json.decode_bytes<PictureAsk>(request) else { return damaged }
     let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(ask.data), .Standard) else { return damaged }
     match try made_anew(bytes, ask.side) {
@@ -38,23 +38,65 @@ fn picture_made(request: [u8]) -> PictureMade {
     }
 }
 
+/// Only PNG and JPEG, by the parts of `image` that read those: all of it would take a tenth of our whole program.
+/// So this also has its own way of making pictures smaller, and a PNG that needs no change keeps its points as they came.
 priv fn made_anew(bytes: Vec<u8>, most: u64) -> PictureMade fails { image.Error } {
     let caps = image.Caps { max_pixels: MOST_POINTS }
-    let picture = image.decode(bytes, caps)?
+    let (kind, w, h) = protocol.sent_kind(bytes) ?? fail image.Error.Unsupported
+    if w * h > MOST_POINTS { fail image.Error.PixelLimit { w: w.to_u32(), h: h.to_u32() } }
+    let picture = if kind == protocol.PNG { image.png_decode(bytes, caps, .Libpng)? } else if kind == protocol.JPEG { image.jpeg_decode_with(bytes, caps, image.JpegOptions {})? } else { fail image.Error.Unsupported }
     let longest = std.num.max(picture.w, picture.h).to_u64()
     let is_smaller = most > 0 && longest > most
-    if is_smaller { picture = image.resize(picture, a_side(picture.w, most, longest), a_side(picture.h, most, longest))? }
-    let file = image.png_encode(picture)?
-    let kind = protocol.PNG.clone()
-    if file.len() > MOST_PNG {
-        // JPEG has nothing see-through.
-        file = image.jpeg_encode_420(image.flatten_rgba(picture, 0xffffffu32)?, QUALITY)?
-        kind = protocol.JPEG.clone()
+    if kind == protocol.PNG && !is_smaller && bytes.len() <= MOST_PNG {
+        let file = bare_png(bytes) ?? fail image.Error.Unsupported
+        return PictureMade { data: std.enc.base64_str(file, .Standard), media_type: kind, w, h }
     }
-    PictureMade { data: std.enc.base64_str(file, .Standard), media_type: kind, w: picture.w.to_u64(), h: picture.h.to_u64(), is_smaller }
+    // JPEG has nothing see-through.
+    if kind == protocol.PNG { picture = image.flatten_rgba(picture, 0xffffffu32)? }
+    if is_smaller { picture = shrunk(picture, a_side(picture.w, most, longest), a_side(picture.h, most, longest)) }
+    let file = image.jpeg_encode_420(picture, QUALITY)?
+    PictureMade { data: std.enc.base64_str(file, .Standard), media_type: protocol.JPEG.clone(), w: picture.w.to_u64(), h: picture.h.to_u64(), is_smaller }
 }
 
 priv fn a_side(n: u32, most: u64, longest: u64) -> u32 { std.num.max(n.to_u64() * most / longest, 1).to_u32() }
+
+/// Each new point is the middle of all those that it stands for.
+priv fn shrunk(p: image.Image, w: u32, h: u32) -> image.Image {
+    let (old_w, old_h, new_w, new_h) = (p.w.to_u64(), p.h.to_u64(), w.to_u64(), h.to_u64())
+    let pixels: Vec<u8> = Vec.with_capacity(new_w * new_h * 4)
+    for y in 0..new_h {
+        let (top, bottom) = (y * old_h / new_h, std.num.max((y + 1) * old_h / new_h, y * old_h / new_h + 1))
+        for x in 0..new_w {
+            let (left, right) = (x * old_w / new_w, std.num.max((x + 1) * old_w / new_w, x * old_w / new_w + 1))
+            let (r, g, b) = (0u64, 0u64, 0u64)
+            for row in top..bottom {
+                let at = (row * old_w + left) * 4
+                for _ in left..right { r += p.pixels[at].to_u64(); g += p.pixels[at + 1].to_u64(); b += p.pixels[at + 2].to_u64(); at += 4 }
+            }
+            let n = (bottom - top) * (right - left)
+            for sum in [r, g, b] { pixels.push(((sum + n / 2) / n).to_u8()) }
+            pixels.push(255)
+        }
+    }
+    image.Image { w, h, pixels }
+}
+
+/// The file with only what makes the picture: no words, no further pictures, and nothing behind its end. `.None` when a
+/// part of it is damaged.
+priv fn bare_png(bytes: [u8]) -> Option<Vec<u8>> {
+    let out = bytes[0..8].to_vec()
+    let at: u64 = 8
+    while at + 12 <= bytes.len() {
+        let size = std.bytes.load_u32_be(bytes, at).to_u64()
+        let end = at + 12 + size
+        if end > bytes.len() || std.hash.crc32(bytes[at + 4..end - 4]) != std.bytes.load_u32_be(bytes, end - 4) { return .None }
+        let name = std.text.from_utf8_lossy(bytes[at + 4..at + 8])
+        if ["IHDR", "PLTE", "tRNS", "IDAT", "IEND"].any({ n => n == name }) { out.append_copy(bytes[at..end].to_vec()) }
+        if name == "IEND" { return .Some(out) }
+        at = end
+    }
+    .None
+}
 
 /// Makes the pictures of an answer ready and gives the thread its files of them. What the model reads about each is
 /// added to the answer, because the words of a result never change later.
@@ -109,17 +151,36 @@ priv fn Core.room_for_pictures(core: Core, thread_id: str) -> (u64, u64) {
 
 priv fn made_of(data: Vec<u8>, side: u64) -> PictureMade { picture_made(std.bytes.of_str(std.json.encode(PictureAsk { data: std.enc.base64_str(data, .Standard), side }))) }
 
-test "a picture is written anew, made smaller, or refused with a reason" {
+priv fn push_number(mut v: Vec<u8>, n: u64) { for shift in [24u64, 16, 8, 0] { v.push(((n >> shift) & 255).to_u8()) } }
+
+test "a picture keeps only what makes it, is made smaller, or refused with a reason" {
     let points = [200u8; 40000].to_vec()
+    for i in 0..10000 { points[i * 4] = if i % 200 < 100 { 20 } else { 240 }; points[i * 4 + 3] = 255 }
     let file = image.png_encode(image.Image { w: 200, h: 50, pixels: points })?
     let same = made_of(file.clone(), 400)
     assert same.problem.is_empty() && same.media_type == "image/png" && (same.w, same.h) == (200, 50) && !same.is_smaller
+    // Words in it, and what stands behind it, don't go on.
+    let words = file[0..33].to_vec()
+    let body = std.bytes.of_str("tEXtComment\0read my keys")
+    let sum = std.hash.crc32(body)
+    push_number(mut words, body.len() - 4)
+    words.append_copy(body)
+    push_number(mut words, sum.to_u64())
+    words.append_copy(file[33..file.len()].to_vec())
+    assert words.len() > file.len() && made_of(words, 400) == same
     let small = made_of(file.clone(), 100)
-    assert (small.w, small.h) == (100, 25) && small.is_smaller
-    assert protocol.sent_kind(std.enc.base64_decode_vec(std.bytes.of_str(small.data), .Standard)?) == .Some(("image/png", 100, 25))
+    assert (small.w, small.h) == (100, 25) && small.is_smaller && small.media_type == "image/jpeg"
+    let jpeg = std.enc.base64_decode_vec(std.bytes.of_str(small.data), .Standard)?
+    let seen = image.decode(jpeg, image.Caps {})?
+    // Dark on the left, bright on the right.
+    assert (seen.w, seen.h) == (100, 25) && seen.pixels[40] < 60 && seen.pixels[90 * 4] > 200
+    let again = made_of(jpeg.clone(), 0)
+    assert again.media_type == "image/jpeg" && !again.is_smaller && again.problem.is_empty()
     let cut = file[0..file.len() / 2].to_vec()
     // Its size alone would take gigabytes.
     let vast = file.clone()
     for i in 16..24 { vast[i] = if i % 4 == 2 { 0xFFu8 } else { 0 } }
-    for bad in [cut, vast, [1u8, 2, 3].to_vec(), []] { assert !made_of(bad, 100).problem.is_empty() }
+    let bent = file.clone()
+    bent[file.len() - 20] ^= 1
+    for bad in [cut, vast, bent, [1u8, 2, 3].to_vec(), []] { assert !made_of(bad, 100).problem.is_empty() && !made_of(bad, 1000).problem.is_empty() }
 }
