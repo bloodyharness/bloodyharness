@@ -148,7 +148,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - **Not in the hash:** the text of `CLAUDE.md` and `AGENTS.md`, and the notes of subagents in `agent-memory`. They are only text for the model, and it changes them often. If a hook runs such a file as a program, a change isn't noticed. Rules in `.claude/rules` are in the hash.
 - **Worktrees in `.claude/worktrees`** are whole checkouts. Claude Code can go into one without a question, and loads what is there. So their `.claude` and `.mcp.json` count, unless they are the same as the project's. They are found up to five folders deep, as for a branch `feature/x`. A folder there without a `.git`, such as one left over, is named and not looked through.
 - **What isn't loaded is said:** after a no, or with "Only my own", each new thread says once that the project's instructions and settings aren't used, and where to change it. The no stays until you change it in the project's permissions. If you change your answer there while a turn runs, that counts, and not what the turn finds out later.
-- **"Never asks" loads the project without a question,** but only if you haven't answered yet: a no stays a no. It isn't remembered as a yes. The two hooks below aren't used then either.
+- **"Never asks" asks this too,** once for each project. [One setting](#what-a-project-can-make-them-run) decides for all harnesses. With "Use them without asking", the two hooks below aren't used.
 - **"Always allow" doesn't bring a new question,** if the file is exactly what it was plus the rule that you just chose. Anything else in it asks.
 - If something changes while the question waits, it is asked again.
 
@@ -157,7 +157,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 **Two more hooks watch what appears after the start,** only while the project is loaded:
 
 - `ConfigChange` keeps changed settings, skills, commands and agents from being taken up during a turn. The next message asks about them.
-- **`PreToolUse` for `EnterWorktree`:** Claude Code can go into a worktree during a turn, and then the settings of that branch count (`worktrees`). For one that is there, we look, and ask if it brings something that you haven't allowed. A new one can't be looked at, so it always asks.
+- **`PreToolUse` for `EnterWorktree`:** Claude Code can go into a worktree during a turn, and then the settings of that branch count (`worktrees`). For one that is there, we look, and ask if it brings something that you haven't allowed. A new one can't be looked at, so it always asks, except in "Never asks": making one is the model's own action.
 - **A conversation that ended in a worktree goes on there** (`worktrees`). Our hook at the start is told where. If that worktree brings something new, the run ends before your message counts, and the thread asks. **Guess:** it waits for that hook.
 - `PreToolUse` for the tool `Skill` asks about each skill that wasn't in the first message of the run. That covers skills in folders below the project, which load once Claude works there (`skills`). A yes is kept with the hash of the skill's folder. A skill whose file isn't found can only be refused.
 - **A skill that you type,** such as `/deploy`, doesn't pass that hook. So we look through the project before the message is sent, and ask if a folder below has one of that name. In a project with more than 100,000 files and folders nobody can tell, so it asks each time.
@@ -177,7 +177,7 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - In a worktree of a bare repository that says so only in `config.worktree`, the project can only be refused.
 - What it leaves running with `&` is found by looking at the processes. An MCP server that ends slowly could be named too.
 
-**"Never asks"** answers yes to each question that arrives. It never chooses to remember something. What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
+**"Never asks"** answers yes to each question that arrives. It never chooses to remember something. It doesn't answer whether to use [what the project brings](#what-a-project-can-make-them-run). What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
 
 **Test costs nothing:** it looks for the program, and runs `claude --version` and `claude auth status` (`cli-reference`). Of the second we use only whether it is logged in. "Answers" says "not tried, because it would use your plan". There is no command that lists models, so the names of `model-config` are offered, and others can be typed. Nothing in our app sends Claude Code anything but the user's own messages, so nothing else can cost.
 
@@ -511,14 +511,29 @@ Summaries of its thinking and its plan are shown already.
 
 ## What a project can make them run
 
-Built on 27 December 2026, in `packages/harnesses/trust.blood`. Claude Code has [its own part](#how-we-connect).
+Built on 27 December 2026, in `packages/harnesses/trust.blood`. How we look and ask for Claude Code is in [its own part](#how-we-connect).
+
+**One setting for each machine,** on the page Permissions: "When a project brings programs for harnesses". Each project may differ, on its own page there. It counts for Claude Code too, and in every mode.
+
+| Choice | What happens |
+|---|---|
+| Ask (first) | Each harness asks once for each project, and again when a file is new or has changed |
+| Use them without asking | Everything is used. With "Never asks", nothing asks at all then |
+| Leave them out | Claude Code, Codex and OpenCode start without them, and the thread says so once. **Another harness doesn't start in such a project,** because nobody can tell it to. The reply says why, with a button to the project's permissions |
+
+- **An answer counts more than the setting of the machine,** until a file changes. The project's page shows the answers, and "Forget" takes them back. Choosing something for the project does too.
+- **After a mistake in our files it asks,** and a last good copy never says "Use them without asking".
+- **An older server** knows only Ask and Leave out, for a project. The app then offers only those.
 
 **Codex and OpenCode start programs that a project names, with the first message and without a question.** Tried with Codex 0.180.0 and OpenCode 2.6.3 in their boxes: a downloaded project with an MCP server was enough. So we ask before either starts in a project, and again when one of the files is new or has changed. Threads that exist already are asked too, once for each project.
 
-- **The question** names each file, shows it, and says each program with its whole command. The answers are "Go on", "Go on without them" and "Cancel", which doesn't send the message. Nothing is asked where nothing starts a program or allows more. Texts for the model alone lead to no question.
+- **The question** is ours, so its card says what the answers do in our words, and first what they mean. Below that it names each file, shows it, and says each program with its whole command. The answers are "Go on", "Go on without them" and "Cancel", which doesn't send the message. Nothing is asked where nothing starts a program or allows more. Texts for the model alone lead to no question.
 - **One answer for each project and harness.** Other harnesses than Codex and OpenCode have one for each entry, because their arguments matter too. It is taken back in the project's permissions.
-- **"Never asks" asks this too,** because it is about trusting a project and not about one action. Claude Code differs: there, "Never asks" loads the project without a question.
-- **"Go on without them" also leaves out `AGENTS.md`,** in Codex and in OpenCode. The question says so. Both then leave out the whole project by themselves, also kinds of files that we don't know.
+- **"Never asks" asks this too,** because trusting a stranger's project is another question than trusting the model.
+- **"Go on without them"** makes Codex and OpenCode leave out the whole project, also kinds of files that we don't know. **They then don't read `AGENTS.md` either, so we give them its text,** in front of your own instructions, when a conversation starts or goes on in a new program. It is text for the model and starts nothing. We take those from the top of the repository down to the project, up to 32 KB each, and none that a link leads to outside of it.
+- **Later:** the same for Claude Code, whose `CLAUDE.md` can take in other files with `@`. Without the project it reads none of them.
+- **Later:** take back the answer for one harness alone. "Forget" takes back all of a project.
+- **Later:** break our own sentences in the list of files between words. In a narrow window they break inside a word, as code does.
 - **What was agreed to is what runs.** The files are read once more after the answer, and again right before Codex or OpenCode gets the first request that names the folder. If they differ, the message isn't sent.
 - **It can only be refused** if a file can't be read or shown whole, as for Claude Code. "Go on without them" still works then.
 - **Nothing of the harness runs to find this out.** We read the files ourselves.

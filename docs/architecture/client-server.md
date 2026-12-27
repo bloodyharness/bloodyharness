@@ -265,6 +265,15 @@ A server that takes them lists `attachments`. `StartAttachment`, `AttachmentPiec
 
 `pictures` means that some of them may be PNG or JPEG. The app makes them small enough and says so in `StartAttachment`, and the server checks the start and end of the file, its size and its kind without decoding it. `ModelInfo.sees` and `ModelSettings.sees` say whether a model takes them, and `Error.is_blind` that the provider refused them for that reason.
 
+## Two windows and the settings
+
+`SaveSettings` has all settings, and can carry `was`: those that the app started from. The server then takes over only what differs between the two, and keeps the rest as it is by now, so two windows don't undo each other's changes. If both changed the same setting, the later one counts, and the other window learns of it from `SettingsChanged`. A list is one setting. So are the permissions, and a model with its account, because half of each could be something that nobody chose. `merge_settings` in `packages/protocol/merging.blood` does it.
+
+- **An older app** sends no `was`. All that it sends counts, as before.
+- **An older server** skips `was` and takes over all it gets. So two windows can still undo each other there.
+
+A new setting needs a line in `merge_settings`. A test fails until it has one.
+
 ## Your own instructions
 
 They exist for everything (in Settings), for a model, a project and a thread. The model gets them in that order after our own text about tools, so the more special ones come last. Each can hold 64 KB.
