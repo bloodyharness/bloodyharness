@@ -534,6 +534,16 @@ docker run -d --name bh-far -v bh-far-data:/data debian sleep infinity
 docker rm -f bh-debian bh-alpine && docker volume rm bh-data
 ```
 
+## New: a sandbox for commands (macOS)
+
+Settings > Permissions > Sandbox. It is off at first.
+
+- [ ] "In the project" shows three more choices. Ask a model in a project to run `touch ~/bh-test`. The question says "in the sandbox". After "Allow", it fails, and the model says that it ran in a sandbox. *Wrong: the file is there.*
+- [ ] Again, with "Run outside of the sandbox". The file is there. Remove it.
+- [ ] Let the model build and test a project of yours, commit, and `git fetch` over SSH. *Wrong: something fails that you think should work. Please say which program.*
+- [ ] "Ask only to leave it": tests and builds run without a question, and leaving still asks.
+- [ ] With "Never ask", let it run `touch ~/bh-test` and write the same file with its own tool. Neither works, and nothing asks.
+
 ## Not in this version
 
 A terminal doesn't open links that a program hides behind other words.

@@ -1,13 +1,59 @@
 # A sandbox for commands
 
-Status: an experiment on macOS, 2026-12-27. **Nothing is built.** Tried on macOS 26 (Darwin 25.5) with `sandbox-exec`, in temporary folders with a home of their own. What wasn't tried says so.
+Status: steps 1 and 2 are built for macOS, 2026-12-27, and off until the user turns it on. The page begins with [what is built](#what-is-built). The rest is the trial before it, on macOS 26 (Darwin 25.5) with `sandbox-exec`, in temporary folders with a home of their own. What wasn't tried says so.
 
 ## In short
 
 - **It works on macOS and costs about 9 ms for each command.** Writing only in the project, not reading our own folder and not reaching our server's socket all held.
 - **Git, C, Rust, Python and npm work** with a few folders more. **Programs that lock themselves in don't:** Swift's package manager, and Codex's own sandbox.
 - **It doesn't keep secrets by itself.** With the network open, a command can still read your files and send them away. So a mode without questions is only much safer with the network closed too.
-- **Our advice:** build it for our own command tool first, as a setting that is off at first, with the network as a second choice. Leave harnesses to their own sandboxes.
+- **So it is built** for our own command tool, as a setting that is off at first, with the network as a second choice. Harnesses keep their own sandboxes.
+
+## What is built
+
+In Settings > Permissions, and in the permissions of a project or a thread:
+
+| Setting | Choices | At first |
+|---|---|---|
+| Commands can write | Anywhere, in the project | Anywhere, so there is no sandbox |
+| Commands can reach | The network, this computer only, nothing | The network |
+| Keep my logins unreadable | Yes, no | Yes |
+| Commands in the sandbox ask | As the mode says, only to leave it | As the mode says |
+
+The last three count only in the sandbox. Each comes from the closest level that says something about it: thread, project, Settings.
+
+**What is always closed in it:**
+
+- Our own folders, for reading, writing and their sockets, also when the project holds them.
+- In the project's `.git`: `config`, `hooks` and `commondir`, and making or renaming `.git` itself. So `git init`, `git remote add` and `git worktree add` have to run outside. Commits, branches and tags work.
+- Sockets, apart from those in the project and the temporary folder, the SSH agent's and the one that looks up names. So Docker and tmux can't be reached.
+- Signals to programs outside. Opening apps and controlling them with Apple events are closed as well, but whether nothing gets around that wasn't tried.
+
+**Logins** are `~/.ssh`, `~/.aws`, `~/.gnupg`, and what you added to the secret names that is a path, such as `work/keys`. `known_hosts`, `config`, `config.d` and `*.pub` in `~/.ssh` stay readable.
+
+**Leaving it.** The question of a command has the button "Run outside of the sandbox", which counts once. The model can ask for it too, with a reason that the question shows. No list of allowed commands covers it.
+
+**In "Never asks"** nothing gets out. There the file tools keep to the same limits: the project only, nothing in our folders, the logins or `.git`. Otherwise the model could write with them what a command can't.
+
+**Never silently without it.** If `sandbox-exec` is missing or refuses, the command doesn't run and says why. A server on Linux refuses the setting, and the app says that Linux has none yet. An older app that saves permissions leaves it as it is.
+
+**What the model is told:** that commands run in a sandbox and what they reach, and after a refusal what isn't allowed, and that `sudo`, `chown` and `chmod` won't help.
+
+**Where:** the rules in `packages/tools/sandbox.blood`, the setting in `packages/protocol/permissions.blood`, the server's part in `packages/server/calls.blood`, the page in `packages/app/settings/rules.blood`.
+
+### What building it showed
+
+- **`~/.ssh` can't be closed completely.** `git fetch` over SSH then failed even with a key in the agent: `ssh` couldn't read `known_hosts` and refused the server. With the four exceptions above it worked, and the private key stayed closed. A key that isn't in an agent needs "Run outside".
+- **A folder around ours could be renamed.** With the home folder's parent as the project, `mv home h2` made our keys readable, since the rules go by paths. Now no folder around a closed one can be renamed.
+- **`.git/commondir`** makes Git read another folder's configuration. It wasn't on the first list.
+
+### What it doesn't stop
+
+- **Reading your other files,** and sending them away if the network is open.
+- **The environment of your other programs.** Any program of yours can read it on macOS, and no rule that we tried stopped that. So the key of an account that comes from an environment variable can be read from our server's process, in the sandbox and outside. We never pass it on to a command ourselves.
+- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. So can a build script that you run later.
+- **A hard link that was there before** leads out.
+- **A proxy on this computer** leads to the network when only this computer can be reached.
 
 ## What it would protect
 
@@ -60,7 +106,7 @@ If Apple takes it away, commands must fail with a clear sentence and never run w
 | Have `launchd` run something outside | Refused by `launchd` itself, also without a rule of ours |
 | Open an app that then runs outside | Not known. `open` failed with this trial's app outside of the sandbox as well. With the rules `lsopen` and `appleevent-send` it failed with another error, so they do something. Whether they are enough has to be tried |
 | `sudo` | Refused: programs that change the user can't be started at all |
-| Send a signal to a program outside | Goes through. A rule for signals wasn't tried |
+| Send a signal to a program outside | Refused with a rule for it, which is built |
 | Read `~/.ssh` | Goes through, unless there is a rule for it. With one it is refused |
 
 ### A trap for later
@@ -83,9 +129,9 @@ The rest of the trap stays open: a build script, a test or `package.json` that y
 | `cargo build`, without dependencies | Works. Those from the network go to `~/.cargo`, which would have to be allowed (not tried) |
 | npm | Fails: it must write in `~/.npm`. Works with that folder allowed, or with `npm_config_cache` in the temporary folder. **It then says that you should run `sudo chown`,** which is bad advice for a model to get |
 | Swift packages | `swift build` locks itself in, which can't be done twice: "sandbox_apply: Operation not permitted". Works with `--disable-sandbox` and the system's two folders |
-| `ps` | Can't be started, since it belongs to root and changes the user. The last rule of the profile lets it out, which is harmless |
+| `ps` | Can't be started, since it belongs to root and changes the user. The last rule of the profile lets it out. It can show the environment of your other programs, but [so can any program in the sandbox](#what-it-doesnt-stop) |
 | Installing with Homebrew or `npm install -g` | Must write outside. Not tried, and should need a yes |
-| Docker | Not tried. Its socket leads out of any sandbox, so it would have to be closed |
+| Docker | Not tried. Its socket leads out of any sandbox, so it is closed |
 
 **The network,** three ways that all worked with a server on this computer:
 
@@ -146,27 +192,25 @@ A mode says **whether to ask**. The sandbox says **what a command can do** once 
 | Ask | Asks as before, and the question says "in the sandbox". A second button, "Run outside", runs this one without it |
 | Allow edits | The same |
 | Never asks | Commands run in the sandbox without a question. What fails there stays failed: **nothing gets out by itself**, or the sandbox would be worth nothing |
-| Custom | The rule for commands gets one more answer: "Allow in the sandbox, ask outside". This is the most useful one: tests and builds go on by themselves, and a question comes only for the rest |
+| Custom | "Allow in the sandbox, ask outside" became a setting of its own, which counts in every mode. This is the most useful one: tests and builds go on by themselves, and a question comes only for the rest |
 
 - "Run outside" is a question for the user. The model can ask for it with a reason, and the question shows the whole command as today.
 - A list of commands that are always allowed means "in the sandbox" there. For "outside" the user has to say so.
 - **"Never asks" stays what it is.** It isn't given a sandbox without the user's choice, and its text says when it has none.
 - **Folders that may be written too** are a list for each project, such as `~/.npm` and `~/.cargo`. We offer the usual ones and add none by ourselves. A shared cache is also a way out: something put there runs in another project later. A cache of our own for each project would be safer, and costs disk space and time.
-- Our own **file tools** don't change. They are already kept in the project by the server.
+- Our own **file tools** are kept in the project by the server, except in "Never asks". This page first said that they are in every mode, which was wrong. With the sandbox on, they now are.
 - **Terminals** are the user's own and stay outside.
 
-## If we build it
+## What comes next
 
-1. **The command tool on macOS,** "in the project", off at first, with `sandbox-exec` around the shell. It becomes the command in the same process, so stopping, limits and finding left-over processes should work as today. That has to be tested.
-2. **The network** as a second setting, and the answer "Allow in the sandbox, ask outside".
-3. **Folders of a project,** with the usual caches offered.
-4. **Linux** with `bwrap`, after a trial like this one. In containers it often isn't allowed.
-5. Then decide whether it is on by default for new projects.
+1. **Folders of a project** that may be written too, such as `~/.npm` and `~/.cargo`, with the usual ones offered. Until then, `npm install` needs "Run outside" or `npm_config_cache=$TMPDIR/npm`. A worktree whose `.git` lies elsewhere needs this too: commits there have to run outside. We don't open that folder by ourselves, because a command could change the file that names it.
+2. **Linux** with `bwrap`, after a trial like this one. In containers it often isn't allowed.
+3. Then decide whether it is on for new projects.
 
-**What has to be tested before 1:** every attack from the tables above with the real server, a project whose path has quotes or brackets (the path must go in with `-D`, never into the profile's text), a project that holds our folder or the home folder, several folders, a worktree whose `.git` lies elsewhere, and a hard link that was there before.
+## Decided
 
-## Questions
+On 2026-12-27, as defaults that the user can change:
 
-1. **Should it be on for new projects?** We'd say no at first, and yes once it has been used for a while. Something that breaks builds gets switched off for good.
-2. **Should reading be limited too?** We'd close our own folder always, and offer `~/.ssh`, `~/.aws` and the like as a choice. Closing all of the home folder breaks most tools.
-3. **Is `.git/config` closed?** We'd say yes, with "Run outside" for `git remote add`.
+1. It is **off for new projects** at first.
+2. **Our own folders are always closed** when it is on. Logins are a choice, on when the sandbox is on.
+3. **`.git/config` and `.git/hooks` are closed,** with "Run outside" for what needs them.
