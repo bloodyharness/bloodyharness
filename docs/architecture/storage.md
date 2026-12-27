@@ -46,6 +46,7 @@ The `data_dir` setting lives outside the data folder, since it has to be read be
     files/<thread>/<id>.txt  the files you put in messages
     files/new/           those that aren't in a message or a thread's draft yet
     usage/<year>-<month>.jsonl  one line per request to a provider: tokens, cost, time. No text
+    usage/under-way/<id>.json   a note of a request that hasn't ended. The next server makes the record of one that a killed server left, marked `cut_off`
     prices.json          the synced price list, safe to delete
     drafts.json          what you typed under New thread, by project
     terminals.json       which terminals there were and how they ended, nothing of what was in them
