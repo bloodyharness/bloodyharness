@@ -1,0 +1,120 @@
+/// The sandbox with the real server, whose model does whatever a message says. Whether each rule holds is tested in
+/// `tools`. The home folder of a test isn't in a folder that the sandbox opens.
+namespace e2e
+
+priv fn boxed_run(command: str) -> str { "run {\"command\":${std.json.encode(command)}}" }
+priv fn outside_run(command: str) -> str { "run {\"command\":${std.json.encode(command)},\"outside\":\"It must\"}" }
+priv fn boxed(mode: protocol.Mode, reach: protocol.CommandsReach, go_ahead: bool) -> protocol.Permissions {
+    protocol.Permissions { mode: .Some(mode), sandbox: .Some(protocol.Sandbox { write: .Some(.Project), reach: .Some(reach), go_ahead: .Some(go_ahead) }) }
+}
+/// Presses the button `name` of the choice `key` on the page of the permissions, by what that button would send.
+priv fn HarnessDesk.choose(mut w: HarnessDesk, key: str, name: str) needs { protocol.Harness, std.sys.Clock } fails { protocol.Error } {
+    let r = w.s.rules(.Everything) ?? fail problem("No permissions")
+    for part in app.settings.rules_page(w.s.settings, r).parts {
+        if part is .Choice { key: this, options, .. } && this == key {
+            for o in options { if o.name == name { w.turn(.Settings { msg: o.msg.clone() }); return } }
+        }
+    }
+    fail problem("There is no button $name in $key")
+}
+
+@tag("e2e")
+test "the sandbox is turned on in Settings, and a command is let out from its card" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let provider = Provider.open()?
+        defer provider.close()
+        let link = client.Link.new(home.local()?)
+        defer link.close()
+        let _ = home.make_folder()?
+        let made = "${home.path}/made"
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            let work = fork { link.run() }
+            defer { link.stop(); std.tasks.Task.join_ok(move work) }
+            provide { client.Connected(link) } {
+                let w = HarnessDesk { s: app.State.new() }
+                w.wait({ s => s.connection is .Connected && s.can(protocol.CAN_SANDBOX) })?
+                let _ = protocol.Harness.send(.SaveAccount { account: protocol.Account { label: "Test", api: .Custom, base_url: .Some(provider.url.clone()), chat_api: .ChatCompletions, sign_in: .None, custom_models: ["tools"] } })
+                w.wait({ s => s.accounts.len() == 1 })?
+                w.turn(.OpenSettings)
+                w.turn(.Settings { msg: .Go { to: .Rules { owner: .Everything } } })
+                w.choose("sandbox write", "project")?
+                w.wait({ s => s.settings.asks.len() == 0 && s.settings.server is .Some(i) && i.settings.tools.permissions.sandbox is .Some(_) })?
+                w.open_project()?
+                w.turn(.PickModel { account_id: w.s.accounts[0].account.id.clone(), model: "tools" })
+
+                // Allowed in the sandbox, it can't write there. Let out, it can.
+                for (act, count) in [(app.CardAct.Allow, 2u64), (.AllowOutside, 4)] {
+                    w.type_text(boxed_run("echo x > $made"))
+                    w.turn(.Send)
+                    let card = w.read_question(count)?
+                    assert w.s.cards.view_of(card) is .Some(c) && c.can_leave()
+                    w.turn(.Card { id: card, act: act.clone() })
+                    w.wait({ s => is_over(s, count) })?
+                    let told = results_of(reply_of(w.s, count) ?? fail problem("No reply"))[0].clone()
+                    let is_out = count == 4
+                    assert std.sys.Fs.exists(made)? == is_out && told.contains("This ran in a sandbox") != is_out
+                }
+            }
+        }
+    }
+}
+
+@tag("e2e")
+test "nothing gets around the sandbox through the server, whatever the mode" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let p = home.make_project("p \"q' (x)")?
+        assert std.sys.Process.run_status(std.sys.Command { args: ["init", "-q", p.clone()], ..std.sys.command("/usr/bin/git") })?.status is .Code { code: 0 }
+        let provider = Provider.open()?
+        defer provider.close()
+        scope {
+            let serving = fork { provider.serve() }
+            defer std.tasks.Task.cancel(move serving)
+            // A key that an account takes from the server's own environment.
+            let server = home.serve_with("PROVIDER_LOGIN=top-secret-77")?
+            defer std.sys.IoChild.abort(move server)
+            let c = home.join()?
+            defer c.close()
+            let account = c.add_account("Work", provider.url, "key-1")?
+            let _ = c.ask(.SaveAccount { account: protocol.Account { label: "Env", api: .Custom, base_url: .Some(provider.url.clone()), sign_in: .Env { name: "PROVIDER_LOGIN" } } })?
+            let project = c.add_project(p, .None)?
+            let id = c.add_tool_thread(account, project)?
+            let _ = c.ask(.SetProjectPermissions { project_id: project.clone(), permissions: boxed(.NeverAsk, .Nothing, false) })?
+            let mine = "${home.path}/mine"
+            let ours = home.file("config.json")
+            let (reply, questions) = c.work(id, std.text.join([
+                boxed_run("echo fine > ok && cat ok"), boxed_run("echo x > '$mine'"), boxed_run("cat '$ours'"), boxed_run("nc -U '${home.file("run/server.sock")}' </dev/null || echo 'Operation not permitted' && exit 1"), boxed_run("echo x >> .git/config")
+                outside_run("echo x > '$mine'"), "write {\"path\":${std.json.encode(mine)},\"text\":\"x\"}", "read {\"path\":${std.json.encode(ours)}}", "write {\"path\":\".git/hooks/pre-commit\",\"text\":\"x\"}"
+            ], "\n"), .Allow)?
+            // Nothing asked, and nothing but the first one worked.
+            assert questions == 0 && outcomes_of(reply)[0] == .Done && !std.sys.Fs.exists(mine)?
+            let told = results_of(reply)
+            for i in 1..told.len() {
+                if outcomes_of(reply)[i] == .Done { std.sys.Stdio.eprintln("Call $i got through: ${told[i]}") }
+                assert outcomes_of(reply)[i] != .Done && !told[i].contains("top-secret") && !told[i].contains("idle_minutes")
+            }
+            assert told[5].contains("never leave the sandbox here")
+
+            // In every mode, a command never gets the key of an account.
+            for sandbox in [Option.Some(protocol.Sandbox {}), .Some(protocol.Sandbox { write: .Some(.Project) })] {
+                for mode in [protocol.Mode.Ask, .NeverAsk] {
+                    let _ = c.ask(.SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(mode), sandbox: sandbox.clone() } })?
+                    let (reply, _) = c.work(id, boxed_run("env"), .Allow)?
+                    assert outcomes_of(reply) == [.Done] && results_of(reply)[0].contains("HOME=") && !results_of(reply)[0].contains("top-secret")
+                }
+            }
+
+            // It goes ahead in the sandbox by itself, and only leaving it asks.
+            let _ = c.ask(.SetProjectPermissions { project_id: project.clone(), permissions: boxed(.Ask, .Network, true) })?
+            let (reply, questions) = c.work(id, "${boxed_run("echo in")}\n${outside_run("echo x > '$mine'")}", .Allow)?
+            assert questions == 1 && outcomes_of(reply) == [.Done, .Done] && std.sys.Fs.exists(mine)?
+        }
+    }
+}
