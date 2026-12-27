@@ -21,6 +21,9 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
 // of the time zone while the program runs.
 int32_t bloodyharness_system_utc_offset(int64_t at);
 
+// Empties WAYLAND_DISPLAY in this program's environment, or puts back what was there.
+void bloodyharness_system_hide_wayland(int32_t hide);
+
 // The system's keychain. 'service' and 'account' name an entry. These may wait for the user, so never call them from
 // the thread that runs the window, nor two at once.
 

@@ -27,7 +27,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 **Difficulty.** Medium to large. macOS has `sandbox-exec`, which works but is marked as deprecated. Linux has namespaces, Landlock and tools such as bubblewrap. Compilers and package managers need caches and the network, so every project needs its own exceptions, and a sandbox that is too strict gets switched off. Start with one rule: write only in the project and in temporary folders, and don't read our own folder. Decide the network separately.
 
-**Built for our own commands on macOS:** [what it does, and what it doesn't stop](sandbox.md). Linux is left.
+**Built for our own commands on macOS:** [what it does, and what it doesn't stop](sandbox.md). For Linux there is [a plan](linux.md#a-sandbox-for-commands-a-plan).
 
 ## Token and cost tracking
 

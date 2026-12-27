@@ -95,7 +95,7 @@ Each one ends with `blood check` and `blood test` passing.
 - [x] Thread list with status, conversation, composer, streaming, stop and retry.
 - [x] Switching threads while several are working (tested on the in-memory stand-in).
 - [x] Markdown in replies.
-- [x] Links open in the browser on macOS. On Linux, clicking one copies its address, because Blood's `ui.desktop` can't open links there.
+- [x] Links open in the browser. On Linux through `xdg-open`, and where that is missing, clicking one copies its address.
 - [ ] Follow the system's dark or light setting. `ui.app` doesn't offer it, so the app starts dark.
 
 **5. Settings UI**
@@ -115,7 +115,7 @@ Each one ends with `blood check` and `blood test` passing.
 | One crash in the server stops every active reply | [Concurrency](../architecture/concurrency.md#if-the-server-crashes) |
 | Blood's TLS is unaudited | [Decision 0004](../decisions/0004-blood-tls-for-development.md) |
 | TLS 1.3 only, so some custom endpoints may not connect | Show a clear error |
-| Linux UI needs a Vulkan driver, `wgpu-native` v29, Clang 19+ and dev packages | Script the setup when we set up Linux |
+| Linux UI needs a Vulkan driver, `wgpu-native` v29, Clang 19+ and dev packages | `scripts/app-on-linux.sh` says what is missing, and builds |
 | Linux UI has no input method under Wayland (affects Chinese, Japanese and Korean input) and no screen reader support | List as known limits |
 | Blood is at 0.0.22 and its APIs will change | Pin `toolchain` and upgrade on purpose |
 

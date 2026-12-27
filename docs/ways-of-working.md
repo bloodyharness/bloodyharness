@@ -54,7 +54,7 @@ A new machine needs:
 
 - The repository on a Git host both machines can reach. It has no remote yet.
 - The Blood version pinned in `workspace.blood`.
-- For the desktop app on Linux, the graphics packages in [Blood capabilities](reference/blood-capabilities.md#limits). The server needs none of them.
+- For the desktop app on Linux, some packages that `scripts/app-on-linux.sh check` names. The server needs none of them.
 - Its own provider settings and keys. `.bloodyharness/` is never committed.
 
 Linux can be a real computer, a cloud machine or a virtual machine on the Mac. The desktop app needs one with a screen.
