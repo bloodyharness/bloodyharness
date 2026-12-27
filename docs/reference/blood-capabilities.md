@@ -32,8 +32,9 @@ What Blood offers for this project. Checked against Blood 0.0.22 on 2026-12-25. 
 - A runtime trap ends the whole process, including every request a server is handling.
 - `http.Tls` can't be shared between tasks. Provide it inside each one.
 - TLS is version 1.3 only, pre-alpha and unaudited.
-- Building the UI on Linux needs Clang 19+, a Vulkan driver, `wgpu-native` v29, and dev packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. macOS needs Xcode Command Line Tools 16.3+.
+- Building the UI on Linux needs Clang 19+, a Vulkan driver, `wgpu-native` v29, and dev packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz and Fontconfig. `scripts/app-on-linux.sh` looks for them. Without them the build succeeds, and the app can't open a window. macOS needs Xcode Command Line Tools 16.3+.
 - On Linux the UI has no input method under Wayland and no screen reader support.
+- **With Wayland, `ui` draws no title bar.** It asks the desktop to, and GNOME doesn't do that for anyone. So on GNOME our window takes X11, see [Linux](../phases/linux.md#what-we-know).
 - **On Linux, a character that the font lacks comes from one other font at most**: DejaVu Sans if it is installed, or else Noto Sans. `ui` looks no further, whatever is installed. What neither has becomes an empty box, such as Chinese, and arrows or ticks where only Noto Sans is there. Coloured emoji are never drawn. So our own signs are icons, and a Linux package should ask for `fonts-dejavu-core`. A user can choose a font that has their script in Settings > Appearance. Read in `text_linux.c` of `ui` 0.0.22, not tried. A real solution has to be made there: ask Fontconfig for a font that has the character, and measure with the same one in `wgpu_linux.c`. macOS does this by itself.
 
 ## Look things up

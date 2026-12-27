@@ -1,0 +1,155 @@
+/// What comes next in a thread that a harness still works on after a Stop. No task and no client waits for that: the
+/// command is noted here, and runs when the harness has confirmed the Stop or its program was ended.
+namespace server
+
+/// Done in the order in which they came, for each thread.
+struct Later {
+    thread_id: str
+    /// `.None` ends the reply that was stopped.
+    work: Option<Work>
+    /// It runs now. It stays until it has its answer, so that nothing overtakes it.
+    begun: bool = false
+    /// When we don't wait for the harness any longer. The next [[Core.flush]] sets it, and is due at once.
+    until: u64 = 0
+}
+
+/// A harness confirms a Stop or is ended within about 5 seconds. After this, something is wrong with us.
+priv const TURN_ENDS_NS: u64 = 20000000000
+
+/// How much can wait like this, for all threads together.
+priv const MAX_LATER: u64 = 64
+
+/// No client has this ID.
+priv const NOBODY: u64 = 18446744073709551615
+
+/// Whether the work on this thread was stopped, and its harness still has its turn.
+fn State.waits_for_stop(s: State, thread_id: str) -> bool {
+    let halted = if s.find(thread_id) is .Some(i) { s.active[i].halted } else if s.find_idle(thread_id) is .Some(i) { s.idle[i].halted } else { false }
+    halted && s.turns.any({ t => t.0 == thread_id })
+}
+
+/// Notes what comes next, or that it has to wait once more. With `behind` it comes right after that work. False when the server ends, because then nothing comes next.
+fn State.put_off(mut s: State, thread_id: str, work: Option<Work>, behind: Option<Work> = .None) -> bool {
+    if s.stopping { return false }
+    if s.later.find_index({ l => l.begun && l.thread_id == thread_id && is_same_work(l.work, work) }) is .Some(i) {
+        s.later[i].begun = false
+        s.later[i].until = 0
+    } else {
+        let last_ends = false
+        for l in s.later { if l.thread_id == thread_id { last_ends = l.work.is_none() && !l.begun } }
+        let next = Later { thread_id: thread_id.clone(), work: work.clone() }
+        if behind.is_some() && s.later.find_index({ l => is_same_work(l.work, behind) }) is .Some(i) { s.later.insert(i + 1, next) ?? () }
+        else if work.is_some() || !last_ends { s.later.push(next) }
+    }
+    if work is .Some(w) && s.outbox(w.client) is .Some(i) && s.outboxes[i].current == .Some(w.id) { s.outboxes[i].current = .None }
+    s.go_on_later(thread_id)
+    true
+}
+
+priv fn is_same_work(a: Option<Work>, b: Option<Work>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.client == y.client && x.id == y.id
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+/// Has the next one begin, if it can.
+priv fn State.go_on_later(mut s: State, thread_id: str) {
+    if s.later.find({ l => l.thread_id == thread_id }) is .Some(l) && !l.begun && !s.waits_for_stop(thread_id) { s.add_job(.DoLater { thread_id: thread_id.clone() }) }
+}
+
+/// It has its answer.
+fn State.done_later(mut s: State, work: Option<Work>, thread_id: Option<str>) {
+    let .Some(i) = s.later.find_index({ l => l.begun && is_same_work(l.work, work) && (thread_id.is_none() || thread_id == .Some(l.thread_id.clone())) }) else { return }
+    let .Some(l) = s.later.try_remove(i) else { return }
+    s.go_on_later(l.thread_id)
+}
+
+/// The thread that a command is about, and whether it needs that thread's reply to have ended. `.None` for what never has
+/// to wait: what only looks, a draft, an answer to a question, and a Stop.
+priv fn thread_of(command: protocol.Command) -> Option<(str, bool)> {
+    match command {
+        .RetryReply { thread_id } | .ContinueReply { thread_id } | .EditMessage { thread_id, .. } | .Regenerate { thread_id, .. } | .SelectBranch { thread_id, .. } | .CompactNow { thread_id, .. }
+            | .UndoEdit { thread_id, .. } | .LookBack { thread_id, .. } | .PutFilesBack { thread_id, .. } | .BringFilesBack { thread_id } => .Some((thread_id.clone(), true))
+        .SendMessage { thread_id, .. } | .SendNow { thread_id, .. } | .SendQueued { thread_id, .. } | .QueueMessage { thread_id, .. } | .EditQueued { thread_id, .. } | .RemoveQueued { thread_id, .. }
+            | .MoveQueued { thread_id, .. } | .AddToReply { thread_id, .. } | .RenameThread { thread_id, .. } | .DeleteThread { thread_id } | .SetThreadModel { thread_id, .. } | .SetThreadPermissions { thread_id, .. }
+            | .SetThreadView { thread_id, .. } | .SetThreadInstructions { thread_id, .. } | .SetHarnessOptions { thread_id, .. } | .PinThread { thread_id, .. } | .ArchiveThread { thread_id, .. }
+            | .ForkThread { thread_id, .. } | .RateMessage { thread_id, .. } => .Some((thread_id.clone(), false))
+        _ => .None
+    }
+}
+
+/// Whether a command has to wait for what comes before it in its thread. If so, it is noted. `.Err` when there is too much
+/// already.
+fn State.wait_in_line(mut s: State, work: Work) -> Result<bool, ()> {
+    let .Some((id, needs_end)) = thread_of(work.command) else { return .Ok(false) }
+    if !(needs_end && s.waits_for_stop(id)) && !s.later.any({ l => l.thread_id == id && l.work.is_some() }) { return .Ok(false) }
+    if s.stopping { return .Ok(false) }
+    if s.later.len() >= MAX_LATER { return .Err(()) }
+    .Ok(s.put_off(id, .Some(work.clone())))
+}
+
+/// The same work, but nobody waits for its answer.
+fn State.unasked(mut s: State, command: protocol.Command) -> Work {
+    s.unasked += 1
+    Work { client: NOBODY, id: s.unasked, command: command.clone() }
+}
+
+/// Takes back what was noted, unless it runs already.
+fn State.forget_later(mut s: State, work: Work) { s.later.retain({ l => l.begun || !is_same_work(l.work, .Some(work.clone())) }) }
+
+/// Does what comes next in a thread. Several tasks may be sent for the same: the first one does it.
+fn Core.do_later(core: Core, thread_id: str) needs { Services } {
+    let next = core.state.with({ mut s =>
+        let .Some(i) = s.later.find_index({ l => l.thread_id == thread_id }) else { return Option.None }
+        if s.later[i].begun || s.waits_for_stop(thread_id) { return Option.None }
+        s.later[i].begun = true
+        Option.Some(s.later[i].work.clone())
+    })
+    match next {
+        .Some(.Some(work)) => core.run(work)
+        .Some(.None) => {
+            // It also stops a message that came before it and has just been sent.
+            if core.stop_and_hold(thread_id) is .Some(_) {
+                let _ = core.stop_held(thread_id)
+                core.let_go(thread_id)
+                core.state.with({ mut s => s.done_later(.None, .Some(thread_id.clone())) })
+            } else { core.state.with({ mut s => let _ = s.put_off(thread_id, .None) }) }
+        }
+        .None => ()
+    }
+    core.waker.wake()
+}
+
+/// When we stop waiting for a harness, if one is waited for.
+fn State.later_at(s: State) -> Option<u64> {
+    let at: Option<u64> = .None
+    for l in s.later { if !l.begun && s.waits_for_stop(l.thread_id) { at = earliest(at, .Some(l.until)) } }
+    at
+}
+
+fn State.give_up_waiting(mut s: State, now: u64) {
+    for i in 0..s.later.len() { if s.later[i].until == 0 { s.later[i].until = now + TURN_ENDS_NS } }
+    for id in [l.thread_id.clone() for l in s.later if !l.begun && now >= l.until] {
+        if s.waits_for_stop(id) { s.turns.retain({ t => t.0 != id }); s.go_on_later(id) }
+    }
+}
+
+/// The server ends, so nothing comes next. Whoever sent something hears that, and has it still.
+fn State.drop_later(mut s: State) {
+    for l in [l.clone() for l in s.later if !l.begun] {
+        if l.work is .Some(w) { s.settle(w, .Failed { id: .Some(w.id), error: error(.Busy, "The server is stopping") }) }
+    }
+    s.later.retain({ l => l.begun })
+}
+
+/// `id` is the one of the reply or the compaction.
+fn Core.turn_ended(core: Core, id: str) {
+    core.state.with({ mut s =>
+        let threads = [t.0.clone() for t in s.turns if t.1 == id]
+        s.turns.retain({ t => t.1 != id })
+        for t in threads { s.go_on_later(t) }
+    })
+    core.waker.wake()
+}
