@@ -25,7 +25,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 **What is always closed in it:**
 
 - Our own folders, for reading, writing and their sockets, also when the project holds them.
-- **All of the project's `.git`, apart from what everyday work writes there:** `HEAD` and names like `MERGE_MSG`, the index, `objects`, `refs`, `logs`, `info`, the state of a merge, rebase or cherry-pick, and `lfs`. So `config`, `hooks`, `commondir`, `modules` and `worktrees` can't be changed, replaced or renamed, nor `.git` itself. Commits, branches, tags, stashes, merges, rebases, fetching and `git gc` work. `git init`, `git remote add`, submodules and `git worktree add` have to run outside.
+- **All of the project's `.git`, apart from what everyday work writes there:** `HEAD` and names like `MERGE_MSG`, the index, `objects`, `refs`, `logs`, `info`, the state of a merge, rebase or cherry-pick, and `lfs`. So `config`, `hooks`, `commondir`, `modules` and `worktrees` can't be changed, replaced or renamed, nor `.git` itself. Commits, branches, tags, stashes, merges, rebases, fetching and `git gc` work. `git remote add`, submodules and `git worktree add` have to run outside. So does `git init` in the project's own folder: it fails there with "Operation not permitted" and leaves everything as it was, with a `.git` there or without. In a subfolder it works, see [what the sandbox doesn't stop](#what-it-doesnt-stop).
 - Right in the project's folder: **what harnesses and editors start programs from**, such as `.claude`, `.mcp.json`, `.codex`, `.opencode`, `opencode.json` and `.vscode`. See [the table](#files-that-others-run). They can be read. `git switch` to a branch where they differ goes through, and leaves them as they were.
 - Sockets, apart from those in the project and in the command's own temporary folder, the SSH agent's and the one that looks up names. So Docker and tmux can't be reached.
 - What we keep in the temporary folders that all your programs share, for reading, writing and sockets, whenever it was made. All of these names begin with `bh-` or `bloodyharness-`.
@@ -37,7 +37,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 **Leaving it.** The question of a command has the button "Run outside of the sandbox", which counts once. The model can ask for it too, with a reason that the question shows. No list of allowed commands covers it.
 
-**In "Never asks"** nothing gets out. There the file tools keep to the same limits: the project only, nothing in our folders, the logins or `.git`. Otherwise the model could write with them what a command can't.
+**In "Never asks"** nothing gets out. There the file tools keep to the same limits: the project only, nothing in our folders or the logins, and no change in a `.git`. Otherwise the model could write with them what a command can't. For `.git` they are stricter than commands: everything in one is closed to them, at any depth in the project, and whether it is there yet or not. So they can't make a repository out of a folder either.
 
 **Never silently without it.** If `sandbox-exec` is missing or refuses, the command doesn't run and says why. A server on Linux refuses the setting, and the app says that Linux has none yet. An older app that saves permissions leaves it as it is.
 
@@ -63,7 +63,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 - **Reading your other files,** and sending them away if the network is open.
 - **The environment of your other programs.** Any program of yours can read it on macOS, and no rule that we tried stopped that. So the key of an account that comes from an environment variable can be read from our server's process, in the sandbox and outside. We never pass it on to a command ourselves.
-- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. **A `git status` in the project is enough for that:** a command can enter the subfolder into Git's index, and Git then asks it with that configuration (`core.fsmonitor`, tried). Your terminal, an editor or a harness may do that by itself. Our own view of changes runs no Git and no programs. Closing it would mean that `git clone` and `git init` can't be used anywhere in the project.
+- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. **A `git status` in the project is enough for that:** a command can enter the subfolder into Git's index, and Git then asks it with that configuration (`core.fsmonitor`, tried). Your terminal, an editor or a harness may do that by itself. Our own view of changes runs no Git and no programs. Closing it for commands would mean that `git clone` and `git init` can't be used anywhere in the project. The file tools in "Never asks" can't make or change one.
 - **What you run later:** a build script, a test, `package.json`, `.envrc`, a hook that Git finds in the project, such as Husky's.
 - **The shared folders for temporary files** can be read: what your other programs have there, apart from ours.
 - **The keychain.** No rule of ours closes the way to it. Whether `security` gives a command a password without macOS asking you wasn't tried.
@@ -81,15 +81,17 @@ What a program reads from the project and then starts something from. "Closed" m
 | What | Who starts it | Without a further question? | In the sandbox |
 |---|---|---|---|
 | `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change. **In "Never asks" nobody asks** | Closed |
-| `.codex` with `config.toml` | Codex | **Yes** (tried with the real one): an MCP server in it ran with the first message. Codex notes the project as trusted by itself when we start a thread there | Closed |
-| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | **Yes** (tried with the real one): MCP servers and plugins ran with the first message | Closed |
-| `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.grok`, `.kimi`, `.copilot`, `.agents` | The other harnesses | Not tried, and not all of these names were checked | Closed by name |
+| `.codex` with `config.toml` | Codex | By itself yes (tried with the real one). [We ask first](harnesses.md#what-a-project-can-make-them-run), also in "Never asks" | Closed |
+| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | By itself yes (tried with the real one): MCP servers and plugins. We ask first, also in "Never asks" | Closed |
+| `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.crushrc`, `crushrc`, `.grok`, `.kimi`, `.kimi-code`, `.copilot`, `.cline`, `.clinerules`, `.lsp.json`, `.agents`, `.agent`, `_agents`, `_agent`, and in `.github`: `mcp.json`, `hooks`, `copilot`, `extensions` | The other harnesses | We ask first, for the names in their documentation. None was tried | Closed by name |
 | `.vscode`, `.idea`, `.zed` | Editors | Not tried | Closed by name |
-| `.git/config`, `.git/hooks`, `.git/commondir`, and the same in `.git/modules` and `.git/worktrees` | Git | Yes | Closed |
+| `.git/config`, `.git/hooks`, `.git/commondir`, and the same in `.git/modules` and `.git/worktrees` | Git | Yes | Closed in the project's own folder, also when it has no `.git` yet. In a subfolder: closed for the file tools in "Never asks", **open for commands** |
 | The desk of a harness in the shared temporary folder: `settings.json`, `instructions.md`, `lock` and the socket `s` | Claude Code runs the program that `settings.json` names for each question | Yes, by its documentation. What it does with a file that changes while it runs wasn't tried with the real one | Closed |
 | Our own files | Our server | Nothing of ours is kept in a project. Our folder holds the settings and the programs for updates | Closed |
 
-**That Codex and OpenCode run what a project names isn't about the sandbox alone:** a project that you have just downloaded does the same with its first thread. For Claude Code we ask first, for these two we don't yet.
+**That Codex and OpenCode run what a project names isn't about the sandbox alone:** a project that you have just downloaded would do the same with its first thread. So [we ask first](harnesses.md#what-a-project-can-make-them-run).
+
+**`.github` itself can't be made, renamed or removed by a command,** since a folder that was made elsewhere could already hold hooks. What else is in it, such as `workflows`, can be changed. Where there is no `.github` yet, the file tools can make one, and a command has to run outside.
 
 Limits: only right in the project's folder. A harness that you start in a subfolder reads what is there, and so do the worktrees in `.claude/worktrees`, which stay open. If one of these names is a link, what it leads to is open. Downloaded packages have such folders too, so closing them everywhere would break `npm install`.
 

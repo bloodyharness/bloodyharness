@@ -350,6 +350,13 @@ priv fn run_taken(pool: std.sync.Mutex<Pool>, checked: std.sync.Mutex<Vec<str>>,
     needs { LiveNeeds } fails { protocol.Error } {
     if turn.compacts && turn.start.entry.kind != .Codex { fail protocol.Error { kind: .Invalid, message: "It can't be asked to shorten the conversation" } }
     if turn.start.entry.kind == .ClaudeCode { return run_claude(pool, checked, variables, turn, cancel, note, on_event)? }
+    let .Some(start) = may_trust(variables, turn, cancel, { _now => take_answers(pool, turn.thread_id) }, on_event)? else { return protocol.HarnessEnding { finish: .Cancelled } }
+    run_trusted(pool, variables, protocol.HarnessTurn { start, ..turn.clone() }, cancel, note, on_event)?
+}
+
+/// The same for all but Claude Code, once it is known what of the project may be loaded.
+priv fn run_trusted(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding
+    needs { LiveNeeds } fails { protocol.Error } {
     if turn.start.entry.kind == .Codex { return run_codex(pool, variables, turn, cancel, note, on_event)? }
     if turn.start.entry.kind == .OpenCode { return run_opencode(pool, variables, turn, cancel, note, on_event)? }
     let kept = take_kept(pool, turn.thread_id)
@@ -435,7 +442,8 @@ priv fn look_at_changes(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEn
 
 priv fn changes_of(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, thread_id: str, places: Vec<protocol.HarnessPlace>, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool) -> protocol.HarnessChanges
     needs { LiveNeeds } fails { protocol.Error } {
-    let c = match move take_opencode(pool, start, thread_id, note) { .Some(old) => move old, .None => start_opencode(variables, start, note)? }
+    // Nothing of the project is needed for this. A program that waits with it is of use as it is.
+    let c = match move take_opencode(pool, start, thread_id, note, true) { .Some(old) => move old, .None => start_opencode(variables, start, note)? }
     let result = try c.changes(places, cancel)
     let secrets = c.secrets.clone()
     let is_fit = !c.door.address.is_empty() && !(result is .Err(.Broken { .. }))
@@ -447,12 +455,12 @@ priv fn changes_of(pool: std.sync.Mutex<Pool>, variables: Vec<std.sys.EnvEntryBy
 }
 
 /// The program that waits for the thread's next turn, if it is of use. Otherwise it is ended.
-priv fn take_opencode(pool: std.sync.Mutex<Pool>, start: protocol.HarnessStart, thread_id: str, note: |protocol.HarnessProgram| -> bool) -> Option<OpenCode> needs { LiveNeeds } {
+priv fn take_opencode(pool: std.sync.Mutex<Pool>, start: protocol.HarnessStart, thread_id: str, note: |protocol.HarnessProgram| -> bool, however: bool = false) -> Option<OpenCode> needs { LiveNeeds } {
     let taken = take_kept(pool, thread_id)
     let .Some(k) = move taken else { return .None }
     match move k {
         .OpenCode { serve } => {
-            if is_same_start(serve.start, start) && serve.program.outcome().is_none() { return .Some(move serve) }
+            if is_same_start(serve.start, if however { protocol.HarnessStart { brings: serve.start.brings, brings_mark: serve.start.brings_mark.clone(), ..start.clone() } } else { start.clone() }) && serve.program.outcome().is_none() { return .Some(move serve) }
             let _ = note(program_after(serve.end(END_NS)))
         }
         other => { let _ = note(program_after(other.end(END_NS))) }
@@ -489,7 +497,7 @@ priv fn use_opencode(pool: std.sync.Mutex<Pool>, move serve: OpenCode, turn: pro
 priv fn is_same_start(a: protocol.HarnessStart, b: protocol.HarnessStart) -> bool {
     let x = a.entry
     let y = b.entry
-    a.folder == b.folder && a.secret_variables == b.secret_variables && x.id == y.id && x.kind == y.kind && x.program == y.program && x.args == y.args && x.variables == y.variables && x.config_dir == y.config_dir && x.loads == y.loads
+    a.brings == b.brings && a.brings_mark == b.brings_mark && a.folder == b.folder && a.secret_variables == b.secret_variables && x.id == y.id && x.kind == y.kind && x.program == y.program && x.args == y.args && x.variables == y.variables && x.config_dir == y.config_dir && x.loads == y.loads
 }
 
 priv fn take_answers(pool: std.sync.Mutex<Pool>, thread_id: str) -> Vec<(str, Option<str>)> {
@@ -541,6 +549,7 @@ priv fn is_stopped_by(result: Result<protocol.HarnessEnding, Trouble>) -> bool {
 
 priv fn start_agent(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.HarnessStart, note: |protocol.HarnessProgram| -> bool) -> Agent needs { AgentNeeds } fails { protocol.Error } {
     let environment = environment_for(variables, start)
+    if !is_still_agreed(start, environment) { fail problem(.Busy, changed_meanwhile(start.entry.name)) }
     let program = start_named(start.entry.program, start.entry.args, start, environment, note)?
     Agent { start: start.clone(), program: move program, unsent: std.bytes.Bytes.new(), secrets: secrets_of(start.entry, environment) }
 }
@@ -572,6 +581,13 @@ fn environment_for(variables: Vec<std.sys.EnvEntryBytes>, start: protocol.Harnes
             .Hidden { text: .None } => ()
             .FromServer => for e in variables { if (e.key.to_str() ?? "") == v.name { if (try e.value.to_str()) is .Ok(value) { kept.push("${v.name}=$value") } } }
         }
+    }
+    // It then leaves out `opencode.json` and `.opencode` of the project, with all that they name.
+    // Otherwise it must not see changes while it runs, because it would start what a new file names at once.
+    if start.entry.trust_key() == "opencode" {
+        let set: Vec<str> = if start.brings == .LeftOut { ["OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_DISABLE_PROJECT_CONFIG"] } else { ["OPENCODE_FILEWATCHER_DISABLE", "OPENCODE_DISABLE_FILEWATCHER"] }
+        kept.retain({ e => !set.any({ n => e.starts_with("$n=") }) })
+        for n in set { kept.push("$n=1") }
     }
     kept
 }

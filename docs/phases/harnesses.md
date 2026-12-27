@@ -509,6 +509,58 @@ Summaries of its thinking and its plan are shown already.
 - **Entries with the adapter** `codex-acp` go on as they are, because an entry's kind can't be changed: its threads belong to it. Once `codex` itself is there, the entry says so and offers to add the direct one beside it. The adapter can still be added as "ACP compatible".
 - **Another login** is a configuration folder, which becomes `CODEX_HOME`.
 
+## What a project can make them run
+
+Built on 27 December 2026, in `packages/harnesses/trust.blood`. Claude Code has [its own part](#how-we-connect).
+
+**Codex and OpenCode start programs that a project names, with the first message and without a question.** Tried with Codex 0.180.0 and OpenCode 2.6.3 in their boxes: a downloaded project with an MCP server was enough. So we ask before either starts in a project, and again when one of the files is new or has changed. Threads that exist already are asked too, once for each project.
+
+- **The question** names each file, shows it, and says each program with its whole command. The answers are "Go on", "Go on without them" and "Cancel", which doesn't send the message. Nothing is asked where nothing starts a program or allows more. Texts for the model alone lead to no question.
+- **One answer for each project and harness.** Other harnesses than Codex and OpenCode have one for each entry, because their arguments matter too. It is taken back in the project's permissions.
+- **"Never asks" asks this too,** because it is about trusting a project and not about one action. Claude Code differs: there, "Never asks" loads the project without a question.
+- **"Go on without them" also leaves out `AGENTS.md`,** in Codex and in OpenCode. The question says so. Both then leave out the whole project by themselves, also kinds of files that we don't know.
+- **What was agreed to is what runs.** The files are read once more after the answer, and again right before Codex or OpenCode gets the first request that names the folder. If they differ, the message isn't sent.
+- **It can only be refused** if a file can't be read or shown whole, as for Claude Code. "Go on without them" still works then.
+- **Nothing of the harness runs to find this out.** We read the files ourselves.
+
+| | Codex | OpenCode |
+|---|---|---|
+| Files | `.codex`: `config.toml`, `hooks.json`, `rules`, `agents` | `opencode.json`, `opencode.jsonc`, `.opencode`: plugins, tools, commands, agents |
+| Folders | From the project up to the top of its repository. In a linked worktree also the main checkout, whose hooks count | From the project up to `/`, without your own home folder |
+| Followed | | `{file:…}`, and plugins that are named by a path |
+| How it leaves them out | `trust_level = "untrusted"` for each of these folders and all above them, in the `config` of `thread/start`, `resume` and `fork` | `OPENCODE_CONFIG_PROJECT_DISABLE=1`, and the older name `OPENCODE_DISABLE_PROJECT_CONFIG=1` |
+
+**Codex wrote each folder down as trusted** in your `config.toml` when a thread began there. It no longer does: it writes only when nobody tells it, and we tell it for each conversation. This level wins over the one in your file. So a folder that you trusted in Codex's own terminal is asked about here once more. Naming a level also changes what Codex may do where your settings say nothing: it could write files. So we send `sandbox_mode` and `approval_policy` as they would be without our word.
+
+**OpenCode notices new files while it runs,** and started what they named at once. So with a project that it may use, its file watcher is off (`OPENCODE_DISABLE_FILEWATCHER`). A new plugin waits for the next message, and its question.
+
+**The others,** from their documentation, read on 27 December 2026. Nothing was tried. None of them can be told by us to leave a project out, so the question has only "Go on" and "Cancel".
+
+| Harness | What we look at | What the documentation says |
+|---|---|---|
+| Droid | `.factory`, also in folders above | `droid exec`, which we use, runs a project's hooks without asking ([hooks](https://docs.factory.com/reference/hooks-reference.md)) |
+| Gemini CLI | `.gemini`, `.env` | Trusted folders are off by default, and then everything is loaded ([trusted folders](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/trusted-folders.md)) |
+| Qwen Code | `.qwen`, `.mcp.json`, `.lsp.json`, `.env` | The same, but servers and hooks of a project ask for themselves. Through ACP: unknown ([trusted folders](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/trusted-folders.md)) |
+| Antigravity | `.agents`, `.agent`, `_agents`, `_agent` | Hooks wait until the folder is trusted. Through ACP: unknown ([hooks](https://antigravity.google/docs/cli/hooks)) |
+| GitHub Copilot | `.mcp.json`, `.github/mcp.json`, `.github/hooks`, `.github/copilot`, `.github/extensions`, Claude Code's settings | Servers wait until the folder is trusted. Through ACP: unknown ([MCP servers](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)) |
+| Grok Build, Cursor | `.grok`, `.cursor`, `.mcp.json`, Claude Code's settings | Hooks and servers wait for trust. Through ACP: unknown ([hooks](https://docs.x.ai/build/features/hooks.md)) |
+| Kimi Code | `.kimi-code`, `.kimi`, `.mcp.json` | Servers wait for trust. Through ACP: unknown ([MCP](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/customization/mcp.md)) |
+| Mistral Vibe | `.vibe`, also in folders above | Only in trusted folders. Through ACP: unknown ([configuration](https://docs.mistral.ai/vibe/code/cli/configuration)) |
+| Cline | `.cline`, `.clinerules`, `.agents` | A project can have hooks and plugins. Nothing about trust ([configuration](https://docs.cline.bot/getting-started/config.md)) |
+| Goose, Crush, and any other | The names that we know, of all of them for one that we don't | Nothing that we found |
+
+Where the last column doesn't settle it, the question says "We don't know what it runs because of them".
+
+**What remains:**
+
+- A script or a package that a file names isn't shown, and can change without a new question. The question says so. `node_modules` in `.opencode` is only named.
+- Between our last look and the harness's own there are some milliseconds. For the others it is the time that their program takes to start.
+- OpenCode can work in another folder when a model asks for it, and then loads what is there. Of a project that you left out, it loads nothing.
+- Formatters that you turned on in your own OpenCode settings can run a program of the project.
+- Codex loads skills of a project without trust. They are texts, and what a model runs because of them asks as always. Hooks also wait for Codex's own trust, which only its terminal gives.
+- An OpenCode that is too old for these variables would ignore them. We only know that 2.6.3 heeds both names.
+- Git's own settings in a downloaded folder (`core.fsmonitor`) were run by neither in our tries.
+
 ## ACP and the others
 
 [ACP](https://agentclientprotocol.com) is an open standard, led by Zed and JetBrains, Apache 2.0. Version 1 is stable and version 2 is a preview, so the part that reads and writes messages is kept separate.
