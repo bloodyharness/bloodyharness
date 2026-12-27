@@ -84,8 +84,8 @@ for system in $systems; do
     file=bloodyharness-server-$system
     echo "Building $file"
     case $system in
-        macos-arm64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target aarch64-apple-darwin -o "$out.new/$file" ;;
-        # In one piece: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
+        macos-arm64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target aarch64-apple-darwin -o "$out.new/$file" ;;
+        # Not without `--lto full`: Blood 0.0.22 splits a program into parts that Apple's assembler refuses for this system.
         macos-x86_64) "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target x86_64-apple-darwin -o "$out.new/$file" ;;
         linux-*)
             if [ "$system" = linux-arm64 ]; then
@@ -97,7 +97,7 @@ for system in $systems; do
             fi
             linker=$(find_linker)
             PATH="$linker:$PATH" BLOOD_MUSL_SYSROOT="$parts/$processor" \
-                "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --target "$processor-unknown-linux-musl" -o "$out.new/$file"
+                "$project/scripts/timed.sh" "$system" blood build packages/server --release --opt s --lto full --target "$processor-unknown-linux-musl" -o "$out.new/$file"
             file "$out.new/$file" | grep -q "statically linked\|static-pie linked" || give_up "$file isn't static"
             ;;
         *) give_up "there is no system called $system" ;;
