@@ -124,3 +124,7 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.
 - `Win.tick` in our app tests handles the turn with a draw that has a cache of its own. If nothing changed after that, the window's cache learns nothing, and messages that follow from drawing (`Cache.take_msgs`) never come. Call `w.pass(mut a, 0)` after it.
 - Colours mix as light does. A dark cover with 0.94 still lets a white page show clearly, and 0.985 hides it.
+
+## `--lto full` builds everything again
+
+With `--lto full`, Blood 0.0.22 doesn't reuse unchanged parts, so a small change costs nearly a full build. For our server on Apple Silicon that was 44 s instead of 14 s (one sample each).
