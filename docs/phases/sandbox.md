@@ -81,7 +81,7 @@ What a program reads from the project and then starts something from. "Closed" m
 
 | What | Who starts it | Without a further question? | In the sandbox |
 |---|---|---|---|
-| `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change. **In "Never asks" nobody asks** | Closed |
+| `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change, also in "Never asks" | Closed |
 | `.codex` with `config.toml` | Codex | By itself yes (tried with the real one). [We ask first](harnesses.md#what-a-project-can-make-them-run), also in "Never asks" | Closed |
 | `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | By itself yes (tried with the real one): MCP servers and plugins. We ask first, also in "Never asks" | Closed |
 | `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.crushrc`, `crushrc`, `.grok`, `.kimi`, `.kimi-code`, `.copilot`, `.cline`, `.clinerules`, `.lsp.json`, `.agents`, `.agent`, `_agents`, `_agent`, and in `.github`: `mcp.json`, `hooks`, `copilot`, `extensions` | The other harnesses | We ask first, for the names in their documentation. None was tried | Closed by name |
