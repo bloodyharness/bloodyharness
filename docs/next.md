@@ -8,7 +8,7 @@ As of 2026-12-27, in the morning. Released since the evening before: [Undo this 
 
 1. **[Files by name in a message](phases/names-in-messages.md):** typing `@` offers the project's files, for our own models and for harnesses, on every machine. Being tested.
 2. **[Other coding harnesses](phases/harnesses.md):** going back with the files in OpenCode is being tested. So are, for Codex, the limits of the plan, typed answers in forms and its own compacting, and pictures and files in messages for all harnesses. Then "Add to this reply" for a message in the queue, and going back in Codex.
-3. **[Containers as machines](phases/containers.md):** choosing one and installing our server in it are being tested, with a pretend Docker only.
+3. **[Containers as machines](phases/containers.md):** one can be found, installed into and worked in, tested with a pretend Docker only. Left: a container that was made anew, and "Start…". Whether containers may be called ready depends on [three trials with a real one](testing-by-hand.md#new-containers).
 4. **[Images and files in messages](phases/attachments.md):** text files and pictures are built. PDF and HEIC are next. No picture was sent to a real provider yet, so someone with keys should send one small one to each.
 5. **[A sandbox for commands](phases/later.md#a-sandbox-for-commands):** an experiment on macOS.
 6. **To be tried with the real thing:** [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
