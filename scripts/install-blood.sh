@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs Blood and the packages of package.lock on GitHub's machines. Blood is the version in workspace.blood, by that version's own installer, which must be the
-# file whose checksum is below. The installer checks what it downloads itself.
+# Installs Blood and the packages of package.lock on GitHub's machines. Blood is the version in workspace.blood, by that
+# version's own installer, which must be the file whose checksum is below. It checks what it downloads itself.
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
