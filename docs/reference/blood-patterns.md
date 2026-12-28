@@ -111,6 +111,8 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 
 - `ui`'s own multi-line editor draws only on desktop and takes no input by itself. Ours is built on `v.on_input`, `ui.edit_key` and `ui.edit_step`.
 - An app can't set the position of `v.scroll`. To stay at the bottom, use `v.list` with your own `ui.ListAt`.
+- The wheel goes only to the topmost control under the pointer that has an `on_input`. If that answers `.Pass`, a `v.scroll` around it still gets the wheel, but the `on_input` of a list of our own doesn't. So a control in such a list has no `on_input`, or answers `.Wheel` with the list's message (`Transcript.roll`, `Laid.roll`, `QueueLayout.roll`). `v.on_click` alone is enough for the keyboard and its ring. `packages/app/tests/wheel_tests.blood` turns the wheel over every control of the main lists.
+- A text area takes the wheel only while it has the keyboard and more lines than fit (`Input.roll`), and leaves it to the page at its ends.
 - Focusing an ID that doesn't exist does nothing and gives no error. The top container's ID is `ui.key("its-name")`.
 - `Scene.input_with` and `dispatch_with` refuse an update that needs a service. `packages/app/screen_tests.blood` shows what to do instead.
 - `Runner.open_headless` with `with_window` and `sh.screenshot(path)` makes PNGs without touching the screen. Render every new screen and look at it, in dark and light.

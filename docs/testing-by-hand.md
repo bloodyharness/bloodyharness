@@ -11,6 +11,7 @@ These are the things automated tests can't judge, or that nobody has tried in a 
 - [ ] Typing, selecting, copying, pasting and undo in the message box feel normal.
 - [ ] Accents and Nepali input work, and the input popup is in the right place.
 - [ ] Scrolling is smooth, also in a long reply (`mock-long`) and while one arrives (`mock-slow`).
+- [ ] The wheel scrolls the page with the pointer on a button, a field or a text area, in a thread, in Settings, in the queue and in the files. Only a text area that you clicked, with more lines than fit, scrolls its own text, and at its end the page goes on.
 - [ ] The window looks right when small, large and full screen.
 - [ ] Everything can be reached with the keyboard.
 
