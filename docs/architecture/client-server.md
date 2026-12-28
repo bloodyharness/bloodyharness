@@ -230,7 +230,14 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 
 ## Programs for other machines
 
-`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list. It downloads nothing.
+`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list.
+
+**A released app has only the list.** `scripts/release.sh` puts the address of the app's own release into it as `from`, and the programs lie there as files of their own. The app downloads the one that a machine needs once the user has said yes to installing, or when it updates a server by itself. It takes only exactly the bytes in the list, so neither GitHub nor anybody between can give it another program. It never asks for the latest release, because the server has to fit this app.
+
+- What was downloaded stays in `server-programs/` in the app's own folder, under its SHA-256, and is checked again each time. Programs of other versions are taken out there.
+- The download goes through [the system's `curl`](../decisions/0014-system-curl.md), on the computer of the app. The other machine needs no internet for it.
+- Without internet: put the programs from the release beside `programs.json`, or into another folder with that list and name it in `BLOODYHARNESS_SERVERS`.
+- Builds of our own, such as `build/latest/`, have the programs beside the list, since those are in no release.
 
 After adding a C function to a package of the server, run `scripts/build-servers.sh`. Checking types for Linux doesn't show that musl lacks a function: musl 1.2.5 has no `renameat2`, so `packages/tools/rename_linux.c` calls the kernel itself. To look without building: `nm build/linux-parts/x86_64/usr/lib/libc.a | grep -w NAME`.
 

@@ -3,6 +3,7 @@
 #
 # On a Mac: build/BloodyHarness.app, with the server program inside, and with the programs for other
 # machines if scripts/build-servers.sh has made them. It is signed only for this computer, without an account.
+# With APP_SERVERS=FOLDER, what is in that folder goes in instead of build/servers/. A release has only the list there.
 # On Linux, start scripts/app-on-linux.sh, which calls this: build/BloodyHarness/, with both programs, an icon and a menu entry. The last line says where to put it.
 #
 # Started this way it keeps its data in ~/.bloodyharness. For a trial with other data, run the program
@@ -10,6 +11,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 scripts/build.sh
+servers=${APP_SERVERS:-build/servers}
 version=$(build/bloodyharness-server --version | cut -d' ' -f2)
 # What we ship has parts of Blood and of what it is made from, whose licences ask to come along.
 toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
@@ -25,7 +27,7 @@ if [ "$(uname -s)" != Darwin ]; then
     rm -rf build/BloodyHarness.new
     mkdir build/BloodyHarness.new
     cp build/bloodyharness build/bloodyharness-server build/BloodyHarness.new/
-    if [ -d build/servers ]; then cp -R build/servers build/BloodyHarness.new/; fi
+    if [ -d "$servers" ]; then cp -R "$servers" build/BloodyHarness.new/servers; fi
     # What draws the window, see scripts/app-on-linux.sh
     if [ -f build/wgpu-native/lib/libwgpu_native.so ]; then cp build/wgpu-native/lib/libwgpu_native.so build/BloodyHarness.new/; fi
     copy_licences build/BloodyHarness.new/licences
@@ -43,10 +45,10 @@ mkdir -p "$inside/MacOS" "$inside/Resources/icon.iconset"
 cp build/bloodyharness build/bloodyharness-server "$inside/MacOS/"
 copy_licences "$inside/Resources/licences"
 sed "s|VERSION|$version|" scripts/app/Info.plist >"$inside/Info.plist"
-if [ -d build/servers ]; then
+if [ -d "$servers" ]; then
     # They run on other machines and speak with this app, so they must be of the same version.
-    if grep -q "\"$(build/bloodyharness-server --version)\"" build/servers/programs.json; then cp -R build/servers "$inside/Resources/"
-    else echo "build/servers/ is of another version, so it was left out. Run scripts/build-servers.sh"; fi
+    if grep -q "\"$(build/bloodyharness-server --version)\"" "$servers/programs.json"; then cp -R "$servers" "$inside/Resources/servers"
+    else echo "$servers is of another version, so it was left out. Run scripts/build-servers.sh"; fi
 fi
 
 clang -fobjc-arc scripts/app/draw-icon.m -framework AppKit -o build/draw-icon

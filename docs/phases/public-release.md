@@ -35,7 +35,7 @@ Status: written on 2026-12-28. `install.sh` was tried on a Mac with a real app, 
 1. Write it into `RELEASE` in `packages/protocol/types.blood`, run `scripts/check.sh` and merge.
 2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
 3. [The workflow](../../.github/workflows/release.yml) builds everything and makes a **draft**. Nobody else sees it yet.
-4. Try the files, write what is new, and press **Publish**. Only then does the command in the README give the new version.
+4. Try the files, write what is new, and publish it as a **pre-release**. Try a remote machine with it, then take the mark away. Only then does the command in the README give the new version.
 
 To try the workflow without a release, start it by hand on GitHub, under **Actions > Release > Run workflow**. GitHub shows that button once the file is on the main branch.
 
@@ -46,6 +46,7 @@ To try the workflow without a release, start it by hand on GitHub, under **Actio
 | `BloodyHarness-macos-arm64.zip` | macOS 15 or newer, Apple silicon |
 | `bloodyharness-linux-x86_64.tar.gz` | Any Linux with `curl`, and the AUR |
 | `bloodyharness-linux-x86_64.deb` (later) | Ubuntu and Debian, once somebody has tried it there |
+| `bloodyharness-server-SYSTEM`, four of them | The app gets them itself, for remote machines and containers |
 | `SHA256SUMS` | Checking the others |
 
 - **Links that never change.** The names have no version in them, so `https://github.com/bloodyharness/bloodyharness/releases/latest/download/NAME` always gives the newest. A website or the README can point there.
@@ -56,7 +57,7 @@ To try the workflow without a release, start it by hand on GitHub, under **Actio
 - **Licences** of Blood and `wgpu-native` come along with ours.
 - **The menu entry on Linux** has `FOLDER` in it, which `install.sh` and packages replace.
 
-**Planned: a smaller app.** 29 of its 46 MB (25 MB to download) are servers for other machines. The app could get the one that it needs from its own release, not from the latest, and check it against the list that it has already.
+- **The apps have no servers for other machines in them,** only the list. They [download the one that is needed](../architecture/client-server.md#programs-for-other-machines) from their own release. Nobody can download from a draft, so installing on a remote machine can only be tried after publishing: publish as a **pre-release** first, which the links to the latest leave out, try it, and then take that mark away.
 
 ## macOS without an Apple account
 
