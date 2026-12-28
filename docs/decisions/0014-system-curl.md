@@ -10,6 +10,8 @@ Status: accepted, 2026-12-28. Replaces [0004](0004-blood-tls-for-development.md)
 
 **What we hold it to.** Only `https`, TLS 1.2 or newer, certificates always checked, redirects never followed, and nothing from the user's `.curlrc`. A value that could begin another setting is refused.
 
+**What it brought,** measured on 2026-12-28 on an Apple processor: after requests to OpenAI, Anthropic and Google the server has 4 MB of memory instead of 18 MB, and its program is 480 KB smaller. All three answered a made-up key as they should. A reply with a real key, and Linux, are still to be tried with it.
+
 **Cost.**
 
 - A process for each request: about 20 ms and 5 MB while it runs, measured on an Apple processor. Text arrives less than 1 ms later than without it.
