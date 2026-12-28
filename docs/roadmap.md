@@ -8,11 +8,12 @@
 | [Small features](phases/small-features.md) | Finding, tidying, writing, notifications, export, a real macOS app | Mostly released. Writing features come next |
 | [Every control](phases/every-control.md) | Tests that click everything, and one rule for where the keyboard goes | Built |
 | [Compacting](phases/compacting.md) | Long conversations go on by themselves when the model's limit is reached | Built, not tried with a real model |
-| [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Built, needs a real network, Linux and tests by hand. [One list for all machines](phases/one-list.md) is agreed, in place of switching |
-| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | ACP programs work, tried with a pretend harness and with the real OpenCode. Claude Code is built and tested with a pretend one, and waits for a review and a first real try |
-| [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Files being built. The terminal is built and needs tests by hand |
-| [MCP servers](phases/mcp.md) | Tools that others wrote, for our own models | Designed and tried, not built |
-| [Later](phases/later.md) | Cost tracking, installers, attachments, search, start at login, SDK, browser, AWS | Notes |
+| [2. Remote servers](phases/phase-2.md) | Set up servers on LAN, cloud or multi-hop machines over SSH, and switch between them in the app | Built, and tried by hand on macOS and Arch Linux. [One list for all machines](phases/one-list.md) is agreed, in place of switching |
+| [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | Built, and tried by hand. More ACP programs can be tried |
+| [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Built, and tried by hand |
+| [MCP servers](phases/mcp.md) | Tools that others wrote, for our own models | Step 1 is built, not tried with a real server or model. Questions from a server and signing in with a browser come next |
+| [Public release](phases/public-release.md) | Open source on GitHub with downloads for macOS and Linux, then the AUR and other Linux stores | Being prepared. TLS comes first |
+| [Later](phases/later.md) | Cost tracking, attachments, search, start at login, SDK, browser, AWS | Notes |
 
 ## Order
 

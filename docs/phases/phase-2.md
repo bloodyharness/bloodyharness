@@ -303,8 +303,8 @@ The menu for switching servers is gone since there is [one list for all machines
 
 ## Not tested yet
 
-- The programs for Linux and Intel Macs. They are built, but were never started.
-- A real network, a cloud machine and a machine on your own network. Every test ran on one Mac, with up to two jumps.
+- The program for Intel Macs. It is built, but was never started.
+- A cloud machine and several jumps over a real network. The user has worked on a remote machine by hand, and it worked (reported on 2026-12-28). Our own tests ran on one Mac, with up to two jumps.
 - A laptop that sleeps during a reply. Tests only froze the connection and killed `ssh`.
 - A full disk on the other machine, and a home folder that forbids programs. Only the messages for them were tested.
 - A click on a real macOS notification with several servers.
@@ -338,7 +338,7 @@ The menu for switching servers is gone since there is [one list for all machines
 | Risk | Plan |
 |---|---|
 | Some Linux systems end all of a user's programs at logout, including our server | Before an installation, the app sees whether the machine does this (`KillUserProcesses` of systemd). Then it says so, with `loginctl enable-linger` to copy. After that command, `connect` starts the server through `systemd-run --user --scope`, because otherwise it would still belong to the login. Both were only tested with a pretend `loginctl` |
-| The programs for Linux and Intel Macs have never been started | The user's test on Linux. An Intel Mac, or Rosetta, for the other |
+| The program for Intel Macs has never been started | An Intel Mac, or Rosetta |
 | Waiting for a program woke the app 50 times a second for each remote server | Solved: `ssh` writes into a named pipe, which the client watches together with what the app sends. macOS reports what is written into such a pipe, but not that its last writer has closed it. So after something has arrived, the client looks again after 20 ms, and then ever less often, up to every 5 seconds. Without the program `mkfifo` it is as before. Not tried on Linux |
 | A lost connection leaves a client counted on the server for a long time, so it doesn't go idle | Harmless on most machines. Measure on small ones |
 | Our SSH options clash with someone's config | `Command` always works as a way out |

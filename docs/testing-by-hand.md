@@ -621,7 +621,7 @@ The rest of the [small features](phases/small-features.md) is planned.
 
 ## On Linux
 
-**The app.** It has never been started on Linux. What we expect of each part is in [Linux](phases/linux.md#what-we-know).
+**The app.** It works on Arch Linux, as the user reported on 2026-12-28. Ubuntu wasn't tried. What we expect of each part is in [Linux](phases/linux.md#what-we-know).
 
 - [ ] `scripts/app-on-linux.sh` says what is missing, with the line that installs it. Run that, then the script again. It ends with where to copy the menu entry. *Send me what it prints if it fails.*
 - [ ] Start `build/BloodyHarness/bloodyharness` in a terminal. A window opens, with a title bar that moves and closes it. *Wrong: it ends at once. Then the terminal says why.*

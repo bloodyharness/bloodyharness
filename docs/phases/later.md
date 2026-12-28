@@ -37,11 +37,7 @@ Cost tracking comes first because tools make long replies expensive. Installers 
 
 ## Installers and signing
 
-**Value.** Others can install the app without building it.
-
-**Difficulty.** Apple requires a paid developer account, signing every program in the app including the server, and [sending it to Apple for checking](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). We don't know yet whether Blood's programs pass with the "hardened runtime" that this needs. Linux has many package formats, so start with one archive.
-
-**Before that:** decide whether [Blood's unaudited TLS](../decisions/0004-blood-tls-for-development.md) is acceptable for other people's keys. This is the real blocker.
+Planned on its own page: [public release](public-release.md).
 
 ## Attachments and images
 

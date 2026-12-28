@@ -1,6 +1,6 @@
 # Other coding harnesses
 
-Status: ACP compatible harnesses work, tried with a pretend harness and the real OpenCode with pretend models. Claude Code is built after its documentation and tested with a pretend one only: the real `claude` was never started for it. The rest is planned. The facts below come from official pages and source code read on 2026-12-25. Nothing was tried with a real account yet.
+Status: ACP compatible harnesses work, tried with a pretend harness and the real OpenCode with pretend models. Claude Code is built after its documentation and tested with a pretend one only: the real `claude` was never started for it. The facts below come from official pages and source code read on 2026-12-25. The user has since tried harnesses by hand on macOS and Arch Linux, by 2026-12-28, and they worked. Which ones wasn't noted, so "not tried" below means by us.
 
 ## Goal
 

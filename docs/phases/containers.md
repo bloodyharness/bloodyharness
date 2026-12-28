@@ -1,6 +1,6 @@
 # Containers as machines
 
-Status: all steps are built, 2026-12-27, and tested with a pretend `docker` only. It is for trying, not ready, until the [three trials](../testing-by-hand.md#new-containers) are done. No Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
+Status: all steps are built, 2026-12-27, and tested with a pretend `docker`. The user tried containers by hand, here and on a remote machine, by 2026-12-28, and they worked. The [three trials](../testing-by-hand.md#new-containers) weren't reported one by one. When this page was written no Docker or Podman was at hand, so what their documentation doesn't say is marked "to try".
 
 ## Goal
 

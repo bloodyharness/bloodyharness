@@ -15,6 +15,7 @@ version=$(build/bloodyharness-server --version | cut -d' ' -f2)
 toolchain=$(dirname "$(readlink -f "$(command -v blood)")")
 copy_licences() {
     mkdir "$1"
+    cp LICENSE "$1/BloodyHarness.txt"
     cp "$toolchain/LICENSE" "$1/Blood.txt"
     cp "$toolchain/UNICODE-LICENSE.txt" "$1/Unicode.txt"
     cp "$toolchain/THIRD-PARTY-NOTICES.md" "$1/Parts of Blood.md"
@@ -57,7 +58,7 @@ iconutil -c icns "$inside/Resources/icon.iconset" -o "$inside/Resources/icon.icn
 rm -rf build/BloodyHarness.app.new/Contents/Resources/icon.iconset
 
 # "-" stands for no account. The server first, since the app's signature covers it.
-codesign --force -s - --identifier local.bloodyharness.server "$inside/MacOS/bloodyharness-server" 2>/dev/null
+codesign --force -s - --identifier io.github.bloodyharness.server "$inside/MacOS/bloodyharness-server" 2>/dev/null
 codesign --force -s - build/BloodyHarness.app.new 2>/dev/null
 codesign --verify --strict --deep build/BloodyHarness.app.new
 # A copy that is open keeps running: only its name goes.

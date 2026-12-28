@@ -9,7 +9,8 @@
 3. **Settings in four pages,** and adding files on Linux ([first look](phases/first-look.md), items 2 and 7).
 4. **One OpenCode program for each machine** ([harnesses](phases/harnesses.md)), as a setting that is off at first. Measured: it saves about 300 MB with 3 threads and 1.1 GB with 8.
 5. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.
-6. **To be tried with the real thing:** a Stop in the middle of a real OpenCode or Codex reply, the settings without Save in a real window, the app on a real Linux, a PDF with each provider, [a question that waits across a restart](phases/waiting-questions.md) in each harness, a real Docker or Podman, [compacting](phases/compacting.md) with a real model and a real Ollama, and [remote servers](phases/phase-2.md) with a real second machine.
+6. **[The public release](phases/public-release.md):** TLS first, then the files, the script and the packages.
+7. **To be tried with the real thing:** what [the user hasn't reported yet](#tried-by-the-user), a Stop in the middle of a real OpenCode or Codex reply, and [a question that waits across a restart](phases/waiting-questions.md) in each harness.
 
 **Waits for the user's word:** a test that compares the old and the new way of removing a command's temporary folder. It makes and deletes folders of its own in the Mac's temporary folder. Until then the [sandbox](phases/sandbox.md) says "not measured" there.
 
@@ -26,9 +27,11 @@
 
 - **A way to search Settings** ([first look](phases/first-look.md), item 15). The pages are many and a setting seen once is hard to find again. A search field that finds the lines of all pages, and the palette (Ctrl+K) could offer them too. Not in the first look's hashes.
 
-## Never tried
+## Tried by the user
 
-Real provider accounts, a real second machine in the one list, the real keychain, updating a harness for real, PDFs on Linux, a PDF or a picture with a real provider, and Codex and OpenCode with the user's own login.
+By 2026-12-28, by hand on macOS and Arch Linux: chat, harnesses, remote machines, containers, containers on remote machines, files and terminals. All of it worked.
+
+**Not reported, so ask before relying on it:** MCP with a real server, updating a harness for real, compacting, the keychain, a PDF or a picture with each provider, and Ubuntu.
 
 ## Good to know
 

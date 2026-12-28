@@ -47,12 +47,12 @@ The server of that machine writes the file, for its own user only, never as admi
 
 ## macOS
 
-`~/Library/LaunchAgents/local.bloodyharness.server.plist`:
+`~/Library/LaunchAgents/io.github.bloodyharness.server.plist`:
 
 ```xml
 <dict>
     <key>Label</key>
-    <string>local.bloodyharness.server</string>
+    <string>io.github.bloodyharness.server</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Applications/BloodyHarness.app/Contents/MacOS/bloodyharness-server</string>

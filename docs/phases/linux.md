@@ -1,10 +1,10 @@
 # Linux
 
-Status: 2026-12-27. The app has never been started on Linux, and nobody here has a Linux machine. This page says for each part how we know that it works, and [what a sandbox for commands would need](#a-sandbox-for-commands-a-plan). Ubuntu 24.04 with GNOME is meant where nothing else is said.
+Status: 2026-12-28. The user has run the app on Arch Linux, with chat, harnesses, remote machines, containers, files and terminals, and it worked. Ubuntu wasn't tried. The table is from the day before. It says for each part how we knew then, and wasn't gone through again line by line. The page also says [what a sandbox for commands would need](#a-sandbox-for-commands-a-plan). Ubuntu 24.04 with GNOME is meant where nothing else is said.
 
 ## What we know
 
-**Test**: a test runs the same code, on a Mac. **Reading**: we read our code and Blood's, and nothing ran. **Unknown**: only a Linux machine can tell. No row is tested on Linux itself.
+**Test**: a test runs the same code, on a Mac. **Reading**: we read our code and Blood's, and nothing ran. **Unknown**: only a Linux machine can tell. When this was written, no row had been tested on Linux itself.
 
 | Part | How we know | What to expect |
 |---|---|---|
