@@ -1,0 +1,284 @@
+/// `curl` itself against a small server on 127.0.0.1, without encryption, and once against one with a certificate that
+/// nobody vouches for. The path picks what the server does.
+namespace fetch
+
+priv bundle ServerNeeds = { std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+priv struct Seen { heads: Vec<str> = [], bodies: Vec<u64> = [], closed: u64 = 0, stop: bool = false }
+
+@inline
+priv fn with_server(body: |str, std.sync.Shared<std.sync.Mutex<Seen>>| -> ()) needs { ServerNeeds } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let log = std.sync.Shared.new_mutex(Seen {})
+    defer std.sync.Shared.release_mutex(move log)
+    scope {
+        let server = fork { serve(listener, log) }
+        body("http://127.0.0.1:$port", log)
+        std.sync.Shared.with_mutex(log, { mut c => c.stop = true })
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+priv fn serve(listener: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { ServerNeeds } {
+    let sockets = std.sync.Channel.new<std.os.Fd>(0)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while !std.sync.Shared.with_mutex(log, { mut c => c.stop }) {
+            let got = try std.sys.Net.accept(listener)
+            match move got {
+                .Ok(fd) => {
+                    match move sockets.try_send(move fd) {
+                        .Ok(_) => ()
+                        .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+                        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                    }
+                    workers.push_linear(fork { if move (try sockets.recv()) is .Ok(own) { answer(move own, log) } })
+                }
+                .Err(_) => std.tasks.sleep(std.time.millis(2)) ?? ()
+            }
+        }
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    std.sync.Channel.close(sockets)
+    std.sync.Channel.close_drain(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn say(fd: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(fd, std.bytes.of_str(text)) ?? () }
+
+priv fn answer(move fd: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { ServerNeeds } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, false) ?? ()
+    let input = std.bytes.Bytes.new()
+    let length = loop {
+        if head_length(input.view_of()) is .Some(n) { break n }
+        if (std.sys.Net.recv(fd, mut input) ?? 0) == 0 { return }
+    }
+    let head = std.text.from_utf8_lossy(input.view_range(0, length))
+    let wanted = if parse_head("HTTP/1.1 200\r\n${head[(head.find("\r\n") ?? 0) + 2..head.len()]}") is .Some((_, headers)) { std.num.parse_u64(headers.get("Content-Length") ?? "0") ?? 0 } else { 0 }
+    while input.len() < length + wanted { if (std.sys.Net.recv(fd, mut input) ?? 0) == 0 { break } }
+    std.sync.Shared.with_mutex(log, { mut c => c.heads.push(head.clone()); c.bodies.push(input.len() - length) })
+    let path = head.split(" ").get(1) ?? ""
+    if path == "/moved" { say(fd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return }
+    if path == "/refused" { say(fd, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"); return }
+    if path == "/half" { say(fd, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhalf"); return }
+    if path == "/hints" { say(fd, "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nX-Which: real\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"); return }
+    if path == "/never" { wait_for_close(fd, log); return }
+    if path == "/silent" { say(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndata: one\n\n"); wait_for_close(fd, log); return }
+    if path == "/slow" {
+        say(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\ndata: one\n\n\r\n")
+        std.tasks.sleep(std.time.millis(600)) ?? ()
+        // A character split across two parts.
+        std.sys.Net.send(fd, b"7\r\ndata: \xC3\r\n") ?? ()
+        std.tasks.sleep(std.time.millis(20)) ?? ()
+        std.sys.Net.send(fd, b"3\r\n\xA9\n\n\r\n0\r\n\r\n") ?? ()
+        return
+    }
+    say(fd, "HTTP/1.1 200 OK\r\nX-Two: a: b\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+}
+
+priv fn wait_for_close(fd: std.os.Fd, log: std.sync.Shared<std.sync.Mutex<Seen>>) needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut rest) ?? 0) > 0 {}
+    std.sync.Shared.with_mutex(log, { mut c => c.closed += 1 })
+}
+
+priv fn asked(url: str, body: Option<str>) -> http.ClientRequest {
+    let r = http.ClientRequest.new(if body.is_some() { .Post } else { .Get }, url).with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 0, idle_ms: 5000 })
+    if body is .Some(text) { r = r.with_json_body(text) }
+    r
+}
+
+/// The status and the body, or the kind of failure.
+priv fn got(request: http.ClientRequest, config: http.StreamConfig, scheme: str, cancel: std.tasks.CancelToken) -> str needs { Wire } {
+    let opened = try open_by_curl(request, config, scheme, cancel)
+    match move opened {
+        .Ok(reply) => {
+            let r = move reply
+            let text = try { r.read_text(cancel)? } catch { e => named(e) }
+            let status = r.status()
+            r.close()
+            "$status $text"
+        }
+        .Err(e) => named(e)
+    }
+}
+
+priv fn named(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind { .Timeout { .. } => "Timeout", .Dns { .. } => "Dns", .Tls { .. } => "Tls", .Cancelled => "Cancelled", .BodyRead { .. } => "BodyRead", .InvalidUrl { .. } => "InvalidUrl", .Connect { .. } => "Connect", _ => "Other" }
+        .Response { kind, .. } => if kind is .BodyTooLarge { .. } { "TooLarge" } else { "Malformed" }
+    }
+}
+
+test "curl answers as Blood's own client does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let none = http.StreamConfig {}
+        with_server({ base, log =>
+            assert got(asked("$base/ok", .None), none, "http", source.token()) == "200 hello"
+            assert got(asked("$base/refused", .None), none, "http", source.token()) == "401 no"
+            assert got(asked("$base/hints", .None), none, "http", source.token()) == "200 ok"
+            assert got(asked("$base/half", .None), none, "http", source.token()) == "200 BodyRead"
+            assert got(asked("$base/ok", .None), http.StreamConfig { max_body_bytes: .Some(4) }, "http", source.token()) == "TooLarge"
+            // Never followed, so one request.
+            assert got(asked("$base/moved", .None), none, "http", source.token()) == "307 "
+            assert std.sync.Shared.with_mutex(log, { mut c => c.heads.len() }) == 6
+            // An encrypted address can't lead to one that isn't.
+            assert got(asked("$base/ok", .None), none, "https", source.token()) == "Connect"
+            assert std.sync.Shared.with_mutex(log, { mut c => c.heads.len() }) == 6
+        })?
+        assert got(asked("http://127.0.0.1:1/", .None), none, "http", source.token()) == "Connect"
+        assert got(asked("https://no-such-host.invalid/", .None), none, "https", source.token()) == "Dns"
+    }
+}
+
+priv fn with_two(move r: http.ClientRequest, value: str) -> http.ClientRequest { try { r.with_header("Authorization", value)?.with_header("X-Empty", "")? } catch { _ => asked("bad", .None) } }
+
+test "headers and a large body arrive as they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, log =>
+            let odd = "a\"b\\c\\n $$HOME `id` $$(id) %s {x} é"
+            let r = with_two(asked("$base/ok?a[1]={b}", .Some(std.text.repeat("line\n\\\"", 1700000))), odd)
+            assert got(r, http.StreamConfig {}, "http", source.token()) == "200 hello"
+            // More than `curl` takes as one of its settings.
+            assert std.sync.Shared.with_mutex(log, { mut c => c.bodies[0] }) == 11900000
+            let head = std.sync.Shared.with_mutex(log, { mut c => c.heads[0].clone() })
+            assert head.starts_with("POST /ok?a[1]={b} HTTP/1.1\r\n") && head.contains("Authorization: $odd\r\n")
+            assert head.contains("Content-Type: application/json\r\n") && !head.contains("Expect") && !head.contains("curl")
+        })?
+    }
+}
+
+test "nothing can add a setting for curl" {
+    assert quoted("a\nurl = \"x\"") is .None && quoted("a\r") is .None && quoted("a\0b") is .None
+    assert quoted("a\"\\\t") == .Some("\"a\\\"\\\\\\t\"")
+    assert settings_for(asked("https://a.example/\noutput = x", .None), "https") is .None
+    let text = settings_for(asked("https://a.example/", .None), "https") ?? ""
+    assert text.contains("proto = \"=https\"\n") && text.ends_with("\n\n") && !text.contains("insecure") && !text.contains("location")
+}
+
+/// What arrives, and how long the second event took after the first, in ns.
+priv fn two_events(url: str, cancel: std.tasks.CancelToken) -> (str, u64) needs { Wire } fails { http.ClientError } {
+    let r = open_by_curl(asked(url, .Some("{}")), http.StreamConfig {}, "http", cancel)?
+    defer Reply.close(move r)
+    let parser = http.SseParser.new()
+    let first = r.next_event(mut parser, cancel)?
+    let at = std.sys.Clock.now()
+    let second = r.next_event(mut parser, cancel)?
+    let took = std.sys.Clock.now() - at
+    let third = r.next_event(mut parser, cancel)?
+    let words = [if e is .Some(event) { event.data.clone() } else { "-" } for e in [first, second, third]]
+    ("${r.header("content-type") ?? ""} ${std.text.join(words, " ")}", took)
+}
+
+test "events arrive one by one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, _ =>
+            let (said, took) = two_events("$base/slow", source.token()) ?? ("failed", 0)
+            assert said == "text/event-stream one é -"
+            // The first didn't wait for the second.
+            assert took > 300 * MS
+        })?
+    }
+}
+
+test "a stop ends curl at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        with_server({ base, log =>
+            for (path, want) in [("/never", "Cancelled"), ("/silent", "200 Cancelled")] {
+                let source = std.tasks.CancelSource.new()
+                defer source.close()
+                scope {
+                    let task = fork { got(asked("$base$path", .None), http.StreamConfig {}, "http", source.token()) }
+                    std.tasks.sleep(std.time.millis(400)) ?? ()
+                    let since = std.sys.Clock.now()
+                    source.cancel()
+                    assert std.tasks.Task.join_ok(move task) == want
+                    assert std.sys.Clock.now() - since < 500 * MS
+                }
+            }
+            // The server saw both connections end, so nothing of `curl` is left.
+            for _ in 0..100u64 { if std.sync.Shared.with_mutex(log, { mut c => c.closed }) == 2 { break }; std.tasks.sleep(std.time.millis(10)) ?? () }
+            assert std.sync.Shared.with_mutex(log, { mut c => c.closed }) == 2
+        })?
+    }
+}
+
+test "a silent server is given up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, _ =>
+            let hasty = http.ClientTimeout { connect_ms: 200, headers_ms: 200, total_ms: 0, idle_ms: 200 }
+            assert got(asked("$base/never", .None).with_timeout(hasty), http.StreamConfig {}, "http", source.token()) == "Timeout"
+            assert got(asked("$base/silent", .None).with_timeout(hasty), http.StreamConfig {}, "http", source.token()) == "200 Timeout"
+        })?
+    }
+}
+
+/// The arguments of all programs while a request with a key and a body runs. Both have `mark` in them.
+priv fn arguments_during(url: str, mark: str, cancel: std.tasks.CancelToken) -> str needs { Wire } {
+    let request = asked(url, .Some("{\"body\":\"$mark\"}"))
+    try {
+        let r = open_by_curl(with_two(request, "Bearer $mark"), http.StreamConfig {}, "http", cancel)?
+        defer Reply.close(move r)
+        std.sys.Process.run(std.sys.Command { args: ["-axo", "args="], ..std.sys.command("/bin/ps") })?.stdout
+    } catch { _ => "" }
+}
+
+test "no program can read the key while curl runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        with_server({ base, _ =>
+            // With the port in it, so that no other program has it, such as the one that started this test.
+            let mark = "secret-of-$base"
+            let all = arguments_during("$base/silent", mark, source.token())
+            assert all.contains("-K /dev/fd/3") && !all.contains(mark)
+        })?
+    }
+}
+
+test "a certificate that nobody vouches for is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.TlsNone, http.DnsLookup } {
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let dir = std.r#test.TempDir.with_prefix("fetch")?
+        defer dir.close() ?? ()
+        let (key, cert) = (dir.join("key")?, dir.join("cert")?)
+        let made = try std.sys.Process.run_status(std.sys.Command { args: ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key.clone(), "-out", cert.clone(), "-days", "2", "-subj", "/CN=localhost"], stderr: .Null, ..std.sys.command("openssl") })
+        // Without openssl there is no such server to try.
+        if !(made is .Ok(m) && m.status == .Code { code: 0 }) { return }
+        let port = with_free_port()?
+        let server = std.sys.spawn_io(std.sys.Command { args: ["s_server", "-quiet", "-www", "-accept", "127.0.0.1:$port", "-key", key, "-cert", cert], timeout_ns: 0, ..std.sys.command("openssl") }, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer std.sys.IoChild.abort(move server)
+        let said = ""
+        for _ in 0..50u64 { said = got(asked("https://127.0.0.1:$port/", .None), http.StreamConfig {}, "https", source.token()); if said != "Connect" { break }; std.tasks.sleep(std.time.millis(50)) ?? () }
+        assert said == "Tls"
+    }
+}
+
+priv fn with_free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "what the numbers of curl mean" {
+    assert why_failed(0, true) is .None && why_failed(18, true) is .Some(.BodyRead { .. }) && why_failed(60, false) is .Some(.Tls { .. })
+    let missing = http.ClientError.Request { method: .Get, url: "https://a.example/", kind: why_failed(127, false) ?? .Cancelled }
+    assert has_no_curl(missing) && !has_no_curl(.Request { method: .Get, url: "", kind: why_failed(7, false) ?? .Cancelled })
+}
+
+test "a head is read whatever the version" {
+    assert parse_head("HTTP/2 200 \r\ncontent-type: a\r\n\r\n") is .Some((s, h)) && s == 200 && h.get("Content-Type") == .Some("a")
+    assert parse_head("HTTP/1.1 404 Not Found\r\nbroken\r\nX: a: b\r\n\r\n") is .Some((s, h)) && s == 404 && h.get("x") == .Some("a: b")
+    for bad in ["", "hello", "HTTP/1.1", "HTTP/1.1 abc", "HTTP/1.1 999"] { assert parse_head(bad) is .None }
+}

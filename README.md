@@ -38,7 +38,7 @@ scripts/build-app.sh
 open build/BloodyHarness.app
 ```
 
-**Linux**, with a Vulkan driver:
+**Linux**, with a Vulkan driver and `curl`:
 
 ```sh
 scripts/app-on-linux.sh
@@ -58,7 +58,7 @@ build/bloodyharness --demo
 Your threads and settings are plain files in `~/.bloodyharness/`, on your computer or on the machine where a thread runs. Messages go straight to the provider or agent you choose, and nothing goes to us. The app can also look up model prices and new versions of your coding agents in public lists, which you control in Settings.
 
 - **Keys** are kept in a file that only your user can read, or come from environment variables. [Details](docs/decisions/0003-api-keys-in-a-file.md).
-- **Connections** use the TLS of Blood, the language this app is written in. It is new and has [not been audited independently](docs/decisions/0004-blood-tls-for-development.md) yet, so we recommend keys with a spending limit.
+- **Connections** are encrypted by the `curl` of your system, so they get its security updates and use its certificates. [Why](docs/decisions/0014-system-curl.md).
 - **Commands** that a model runs have your user's rights. By default the app asks first.
 
 ## Use the server without the app

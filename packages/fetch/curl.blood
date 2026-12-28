@@ -1,0 +1,233 @@
+/// Running `curl` for one request. It gets the address, the headers and the body through its input. So a key is never in
+/// an argument, where every program could read it, nor in a file.
+namespace fetch
+
+/// The shell takes the settings, up to an empty line, and passes them on through a pipe of their own. What follows is
+/// the body, which `curl` reads itself: as a setting it could have 10 MB at most. `printf` is part of the shell, so the
+/// settings aren't an argument there either. `-q` leaves out the user's `.curlrc`, which could print or send more.
+priv const SCRIPT: str = "c=\nwhile IFS= read -r l && [ -n \"$$l\" ]; do c=\"$$c$$l\n\"; done\nu=/usr/bin/curl; [ -x \"$$u\" ] || u=curl\n{ printf %s \"$$c\" | exec \"$$u\" -q -K /dev/fd/3 3<&0 0<&4 4<&-; } 4<&0"
+
+priv const MS: u64 = 1000000
+/// How long one look for something new takes, and so how long a Stop can.
+priv const LOOK_NS: u64 = 50 * MS
+/// The most that the head of a reply may have.
+priv const MOST_HEAD: u64 = 262144
+/// How long `curl` may take to end once it has closed its output.
+priv const END_NS: u64 = 2000 * MS
+
+pub linear struct Run {
+    priv child: std.sys.IoChild
+    priv method: http.Method
+    priv url: str
+    status: u64 = 0
+    headers: http.ClientHeaders = http.ClientHeaders.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv has_ended: bool = false
+    /// How much of the body has arrived, and may.
+    priv seen: u64 = 0
+    priv most: Option<u64> = .None
+    /// When the whole reply has to be there. 0 is never.
+    priv until: u64 = 0
+    priv idle_ns: u64 = 0
+}
+
+priv enum Look { Something, Late, End }
+
+/// Starts it and waits for the head of the reply. `scheme` is the only one that `curl` may use.
+fn start(request: http.ClientRequest, config: http.StreamConfig, scheme: str, cancel: std.tasks.CancelToken) -> Run needs { Wire } fails { http.ClientError } {
+    let begun = std.sys.Clock.now()
+    let times = request.timeout
+    let settings = settings_for(request, scheme) ?? fail failure(request.method, request.url, .InvalidUrl { detail: "It has characters that an address can't have" })
+    let command = std.sys.Command { args: ["-c", SCRIPT.clone()], cwd: "/", timeout_ns: 0, ..std.sys.command("/bin/sh") }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = try { std.sys.spawn_io(command, options)? } catch { _ => fail failure(request.method, request.url, .Connect { detail: "curl can't be started" }) }
+    let run = Run {
+        child: move child, method: request.method, url: request.url.clone(), most: config.max_body_bytes,
+        until: if times.total_ms == 0 { 0 } else { begun + times.total_ms * MS }, idle_ns: times.idle_ms * MS,
+    }
+    errdefer Run.end(move run)
+    let head_until = if times.headers_ms == 0 { 0 } else { begun + (times.connect_ms + times.headers_ms) * MS }
+    run.send(std.bytes.of_str(settings), head_until, cancel)?
+    match request.body { .Empty => (), .Bytes { data } => run.send(data, head_until, cancel)?, .Text { data } | .Json { data } => run.send(std.bytes.of_str(data), head_until, cancel)? }
+    run.child.close_stdin()
+    run.read_head(head_until, cancel)?
+    run
+}
+
+/// What `curl` is to do, one setting in each line. `.None` if something in it could begin a line of its own.
+fn settings_for(request: http.ClientRequest, scheme: str) -> Option<str> {
+    let lines: Vec<str> = [
+        "silent", "include", "no-buffer", "globoff", "path-as-is", "suppress-connect-headers", "tlsv1.2",
+        "proto = \"=$scheme\"", "header = \"Expect:\"",
+    ]
+    lines.push("url = ${quoted(request.url.trim())?}")
+    lines.push("connect-timeout = ${std.num.max(request.timeout.connect_ms / 1000, 1)}")
+    lines.push("request = \"${http.method_name(request.method)}\"")
+    if !(request.body is .Empty) { lines.push("data-binary = \"@-\"") }
+    if request.body is .Json { .. } && !request.headers.contains("Content-Type") { lines.push("header = \"Content-Type: application/json\"") }
+    // Without these `curl` would say which version of it asks.
+    if !request.headers.contains("User-Agent") { lines.push("header = \"User-Agent: http-client/1.0\"") }
+    for h in request.headers.entries() {
+        let value = std.text.from_utf8(h.value) ?? return .None
+        // `Name:` alone would take the header out.
+        lines.push("header = ${quoted(if value.trim().is_empty() { "${h.name};" } else { "${h.name}: $value" })?}")
+    }
+    .Some("${std.text.join(lines, "\n")}\n\n")
+}
+
+/// A value for `curl`'s settings.
+fn quoted(text: str) -> Option<str> {
+    if std.bytes.of_str(text).any({ b => b < ' ' && b != '\t' || b == 127 }) { return .None }
+    .Some("\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\t", "\\t")}\"")
+}
+
+priv fn failure(method: http.Method, url: str, kind: http.RequestError) -> http.ClientError { .Request { method, url: url.clone(), kind: kind.clone() } }
+
+priv fn Run.failed(r: Run, kind: http.RequestError) -> http.ClientError { failure(r.method, r.url, kind) }
+
+fn Run.damaged(r: Run, detail: str) -> http.ClientError { .Response { method: r.method, url: r.url.clone(), status: r.status.to_u16(), headers: r.headers.clone(), body: [], kind: .Malformed { detail: detail.clone() } } }
+
+priv fn is_stopped(cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } { cancel.is_cancelled() || std.tasks.scope_cancelled() }
+
+/// Writes to it, and notices when it has ended instead of reading.
+priv fn Run.send(mut r: Run, bytes: [u8], until: u64, cancel: std.tasks.CancelToken) needs { Wire } fails { http.ClientError } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let wrote = try r.child.write_some(bytes[at..bytes.len()])
+        match wrote {
+            .Ok(n) => at += n
+            .Err(e) => {
+                // It has ended. The way that it did says more, see `read_head`.
+                if e.kind != .WouldBlock { return }
+                match r.look(5 * MS, until, cancel)? { .End => return, .Late => fail r.failed(.Timeout { phase: .Header }), .Something => () }
+            }
+        }
+    }
+}
+
+/// Waits for more output, at most `wait_ns` and not after `until`. `.Something` can also be nothing yet.
+priv fn Run.look(mut r: Run, wait_ns: u64, until: u64, cancel: std.tasks.CancelToken) -> Look needs { Wire } fails { http.ClientError } {
+    if r.has_ended { return .End }
+    if is_stopped(cancel) { fail r.failed(.Cancelled) }
+    let now = std.sys.Clock.now()
+    if until > 0 && now >= until { return .Late }
+    let wait = if until > 0 { std.num.min(wait_ns, until - now) } else { wait_ns }
+    try {
+        if r.child.read_stdout_within(mut r.body, wait)? == 0 { r.has_ended = true; return .End }
+    } catch {
+        e => {
+            if is_stopped(cancel) { fail r.failed(.Cancelled) }
+            if e.kind != .TimedOut { fail r.failed(.BodyRead { detail: "curl can't be read" }) }
+        }
+    }
+    .Something
+}
+
+/// Takes the head from what has arrived. Heads before the real one, such as of `103 Early Hints`, are skipped.
+priv fn Run.read_head(mut r: Run, until: u64, cancel: std.tasks.CancelToken) needs { Wire } fails { http.ClientError } {
+    loop {
+        if head_length(r.body.view_of()) is .Some(length) {
+            let text = std.text.from_utf8_lossy(r.body.view_range(0, length))
+            r.body.consume(length)
+            let .Some((status, headers)) = parse_head(text) else { fail r.damaged("It isn't HTTP") }
+            if status < 200 { continue }
+            r.status = status
+            r.headers = headers
+            r.count(r.body.len())?
+            return
+        }
+        if r.body.len() > MOST_HEAD { fail r.damaged("Its head is too long") }
+        match r.look(LOOK_NS, until, cancel)? {
+            .Something => ()
+            .Late => fail r.failed(.Timeout { phase: .Header })
+            .End => { let kind = r.why_ended() ?? http.RequestError.Transport { detail: "It ended without a reply" }; fail r.failed(kind) }
+        }
+    }
+}
+
+fn head_length(bytes: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        if bytes[i] == '\r' && bytes[i + 1] == '\n' && bytes[i + 2] == '\r' && bytes[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+/// `HTTP/2 200` or `HTTP/1.1 200 OK`, and the headers. One that can't be read is left out.
+fn parse_head(text: str) -> Option<(u64, http.ClientHeaders)> {
+    let lines = text.split("\r\n")
+    let first = (lines.get(0) ?? "").split(" ")
+    if !(first.get(0) ?? "").starts_with("HTTP/") { return .None }
+    let status = std.num.parse_u64(first.get(1) ?? "") ?? return .None
+    if status < 100 || status > 599 { return .None }
+    let headers = http.ClientHeaders.new()
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? continue
+        headers.append(line[0..colon].trim(), line[colon + 1..line.len()].trim()) ?? ()
+    }
+    .Some((status, headers))
+}
+
+priv fn Run.count(mut r: Run, more: u64) needs {} fails { http.ClientError } {
+    r.seen += more
+    if r.most is .Some(most) && r.seen > most { fail http.ClientError.Response { method: r.method, url: r.url.clone(), status: r.status.to_u16(), headers: r.headers.clone(), body: [], kind: .BodyTooLarge { seen: r.seen, max: most } } }
+}
+
+/// Makes sure that some of the body is there. False at its end, and fails if that came too early.
+fn Run.fill(mut r: Run, cancel: std.tasks.CancelToken) -> bool needs { Wire } fails { http.ClientError } {
+    if is_stopped(cancel) { fail r.failed(.Cancelled) }
+    let now = std.sys.Clock.now()
+    if r.until > 0 && now >= r.until { fail r.failed(.Timeout { phase: .Total }) }
+    if r.body.len() > 0 { return true }
+    let idle_until = if r.idle_ns == 0 { 0 } else { now + r.idle_ns }
+    let until = if r.until == 0 { idle_until } else if idle_until == 0 { r.until } else { std.num.min(r.until, idle_until) }
+    loop {
+        match r.look(LOOK_NS, until, cancel)? {
+            .Something => if r.body.len() > 0 { r.count(r.body.len())?; return true }
+            .Late => fail r.failed(.Timeout { phase: if until == r.until { .Total } else { .Idle } })
+            .End => { if r.why_ended() is .Some(kind) { fail r.failed(kind) }; return false }
+        }
+    }
+}
+
+/// Why it ended, once its output has. `.None` if all went well.
+priv fn Run.why_ended(mut r: Run) -> Option<http.RequestError> {
+    match r.child.wait_within(END_NS) ?? .None {
+        .Some(.Code { code }) => why_failed(code.to_u64(), r.status > 0)
+        _ => .Some(.BodyRead { detail: "curl was ended" })
+    }
+}
+
+/// What the numbers of `curl` mean, see EXIT CODES in its manual. `answered` is whether a reply had begun.
+fn why_failed(code: u64, answered: bool) -> Option<http.RequestError> {
+    if code == 0 { return .None }
+    if answered { return .Some(if code == 28 { .Timeout { phase: .Total } } else { .BodyRead { detail: "curl ended with $code" } }) }
+    .Some(match code {
+        3 => .InvalidUrl { detail: "curl can't read it" }
+        5 | 6 => .Dns { host: "", detail: "curl ended with $code" }
+        28 => .Timeout { phase: .Connect }
+        35 | 53 | 54 | 58 | 59 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => .Tls { kind: .Handshake, detail: "curl ended with $code" }
+        51 | 60 => .Tls { kind: .BadCert, detail: "curl ended with $code" }
+        // Of the shell: it isn't there, or can't be run.
+        126 | 127 => .Connect { detail: NO_CURL }
+        _ => .Connect { detail: "curl ended with $code" }
+    })
+}
+
+/// The detail of an error when this computer has no `curl`.
+pub const NO_CURL: str = "no curl"
+
+/// Whether a request failed because this computer has no `curl`.
+pub fn has_no_curl(e: http.ClientError) -> bool { e is .Request { kind: .Connect { detail }, .. } && detail == NO_CURL }
+
+/// For people.
+pub const NO_CURL_TEXT: str = "The program curl is missing on the machine where this runs, and secure connections need it. Install curl there"
+
+/// Ends it, whatever it does.
+fn Run.end(move r: Run) needs { std.sys.Process } {
+    let Run { child, body, .. } = move r
+    body.zeroize()
+    std.sys.IoChild.abort(move child)
+}

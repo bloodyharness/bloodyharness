@@ -1,0 +1,75 @@
+/// One request and its reply. Encrypted ones go through the system's `curl`, because Blood's own TLS isn't audited.
+/// Plain ones, such as to an Ollama on this computer, are made by Blood's `http`. Both answer in the same way.
+/// See docs/decisions/0014-system-curl.md.
+namespace fetch
+
+/// What one request needs.
+pub bundle Wire = { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+
+/// One of the two has the reply, and the other is empty. A list, because what is in an enum can't be changed in place.
+pub linear struct Reply { priv plain: Vec<http.HttpStream>, priv runs: Vec<Run> }
+
+/// Sends a request. A redirect is never followed, because it would take the user's key to somebody else.
+pub fn Reply.open(request: http.ClientRequest, config: http.StreamConfig, cancel: std.tasks.CancelToken) -> Reply needs { Wire } fails { http.ClientError } {
+    if is_encrypted(request.url) { return open_by_curl(request, config, "https", cancel)? }
+    let plain = Vec.new_linear<http.HttpStream>()
+    let opened = try http.HttpStream.open_with_cancel(request, config, cancel)
+    match move opened {
+        .Ok(stream) => { plain.push_linear(move stream); Reply { plain: move plain, runs: Vec.new_linear<Run>() } }
+        .Err(e) => { end_all(move plain); fail e }
+    }
+}
+
+/// `scheme` is the only one that `curl` may use. Tests need another one.
+fn open_by_curl(request: http.ClientRequest, config: http.StreamConfig, scheme: str, cancel: std.tasks.CancelToken) -> Reply needs { Wire } fails { http.ClientError } {
+    let run = start(request, config, scheme, cancel)?
+    let runs = Vec.new_linear<Run>()
+    runs.push_linear(move run)
+    Reply { plain: Vec.new_linear<http.HttpStream>(), runs: move runs }
+}
+
+fn is_encrypted(url: str) -> bool { std.text.lower(url.trim()).starts_with("https://") }
+
+pub fn Reply.status(r: Reply) -> u64 { if r.runs.is_empty() { r.plain[0].status().to_u64() } else { r.runs[0].status } }
+pub fn Reply.is_ok(r: Reply) -> bool { let s = r.status(); s >= 200 && s < 300 }
+pub fn Reply.header(r: Reply, name: str) -> Option<str> { if r.runs.is_empty() { r.plain[0].header(name) } else { r.runs[0].headers.get(name) } }
+
+/// The next part of the body as it arrives, or `.None` at its end.
+pub fn Reply.next_chunk(mut r: Reply, cancel: std.tasks.CancelToken) -> Option<Vec<u8>> needs { Wire } fails { http.ClientError } {
+    if r.runs.is_empty() { return r.plain[0].next_chunk_with_cancel(cancel)? }
+    if !r.runs[0].fill(cancel)? { return .None }
+    let chunk = r.runs[0].body.view_of().to_vec()
+    r.runs[0].body.clear()
+    .Some(chunk)
+}
+
+/// The next event of a stream, or `.None` at its end.
+pub fn Reply.next_event(mut r: Reply, mut parser: http.SseParser, cancel: std.tasks.CancelToken) -> Option<http.SseEvent> needs { Wire } fails { http.ClientError } {
+    if r.runs.is_empty() { return r.plain[0].next_sse_with_cancel(mut parser, cancel)? }
+    loop {
+        if !r.runs[0].fill(cancel)? { return .None }
+        let at: u64 = 0
+        let step = try { parser.step(r.runs[0].body.view_of(), mut at)? } catch { _ => fail r.runs[0].damaged("It sent an event that can't be read") }
+        r.runs[0].body.consume(at)
+        if step is .Some(event) { return .Some(event) }
+        if at == 0 { return .None }
+    }
+}
+
+/// The rest of the body.
+pub fn Reply.read_text(mut r: Reply, cancel: std.tasks.CancelToken) -> str needs { Wire } fails { http.ClientError } {
+    if r.runs.is_empty() { return r.plain[0].read_all_text_with_cancel(cancel)? }
+    let all = std.bytes.Bytes.new()
+    while r.runs[0].fill(cancel)? { all.push_bytes(r.runs[0].body.view_of()); r.runs[0].body.clear() }
+    let text = (try all.to_str()).ok() ?? fail r.runs[0].damaged("It isn't text")
+    text.clone()
+}
+
+/// Ends the request, also in the middle of a reply.
+pub fn Reply.close(move r: Reply) needs { Wire } {
+    let Reply { plain, runs } = move r
+    end_all(move plain)
+    for run in move runs { Run.end(move run) }
+}
+
+priv fn end_all(move plain: Vec<http.HttpStream>) needs { http.Tls, std.sys.Net, std.sys.Poll } { for stream in move plain { http.HttpStream.close(move stream) } }

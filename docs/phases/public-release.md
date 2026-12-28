@@ -20,7 +20,7 @@ The user has tried it by hand on macOS and Arch Linux: chat, harnesses, remote m
 
 ## Before the first release
 
-1. **Decide about TLS.** Keys and chats travel over [Blood's TLS](../decisions/0004-blood-tls-for-development.md), and Blood's guide says not to use it in production. Proposed: a trial with the system's `curl`, as we already use [the system's SSH](../decisions/0012-system-ssh.md). Keys would go in through standard input, never in arguments. The trial has to show streaming without delay, Stop at once and ten threads together. **If we release before that, the README has to keep saying it.**
+1. **TLS: done** on 2026-12-28. Encrypted requests go through [the system's `curl`](../decisions/0014-system-curl.md), and Blood's own TLS is out of the server.
 2. **Repair the known fault in Codex** where old text begins the next reply ([open problems](../next.md#open-problems)).
 3. **Look for keys in the whole history** with a tool made for it, such as `gitleaks`. A search for the usual shapes found none on 2026-12-28.
 4. **Files that visitors expect:** `SECURITY.md` with a private way to report, `CONTRIBUTING.md`, `CHANGELOG.md`, forms for issues, and pictures of the app in the README, taken with `--demo` so that nothing private shows.
@@ -33,7 +33,7 @@ The user has tried it by hand on macOS and Arch Linux: chat, harnesses, remote m
 | File | For |
 |---|---|
 | `BloodyHarness-macos-arm64.zip` | macOS 15 or newer, Apple silicon |
-| `bloodyharness-linux-x86_64.tar.gz` | Any Linux, and the AUR |
+| `bloodyharness-linux-x86_64.tar.gz` | Any Linux with `curl`, and the AUR |
 | `bloodyharness-linux-x86_64.deb` | Ubuntu and Debian, once somebody has tried it there |
 | `SHA256SUMS` | Checking the others |
 
@@ -66,7 +66,7 @@ The app is signed "ad hoc", which costs nothing. What that means:
 
 ## Order
 
-1. TLS and the fault in Codex
+1. The fault in Codex
 2. The user creates the repository. History scan, `SECURITY.md` and the other files, pictures
 3. `scripts/release.sh`, and GitHub Actions that check every change and build for Linux
 4. `0.1.0` on GitHub, then the AUR package that points to it

@@ -68,7 +68,7 @@ A saved server is a name plus how to reach it: this machine, an SSH host with op
 
 The bridge has been tested through three nested shells on a Mac: 18 ms to connect and get a reply, then 0.02 ms per message. Over real SSH it was tested with up to two jumps, but only on one Mac. On a real network the delay will dominate.
 
-We don't open a network port. Without SSH that would need our own login and encryption, and [Blood's TLS isn't audited](../decisions/0004-blood-tls-for-development.md).
+We don't open a network port. Without SSH that would need our own login and encryption, and Blood's TLS [isn't audited](../reference/blood-capabilities.md).
 
 ### Staying in sync
 

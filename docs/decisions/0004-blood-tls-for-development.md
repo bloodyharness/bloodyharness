@@ -1,6 +1,6 @@
 # 0004: Use Blood's TLS for development
 
-Status: accepted, 2026-12-25
+Status: replaced by [0014](0014-system-curl.md) on 2026-12-28
 
 **Decision.** Use Blood's own TLS during phase 1, for development only and with low-limit API keys. Decide again before any public release.
 

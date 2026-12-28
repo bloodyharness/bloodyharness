@@ -12,7 +12,7 @@
 | [Other coding harnesses](phases/harnesses.md) | Claude Code, OpenCode, Codex and any ACP program, run by our server and shown live | Built, and tried by hand. More ACP programs can be tried |
 | [Files and terminal](phases/files-and-terminal.md) | See and change project files, and use a real terminal on the server's machine | Built, and tried by hand |
 | [MCP servers](phases/mcp.md) | Tools that others wrote, for our own models | Step 1 is built, not tried with a real server or model. Questions from a server and signing in with a browser come next |
-| [Public release](phases/public-release.md) | Open source on GitHub with downloads for macOS and Linux, then the AUR and other Linux stores | Being prepared. TLS comes first |
+| [Public release](phases/public-release.md) | Open source on GitHub with downloads for macOS and Linux, then the AUR and other Linux stores | Being prepared |
 | [Later](phases/later.md) | Cost tracking, attachments, search, start at login, SDK, browser, AWS | Notes |
 
 ## Order

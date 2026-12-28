@@ -9,7 +9,7 @@
 3. **Settings in four pages,** and adding files on Linux ([first look](phases/first-look.md), items 2 and 7).
 4. **One OpenCode program for each machine** ([harnesses](phases/harnesses.md)), as a setting that is off at first. Measured: it saves about 300 MB with 3 threads and 1.1 GB with 8.
 5. **A sandbox for commands on Linux:** [planned](phases/linux.md#a-sandbox-for-commands-a-plan), begins with a trial on a real Ubuntu.
-6. **[The public release](phases/public-release.md):** TLS first, then the files, the script and the packages.
+6. **[The public release](phases/public-release.md):** TLS is done. The files for visitors, the script and the packages come next.
 7. **To be tried with the real thing:** what [the user hasn't reported yet](#tried-by-the-user), a Stop in the middle of a real OpenCode or Codex reply, and [a question that waits across a restart](phases/waiting-questions.md) in each harness.
 
 **Waits for the user's word:** a test that compares the old and the new way of removing a command's temporary folder. It makes and deletes folders of its own in the Mac's temporary folder. Until then the [sandbox](phases/sandbox.md) says "not measured" there.

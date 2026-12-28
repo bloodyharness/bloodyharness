@@ -24,10 +24,11 @@ Two programs that exchange lines of JSON over a local socket, or SSH later:
 | `mock_harness` | A program that acts like another coding harness, for tests and for trying the app | nothing of ours | |
 | `e2e` | Tests of the real server program, run by `scripts/check.sh` | `protocol`, `client`, `app` | |
 | `store` | Files, config, secrets, threads | `protocol` | |
-| `providers` | Provider adapters, streaming, model sync | `protocol`, `http` | |
+| `fetch` | One request and its reply: [encrypted ones through the system's `curl`](../decisions/0014-system-curl.md), plain ones by Blood's `http` | `http` | |
+| `providers` | Provider adapters, streaming, model sync | `protocol`, `fetch`, `http` | |
 | `tools` | Reading, searching and changing files, and running commands, for models. Not connected yet | `protocol` | |
-| `harnesses` | Runs other coding harnesses and speaks their protocols | `protocol`, `tools` | |
-| `mcp` | [MCP servers](../phases/mcp.md) for our own models: runs or connects to them, and hides the user's keys in what they say | `protocol`, `tools`, `http` | |
+| `harnesses` | Runs other coding harnesses and speaks their protocols | `protocol`, `tools`, `fetch`, `http` | |
+| `mcp` | [MCP servers](../phases/mcp.md) for our own models: runs or connects to them, and hides the user's keys in what they say | `protocol`, `tools`, `fetch`, `http` | |
 | `server` | Conversations, active replies, connections | `protocol`, `store`, `providers`, `tools`, `harnesses`, `mcp` | `bloodyharness-server` |
 | `client` | Connects to a server, starts one if needed, reconnects | `protocol`, `store` (only to find the folders) | |
 | `app` | Views, view state, settings screens | `protocol`, `ui` | |
