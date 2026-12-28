@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs Blood on GitHub's machines: the version in workspace.blood, by that version's own installer, which must be the
+# Installs Blood and the packages of package.lock on GitHub's machines. Blood is the version in workspace.blood, by that version's own installer, which must be the
 # file whose checksum is below. The installer checks what it downloads itself.
 set -eu
 cd "$(dirname "$0")/.."
@@ -11,4 +11,6 @@ curl -fsSL --proto '=https' -o "$file" "https://raw.githubusercontent.com/anomal
 sum=$(shasum -a 256 "$file" | cut -d' ' -f1)
 [ "$version $sum" = "$known" ] || { echo "install-blood: the installer of $version isn't the known one: $sum" >&2; exit 1; }
 sh "$file" --version "$version"
+# A new machine has none of them, and `blood check` doesn't download them itself.
+"$HOME/.blood/bin/blood" pkg fetch
 if [ -n "${GITHUB_PATH:-}" ]; then echo "$HOME/.blood/bin" >>"$GITHUB_PATH"; fi
