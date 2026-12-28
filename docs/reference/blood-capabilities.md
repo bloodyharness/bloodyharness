@@ -1,6 +1,6 @@
 # Blood capabilities
 
-What Blood offers for this project. Checked against Blood 0.0.23 on 2026-12-26. Check again after upgrading.
+What Blood offers for this project. Checked against Blood 0.0.23 on 2026-12-26; upgraded to 0.0.25 on 2026-12-28 with no API changes (0 removed, 0 changed, 0 added). Check again after upgrading.
 
 "In source" means we read it in the package or its docs but haven't run it.
 
