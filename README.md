@@ -72,7 +72,7 @@ build/bloodyharness --demo
 
 ## Your data
 
-Your threads and settings are plain files in `~/.bloodyharness/`, on your computer or on the machine where a thread runs. Messages go straight to the provider or agent you choose, and nothing goes to us. The app can also look up model prices and new versions of your coding agents in public lists, which you control in Settings.
+Your threads and settings are plain files in `~/.bloodyharness/`, on your computer or on the machine where a thread runs. Messages go straight to the provider or agent you choose, and nothing goes to us. The app can also look up model prices and new versions of your coding agents in public lists, which you control in Settings. When you install our server on a remote machine or in a container, the app gets it from our releases on GitHub.
 
 - **Keys** are kept in a file that only your user can read, or come from environment variables. [Details](docs/decisions/0003-api-keys-in-a-file.md).
 - **Connections** are encrypted by the `curl` of your system, so they get its security updates and use its certificates. [Why](docs/decisions/0014-system-curl.md).
