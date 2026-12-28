@@ -29,7 +29,24 @@ Notifications and the optional sandbox for commands are only on macOS so far.
 
 ## Install
 
-The first downloads are being prepared, and will be on the [releases page](https://github.com/bloodyharness/bloodyharness/releases). Until then, build it yourself. You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+On macOS and Linux, in a terminal:
+
+```sh
+curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/download/install.sh | sh
+```
+
+[The script](install.sh) downloads the newest release for your system, checks it and installs it for you, without administrator rights. Run it again to update. Your threads and settings stay.
+
+| System | Where it goes |
+|---|---|
+| macOS | `/Applications`, or `~/Applications` if you can't write there |
+| Linux | `~/.local/share/bloodyharness`, with a menu entry and the command `~/.local/bin/bloodyharness` |
+
+**By hand:** take the file for your system from the [releases page](https://github.com/bloodyharness/bloodyharness/releases). On a Mac, the first start is then stopped, because we don't pay for Apple's check. Go to **System Settings > Privacy & Security** and click **Open Anyway**.
+
+## Build it yourself
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
 
 **macOS**, with Xcode's command line tools:
 

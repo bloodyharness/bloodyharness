@@ -28,28 +28,42 @@ The user has tried it by hand on macOS and Arch Linux: chat, harnesses, remote m
 
 ## Downloads on GitHub
 
-`scripts/release.sh`, to be written, makes these from a tag:
+Status: written on 2026-12-28. `install.sh` was tried on a Mac with a real app, and its part for Linux with a stand-in. **The workflow has never run,** since that needs the repository on GitHub.
+
+**To release a version:**
+
+1. Write it into `RELEASE` in `packages/protocol/types.blood`, run `scripts/check.sh` and merge.
+2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
+3. [The workflow](../../.github/workflows/release.yml) builds everything and makes a **draft**. Nobody else sees it yet.
+4. Try the files, write what is new, and press **Publish**. Only then does the command in the README give the new version.
+
+To try the workflow without a release, start it by hand on GitHub, under **Actions > Release > Run workflow**. GitHub shows that button once the file is on the main branch.
+
+`scripts/release.sh` makes these files, and `install.sh` lies beside them:
 
 | File | For |
 |---|---|
 | `BloodyHarness-macos-arm64.zip` | macOS 15 or newer, Apple silicon |
 | `bloodyharness-linux-x86_64.tar.gz` | Any Linux with `curl`, and the AUR |
-| `bloodyharness-linux-x86_64.deb` | Ubuntu and Debian, once somebody has tried it there |
+| `bloodyharness-linux-x86_64.deb` (later) | Ubuntu and Debian, once somebody has tried it there |
 | `SHA256SUMS` | Checking the others |
 
 - **Links that never change.** The names have no version in them, so `https://github.com/bloodyharness/bloodyharness/releases/latest/download/NAME` always gives the newest. A website or the README can point there.
 - **Normal releases, `0.1.0` and so on.** GitHub leaves out what is marked as a pre-release when it looks for the latest. "Early release" goes into the text instead.
 - **A release for each version, not for each commit.** Then every bug report names a version, and the AUR has something fixed to point at.
 - **The version** is written in the packages and in `protocol.RELEASE`, so the script checks that they agree with the tag.
-- **Linux is built on an older system,** such as Ubuntu 22.04 or 24.04 on GitHub's machines, because a program built on Arch may not start where the C library is older.
-- **Licences** of Blood and `wgpu-native` come along. `scripts/build-app.sh` copies ours and Blood's, and the one of `wgpu-native` is still missing.
-- **The menu entry on Linux** names the folder it was built in. A package needs fixed paths.
+- **Linux is built on Ubuntu 24.04,** because a program built on Arch may not start where the C library is older. Ubuntu 22.04 and Debian 12 are older, so the app isn't expected to start there.
+- **Licences** of Blood and `wgpu-native` come along with ours.
+- **The menu entry on Linux** has `FOLDER` in it, which `install.sh` and packages replace.
+
+**Planned: a smaller app.** 29 of its 46 MB (25 MB to download) are servers for other machines. The app could get the one that it needs from its own release, not from the latest, and check it against the list that it has already.
 
 ## macOS without an Apple account
 
 The app is signed "ad hoc", which costs nothing. What that means:
 
-- **macOS stops the first start** of a downloaded app. The user opens it once, then goes to **System Settings > Privacy & Security** and clicks **Open Anyway** ([Apple's page](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac)). The release page and the README have to show this with a picture, before the download.
+- **`install.sh` has no extra step,** because macOS marks only what a browser and the like have downloaded.
+- **macOS stops the first start** of an app that a browser downloaded. The user opens it once, then goes to **System Settings > Privacy & Security** and clicks **Open Anyway** ([Apple's page](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unidentified-developer-mh40616/mac)). The release page and the README have to show this with a picture, before the download.
 - **Building it yourself** has no such step.
 - **After an update macOS may ask again** for folders and the keychain, since it can't see that the new app comes from the same people. To try: a certificate we make ourselves may keep that stable, also for free.
 - **[Homebrew's own list](https://docs.brew.sh/Acceptable-Casks) is closed to us,** because apps there must pass Apple's check. A tap of our own is possible, but doesn't remove the step above.
@@ -68,7 +82,7 @@ The app is signed "ad hoc", which costs nothing. What that means:
 
 1. The fault in Codex
 2. The user creates the repository. History scan, `SECURITY.md` and the other files, pictures
-3. `scripts/release.sh`, and GitHub Actions that check every change and build for Linux
+3. The first run of the workflow. Actions that check every change
 4. `0.1.0` on GitHub, then the AUR package that points to it
 5. Reports from Ubuntu, `.deb`, then Snap
 
