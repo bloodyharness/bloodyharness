@@ -3,7 +3,7 @@
 # end-to-end tests of the real server (packages/e2e). Prints PASS or FAIL last.
 set -u
 cd "$(dirname "$0")/.."
-export BLOOD_CC="$PWD/scripts/blood-cc"
+if [ "$(uname -s)" = Linux ]; then export BLOOD_CC="${BLOOD_CC:-$PWD/scripts/clang-on-linux}"; fi
 
 # Short, because socket paths have a limit of about 100 bytes. Every server the end-to-end tests
 # start runs from inside this folder, so its path tells them from any other server.
@@ -58,10 +58,17 @@ report json-reading $?
 # A copy made here has all that the check just took in, and takes no space on a Mac. Every end-to-end test still
 # really runs, see below. Without a copy they share the store, and only take longer.
 rm -rf "$e2e_store"
-if ! cp -Rc .blood/store-main "$e2e_store" 2>/dev/null && ! cp -R --reflink=always .blood/store-main "$e2e_store" 2>/dev/null; then
+# Blood keeps a store for each folder in the user's cache, and `origin` in it names the folder.
+store=
+for origin in "${BLOOD_CACHE_DIR:-$HOME/.cache/blood}"/v1/ws/*/origin; do
+    grep -qF "\"physical_path\":\"$(pwd -P)\"" "$origin" 2>/dev/null || continue
+    # Another version of Blood may have left one beside it. The newest is the one the check above has written.
+    for found in "${origin%/origin}"/*/k2; do if [ -d "$found" ] && { [ -z "$store" ] || [ "$found" -nt "$store/k2" ]; }; then store=${found%/k2}; fi; done
+done
+if [ -z "$store" ] || { ! cp -Rc "$store" "$e2e_store" 2>/dev/null && ! cp -R --reflink=always "$store" "$e2e_store" 2>/dev/null; }; then
     rm -rf "$e2e_store"
     echo "The end-to-end tests have no store of their own"
-    e2e_store=.blood/store-main
+    e2e_store=
 fi
 
 # These don't affect each other. The end-to-end tests need the build.
@@ -79,7 +86,7 @@ if [ $built -eq 0 ]; then
     cp build/bloodyharness build/bloodyharness-server build/mock-harness "$work/"
     # Blood remembers results, but can't know that the program was built again.
     BLOODYHARNESS_APP="$work/bloodyharness" BLOODYHARNESS_SERVER="$work/bloodyharness-server" MOCK_HARNESS="$work/mock-harness" BLOOD_NO_VERDICT_CACHE=1 \
-        "$timed" e2e blood test --tag e2e --db "$e2e_store" --show-output --timeout 120 --slowest 30 --self-profile-trace build/e2e.trace >"$work/e2e.log" 2>&1
+        "$timed" e2e blood test --tag e2e ${e2e_store:+--db "$e2e_store"} --show-output --timeout 120 --slowest 30 --self-profile-trace build/e2e.trace >"$work/e2e.log" 2>&1
     report e2e $?
 fi
 wait $tests; report tests $?

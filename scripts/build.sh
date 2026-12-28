@@ -3,8 +3,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 # pkg/ui's Linux shell uses GNU inline asm for ELF .deplibs, which Blood's -fno-gnu-inline-asm
-# hardening refuses. See scripts/blood-cc.
-export BLOOD_CC="$PWD/scripts/blood-cc"
+# hardening refuses. See scripts/clang-on-linux. A Mac needs none of that.
+if [ "$(uname -s)" = Linux ]; then export BLOOD_CC="${BLOOD_CC:-$PWD/scripts/clang-on-linux}"; fi
 mkdir -p build
 root=$PWD
 
@@ -13,10 +13,15 @@ root=$PWD
 # Linux without root, show $WGPU_PREFIX/include there for the build using a user namespace; the
 # compiler wrapper puts $WGPU_PREFIX/lib on the link and runtime search paths.
 blood_build() {
-    if [ "$(uname -s)" = Linux ] && [ ! -f /usr/local/include/webgpu/wgpu.h ]; then
+    if [ "$(uname -s)" = Linux ] && [ ! -f /usr/local/include/webgpu/wgpu.h ] && [ ! -f /usr/include/webgpu/wgpu.h ]; then
         prefix=${WGPU_PREFIX:-$HOME/.local/wgpu-native}
-        if [ -f "$prefix/include/webgpu/wgpu.h" ] && [ -f "$prefix/lib/libwgpu_native.so" ] \
-                && command -v unshare >/dev/null 2>&1 && unshare -rm true 2>/dev/null; then
+        if [ ! -f "$prefix/include/webgpu/wgpu.h" ] || [ ! -f "$prefix/lib/libwgpu_native.so" ]; then
+            echo "wgpu-native isn't in $prefix, so the app is built without a window. See scripts/app-on-linux.sh" >&2
+        # Some systems, such as Ubuntu 24.04, let only root do this.
+        elif ! command -v unshare >/dev/null 2>&1 || ! unshare -rm sh -c 'mount --bind "$1" /usr/local/include' sh "$prefix/include" 2>/dev/null; then
+            WGPU_INCLUDE=$prefix/include "$@"
+            return
+        else
             stage=$(mktemp -d /tmp/bh-include.XXXXXX) || exit 1
             trap 'rm -rf "$stage"' EXIT
             cp -R "$prefix/include/." "$stage/"

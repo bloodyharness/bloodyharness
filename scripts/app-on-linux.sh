@@ -74,10 +74,4 @@ if [ "$(cat "$here/release" 2>/dev/null)" != "$release $machine" ]; then
     rm -f "$here/new.zip"
     echo "$release $machine" >"$here/release"
 fi
-# The library is found beside the program first, so that the folder can be moved.
-cat >"$here/cc" <<END
-#!/bin/sh
-exec "$clang" -DUI_LINUX_HAS_WGPU=1 -Qunused-arguments -I"$here/include" -L"$here/lib" -Wl,-rpath,'\$ORIGIN' -Wl,-rpath,"$here/lib" "\$@"
-END
-chmod +x "$here/cc"
-BLOOD_CC=$here/cc scripts/build-app.sh
+WGPU_PREFIX=$here BLOOD_CLANG=$clang scripts/build-app.sh
