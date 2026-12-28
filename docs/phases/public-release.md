@@ -28,7 +28,7 @@ The user has tried it by hand on macOS and Arch Linux: chat, harnesses, remote m
 
 ## Downloads on GitHub
 
-Status: written on 2026-12-28. `install.sh` was tried on a Mac with a real app, and its part for Linux with a stand-in. The first run of the workflow stopped at `blood check`: a new machine has none of the packages of `package.lock`. `scripts/install-blood.sh` downloads them now. With that, all steps of the Mac's job worked on a Mac with an empty home folder. **The job for Linux has never run.**
+Status: written on 2026-12-28. `install.sh` was tried on a Mac with a real app, and its part for Linux with a stand-in. The first run of the workflow stopped at `blood check`: a new machine has none of the packages of `package.lock`. `scripts/install-blood.sh` downloads them now. With that, all steps of the Mac's job worked on a Mac with an empty home folder. The second run stopped at two tests that only knew macOS 26, while GitHub has macOS 15; nothing was wrong in the app. The tests are now a job of their own, so that they don't hide whether the builds work. **The job for Linux has never run.**
 
 **To release a version:**
 
