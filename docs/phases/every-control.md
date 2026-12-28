@@ -19,8 +19,10 @@ With the text of an open file drawn over its buttons again, as in the version th
 A short walk is part of `scripts/check.sh`. The long one is for changes to many screens:
 
 ```sh
-blood test packages/app --tag explore --release --show-output
+scripts/every-control.sh
 ```
+
+It takes about ten minutes. A plain `blood test` skips these walks: without `--release` they take hours.
 
 It also lists clicks after which nothing changed. That is right for some, such as a field that has the keyboard already, so the list is only for reading.
 
