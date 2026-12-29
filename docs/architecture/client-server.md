@@ -232,10 +232,11 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 
 `scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list.
 
-**A released app has only the list.** `scripts/release.sh` puts the address of the app's own release into it as `from`, and the programs lie there as files of their own. The app downloads the one that a machine needs once the user has said yes to installing, or when it updates a server by itself. It takes only exactly the bytes in the list, so neither GitHub nor anybody between can give it another program. It never asks for the latest release, because the server has to fit this app.
+**A released app has only the list.** `scripts/release.sh` puts the address of the app's own release into it as `from`, and the programs lie there as files of their own. Once the user has said yes to installing, or when the app updates a server by itself, the other machine downloads the one it needs with its own `curl`. If it has no `curl` or can't reach the release, the app downloads the program and sends it through SSH. Either way only exactly the bytes in the list are taken, so neither GitHub nor anybody between can give it another program. It never asks for the latest release, because the server has to fit this app.
 
-- What was downloaded stays in `server-programs/` in the app's own folder, under its SHA-256, and is checked again each time. Programs of other versions are taken out there.
-- The download goes through [the system's `curl`](../decisions/0014-system-curl.md), on the computer of the app. The other machine needs no internet for it.
+- What the app itself downloaded stays in `server-programs/` in the app's own folder, under its SHA-256, and is checked again each time. Programs of other versions are taken out there.
+- The download goes through [the system's `curl`](../decisions/0014-system-curl.md). Only one of the two computers needs internet for it. A program that is already on the computer of the app is always sent from there.
+- While it downloads, the other machine says every second how much has arrived. One that says nothing for a minute is given up on.
 - Without internet: put the programs from the release beside `programs.json`, or into another folder with that list and name it in `BLOODYHARNESS_SERVERS`.
 - Builds of our own, such as `build/latest/`, have the programs beside the list, since those are in no release.
 
