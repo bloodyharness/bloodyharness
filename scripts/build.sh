@@ -19,8 +19,10 @@ blood_build() {
             echo "wgpu-native isn't in $prefix, so the app is built without a window. See scripts/app-on-linux.sh" >&2
         # Some systems, such as Ubuntu 24.04, let only root do this.
         elif ! command -v unshare >/dev/null 2>&1 || ! unshare -rm sh -c 'mount --bind "$1" /usr/local/include' sh "$prefix/include" 2>/dev/null; then
-            WGPU_INCLUDE=$prefix/include "$@"
-            return
+            echo "The app needs the headers of wgpu-native in /usr/local/include, and only root can show them there on this system. Run this, then build again:
+  sudo mkdir -p /usr/local/include
+  sudo cp -R '$prefix/include/webgpu' /usr/local/include/" >&2
+            exit 1
         else
             stage=$(mktemp -d /tmp/bh-include.XXXXXX) || exit 1
             trap 'rm -rf "$stage"' EXIT

@@ -4,6 +4,7 @@
 #
 #   scripts/app-on-linux.sh          looks, then builds
 #   scripts/app-on-linux.sh check    only looks
+#   scripts/app-on-linux.sh library  looks, and fetches the library named below, but doesn't build
 #
 # It fetches one library, wgpu-native, into build/wgpu-native/, and checks that it is the one named here.
 set -eu
@@ -74,4 +75,5 @@ if [ "$(cat "$here/release" 2>/dev/null)" != "$release $machine" ]; then
     rm -f "$here/new.zip"
     echo "$release $machine" >"$here/release"
 fi
+if [ "$only_looks" = library ]; then exit 0; fi
 WGPU_PREFIX=$here BLOOD_CLANG=$clang scripts/build-app.sh

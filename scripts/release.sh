@@ -48,6 +48,8 @@ case ${1:-} in
         folder=build/BloodyHarness
         check_list "$folder/servers"
         [ -f "$folder/libwgpu_native.so" ] || give_up "the library that draws the window is missing"
+        # Without the library's headers Blood builds an app too, but one that can't open a window.
+        readelf -d "$folder/bloodyharness" | grep -q 'NEEDED.*libwgpu_native' || give_up "the app was built without a window"
         curl -fsSL --proto '=https' -o "$folder/licences/wgpu-native.txt" https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT
         [ "$(checksum "$folder/licences/wgpu-native.txt")" = "$wgpu_licence" ] || give_up "the licence of wgpu-native isn't the one we expect"
         # The folder isn't known yet. install.sh and packages write it.
