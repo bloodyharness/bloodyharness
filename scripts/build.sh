@@ -14,9 +14,18 @@ root=$PWD
 # compiler wrapper puts $WGPU_PREFIX/lib on the link and runtime search paths.
 blood_build() {
     if [ "$(uname -s)" = Linux ] && [ ! -f /usr/local/include/webgpu/wgpu.h ] && [ ! -f /usr/include/webgpu/wgpu.h ]; then
-        prefix=${WGPU_PREFIX:-$HOME/.local/wgpu-native}
+        prefix=${WGPU_PREFIX:-}
+        if [ -z "$prefix" ]; then
+            if [ -f "$HOME/.local/wgpu-native/include/webgpu/wgpu.h" ] && [ -f "$HOME/.local/wgpu-native/lib/libwgpu_native.so" ]; then
+                prefix=$HOME/.local/wgpu-native
+            elif [ -f "$PWD/build/wgpu-native/include/webgpu/wgpu.h" ] && [ -f "$PWD/build/wgpu-native/lib/libwgpu_native.so" ]; then
+                prefix=$PWD/build/wgpu-native
+            else
+                prefix=$HOME/.local/wgpu-native
+            fi
+        fi
         if [ ! -f "$prefix/include/webgpu/wgpu.h" ] || [ ! -f "$prefix/lib/libwgpu_native.so" ]; then
-            echo "wgpu-native isn't in $prefix, so the app is built without a window. See scripts/app-on-linux.sh" >&2
+            echo "wgpu-native isn't in $prefix (or build/wgpu-native), so the app is built without a window. See scripts/app-on-linux.sh" >&2
         # Some systems, such as Ubuntu 24.04, let only root do this.
         elif ! command -v unshare >/dev/null 2>&1 || ! unshare -rm sh -c 'mount --bind "$1" /usr/local/include' sh "$prefix/include" 2>/dev/null; then
             echo "The app needs the headers of wgpu-native in /usr/local/include, and only root can show them there on this system. Run this, then build again:
@@ -24,6 +33,7 @@ blood_build() {
   sudo cp -R '$prefix/include/webgpu' /usr/local/include/" >&2
             exit 1
         else
+            export WGPU_PREFIX="$prefix"
             stage=$(mktemp -d /tmp/bh-include.XXXXXX) || exit 1
             trap 'rm -rf "$stage"' EXIT
             cp -R "$prefix/include/." "$stage/"
