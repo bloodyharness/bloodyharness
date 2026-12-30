@@ -2,7 +2,7 @@
 namespace e2e
 
 /// Puts `text` into the queue as `own`.
-priv fn Workshop.queues(mut w: Workshop, id: str, text: str, own: str) needs { Wire } fails { protocol.Error } { let _ = w.c.ask(.QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() })? }
+fn Workshop.queues(mut w: Workshop, id: str, text: str, own: str) needs { Wire } fails { protocol.Error } { let _ = w.c.ask(.QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() })? }
 
 /// All that the user wrote, by where it is now.
 priv fn places_of(t: protocol.Thread) -> str {
@@ -202,5 +202,148 @@ test "a hidden value isn't in what Claude Code runs in the background" {
         let _ = w.tell(id, "server")?
         let got = w.runs(id, { b => b is .Some(x) && x.alone })?
         assert ok(got is .Some(x) && x.tasks.len() == 1 && x.tasks[0].text == "[hidden]", "$got")
+    }
+}
+@tag("e2e")
+test "a message that Claude Code was given waits for its quiet work, and is answered once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        w.c.patience = 60 * SECOND
+        let id = w.thread()?
+        // The job ends after 4 s, after the reply. Claude Code answers that by itself, with a command that takes 27 s and prints nothing.
+        let _ = w.tell(id, "chore 4000 27000")?
+        std.tasks.sleep(std.time.millis(4500)) ?? ()
+        w.c.say(id, "about")?
+        // It is at work, so nothing is asked.
+        w.c.wait_finished(id)?
+        let t = w.c.open_thread(id)?
+        assert ok(said(t.messages[3]).contains("message 2") && !said(t.messages[3]).contains("resumed") && t.messages[3].status == .Complete && calls_of(t.messages[3]).is_empty() && said(t.messages[1]).ends_with("The job is done."), told_whole(t))
+        // It has ended by now, because nothing works in it any more, and has answered once.
+        assert w.becomes(id, .Idle)? && home.notes() == 0
+        assert w.c.open_thread(id)?.messages.len() == 4
+    }
+}
+
+@tag("e2e")
+test "a run that is silent is waited for if the user wants that, and ends with a Stop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        w.c.patience = 60 * SECOND
+        for how in ["left open", "waited", "stopped"] {
+            let id = w.thread()?
+            let left = left_id(w.tell(id, "drowsy 27000")?)
+            w.c.say(id, "about")?
+            let question = w.c.question(id)?
+            let asked = "${w.c.detail(id, question)?}"
+            assert ok(asked.contains("npm run dev") && asked.contains("has your message"), "$how $asked")
+            if how == "stopped" {
+                // The run that has the message is ended, so nobody answers it later.
+                let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+                let t = w.c.until(id, { t => last_message(t).status == .Stopped })?
+                assert ok(w.becomes(id, .Idle)? && wait_gone(home, left), told_whole(t))
+                continue
+            }
+            if how == "waited" { w.c.answer_tool(id, question, .Refuse { note: "" })? }
+            // Taken after all, which also takes back a question that is open.
+            let t = w.c.until(id, { t => is_settled(t) })?
+            assert ok(t.messages.len() == 4 && last_message(t).status == .Complete && said(last_message(t)).contains("message 2") && home.lives(left), "$how ${told_whole(t)}")
+        }
+    }
+}
+
+@tag("e2e")
+test "what Claude Code says by itself is kept when it ends in the middle of that, or is ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        for word in ["stirs 3000", "hangs 3000"] {
+            let _ = w.tell(id, word)?
+            if word.starts_with("hangs") {
+                std.tasks.sleep(std.time.millis(4000)) ?? ()
+                assert ok(!said(last_message(w.c.open_thread(id)?)).contains("half"), word)
+                let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            }
+            let t = w.c.until(id, { t => said(last_message(t)).contains("The first half.") })?
+            let m = last_message(t)
+            assert ok(said(m) == "It works.The first half.\n\nThe seco" && m.status == .Complete && harness_calls(m).any({ c => c.title.contains("went on by itself, after this had ended: make") }), "$word $m")
+            assert w.becomes(id, .Idle)? && home.notes() == 0
+        }
+    }
+}
+
+@tag("e2e")
+test "a run that stays is still noted after its program was updated" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let copy = "${home.path}/claude-copy"
+        assert (home.status("cp '${mock_program()}' '$copy'")?) == 0
+        w.entry = w.c.save_harness(protocol.HarnessEntry { program: copy.clone(), ..w.entry.clone() })?
+        let left = left_id(w.tell(id, "server")?)
+        assert ok(home.lives(left) && home.notes() == 1, "before ${home.notes()}")
+        // As an update does.
+        assert (home.status("cp '$copy' '$copy.new' && mv '$copy.new' '$copy'")?) == 0
+        assert said(w.tell(id, "about")?).contains("message 2")
+        std.tasks.sleep(std.time.millis(7000)) ?? ()
+        assert ok(home.lives(left) && home.notes() == 1, "after: lives ${home.lives(left)}, notes ${home.notes()}")
+    }
+}
+
+@tag("e2e")
+test "a message for after the reply waits when the harness no longer rests" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // The subagent ends after 0.5 s, and then Claude Code itself works on for 4 s.
+        w.c.say(id, "scout 500 4000")?
+        std.tasks.sleep(std.time.millis(2000)) ?? ()
+        w.queues(id, "after it", "own-1")?
+        std.tasks.sleep(std.time.millis(500)) ?? ()
+        let t = w.c.open_thread(id)?
+        assert ok(last_message(t).status == .Streaming && t.queue.messages.len() == 1 && !t.queue.messages[0].adding, "${t.queue} ${told_whole(t)}")
+    }
+}
+
+@tag("e2e")
+test "what stays after its program was updated is ended after the server was killed" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        let Workshop { server, c, first: id, entry, project } = move w
+        let _ = project
+        let left = ""
+        {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let copy = "${home.path}/claude-copy"
+            assert (home.status("cp '${mock_program()}' '$copy'")?) == 0
+            let _ = c.save_harness(protocol.HarnessEntry { program: copy.clone(), ..entry.clone() })?
+            left = left_id(c.chat(id, "server")?)
+            assert (home.status("cp '$copy' '$copy.new' && mv '$copy.new' '$copy'")?) == 0
+            let _ = c.chat(id, "about")?
+            signal(server, std.sys.SIGKILL)
+            let _ = ending(mut server)
+        }
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        let again = home.join()?
+        defer again.close()
+        assert ok(wait_gone(home, left), "still there: $left")
     }
 }
