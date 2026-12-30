@@ -1,7 +1,5 @@
 # BloodyHarness
 
-[![BloodPkg](https://bloodpkg.org/badge/bloodyharness/bloodyharness.svg)](https://bloodpkg.org/pkg/bloodyharness/bloodyharness/)
-
 **One fast, native app for all your AI models and coding agents, on every machine you work on.**
 
 Chat with any provider, let models work in your projects, and run Claude Code, Codex or OpenCode side by side, on your computer, on a server over SSH or in a container. A small background server does the work, so replies carry on when you switch threads or close the window.

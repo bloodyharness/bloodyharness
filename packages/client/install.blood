@@ -5,6 +5,7 @@ namespace client
 priv const MARK_SYSTEM: str = "bloodyharness:system "
 priv const MARK_VERSION: str = "bloodyharness:version "
 priv const MARK_LEAVES: str = "bloodyharness:ends-at-logout"
+priv const MARK_DOWNLOADING: str = "bloodyharness:downloading "
 priv const MARK_CHECKING: str = "bloodyharness:checking"
 priv const MARK_NO: str = "bloodyharness:no "
 priv const MARK_DONE: str = "bloodyharness:done"
@@ -28,28 +29,49 @@ priv fn look_script() -> str {
     "echo $MARK_HERE; p=$PROGRAM_THERE; if [ -e \"$$p\" ]; then echo \"$MARK_VERSION$$(\"$$p\" --version </dev/null 2>/dev/null)\"; fi; echo \"$MARK_SYSTEM$$(uname -s) $$(uname -m)\"; if [ \"$$(loginctl show-user -p KillUserProcesses </dev/null 2>/dev/null)\" = KillUserProcesses=yes ] && [ \"$$(id -u)\" -gt 0 ]; then [ -e \"/var/lib/systemd/linger/$$(id -un)\" ] || echo $MARK_LEAVES; fi; echo $MARK_DONE"
 }
 
-/// Every value in it is either ours or was checked to be plain. Reads the program from standard input.
-priv fn put_script(id: str, p: Program, there: Option<Version>) -> str {
+/// Every value in it is either ours or was checked to be plain. With `url`, gets the program there with `curl`;
+/// otherwise reads it from standard input. Both check the size, SHA-256 and version before replacing anything.
+priv fn put_script(id: str, p: Program, there: Option<Version>, url: str = "") -> str {
     let seen = if there is .Some(v) { v.text() } else { "" }
+    let get: Vec<str> = if url.is_empty() {
+        ["cat >\"$$t\" || no write"]
+    } else {
+        [
+            "command -v curl >/dev/null 2>&1 || no curl"
+            ": >\"$$t\" || no write"
+            // The number of the download is in a variable whose name some login shells change, so `awk` writes that name.
+            "x=$$(awk -v f=%c \"BEGIN{printf(f,33)}\" </dev/null)"
+            "[ -n \"$$x\" ] || no curl"
+            // Nobody may be listening any more.
+            "gone() { kill \"$$c\" 2>/dev/null; rm -f \"$$t\"; exit 1; }"
+            "curl -q -fsSL --proto =https,file --proto-redir =https --max-redirs 5 --connect-timeout 20 --speed-limit 1000 --speed-time 60 -o \"$$t\" --url \"$url\" </dev/null & eval \"c=$$\"$$x"
+            "trap gone HUP TERM PIPE"
+            // Says how much has arrived, also so that a slow download isn't taken for a machine that hangs.
+            "while kill -0 \"$$c\" 2>/dev/null; do echo \"$MARK_DOWNLOADING$$(wc -c <\"$$t\" | tr -d \" \")\" || gone; sleep 1; done"
+            "wait \"$$c\" || no download"
+            "trap - HUP TERM PIPE"
+        ]
+    }
     let steps: Vec<str> = [
         "echo $MARK_HERE", "umask 077", "p=$PROGRAM_THERE", "d=$${p%/*}", "t=\"$$d/.new-$id\""
         "no() { rm -f \"$$t\"; echo \"$MARK_NO$$1\"; exit 0; }"
         "mkdir -p \"$$d\" || no write"
-        "cat >\"$$t\" || no write"
-        "echo $MARK_CHECKING"
-        "[ \"$$(wc -c <\"$$t\" | tr -d \" \")\" = ${p.plan.bytes} ] || no part"
-        "s=${p.sha256}"
-        "if command -v sha256sum >/dev/null 2>&1; then s=$$(sha256sum <\"$$t\"); elif command -v shasum >/dev/null 2>&1; then s=$$(shasum -a 256 <\"$$t\"); elif command -v openssl >/dev/null 2>&1; then s=$$(openssl dgst -sha256 <\"$$t\"); fi"
-        "case \"$$s\" in *${p.sha256}*) ;; *) no part;; esac"
-        "chmod 700 \"$$t\" || no write"
-        "v=$$(\"$$t\" --version </dev/null) || no run"
-        "[ \"$$v\" = \"${p.version.text()}\" ] || no run"
-        "o=\"\"", "if [ -e \"$$p\" ]; then o=$$(\"$$p\" --version </dev/null 2>/dev/null); fi"
-        // Another app may have been faster.
-        "[ \"$$o\" = \"$seen\" ] || no changed"
-        "mv -f \"$$t\" \"$$p\" || no write"
-        "echo $MARK_DONE"
     ]
+    steps.append_move(get)
+    steps.push("echo $MARK_CHECKING")
+    steps.push("[ \"$$(wc -c <\"$$t\" | tr -d \" \")\" = ${p.plan.bytes} ] || no part")
+    steps.push("s=${p.sha256}")
+    steps.push("if command -v sha256sum >/dev/null 2>&1; then s=$$(sha256sum <\"$$t\"); elif command -v shasum >/dev/null 2>&1; then s=$$(shasum -a 256 <\"$$t\"); elif command -v openssl >/dev/null 2>&1; then s=$$(openssl dgst -sha256 <\"$$t\"); fi")
+    steps.push("case \"$$s\" in *${p.sha256}*) ;; *) no part;; esac")
+    steps.push("chmod 700 \"$$t\" || no write")
+    steps.push("v=$$(\"$$t\" --version </dev/null) || no run")
+    steps.push("[ \"$$v\" = \"${p.version.text()}\" ] || no run")
+    steps.push("o=\"\"")
+    steps.push("if [ -e \"$$p\" ]; then o=$$(\"$$p\" --version </dev/null 2>/dev/null); fi")
+    // Another app may have been faster.
+    steps.push("[ \"$$o\" = \"$seen\" ] || no changed")
+    steps.push("mv -f \"$$t\" \"$$p\" || no write")
+    steps.push("echo $MARK_DONE")
     std.text.join(steps, "; ")
 }
 
@@ -150,23 +172,85 @@ fn plan_there(folder: str, found: Found) -> Result<Program, protocol.Trouble> ne
     .Ok(program)
 }
 
-/// Gets the program, sends it and puts it in place. `kept` is the folder for downloads. `tell` gets the state, and answers
-/// true to stop.
-fn put_there(settings: SshSettings, way: Way, asker: Asker, p: Program, kept: str, there: Option<Version>, tell: |protocol.InstallState| -> bool) -> Option<protocol.Trouble>
-    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
-    let bytes: std.bytes.Bytes = match p.read(kept, { got => tell(.Downloading { got, total: p.plan.bytes }) }) { .Ok(b) => b, .Err(t) => return .Some(t) }
-    let id = std.bytes.Bytes.new()
-    for b in std.sys.Random.bytes(8) ?? [0u8] { id.push_hex(b.to_u64(), 2, .Lower) }
-    let target = match script_target(settings, way, put_script(id.to_str() ?? "0", p, there)) { .Ok(t) => t, .Err(why) => return .Some(why) }
-    let total = bytes.len()
-    let Said { marks, end } = run_there(target, asker, bytes, { sent, marks => tell(if after(marks, MARK_CHECKING).is_some() { .Checking } else { .Sending { sent, total } }) })
+/// What the script on the other machine said went wrong, or `.None` if it put the new program in place.
+priv fn put_problem(way: Way, marks: Vec<str>, end: Ending) -> Option<protocol.Trouble> {
     if after(marks, MARK_DONE).is_some() { return .None }
     let said = end.trouble.said
     match after(marks, MARK_NO) {
+        .Some("curl") => .Some(trouble(.NotInstalled { why: "The server is downloaded with curl, and that isn't on the other machine. Install curl there and try again." }, said))
+        .Some("download") => .Some(trouble(.NotInstalled { why: why_not_downloaded(said) }, said))
         .Some("write") => .Some(trouble(.NotInstalled { why: "The file couldn't be written there. The disk may be full." }, said))
         .Some("part") => .Some(trouble(.NotInstalled { why: "The file didn't arrive whole. Try again." }, said))
         .Some("run") => .Some(trouble(.CantRun, said))
         .Some("changed") => .Some(trouble(.NotInstalled { why: "Something else changed the server there meanwhile. Try again." }, said))
         _ => if after(marks, MARK_CHECKING).is_none() { .Some(what_went_wrong(way, marks, end)) } else { .Some(trouble(.NotInstalled { why: "The connection broke at the end, so the new server may or may not be in place. Try again." }, said)) }
     }
+}
+
+/// Sends the bytes through SSH and puts them in place.
+priv fn stream_there(settings: SshSettings, way: Way, asker: Asker, p: Program, tag: str, there: Option<Version>, bytes: [u8], tell: |protocol.InstallState| -> bool) -> Option<protocol.Trouble>
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let target = match script_target(settings, way, put_script(tag, p, there, "")) { .Ok(t) => t, .Err(why) => return .Some(why) }
+    let total = bytes.len()
+    let Said { marks, end } = run_there(target, asker, bytes, { sent, marks => tell(if after(marks, MARK_CHECKING).is_some() { .Checking } else { .Sending { sent, total } }) })
+    put_problem(way, marks, end)
+}
+
+/// How much the other machine says it has downloaded, or `.None` if it hasn't begun.
+priv fn downloaded(marks: Vec<str>) -> Option<u64> {
+    let last: Option<u64> = .None
+    for m in marks { if m.starts_with(MARK_DOWNLOADING) { last = .Some(std.num.parse_u64(m[MARK_DOWNLOADING.len()..m.len()]) catch { _ => 0u64 }) } }
+    last
+}
+
+/// Whether only the download there failed, so that sending the program from here may still work.
+priv fn may_send_instead(marks: Vec<str>) -> bool {
+    match after(marks, MARK_NO) {
+        .Some(why) => why == "curl" || why == "download" || why == "part"
+        .None => downloaded(marks).is_some() && after(marks, MARK_CHECKING).is_none()
+    }
+}
+
+/// Asks the other machine to download the program itself. Answers with what went wrong, and whether to send it from
+/// here instead.
+priv fn download_there(settings: SshSettings, way: Way, asker: Asker, p: Program, tag: str, there: Option<Version>, tell: |protocol.InstallState| -> bool) -> (Option<protocol.Trouble>, bool)
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let target = match script_target(settings, way, put_script(tag, p, there, p.url.clone())) { .Ok(t) => t, .Err(why) => return (.Some(why), false) }
+    let stopped = false
+    let Said { marks, end } = run_there(target, asker, [], { _sent, marks =>
+        let state: protocol.InstallState = if after(marks, MARK_CHECKING).is_some() { .Checking } else { .Downloading { got: std.num.min(downloaded(marks) ?? 0u64, p.plan.bytes), total: p.plan.bytes } }
+        if tell(state) { stopped = true; true } else { false }
+    })
+    (put_problem(way, marks, end), !stopped && may_send_instead(marks))
+}
+
+/// Gets the program, sends it and puts it in place. `kept` is the folder for downloads. `tell` gets the state, and answers
+/// true to stop. When the program isn't on this computer, the other machine downloads it from our release itself. If it
+/// can't, the app downloads it and sends it through SSH.
+fn put_there(settings: SshSettings, way: Way, asker: Asker, p: Program, kept: str, there: Option<Version>, tell: |protocol.InstallState| -> bool) -> Option<protocol.Trouble>
+    needs { std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let local = match p.here(kept) { .Ok(l) => l, .Err(t) => return .Some(t) }
+    let id = std.bytes.Bytes.new()
+    for b in std.sys.Random.bytes(8) ?? [0u8] { id.push_hex(b.to_u64(), 2, .Lower) }
+    let tag = id.to_str() ?? "0"
+    match local {
+        .Some(bytes) => stream_there(settings, way, asker, p, tag, there, bytes, tell),
+        .None => {
+            if !p.url.is_empty() {
+                let (problem, send_instead) = download_there(settings, way, asker, p, tag.clone(), there.clone(), tell)
+                if problem.is_none() || !send_instead { return problem }
+            }
+            let bytes: std.bytes.Bytes = match p.read(kept, { got => tell(.Downloading { got, total: p.plan.bytes }) }) { .Ok(b) => b, .Err(t) => return .Some(t) }
+            stream_there(settings, way, asker, p, tag, there, bytes, tell)
+        }
+    }
+}
+
+test "the program is sent from here only if the download there is what failed" {
+    for why in ["curl", "download", "part"] { assert may_send_instead([MARK_HERE, "$MARK_NO$why"]) }
+    for why in ["write", "run", "changed"] { assert !may_send_instead([MARK_HERE, "${MARK_DOWNLOADING}5", "$MARK_NO$why"]) }
+    // It hung while downloading, never answered, and broke off at the end.
+    assert may_send_instead([MARK_HERE, "${MARK_DOWNLOADING}5"]) && !may_send_instead([]) && !may_send_instead([MARK_HERE])
+    assert !may_send_instead([MARK_HERE, "${MARK_DOWNLOADING}5", MARK_CHECKING])
+    assert downloaded(["${MARK_DOWNLOADING}5", "${MARK_DOWNLOADING}70"]) == .Some(70) && downloaded([MARK_HERE]).is_none()
 }
