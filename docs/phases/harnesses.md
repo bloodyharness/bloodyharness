@@ -51,7 +51,7 @@ The harness runs its own loop and its own tools. We show them, and answer its qu
 | Permission questions | The same card. **The harness decides when it asks.** Our mode "Never asks" answers yes for you |
 | Our protections for secret and hidden files | **Don't apply**, because the harness uses its own tools. The app says so |
 | Stop, queue, drafts, search, export, pin, archive | Yes. They are ours |
-| Sending during a reply | Stop and send works everywhere. Adding to a reply without stopping it: OpenCode and Codex. Some could do it through ACP |
+| Sending during a reply | Stop and send works everywhere. Adding to a reply without stopping it: Claude Code, OpenCode and Codex, and there also [to a subagent](#messages-to-subagents). ACP has no way for either |
 | Edit, regenerate, versions | Only where the harness can fork at a message: OpenCode and Codex. Otherwise only a fork at the end, or nothing |
 | Undo of files | With OpenCode, in Git repositories: [going back with the files](#going-back-in-opencode). Ours doesn't know what the others changed |
 | Models, effort | From the harness, when it lists them |
@@ -289,7 +289,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 4. **The same message ID sent again** isn't answered again, but a short turn without content comes.
 5. **`/model` and `/agent` take any name,** and only the turn fails then. So we check the names first.
 6. **A no ends the turn,** and so does taking back a form. A form that nobody can answer therefore stops the reply. In the mode that never asks, OpenCode gets the text "Nobody answers questions now. Decide by yourself." where a field takes text.
-7. **A subagent can go on after its call.** What came of it arrives as another message, which is answered again. We wait for that, so it belongs to the same reply.
+7. **A subagent can go on after its call.** What came of it arrives as another message, which is answered again. We wait for that, so it belongs to the same reply. A message to the main agent meanwhile has to wake it (without `resume: false`), or it would wait for the subagent.
 8. **The question tool asks twice:** first whether it may ask, then its question.
 9. **A write says what it changes only in its question.** Without one, the card has the new text as its input.
 10. **A conversation belongs to its folder.** If the project was moved, a thread from before is refused with the reason. What ACP does there wasn't tried.
@@ -353,7 +353,7 @@ What the real 2.6.3 does, tried in the box with pretend models on 26 December 20
 
 The code is `packages/harnesses/opencode_files.blood` (reading the list), `packages/server/file_undo.blood` (comparing, copying, writing) and `packages/app/harnesses/going_back.blood` (the screen).
 
-**Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
+**Sending during a reply,** built on 27 December 2026 for OpenCode's own server and Codex, and on 30 December 2026 for [Claude Code](#claude-code). It also works while only the harness's subagents are still at work: the harness answers in the same reply. Enter still stops the reply and sends, and ⌘Enter still puts the message in the queue, as decided. Passing it on without stopping is a third choice, on a message in the queue: "Add to this reply" (`AddToReply`). Only for a harness that can `steer`. For OpenCode it is `POST …/prompt` with `delivery: "steer"` and `resume: false`.
 
 - The message stays in the queue as `adding` until the harness says that the model has it. Then it moves into the reply, as a part of its own (`Added`) at that place, and the app shows it there as the user's. Meanwhile it can only be moved, because changing or sending it could make it count twice.
 - If the harness refuses it, the row says so, with its reason: "OpenCode didn't take it. It's sent after this reply", and below it "It said: …".
@@ -365,6 +365,23 @@ The code is `packages/harnesses/opencode_files.blood` (reading the list), `packa
 - Codex has the same with `turn/steer`. Our ID goes along as `clientUserMessageId` and comes back as `clientId` with the item `userMessage`, when the model gets it. Codex refuses it when the turn is over. While a thread is being compacted, nothing is sent into it: a message waits.
 - After a Stop, what the model didn't have yet stays in the queue. What it took in just that moment goes into the stopped reply, because that ends only with the harness's turn. If the harness had to be ended without a word about it, the message stays in the queue.
 - When a failed reply is retried, what was added to it goes back to the front of the queue, because the reply is written anew without it. Another version of a reply leaves it in the old one.
+
+### Messages to subagents
+
+Built on 30 December 2026. While a reply is written, the card of a subagent has the button "Message". What is typed there goes to that subagent and not to the main agent. Only for a harness that can, and only on the card of the call that started the subagent (`HarnessCall.hears`).
+
+| Harness | How it gets there |
+|---|---|
+| Codex | Directly: `turn/steer` while the subagent works, and otherwise `turn/start` in its thread. One that says `canAcceptDirectInput: false` has no button |
+| OpenCode's own server | Directly: `POST …/prompt` in the session of the subagent. The call names that session |
+| Claude Code | The main agent passes it on with `SendMessage`, and the card says so. There is no direct way |
+| ACP | Not at all. Its documentation says ["The Client cannot prompt a child"](https://agentclientprotocol.com/protocol/v1/subagents.md), and version 1 has no message during a running turn either (read on 30 December 2026) |
+
+- **It never waits in the queue** (`TellSubagent`). It is sent at once, and ends as a part of the reply (`Added` with `to`): "To Explore: …". If it didn't get there, the reason stands below it (`why`).
+- **A subagent that has finished works again** with such a message, as long as the reply runs. The reply stays open until it is done. After the reply no subagent can be reached.
+- **Sent twice, it counts once,** by its ID. So after a lost connection it can be sent again.
+- A Stop ends the subagents too. What one didn't have yet is then marked as not delivered.
+- Summaries and exports say that such a message was for a subagent.
 
 **One program for all threads,** planned, not built. It will be a setting of the harness's entry, off at first. Measured on an 8 GB Mac with OpenCode 2.6.3, as physical footprint, which leaves out what programs share:
 
@@ -436,6 +453,7 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 - The card "Start subagent Kepler: …" is open until then, and gets what it answered. Its commands are cards of their own, called "Subagent Kepler: …", and so are its questions.
 - `turn/interrupt` of the main turn doesn't stop them. Stop interrupts each one.
 - Codex itself learns the result of a late one only with the next message.
+- A message for one goes [into its own thread](#messages-to-subagents). If Codex itself has ended its turn and only they work, a message for it begins another turn, which belongs to the same reply.
 - There is a second kind, `multi_agent_v2`, which is off in 0.180.0. We read its items too.
 
 **Web search** asks nothing. A card says what was looked for, which page was opened, or what was looked for in it.

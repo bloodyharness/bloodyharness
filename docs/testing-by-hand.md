@@ -87,6 +87,8 @@ Use `mock-slow` to have time.
 - [ ] Edit, move, copy, delete and send a waiting message. Move by dragging `⠿`, too.
 - [ ] After Stop or an error the queue waits and says why.
 - [ ] With OpenCode's own server or Codex: while it works on something longer, add a message with ⌘Enter, and press the plus on it, "Add to this reply". The reply isn't stopped. After its next step the message stands inside of it, on the right, and the reply goes on below and minds it.
+- [ ] The same with Claude Code, also while only a subagent works: the main agent answers, and the subagent goes on.
+- [ ] While a subagent of Claude Code, Codex or OpenCode's own server works, press "Message" on its card and send it something. It stands in the reply with "To …" above it, and the subagent minds it. With Claude Code the card says that the main agent passes it on.
 - [ ] Close the window with messages waiting. They are answered anyway.
 
 ## New: appearance
