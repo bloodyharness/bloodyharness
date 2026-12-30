@@ -42,12 +42,16 @@ These are the things automated tests can't judge, or that nobody has tried in a 
 - [ ] The close, minimise and maximise buttons cover nothing. The strip beside them moves the window, and a double-click on it zooms. No test could check these two.
 - [ ] ⌘B and the button collapse the sidebar. It stays that way after a restart.
 - [ ] ⌘N, ⌘O and ⌘, work, and pointing at the buttons shows them.
-- [ ] ⋯ or a right-click on a thread opens a menu, and nothing moves. Near the bottom it opens upwards.
+- [ ] ⋯ on a thread or project, and ▾ beside the title of a conversation, open their menu right at the button. A right-click on a row opens it at the pointer. Near the bottom it opens upwards.
+- [ ] A dot before a thread's title tells its state: blue and pulsing while it works, amber when it asks, red when it failed, steady blue for news. An idle thread has none.
+- [ ] Point at a working thread: ⋯ takes the place of "Working", and the dot goes on pulsing.
 - [ ] A new thread has the model of the open one. Settings > General has a default for the first.
 
 ## New: messages
 
 - [ ] Your messages are on the right. Copy is below a message and shows when you point at it.
+- [ ] Rest the pointer on Copy and Like below the last reply: the tip is above the icon, and the message box covers none of it.
+- [ ] Ask for three commands at once: the line below the reply names each in turn, always on one line. When no tool runs, it names the model again.
 - [ ] `mock-thinking`: one line shows that it is thinking. It opens while the text arrives, and stays.
 - [ ] The four views in Settings > General.
 

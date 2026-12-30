@@ -45,6 +45,8 @@ Every action and its shortcut is in one table, `packages/app/actions.blood`. The
 - [ ] **A notification** when a reply ends or a question waits, and the app isn't in front. Clicking it opens the thread. Each kind can be turned off. Built, but never seen: macOS refused it for a test app, perhaps because of its ad hoc signature. It can work only in the real app, not from `start.command`.
 - [x] **The number of waiting questions** on the Dock icon.
 - [x] **How full the context is**, before the model refuses a message.
+- [x] **What the running tool does**, in one line after "Working…" or "Thinking…" below the reply. Tools that begin together are named one after another, 0.7 s each, and the last one still running stays. A quick one stays named until its 0.7 s are over, and after many quick ones the line can be up to about 2.8 s late. It is worked out from when each call began (`packages/app/activity.blood`), so the ordinary tick is enough to move it on.
+- [x] **A dot before a thread's title** in the sidebar tells its state, also while the row's button takes the place of the word at its end. Its pulse is read from the clock at each tick, so it asks for no frames of its own. It doesn't follow the system's setting for reduced motion, because `ui` doesn't tell us that.
 
 ## 6. Taking things out
 
