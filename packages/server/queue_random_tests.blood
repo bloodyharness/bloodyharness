@@ -1,0 +1,211 @@
+/// Messages that wait for a harness, while it and its users do everything at random.
+namespace server
+
+/// What the pretend harness was given, and what it does next.
+struct Moods {
+    r: u64
+    /// Without failures, or ends that nobody asked for.
+    calm: bool
+    /// Those that were given to a running turn: the thread, our ID, the text.
+    adds: Vec<(str, str, str)> = []
+    /// The threads whose turn takes something now.
+    open: Vec<str> = []
+    /// The first word of every message that a turn began with or took.
+    got: Vec<str> = []
+    /// How often each kind of thing happened.
+    refused: u64 = 0
+    taken: u64 = 0
+    rested: u64 = 0
+    failed: u64 = 0
+}
+
+priv fn next_random(mut r: u64) -> u64 { r = r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); r >> 33 }
+
+/// Which of our messages it is.
+priv fn first_word(text: str) -> str { let words = [w.clone() for w in text.replace("/review ", "").split(" ")]; words[0].clone() }
+
+/// Takes, refuses or forgets what it is given, rests, asks something that it takes back, and ends well or not.
+layer Moody(moods: std.sync.Shared<std.sync.Mutex<Moods>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        if !note(.Runs { record: protocol.CommandRecord { session: 4000000, started: "then" } }) { fail error(.Storage, "not noted") }
+        on_event(.Session { id: "s1" })
+        on_event(.Offers { can: protocol.HarnessCan { steer: true }, efforts: [], modes: [], commands: [protocol.HarnessCommand { name: "review" }], effort: .None, mode: .None })
+        let steps = std.sync.Shared.with_mutex(moods, { mut m => m.got.push(first_word(turn.text)); m.open.push(turn.thread_id.clone()); next_random(mut m.r) % 16 })
+        on_event(.Text { text: "One.", starts: true })
+        // What comes too late for this turn isn't for the next one.
+        defer std.sync.Shared.with_mutex(moods, { mut m => m.open.retain({ o => o != turn.thread_id }); m.adds.retain({ a => a.0 != turn.thread_id }) })
+        let asks = false
+        for _ in 0..steps {
+            if cancel.wait_timeout(1000000) { return protocol.HarnessEnding { finish: .Cancelled } }
+            for (id, what) in std.sync.Shared.with_mutex(moods, { mut m =>
+                let mine = [(a.1.clone(), a.2.clone()) for a in m.adds if a.0 == turn.thread_id]
+                m.adds.retain({ a => a.0 != turn.thread_id })
+                [(a.0.clone(), { let w = next_random(mut m.r) % 6; if w >= 2 { m.got.push(first_word(a.1)); m.taken += 1 } else { m.refused += 1 }; w }) for a in mine]
+            }) {
+                match what { 0 => on_event(.NotAdded { id: id.clone(), why: .Some("not now") }), 1 => (), _ => { on_event(.Added { id: id.clone() }); on_event(.Text { text: "More.", starts: false }) } }
+            }
+            let what = std.sync.Shared.with_mutex(moods, { mut m => let w = next_random(mut m.r) % 12; if w < 3 { m.rested += 1 }; w })
+            if what < 3 { on_event(.Rests) }
+            if what == 3 && !asks {
+                asks = true
+                on_event(.Call { id: "x", call: protocol.HarnessCall { title: "Look" }, state: .Running, output: "", diff: "", cut: false })
+                on_event(.Question { id: "q", call_id: "x", choices: [protocol.AnswerChoice { id: "yes", name: "Yes", kind: .AllowOnce }], text: "", diff: "", cut: false })
+            }
+            if what == 4 && asks { asks = false; on_event(.Withdrawn { id: "q" }) }
+        }
+        if asks { on_event(.Withdrawn { id: "q" }) }
+        let fails_now = std.sync.Shared.with_mutex(moods, { mut m => let f = !m.calm && next_random(mut m.r) % 6 == 0; if f { m.failed += 1 }; f })
+        if fails_now { fail error(.Provider, "Scripted failure") }
+        protocol.HarnessEnding { finish: .Complete }
+    }
+    fn add(thread_id: str, id: str, text: str, _to: str) -> bool { std.sync.Shared.with_mutex(moods, { mut m => if !m.open.contains(thread_id) || next_random(mut m.r) % 8 == 0 { return false }; m.adds.push((thread_id.clone(), id.clone(), text.clone())); true }) }
+    ..
+}
+
+/// What clients were told: the thread and the ID of what the server took, and of what it removed. What was sent a second time
+/// can come after somebody removed the first, and then it is there again.
+struct Told { taken: Vec<(str, str)> = [], again: Vec<str> = [], removed: Vec<str> = [], unanswered: Vec<str> = [] }
+
+/// The IDs of the user's messages in the order in which they count: those of the conversation, then those that wait.
+priv fn places(t: protocol.Thread) -> Vec<str> {
+    let all: Vec<str> = []
+    for m in t.messages { if m.role == .User { all.push(m.id.clone()) } else { for a in added_to(m) { all.push(a.0.clone()) } } }
+    for q in t.queue.messages { all.push(q.id.clone()) }
+    all
+}
+
+/// One user's window. A calm user only ever writes, has the first one added, changes and removes.
+priv fn use_queue(b: Bench, client: u64, ids: Vec<str>, seed: u64, calm: bool, told: std.sync.Shared<std.sync.Mutex<Told>>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let t = b.join(client)
+    let r = seed.wrapping_mul(7919).wrapping_add(client)
+    for n in 0..80u64 {
+        let id = ids[next_random(mut r) % ids.len()].clone()
+        let own = "c$client-$n"
+        let queue = t.open(b, id).0.queue.messages
+        let which = if queue.is_empty() { "none" } else { queue[if calm { 0 } else { next_random(mut r) % queue.len() }].id.clone() }
+        let what = next_random(mut r) % (if calm { 14 } else { 24 })
+        let command: protocol.Command = match what {
+            0 | 1 | 2 | 3 | 4 => .QueueMessage { thread_id: id.clone(), text: "$own ${if next_random(mut r) % 4 == 0 { "long" } else { "short" }}", id: own.clone() }
+            // One that is never added, so what comes after it has to wait too.
+            5 => .QueueMessage { thread_id: id.clone(), text: "/review $own", id: own.clone() }
+            6 | 7 | 8 => .AddToReply { thread_id: id.clone(), queued_id: which.clone() }
+            9 => .EditQueued { thread_id: id.clone(), queued_id: which.clone(), text: "$which edited" }
+            10 => .RemoveQueued { thread_id: id.clone(), queued_id: which.clone() }
+            14 | 15 => .StopReply { thread_id: id.clone() }
+            16 | 17 => .SendQueued { thread_id: id.clone(), queued_id: which.clone() }
+            18 => .SendNow { thread_id: id.clone(), text: "$own now", id: own.clone() }
+            19 => .SendMessage { thread_id: id.clone(), text: "$own sent", id: own.clone() }
+            20 | 21 => .MoveQueued { thread_id: id.clone(), queued_id: which.clone(), to: next_random(mut r) % 4 }
+            22 | 23 => .RetryReply { thread_id: id.clone() }
+            _ => { std.tasks.sleep(std.time.millis((next_random(mut r) % 8).to_i64())) catch { _ => () }; .Status }
+        }
+        let o = t.ask(b, command)
+        if refused_with(o) == .Some(.TimedOut) { told.with_mutex { mut x => x.unanswered.push("$command") }; return }
+        if !is_done(o) && !is_started(o) { continue }
+        if what <= 5 || what == 18 || what == 19 {
+            told.with_mutex { mut x => x.taken.push((id.clone(), own.clone())) }
+            // The answer got lost, so it is sent once more.
+            if next_random(mut r) % 4 == 0 { told.with_mutex { mut x => x.again.push(own.clone()) }; let _ = t.ask(b, command) }
+        }
+        if what == 10 { told.with_mutex { mut x => x.removed.push(which.clone()) } }
+    }
+}
+
+priv fn two_windows(b: Bench, ids: Vec<str>, seed: u64, calm: bool, told: std.sync.Shared<std.sync.Mutex<Told>>) needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for c in 0..2u64 { tasks.push_linear(fork { use_queue(b, c + 10, ids, seed, calm, told) }) }
+        for x in move tasks { std.tasks.Task.join_ok(move x) }
+    }
+}
+
+/// What a client that only listens believes of a thread's queue.
+priv fn heard(log: Vec<Outgoing>, id: str) -> protocol.Queue {
+    let queue = protocol.Queue {}
+    for o in log { if o is .Event { notice } && notice.event is .QueueChanged { thread_id, queue: q } && thread_id == id { queue = q.clone() } }
+    queue
+}
+
+/// What is wrong with a thread after everyone has gone. `saved` are all the versions of it that a killed server could have left.
+priv fn problems(f: protocol.Thread, queue: protocol.Queue, saved: Vec<protocol.Thread>, told: Told, got: Vec<str>, calm: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = places(f)
+    let how = "${std.text.join(now, " ")} | ${std.text.join([q.id.clone() for q in f.queue.messages], " ")}"
+    for (id, own) in told.taken {
+        if id != f.id { continue }
+        let count = now.count({ x => x == own })
+        let is_removed = told.removed.contains(own)
+        if count > 1 || (count == 0) != is_removed && !(is_removed && told.again.contains(own)) { out.push("$own is there $count times: $how") }
+        // Between any two saves too. It is never gone again once it was there.
+        let was_there = false
+        for v in saved {
+            let n = places(v).count({ x => x == own })
+            if n > 1 || (n == 0 && was_there && !told.removed.contains(own)) { out.push("$own was saved $n times"); break }
+            if n == 1 { was_there = true }
+        }
+    }
+    if [q.id.clone() for q in queue.messages] != [q.id.clone() for q in f.queue.messages] || queue.paused != !f.queue.messages.is_empty() { out.push("clients see another queue: ${[q.id.clone() for q in queue.messages]}, paused ${queue.paused}, but $how") }
+    if !calm { return out }
+    // Nobody stopped anything, so nothing may be left.
+    if !f.queue.messages.is_empty() { out.push("it stands still: $how") }
+    for x in now { let n = got.count({ g => g == x }); if n > 1 { out.push("the harness got $x $n times") } }
+    for client in ["c10-", "c11-"] {
+        let mine = [std.num.parse_u64(x[client.len()..]) ?? 0 for x in now if x.starts_with(client)]
+        for i in 1..std.num.max(1, mine.len()) { if mine[i - 1] >= mine[i] { out.push("$client${mine[i]} came too late: $how") } }
+    }
+    out
+}
+
+/// Two windows do as they like with two threads, and then nobody does anything any more.
+priv fn go_wild(b: Bench, mut t: Tester, ids: Vec<str>, seed: u64, calm: bool, moods: std.sync.Shared<std.sync.Mutex<Moods>>, saved: std.sync.Shared<std.sync.Mutex<Vec<protocol.Thread>>>) -> Vec<str> needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let told = std.sync.Shared.new_mutex<Told>(Told {})
+    defer std.sync.Shared.release_mutex(move told)
+    two_windows(b, ids, seed, calm, told)
+    let all = told.with_mutex({ mut x => std.mem.replace(mut x, Told {}) })
+    let out = all.unanswered.clone()
+    for id in ids {
+        // One reply can follow another, and in between there is none for a moment.
+        for _ in 0..20000 { if b.core.state.with({ mut s => s.active.is_empty() && s.starting.is_empty() && s.locks.is_empty() && s.later.is_empty() && s.turns.is_empty() }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+        let _ = t.ask(b, .Status)
+        let f = protocol.Store.thread(id) catch { e => { out.push(e.message.clone()); continue } }
+        let versions = std.sync.Shared.with_mutex(saved, { mut v => [x.clone() for x in v if x.id == id] })
+        out.append_move(problems(f, heard(t.log, id), versions, all, std.sync.Shared.with_mutex(moods, { mut m => m.got.clone() }), calm))
+    }
+    if t.log.any({ o => o is .Event { notice } && notice.event is .Reload }) { out.push("told to load everything again") }
+    out
+}
+
+test "however a harness and two windows treat the queue, each message arrives once and in order, and nothing is left standing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for seed in 1..7u64 { assert wild_round(seed, true)? == [] } }
+}
+
+test "with stops, failures and changes of order too, no message is lost or sent twice" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { for seed in 1..13u64 { assert wild_round(seed, false)? == [] } }
+}
+
+priv fn wild_round(seed: u64, calm: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, protocol.Error } {
+    let turn = std.sync.Shared.new_atomic<u64>(seed)
+    defer std.sync.Shared.release_atomic(move turn)
+    let lost = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move lost)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let saved = std.sync.Shared.new_mutex<Vec<protocol.Thread>>([])
+    defer std.sync.Shared.release_mutex(move saved)
+    let moods = std.sync.Shared.new_mutex<Moods>(Moods { r: seed.wrapping_mul(104729), calm })
+    defer std.sync.Shared.release_mutex(move moods)
+    let out: Vec<str> = []
+    provide { testkit.MemoryStore, PretendHarness(seen), Moody(moods), testkit.NoTools, testkit.NoServers, testkit.ScriptedModels(scripts()), Uneven(turn, lost), Journal(saved) } {
+        with_tools { b, mut t, _account, project =>
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { out.push("no harness"); return }
+            let ids = [t.project_thread(b, harness.harness.id, project, "") for _ in 0..2]
+            out = go_wild(b, mut t, ids, seed, calm, moods, saved)
+        }?
+    }
+    // It is worth nothing if hardly anything happened.
+    let m = std.sync.Shared.with_mutex(moods, { mut m => std.mem.replace(mut m, Moods { r: 0, calm }) })
+    std.sys.Stdio.eprintln("seed $seed: got ${m.got.len()}, taken ${m.taken}, refused ${m.refused}, rested ${m.rested}, failed ${m.failed}")
+    for x in out { std.sys.Stdio.eprintln("  $x") }
+    if m.got.len() < 10 || m.taken < 2 { out.push("too little happened") }
+    out
+}
