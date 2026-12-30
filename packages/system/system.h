@@ -17,6 +17,14 @@ size_t bloodyharness_system_fonts(uint8_t *out, size_t cap);
 // Returns its length, or 0 when the family has none.
 size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int32_t bold, uint8_t *out, size_t cap);
 
+// Finds an installed font that has every character of 'letters', for text in 'family', which may be empty for the
+// system's own: that family itself if it can, else the most suitable. With 'only', nothing but the family counts, or
+// the system's font for code. 'lang' is a language that the font should be made for, and may be empty. Writes the
+// font's file or its PostScript name into 'out', and returns its length, or 0 when there is none. Remembers what it
+// read about all fonts until it is called without 'letters'. A Mac needs no such font, so there it finds none.
+size_t bloodyharness_system_letters(const uint8_t *family, size_t family_len, const uint8_t *letters, size_t letters_len, const uint8_t *lang, size_t lang_len,
+                                    int32_t bold, int32_t only, uint8_t *out, size_t cap);
+
 // How many seconds the local time is ahead of UTC at a moment, in seconds since 1970. Follows a change
 // of the time zone while the program runs.
 int32_t bloodyharness_system_utc_offset(int64_t at);

@@ -147,6 +147,7 @@ int32_t bloodyharness_system_dark(void) {
 
 typedef struct FcPattern FcPattern;
 typedef struct FcObjectSet FcObjectSet;
+typedef struct FcCharSet FcCharSet;
 typedef struct { int count; int room; FcPattern **fonts; } FcFontSet;
 
 enum { FC_MATCH = 0, FC_MATCH_PATTERN = 0, FC_ITALIC = 100, FC_OBLIQUE = 110, FC_REGULAR = 80, FC_DEMIBOLD = 180, FC_BOLD = 200, FC_DUAL = 90 };
@@ -167,6 +168,10 @@ static struct {
     int (*substitute)(void *, FcPattern *, int);
     void (*defaults)(FcPattern *);
     FcPattern *(*match)(void *, FcPattern *, int *);
+    FcFontSet *(*sort)(void *, FcPattern *, int, FcCharSet **, int *);
+    int (*get_charset)(const FcPattern *, const char *, int, FcCharSet **);
+    int (*get_bool)(const FcPattern *, const char *, int, int *);
+    int (*has_char)(const FcCharSet *, uint32_t);
 } fc;
 
 static bool has_fontconfig(void) {
@@ -188,6 +193,10 @@ static bool has_fontconfig(void) {
         && FIND(lib, fc.substitute, "FcConfigSubstitute")
         && FIND(lib, fc.defaults, "FcDefaultSubstitute")
         && FIND(lib, fc.match, "FcFontMatch")
+        && FIND(lib, fc.sort, "FcFontSort")
+        && FIND(lib, fc.get_charset, "FcPatternGetCharSet")
+        && FIND(lib, fc.get_bool, "FcPatternGetBool")
+        && FIND(lib, fc.has_char, "FcCharSetHasChar")
         && fc.init();
     return fc.found;
 }
@@ -254,6 +263,93 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
     }
     fc.pattern_destroy(want);
     return len;
+}
+
+// Every character of 'letters', in outlines: coloured pictures can't be drawn.
+static bool has_letters(const FcPattern *font, const uint8_t *letters, size_t len) {
+    int is = 0;
+    FcCharSet *has = NULL;
+    if (fc.get_bool(font, "outline", 0, &is) != FC_MATCH || !is) return false;
+    if (fc.get_bool(font, "color", 0, &is) == FC_MATCH && is) return false;
+    // A font of many weights is listed once more for each of them.
+    if (fc.get_bool(font, "variable", 0, &is) == FC_MATCH && is) return false;
+    if (fc.get_charset(font, "charset", 0, &has) != FC_MATCH || !has) return false;
+    for (size_t i = 0; i < len;) {
+        uint32_t c = letters[i];
+        size_t more = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        c = more == 0 ? c : c & (0x3Fu >> more);
+        if (i + more >= len) return false;
+        for (size_t k = 1; k <= more; k++) c = c << 6 | (letters[i + k] & 0x3Fu);
+        if (!fc.has_char(has, c)) return false;
+        i += more + 1;
+    }
+    return true;
+}
+
+// A file, when that is enough to find the font.
+static size_t put_font(const FcPattern *font, uint8_t *out, size_t cap) {
+    int index = 0;
+    unsigned char *text = NULL;
+    if (fc.get_integer(font, "index", 0, &index) != FC_MATCH) index = 0;
+    if (fc.get_string(font, index == 0 ? "file" : "postscriptname", 0, &text) != FC_MATCH || !text) return 0;
+    size_t len = strlen((char *)text);
+    if (len > cap) return 0;
+    memcpy(out, text, len);
+    return len;
+}
+
+size_t bloodyharness_system_letters(const uint8_t *family, size_t family_len, const uint8_t *letters, size_t letters_len, const uint8_t *lang, size_t lang_len,
+                                    int32_t bold, int32_t only, uint8_t *out, size_t cap) {
+    // All fonts, the most suitable first. Asked for many scripts in a row.
+    static FcFontSet *all = NULL;
+    static char all_for[600];
+    char name[512], locale[16], now[600];
+    if (letters_len == 0) {
+        if (all) fc.set_destroy(all);
+        all = NULL;
+        return 0;
+    }
+    if (family_len >= sizeof(name) || lang_len >= sizeof(locale) || !has_fontconfig()) return 0;
+    memcpy(name, family, family_len);
+    name[family_len] = 0;
+    memcpy(locale, lang, lang_len);
+    locale[lang_len] = 0;
+    const char *own = only ? "monospace" : "sans-serif";
+    snprintf(now, sizeof(now), "%s\n%s\n%s\n%d", name, own, locale, bold != 0);
+    if (!all || strcmp(now, all_for) != 0) {
+        if (all) fc.set_destroy(all);
+        all = NULL;
+        FcPattern *want = fc.pattern_create();
+        if (!want) return 0;
+        if (family_len > 0) fc.add_string(want, "family", (const unsigned char *)name);
+        fc.add_string(want, "family", (const unsigned char *)own);
+        if (lang_len > 0) fc.add_string(want, "lang", (const unsigned char *)locale);
+        fc.add_integer(want, "weight", bold ? FC_BOLD : FC_REGULAR);
+        fc.substitute(NULL, want, FC_MATCH_PATTERN);
+        fc.defaults(want);
+        int result = 0;
+        all = fc.sort(NULL, want, 0, NULL, &result);
+        fc.pattern_destroy(want);
+        snprintf(all_for, sizeof(all_for), "%s", now);
+    }
+    if (!all || all->count == 0) return 0;
+    if (has_letters(all->fonts[0], letters, letters_len)) return put_font(all->fonts[0], out, cap);
+    if (only) return 0;
+    // Noto has a font for each script, in one style. Others with many scripts often have rough letters for some.
+    const FcPattern *best = NULL;
+    for (int i = 0; i < all->count; i++) {
+        const FcPattern *font = all->fonts[i];
+        unsigned char *text = NULL;
+        int slant = 0;
+        if (fc.get_string(font, "family", 0, &text) != FC_MATCH || !text) continue;
+        bool noto = strncmp((char *)text, "Noto Sans", 9) == 0;
+        if (best && !noto) continue;
+        if (fc.get_integer(font, "slant", 0, &slant) == FC_MATCH && slant != 0) continue;
+        if (!has_letters(font, letters, letters_len)) continue;
+        best = font;
+        if (noto) break;
+    }
+    return best ? put_font(best, out, cap) : 0;
 }
 
 // Only a system's own folders, so that nobody can put another program in the way.
