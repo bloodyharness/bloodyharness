@@ -55,6 +55,7 @@ To try the workflow without a release, start it by hand on GitHub, under **Actio
 - **The version** is written in the packages and in `protocol.RELEASE`, so the script checks that they agree with the tag.
 - **Linux is built on Ubuntu 24.04,** because a program built on Arch may not start where the C library is older. Ubuntu 22.04 and Debian 12 are older, so the app isn't expected to start there.
 - **`uninstall.sh`** removes only what `install.sh` made, and stops the server of that copy only. It never deletes `~/.bloodyharness`, which has the keys and threads, and which another copy may use. It says how to do that instead. Tried on Linux with a stand-in, and not on a Mac yet.
+- **`scripts/install-dev.sh`** installs what is in a checkout, through `install.sh` with a folder instead of GitHub. So there is one place that knows where things go. Not tried on a Mac yet.
 - **Licences** of Blood and `wgpu-native` come along with ours.
 - **The menu entry on Linux** has `FOLDER` in it, which `install.sh` and packages replace.
 - **The apps have no servers for other machines in them,** only the list. They [download the one that is needed](../architecture/client-server.md#programs-for-other-machines) from their own release. Nobody can download from a draft, so installing on a remote machine can only be tried after publishing: publish as a **pre-release** first, which the links to the latest leave out, try it, and then take that mark away.

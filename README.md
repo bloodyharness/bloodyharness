@@ -74,7 +74,13 @@ build/BloodyHarness/bloodyharness
 
 The script says what is missing before it builds, and fetches the one library that draws the window.
 
-What you build runs beside an installed app without touching it: as long as it lies in `build/`, its threads and settings are in `.bloodyharness/` of the source folder. To use it as your everyday app, copy `build/BloodyHarness.app` or `build/BloodyHarness/` somewhere else.
+What you build runs beside an installed app without touching it: as long as it lies in `build/`, its threads and settings are in `.bloodyharness/` of the source folder. To make it your everyday app, commit your changes and run:
+
+```sh
+scripts/install-dev.sh
+```
+
+It runs every check, builds the app and puts it where [the install script](#install) does, in place of the one there. `scripts/install-dev.sh unchecked` leaves out the checks. The installed app uses your threads and settings in `~/.bloodyharness/`, and an older version may not understand all that a newer one has written there.
 
 To look around first, with pretend accounts and replies, add `--demo`:
 

@@ -27,7 +27,11 @@ if [ "$(uname -s)" != Darwin ]; then
     rm -rf build/BloodyHarness.new
     mkdir build/BloodyHarness.new
     cp build/bloodyharness build/bloodyharness-server build/BloodyHarness.new/
-    if [ -d "$servers" ]; then cp -R "$servers" build/BloodyHarness.new/servers; fi
+    if [ -d "$servers" ]; then
+        # Those of another version couldn't speak with this app.
+        if grep -q "\"$(build/bloodyharness-server --version)\"" "$servers/programs.json"; then cp -R "$servers" build/BloodyHarness.new/servers
+        else echo "$servers is of another version, so it was left out. To install servers on other machines, run scripts/build-servers.sh with the names of their systems first"; fi
+    fi
     # What draws the window, see scripts/app-on-linux.sh
     if [ -f build/wgpu-native/lib/libwgpu_native.so ]; then cp build/wgpu-native/lib/libwgpu_native.so build/BloodyHarness.new/; fi
     copy_licences build/BloodyHarness.new/licences
