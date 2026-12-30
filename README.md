@@ -74,6 +74,8 @@ build/BloodyHarness/bloodyharness
 
 The script says what is missing before it builds, and fetches the one library that draws the window.
 
+What you build runs beside an installed app without touching it: as long as it lies in `build/`, its threads and settings are in `.bloodyharness/` of the source folder. To use it as your everyday app, copy `build/BloodyHarness.app` or `build/BloodyHarness/` somewhere else.
+
 To look around first, with pretend accounts and replies, add `--demo`:
 
 ```sh
@@ -94,11 +96,11 @@ Your threads and settings are plain files in `~/.bloodyharness/`, on your comput
 
 ## Work on it
 
-Start at [docs/README.md](docs/README.md). To build only the programs and keep their data in the current folder:
+Start at [docs/README.md](docs/README.md). To build only the programs and keep their data in this folder:
 
 ```sh
 scripts/build.sh
-BLOODYHARNESS_DEV=1 build/bloodyharness
+build/bloodyharness
 ```
 
 - Run `blood check` and `blood test` after every change, and `scripts/check.sh` before merging.

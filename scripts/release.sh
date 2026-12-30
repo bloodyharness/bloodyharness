@@ -53,6 +53,7 @@ case ${1:-} in
         curl -fsSL --proto '=https' -o "$folder/licences/wgpu-native.txt" https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT
         [ "$(checksum "$folder/licences/wgpu-native.txt")" = "$wgpu_licence" ] || give_up "the licence of wgpu-native isn't the one we expect"
         # The folder isn't known yet. install.sh and packages write it.
+        rm -f "$folder/bloodyharness-development.desktop"
         cp scripts/app/bloodyharness.desktop "$folder/"
         tar -czf "$out/bloodyharness-linux-x86_64.tar.gz" -C build BloodyHarness
         ;;

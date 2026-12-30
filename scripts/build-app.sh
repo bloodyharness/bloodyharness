@@ -6,8 +6,8 @@
 # With APP_SERVERS=FOLDER, what is in that folder goes in instead of build/servers/. A release has only the list there.
 # On Linux, start scripts/app-on-linux.sh, which calls this: build/BloodyHarness/, with both programs, an icon and a menu entry. The last line says where to put it.
 #
-# Started this way it keeps its data in ~/.bloodyharness. For a trial with other data, run the program
-# inside from another folder with BLOODYHARNESS_DEV=1.
+# As long as it lies in build/, it keeps its data in .bloodyharness/ of this checkout, so it never disturbs an
+# installed app. A copy anywhere else uses ~/.bloodyharness, and so does this one with BLOODYHARNESS_DEV=0.
 set -eu
 cd "$(dirname "$0")/.."
 scripts/build.sh
@@ -32,10 +32,11 @@ if [ "$(uname -s)" != Darwin ]; then
     if [ -f build/wgpu-native/lib/libwgpu_native.so ]; then cp build/wgpu-native/lib/libwgpu_native.so build/BloodyHarness.new/; fi
     copy_licences build/BloodyHarness.new/licences
     cp scripts/app/icon.svg build/BloodyHarness.new/bloodyharness.svg
-    sed "s|FOLDER|$PWD/build/BloodyHarness|" scripts/app/bloodyharness.desktop >build/BloodyHarness.new/bloodyharness.desktop
+    # Another name than the installed one's, in the file and in the menu, so that both can be there.
+    sed "s|FOLDER|$PWD/build/BloodyHarness|; s|^Name=.*|& (development)|" scripts/app/bloodyharness.desktop >build/BloodyHarness.new/bloodyharness-development.desktop
     rm -rf build/BloodyHarness
     mv build/BloodyHarness.new build/BloodyHarness
-    echo "For the menu, copy build/BloodyHarness/bloodyharness.desktop to ~/.local/share/applications/"
+    echo "For the menu, copy build/BloodyHarness/bloodyharness-development.desktop to ~/.local/share/applications/"
     exit 0
 fi
 

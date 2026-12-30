@@ -121,7 +121,7 @@ Use `mock-slow` to have time.
 
 ## New: a real macOS app
 
-`scripts/build-app.sh` makes `build/BloodyHarness.app`. It keeps its data in `~/.bloodyharness`, like the finished program will, so your test accounts and threads aren't in it.
+`scripts/build-app.sh` makes `build/BloodyHarness.app`. As long as it lies in `build/`, it has the same data as `build/latest/`, in `.bloodyharness/` of the project. An installed app isn't touched. Quit one of the two before you start the other, because they share a server.
 
 - [ ] Start it from Finder. The icon looks right in Finder and in the Dock.
 - [ ] A command from Homebrew works through a tool. Finder gives programs only a short list of folders, so the app asks your shell for the full one.

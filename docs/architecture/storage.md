@@ -16,13 +16,18 @@ There is one base folder, `.bloodyharness`, with the data inside it:
 The data folder is chosen in this order:
 
 1. `BLOODYHARNESS_DATA_DIR`, if set.
-2. In development mode, the project's `.bloodyharness/data`.
+2. In development mode, the `.bloodyharness/data` of the checkout or project.
 3. `data_dir` in `~/.bloodyharness/config.json`, which the Settings screen edits.
 4. `~/.bloodyharness/data`.
 
-`BLOODYHARNESS_HOME` names another folder that `.bloodyharness` lies in, instead of the home folder. The app sets it for a server in a container, to have its data in a volume. It has to be a whole path, and development mode doesn't use it.
+`BLOODYHARNESS_HOME` names another folder that `.bloodyharness` lies in, instead of the home folder. The app sets it for a server in a container, to have its data in a volume. It has to be a whole path, and `BLOODYHARNESS_DEV=1` goes before it.
 
-Development mode is on only when `BLOODYHARNESS_DEV=1`. We don't guess it from finding a `.bloodyharness` folder, because later any opened project could contain one.
+Development mode is on in two cases:
+
+- **The program lies in `build/` of a checkout,** at any depth, which is a folder with `workspace.blood`. The checkout is the project then, whatever the current folder is. So a build never uses the data, lock or socket of the installed app, and each worktree has its own.
+- **`BLOODYHARNESS_DEV=1`.** The current folder is the project then.
+
+Any other value of `BLOODYHARNESS_DEV`, such as `0`, turns it off, also in a checkout. `BLOODYHARNESS_HOME` does so only for a program that is in one. We don't guess it from finding a `.bloodyharness` folder, because any opened project could contain one.
 
 The `data_dir` setting lives outside the data folder, since it has to be read before we know where that is. Changing it takes effect when the server restarts and does not move existing files. The Settings screen says so.
 
