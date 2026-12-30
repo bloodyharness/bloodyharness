@@ -6,6 +6,12 @@ Chat with any provider, let models work in your projects, and run Claude Code, C
 
 Free and open source, for macOS and Linux. No browser engine inside, no account with us, no telemetry.
 
+![A coding agent at work with three subagents, each with a card that says what it does](docs/pictures/subagents.png)
+
+| It asks before something changes | See what you use |
+|---|---|
+| ![A question before a file is changed, with the change itself](docs/pictures/question.png) | ![A page with costs, tokens and a chart by day](docs/pictures/reports.png) |
+
 ## What it does
 
 - **Your models.** OpenAI, Anthropic, Google, Ollama and any compatible server, with your own keys. Run many threads at once, attach files and pictures, search everything and see what you use.
@@ -107,6 +113,7 @@ scripts/build.sh
 build/bloodyharness
 ```
 
+- [How to contribute](CONTRIBUTING.md), and [what changed](CHANGELOG.md). Problems that could harm people: [SECURITY.md](SECURITY.md).
 - Run `blood check` and `blood test` after every change, and `scripts/check.sh` before merging.
 - [The mock OpenAI server](docs/reference/mock-openai.md) lets you try the whole app without a real key or a bill.
 - `build/latest/start.command` starts the latest version that passed every check, once `scripts/update-latest.sh` has made it. See [what to test by hand](docs/testing-by-hand.md).
