@@ -33,7 +33,7 @@ Status: 2026-12-28. The user has run the app on Arch Linux, with chat, harnesses
 | **`PATH`, started from the menu** | Test of the choice | The app asks the user's shell now, as on a Mac. Before, it had only the usual folders |
 | Shell for commands | Test on a Mac, reading | `/bin/sh`, which is `dash` on Ubuntu, so a command with `[[` fails there. Our own scripts have nothing that `dash` lacks. Terminals take your `SHELL` |
 | Ending commands and what they started | Reading for `/proc` | [Known gaps](../next.md) |
-| Terminals | Test on a Mac | Unknown on Linux |
+| Terminals | Test on Arch | The same as on a Mac |
 | Watching files | Test on a Mac | We look again from time to time and don't use inotify, so it has no limit to run into |
 | Exchanging a file while saving | Compiled | Uses `renameat2`. A disk that lacks it takes the slower way |
 | Socket | Test | In our folder, or in `/tmp` if that path is too long |
@@ -46,6 +46,12 @@ Status: 2026-12-28. The user has run the app on Arch Linux, with chat, harnesses
 **Look at these first:** whether a window opens, its title bar, the menu entry, a link, and a command that needs your `PATH`. The steps are in [testing by hand](../testing-by-hand.md#on-linux).
 
 **Repaired while reading:** links, the title bar on GNOME, `PATH` when started from the menu, and the script that builds the app.
+
+**Tests on Linux:** all of `scripts/check.sh` runs on Arch, and the tests that only macOS can pass skip themselves. They need `perl`, any `nc`, and an SSH server. A test may not rely on:
+
+- **`nc -U`,** which not every `nc` has. `Home.join_command` in `packages/e2e/home.blood` stands in for it.
+- **The user of this computer,** who may linger already (`loginctl`), or whose bash sets a title before each prompt.
+- **A full Unix socket that refuses.** Linux has whoever comes next wait.
 
 ## A sandbox for commands: a plan
 

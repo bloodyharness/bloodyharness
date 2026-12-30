@@ -48,11 +48,11 @@ answers() {
 
 echo "$(uname -srm), $(sed -n 's/^PRETTY_NAME="\(.*\)"/\1/p' /etc/os-release 2>/dev/null)"
 [ -z "$given" ] || try "the program from the Mac" answers "$given"
-for program in nc bash pgrep pkill ssh ssh-keygen /usr/sbin/sshd; do
+for program in nc perl bash pgrep pkill ssh ssh-keygen /usr/sbin/sshd; do
     command -v "$program" >/dev/null 2>&1 || missing="${missing:-} $program"
 done
 if [ -n "${missing:-}" ]; then
-    echo "Please install these first, usually with the packages openssh-server, netcat-openbsd and procps:$missing"
+    echo "Please install these first, usually with the packages openssh-server, netcat-openbsd, perl and procps:$missing"
     exit 1
 fi
 if ! command -v blood >/dev/null 2>&1; then

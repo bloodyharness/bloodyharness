@@ -84,6 +84,8 @@ Real API keys are used only by the lead, and only in the last wave. Builders use
 
 Use `footprint -f bytes PID`. `ps` misses most of what counts. The app and `connect` start the server with `MallocLargeCache=0`, so macOS takes back large freed blocks: 2 MB instead of up to 116 MB after five large outputs. Only Apple's source mentions this setting, not its manual. If it goes away, only the memory use changes. The server removes it from its own environment, so commands don't get it.
 
+**On Linux** the programs that we publish are static, and their C library gives back each large block at once: about 10 MB after five large outputs. One that `scripts/build.sh` builds uses the system's library, which keeps up to 50 MB. That isn't a leak: with `MALLOC_MMAP_THRESHOLD_=131072` it is 10 MB too, and the test sets that.
+
 ## When something odd happens
 
 - **"cannot read safe package tree … run blood pkg fetch":** a package is missing from Blood's cache in `~/.cache/blood`. It happened once, on 2026-12-25, to all packages fetched that morning, and we don't know why. Run `blood pkg fetch` in the project. The checksums in `package.lock` make sure that the files are the same.
