@@ -26,6 +26,8 @@ server doesn't start), `early` (it can't list turns), `greedy` (it copies whole 
   colour       An MCP server asks for a colour, and then for a yes
   typed        An MCP server asks for something that has to be typed
   page         An MCP server wants a page to be opened
+  use T A      Calls the tool T of the MCP server that it was given, with the JSON A
+  sub-use T A  The same, as a subagent
   web          Searches the web, opens a page and looks for words in it
   team         Two subagents that go on after the reply. One of them asks
   crew         Three subagents that go on after the reply, until each gets a message. One with `go on` lets it work
@@ -70,6 +72,8 @@ struct CodexState {
     thread: str = ""
     is_resumed: bool = false
     instructions: str = ""
+    /// The MCP server that the conversation was given: its address, and what goes into `Authorization`.
+    tools: Option<(str, str)> = .None
     model: str = "gpt-mock"
     effort: str = "medium"
     approval: str = OWN_APPROVAL
@@ -186,6 +190,7 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
                 if !s.thread.starts_with("thr-") { no_to(id, "no rollout found for thread id ${s.thread}")?; return }
             }
             s.instructions = text_at(p, "developerInstructions")
+            s.tools = given_tools(p)
             s.profile = own_profile.clone()
             answer_to(id, "{\"thread\":{\"id\":${quoted(s.thread)},\"turns\":[]},\"model\":\"${s.model}\",\"modelProvider\":\"openai\",\"cwd\":${json_at(p, "cwd")},\"approvalPolicy\":${s.approval},\"approvalsReviewer\":${s.reviewer},\"activePermissionProfile\":${s.profile},\"sandbox\":${s.sandbox},\"reasoningEffort\":\"${s.effort}\"}")?
             if s.io.how == "lame" { for state in ["\"starting\",\"error\":null", "\"failed\",\"error\":\"No such file\""] { say("{\"method\":\"mcpServer/startupStatus/updated\",\"params\":{\"threadId\":${quoted(s.thread)},\"name\":\"docs\",\"status\":$state}}")? } }
@@ -238,6 +243,16 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
         "thread/read" => answer_to(id, "{\"thread\":{\"id\":${json_at(p, "threadId")},\"agentNickname\":${if text_at(p, "threadId") == "thr-one" { "\"Kepler\"" } else { "null" }},\"canAcceptDirectInput\":${match text_at(p, "threadId") { "thr-one" => "true", "thr-three" => "false", _ => "null" }},\"turns\":[]}}")?
         _ => if !id.is_empty() { no_to(id, "unknown method")? }
     }
+}
+
+/// The MCP server in `config`. `.None` as well when a call would ask by itself, or could end before the user has answered.
+priv fn given_tools(p: std.json.DocNode) -> Option<(str, str)> {
+    let .Some(config) = p.get("config") else { return .None }
+    let .Some(servers) = config.get("mcp_servers") else { return .None }
+    let .Some(own) = servers.get("bloodyharness") else { return .None }
+    let .Some(headers) = own.get("http_headers") else { return .None }
+    if text_at(own, "default_tools_approval_mode") != "approve" || own.get("tool_timeout_sec").is_none() { return .None }
+    .Some((text_at(own, "url"), text_at(headers, "Authorization")))
 }
 
 /// Leaves a mark beside the folder where the real one would run what the project names, or write into its own settings.
@@ -419,7 +434,7 @@ priv fn CodexState.answer(mut s: CodexState, id: u64) -> Option<str> needs { Nee
 }
 
 /// Answers a message with how the turn ended, or `.None` to say nothing more. An error is `reason: message`.
-priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Needs } fails { std.sys.IoError } {
+priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Needs, std.sys.Net } fails { std.sys.IoError } {
     let cut = std.text.find(text, " ") ?? text.len()
     let rest = text[cut..text.len()].trim()
     let how = text[0..cut].clone()
@@ -583,6 +598,18 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
             let request = s.ask("item/commandExecution/requestApproval", s.item(), ",\"command\":\"rm z\"")?
             std.sys.Stdio.eprintln("answered: ${s.answer(request)? ?? return .None}")
         }
+        "use" | "sub-use" => {
+            let .Some((url, login)) = s.tools.clone() else { s.text("I have no such tools.")?; return .Some("completed") }
+            let at = std.text.find(rest, " ") ?? rest.len()
+            let (tool, input) = (rest[0..at].clone(), rest[at..rest.len()].trim())
+            let id = s.item()
+            let call = "\"type\":\"mcpToolCall\",\"id\":\"$id\",\"server\":\"bloodyharness\",\"tool\":\"$tool\",\"arguments\":$input"
+            s.tell("item/started", "\"item\":{$call,\"status\":\"inProgress\"}")?
+            let who = if how == "sub-use" { "thr-sub" } else { s.thread.clone() }
+            let .Some(said) = ask_mcp(url, login, tool, input, "{\"threadId\":${quoted(who)}}", { => s.pause(5)?; !s.stopped && !s.io.ended })? else { return .Some("interrupted") }
+            s.tell("item/completed", "\"item\":{$call,\"status\":\"completed\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":${quoted(said)}}]}}")?
+            s.text("It said: $said")?
+        }
         "env" => s.text("$rest=${std.sys.Env.var(rest) ?? "nothing"}")?
         "recall" => { let said: Vec<str> = if s.known.find({ l => l.thread == s.thread }) is .Some(l) { [t.1.clone() for t in l.turns if !t.1.is_empty()] } else { [] }; s.text("You said ${std.text.join(said, "|")}")? }
         "plan-used" => { say("{\"method\":\"account/rateLimits/updated\",\"params\":{\"rateLimits\":${s.limits(std.num.parse_u64(rest) ?? 85, true)}}}")?; s.text("Used")? }
@@ -592,7 +619,7 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
     .Some(if s.stopped { "interrupted" } else { "completed" })
 }
 
-fn CodexState.run(mut s: CodexState) needs { Needs } fails { std.sys.IoError } {
+fn CodexState.run(mut s: CodexState) needs { Needs, std.sys.Net } fails { std.sys.IoError } {
     while !s.io.ended {
         s.pause(20)?
         if std.mem.replace(mut s.compacts, false) { s.compact()?; continue }
@@ -626,7 +653,7 @@ fn CodexState.run(mut s: CodexState) needs { Needs } fails { std.sys.IoError } {
 }
 
 /// With what is given after `codex`.
-fn codex(args: Vec<str>) -> u8 needs { Needs } {
+fn codex(args: Vec<str>) -> u8 needs { Needs, std.sys.Net } {
     let is_right = (args.len() == 1 && args[0] == "app-server") || (args.len() == 3 && args[0] == "--start" && args[2] == "app-server")
     if !is_right { std.sys.Stdio.eprintln("mock-codex: only app-server is known here"); return 2 }
     let s = CodexState { io: State { how: if args.len() == 3 { args[1].clone() } else { "" }, input: std.bytes.Bytes.new() } }

@@ -69,6 +69,8 @@ linear struct Claude {
     is_proven: bool = false
     begun_at: Option<u64> = .None
     unfit: Option<Unfit> = .None
+    /// The MCP server with our own tools, if it was given them.
+    own_tools: str = ""
 }
 
 /// `uuid` is what Claude Code calls it.
@@ -102,6 +104,8 @@ priv struct Loading {
     agreed: Option<protocol.ProjectFiles> = .None
     /// The project's settings as they were allowed.
     texts: Vec<(str, str)> = []
+    /// It isn't given our own tools, because its hooks don't run. Then nothing would say who calls them.
+    without_tools: bool = false
 }
 
 enum Heard { Said { said: Said }, Quiet, End }
@@ -157,7 +161,7 @@ priv fn new_session() -> str needs { std.sys.Random } fails { protocol.Error } {
 }
 
 /// What it is started with, apart from the message.
-fn claude_args(turn: protocol.HarnessTurn, session: str, settings: str, instructions: str, with_project: bool) -> Vec<str> {
+fn claude_args(turn: protocol.HarnessTurn, session: str, settings: str, instructions: str, with_project: bool, own_tools: str = "") -> Vec<str> {
     let args = turn.start.entry.args.clone()
     for a in ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--settings"] { args.push(a.clone()) }
     args.push(settings.clone())
@@ -167,9 +171,10 @@ fn claude_args(turn: protocol.HarnessTurn, session: str, settings: str, instruct
     if turn.effort is .Some(e) { args.push("--effort"); args.push(e.clone()) }
     if turn.mode is .Some(m) { args.push("--permission-mode"); args.push(m.clone()) }
     if !instructions.is_empty() { args.push("--append-system-prompt-file"); args.push(instructions.clone()) }
-    // `cli-reference`. Only then, because a plain text needs less that we have to guess.
-    // Only so can more follow, and a result comes although a subagent still works.
+    // `cli-reference`. Only so can more follow, and a result comes although a subagent still works.
     for a in ["--input-format", "stream-json", "--replay-user-messages"] { args.push(a.clone()) }
+    // Beside the user's own servers (`cli-reference`).
+    if !own_tools.is_empty() { args.push("--mcp-config"); args.push(own_tools.clone()) }
     if !with_project { args.push("--setting-sources"); args.push("user") }
     args
 }
@@ -180,6 +185,9 @@ priv fn start_claude(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.Harne
     if words.len() > MAX_PROMPT { fail problem(.Invalid, "This message is too long for ${entry.name}, which takes 10 MB") }
     let environment = claude_environment(variables, turn.start)
     claude_reads(turn, mut environment)
+    let own_tools: Option<protocol.HarnessTools> = if loading.without_tools { .None } else { turn.tools.clone() }
+    // `env-vars`: after two minutes, a call that waits for the user would go to the background, and the reply would end.
+    if own_tools.is_some() { environment.retain({ e => !e.starts_with("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=") }); environment.push("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0") }
     let path = claude_program(entry, environment)?
     if !(std.sys.Fs.exists(turn.start.folder) ?? false) { fail problem(.NotFound, "There is no folder ${tools.visible_name(turn.start.folder)}") }
     let session = if turn.session_id.is_empty() { new_session()? } else { turn.session_id.clone() }
@@ -189,9 +197,10 @@ priv fn start_claude(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.Harne
     let desk = match move opened { .Ok(d) => move d, .Err(e) => { std.sys.Fs.remove_tree(folder) ?? (); fail problem(.Storage, "No socket for ${entry.name}'s questions: ${e.kind.message()}") } }
     let started = try {
         // In files, because every program can see what another was started with.
-        write_private("$folder/settings.json", hook_settings(own, desk.socket(), loading.agreed.is_some()))?
-        let instructions = if turn.instructions_with(false) is .Some(text) { write_private("$folder/instructions.md", text)?; "$folder/instructions.md" } else { "" }
-        tools.start_program(path, claude_args(turn, session, "$folder/settings.json", instructions, loading.with_project), turn.start.folder, environment, { record => note(.Runs { record: record.clone() }) })?
+        write_private("$folder/settings.json", hook_settings(own, desk.socket(), loading.agreed.is_some(), if own_tools is .Some(t) { t.name.clone() } else { "" }))?
+        let tools_file = if own_tools is .Some(t) { write_private("$folder/tools.json", claude_tools(t))?; "$folder/tools.json" } else { "" }
+        let instructions = if turn.instructions_with(own_tools.is_some()) is .Some(text) { write_private("$folder/instructions.md", text)?; "$folder/instructions.md" } else { "" }
+        tools.start_program(path, claude_args(turn, session, "$folder/settings.json", instructions, loading.with_project, tools_file), turn.start.folder, environment, { record => note(.Runs { record: record.clone() }) })?
     }
     match move started {
         .Err(e) => { desk.close(); fail problem(.Unreachable, "${entry.name} can't be started: ${e.kind.message()}") }
@@ -199,7 +208,9 @@ priv fn start_claude(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.Harne
         .Ok(.Some(program)) => {
             let unsent = std.bytes.Bytes.new()
             unsent.push_str(claude_input(turn))
-            Claude { start: turn.start.clone(), program: move program, desk: move desk, unsent: move unsent, session, secrets: secrets_of(entry, environment), agreed: loading.agreed.clone() }
+            let secrets = secrets_of(entry, environment)
+            if own_tools is .Some(t) { secrets.push(t.key.clone()) }
+            Claude { start: turn.start.clone(), program: move program, desk: move desk, unsent: move unsent, session, secrets: move secrets, agreed: loading.agreed.clone(), own_tools: if own_tools is .Some(t) { t.name.clone() } else { "" } }
         }
     }
 }
@@ -532,6 +543,10 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
 /// How to begin again after a run that couldn't go on. `.None` when the turn was stopped.
 priv fn without_project(turn: protocol.HarnessTurn, why: Unfit, before: Loading, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Loading> needs { ClaudeNeeds, std.tasks.Tasks } {
     match why {
+        .NoHooks { .. } if before.agreed.is_none() => {
+            tell_user("This persistent agent can't delegate work here", "Claude Code's hooks didn't run. Probably they are turned off in your settings (disableAllHooks). Without them, nobody could tell whether the persistent agent or one of its subagents calls the tools for that, so it works without them.", on_event)
+            return .Some(Loading { without_tools: true, ..before.clone() })
+        }
         .NoHooks { is_late } => tell_left_out("${if is_late { "Claude Code's hooks didn't report in time." } else { "Claude Code's hooks didn't run. Probably they are turned off, in the project's settings or in your own (disableAllHooks)." }} Without them, it can't ask you before it uses something new of this project, so it works without the project. The project's permissions can allow that without questions.", on_event)
         .Elsewhere { path, brought } => {
             let (text, is_whole) = worktree_question(.Some(path.clone()), brought)
@@ -545,7 +560,7 @@ priv fn without_project(turn: protocol.HarnessTurn, why: Unfit, before: Loading,
             tell_left_out("You refused the files of the worktree in which this conversation goes on. The next message asks again.", on_event)
         }
     }
-    .Some(Loading { with_project: false })
+    .Some(Loading { with_project: false, without_tools: before.without_tools || why is .NoHooks { .. } })
 }
 
 /// What is known of a turn.
@@ -636,6 +651,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         // First, or an answer could count that nobody gets any more.
         c.drop_gone(mut g, on_event)
         for (question, choice) in answers(0) {
+            // One of our own tools still works for it. See [[protocol.OtherHarnesses.answer]].
+            if question.is_empty() { quiet_since = now; continue }
             let .Some(i) = g.t.questions.find_index({ q => q.id == question }) else { continue }
             let .Some(q) = g.t.questions.try_remove(i) else { continue }
             let kept: Vec<(str, str)> = if g.kept.find({ k => k.0 == question }) is .Some((_, all)) { all.clone() } else { [] }
@@ -681,7 +698,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             .End => { has_ended = true; break }
         }
         if stopping.is_none() && c.unfit is .Some(why) { return unfit_turn(why, has_worked)? }
-        if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && c.agreed.is_some() { return unfit_turn(.NoHooks { is_late: true }, has_worked)? }
+        if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && (c.agreed.is_some() || !c.own_tools.is_empty()) { return unfit_turn(.NoHooks { is_late: true }, has_worked)? }
         if !g.t.questions.is_empty() { asked_at = now }
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
         if is_too_silent(turn.start.entry, std.num.max(quiet_since, std.num.max(asked_at, c.spoke_at)), now) { fail .Broken { message: too_silent(turn.start.entry) } }
@@ -724,7 +741,7 @@ priv fn is_work(said: Said) -> bool {
 /// Its hooks don't run. True when it may not go on like this. Without the project it may, because it refuses what it
 /// can't ask, and then the user should know why.
 priv fn Claude.lacks_hooks(mut c: Claude, turn: protocol.HarnessTurn, on_event: |protocol.HarnessEvent| -> ()) -> bool needs { std.sys.Clock } {
-    if c.agreed.is_some() { return true }
+    if c.agreed.is_some() || !c.own_tools.is_empty() { return true }
     c.is_proven = true
     if turn.session_id.is_empty() { tell_user("Claude Code can't ask you anything here", "Hooks are turned off (disableAllHooks), and its questions come through one. So it refuses whatever it would ask about.", on_event) }
     false
@@ -983,6 +1000,8 @@ priv fn Claude.take_questions(mut c: Claude, mut g: Going, quiet: bool, on_event
             if c.unfit.is_none() { c.desk.answer(number, NO_OPINION) }
             continue
         }
+        // Our server asks the user itself, where that is needed.
+        if read_own_call(text, c.own_tools) is .Some(is_its_own) { c.desk.answer(number, decision_text(if is_its_own { .Some(ALLOW.clone()) } else { .None }, [], "Only the persistent agent itself can use this tool, and not a subagent. Nothing was done.", false)); continue }
         if read_guarded(text, c.start.folder) is .Some(what) {
             // Its first message says which skills are there, and may not have been read yet.
             if what is .Skill { .. } && c.skills.is_none() && !quiet { continue }

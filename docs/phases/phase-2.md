@@ -42,7 +42,8 @@ Use the same app with servers on other machines: on your network, in the cloud, 
 pub struct SavedServer { pub id: str, pub name: str, pub reach: Reach }
 pub enum Reach {
     Here,
-    /// `host` and each jump are what you would type after `ssh`: a name from your SSH config, or `user@host`.
+    /// `host` and each jump are what you would type after `ssh`: a name from your SSH config, `user@host`,
+    /// `user@host:2222`, `ssh://user@host:2222`, or an IPv6 address such as `[::1]:2222`.
     Ssh { host: str, jumps: Vec<str> },
     /// Any program whose input and output lead to a server, such as a cloud tool. For containers, see containers.md.
     Command { program: str, args: Vec<str> },

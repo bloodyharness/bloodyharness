@@ -10,9 +10,11 @@ Status: accepted, 2026-12-30.
 
 **Who gets in:**
 
-- **A key for each thread,** of 32 random bytes, in the header `Authorization`. It is never in an address, a file or a log, and it is gone when the server ends.
+- **A key for each thread,** of 32 random bytes, in the header `Authorization`. It is never in an address, in a program's arguments or in a log, and it is gone when the server ends. Claude Code takes it only from a file: that one lies in the turn's folder, which only the user can open, and goes with the turn.
 - **The key alone does nothing.** A call counts only while the harness writes a reply in that thread, and only if the project is a persistent agent at that moment.
-- **Only the persistent agent's own conversation.** OpenCode says which session calls (`_meta`, `ai.opencode/sessionID`). A subagent is refused.
+- **Only the persistent agent's own conversation.** A subagent is refused:
+  - OpenCode says which session calls (`_meta`, `ai.opencode/sessionID`), and so does Codex (`threadId`). A subagent has another one.
+  - Claude Code tells our server nothing about it that is documented. But a `PreToolUse` hook of ours hears of each call first, with `agent_id` if it is a subagent's, and refuses that. Without working hooks it gets no tools at all.
 - **The server's own socket stays as it was.** It still [refuses programs that a tool started](../phases/harnesses.md#the-server). This door knows the tools for persistent agents and nothing else: no settings, no threads, no commands.
 
 **What it costs:**

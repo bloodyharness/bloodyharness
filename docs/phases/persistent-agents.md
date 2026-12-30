@@ -159,10 +159,12 @@ They get the same tools, from an MCP server that our server is itself ([decision
 | OpenCode, through its own server | Tools as any other, called `bloodyharness_delegate_task` and so on |
 | OpenCode through ACP | Only inside its Code Mode, a tool called `execute`. ACP has no way to say otherwise. OpenCode can ask before `execute` too, so there can be one more question. Its own server is the better way for persistent agents |
 | Others through ACP | If they say that they take MCP servers with an address. Not tried |
-| Claude Code and Codex | Not given to them yet. They work as those in the next row |
+| Claude Code | From version 2.1.295 on, as for every use of it here, with its hooks on. Beside the user's own servers. When the user turned hooks off (`disableAllHooks`), it has no tools and the thread says why |
+| Codex | Beside the user's own servers |
 | Those that don't | No tools. The persistent agent is told so, and says in its last message what should be delegated. It can still be given tasks, and the user can pass its report back |
 
-- **Subagents** of OpenCode can't use them, because they would speak for the persistent agent.
+- **Subagents** of OpenCode, Claude Code and Codex can't use them, because they would speak for the persistent agent. Those of other harnesses through ACP can't be told apart.
+- **The harness itself doesn't ask** about these tools, also not in a mode that asks about everything. Our server asks, and only the user's click passes anything on.
 - **While the user thinks about a question,** the call waits, and the reply isn't taken for a silent one.
 - **The rules for persistent agents** go along as instructions, where the harness takes any.
 
@@ -340,7 +342,6 @@ The user makes or connects a repository on the persistent agent's page. From the
 
 ## Not built
 
-- **Our tools for persistent agents on Claude Code and Codex.** Both take MCP servers. A subagent of theirs must not be able to speak for the persistent agent, as with OpenCode.
 - **Persistent agents with `run` that are still kept to their list.** That needs a sandbox that also closes reading, on both systems.
 - **Later:** the chain of tasks as a tree with its cost, several tasks at once in a project, tasks to a persistent agent on another machine, sharing a persistent agent. Servers of different machines don't know each other ([one list](one-list.md#what-stays)).
 
@@ -361,13 +362,14 @@ Tested with pretend models (`packages/server/persistent_agents_tests.blood`, `de
 - [x] A persistent agent finds its earlier tasks and has one go on. It can't take one of another persistent agent, or one that is at work.
 - [x] A command that is really the name of one of these tools isn't run (`delegating_tests.blood`).
 - [x] A persistent agent on a harness delegates work, asks the user and hears the report once it is passed on (`persistent_agent_door_tests.blood`, and with the pretend OpenCode in `packages/e2e/opencode_server_tests.blood`).
-- [x] A persistent agent runs on Claude Code and on Codex, and is told that it has no tools to delegate work (`packages/e2e/claude_tests.blood` and `codex_tests.blood`, with the pretend programs). A task can go to any harness (`delegating_tests.blood`).
+- [x] The same on Claude Code and on Codex, where a subagent is refused. With its hooks turned off, Claude Code gets no tools and is told so (`packages/e2e/claude_tests.blood` and `codex_tests.blood`, with the pretend programs). A task can go to any harness (`delegating_tests.blood`).
+- [x] The same two tests passed once with the real Claude Code 2.1.358 and Codex 0.180.0 in place of the pretend ones, on 2026-12-30, on Linux, with a pretend model, without a login and without a network. That isn't part of the tests in the repository.
 - [x] The real OpenCode 2.6.7 calls these tools, through its own server and through ACP, with a pretend model (`packages/e2e/opencode_tests.blood`).
 
 Still to do by hand, with a real model:
 
 - [ ] A persistent agent with commands turned on still calls `delegate_task` as a tool.
-- [ ] A persistent agent on OpenCode delegates work, and gets the report after a click.
+- [ ] A persistent agent on OpenCode, on Claude Code and on Codex delegates work, and gets the report after a click.
 - [ ] Asked for more on something it delegated before, a persistent agent finds that thread and has it go on.
 - [ ] After a restart of the app and the server, a new thread knows from its files what the last one did.
 - [ ] The [example](#an-example) runs from the business plan to changed code in a project. Each step waits for a click.

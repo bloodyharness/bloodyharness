@@ -181,6 +181,12 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 - In a worktree of a bare repository that says so only in `config.worktree`, the project can only be refused.
 - What it leaves running with `&` is found by looking at the processes. An MCP server that ends slowly could be named too.
 
+**For a persistent agent,** `--mcp-config` names a file in the turn's folder with [our tools for persistent agents](persistent-agents.md#persistent-agents-on-a-harness), beside the user's own servers (`mcp`). Tried with the real 2.1.358, without a login and with a pretend model:
+
+- A `PreToolUse` hook for `mcp__bloodyharness__.*` allows the persistent agent's own calls, because our server asks the user itself. It refuses those with an `agent_id`, which are a subagent's, also in `bypassPermissions`.
+- Without hooks, a subagent could get through in that mode. So if ours don't [prove themselves](#how-we-connect), the run begins again without the tools.
+- A call waits for the user as long as it takes. That needs `timeout` for the server, and `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=0`, or it would go to the background after two minutes.
+
 **"Never asks"** answers yes to each question that arrives. It never chooses to remember something. It doesn't answer whether to use [what the project brings](#what-a-project-can-make-them-run). What the user's own rules forbid stays forbidden. We never pass `bypassPermissions` by ourselves. It is one of Claude Code's own modes, for the user to choose.
 
 **Test costs nothing:** it looks for the program, and runs `claude --version` and `claude auth status` (`cli-reference`). Of the second we use only whether it is logged in. "Answers" says "not tried, because it would use your plan". There is no command that lists models, so the names of `model-config` are offered, and others can be typed. Nothing in our app sends Claude Code anything but the user's own messages, so nothing else can cost.
@@ -454,6 +460,7 @@ Not tried, as the box doesn't let Codex's own sandbox begin: a command that succ
 - A form of the server itself comes the same way. The user answers it field by field, with a choice or [a text](#typed-answers). A form with a field that we can't show gets a no, and the card names the field. Under "Never asks" every form gets a no, because a choice of ours would be made up.
 - "Work in the project" together with Codex's own "never" refuses such a tool without a question.
 - A server that doesn't start is reported again with each message. We show one card for it.
+- **For a persistent agent,** `config.mcp_servers.bloodyharness` in `thread/start`, `thread/resume` and `thread/fork` gives it [our tools for persistent agents](persistent-agents.md#persistent-agents-on-a-harness), beside the user's own servers. Tried with the real 0.180.0, without a login and with a pretend model: with `default_tools_approval_mode: "approve"` Codex asks nothing about them, each call says which thread makes it (`_meta`, `threadId`), and the key gets into none of Codex's files. An open conversation takes no other tools, so when they change, the program starts anew.
 
 **Subagents:**
 

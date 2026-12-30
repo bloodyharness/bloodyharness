@@ -6,7 +6,7 @@ Status: proposed, 2026-12-25. Changed on 2026-12-26: the app may ask for passwor
 
 **Why.** `ssh` already handles keys, agents, jumps and company setups. We would have to write and secure all of that ourselves. At first the app never asked, so machines with a password had to be set up in a terminal. The user asked to change that.
 
-**What stays.** Keys and agents come first. A machine that needs no answer works as before. A changed host key is refused, with no way around it in the app.
+**What stays.** Keys and agents come first. A machine that needs no answer works as before. A changed host key is refused, with no way around it in the app. An address can name a port, such as `me@box:2222` or `ssh://me@box:2222`: we pass it to `ssh` with `-p`, and when none is named the user's SSH config still decides.
 
 **Three kinds of machines.** Some work through the user's SSH config or agent, some want a certain key file such as a `.pem`, and some want a password. The user doesn't have to know which it is: the test finds out and asks for what is missing. Of a key file we save only the path.
 
