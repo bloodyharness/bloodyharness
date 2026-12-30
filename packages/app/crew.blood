@@ -25,9 +25,21 @@ pub struct CrewMember {
     pub words: AgentWords
     /// Its own newest call. Empty as long as it has made none.
     pub doing: str = ""
-    /// One of its calls waits for the user's answer.
-    pub asks: bool = false
+    /// The call of its own, or of a subagent of its own, that waits for the user's answer.
+    pub asks: str = ""
+    /// The card that holds this one's, if another subagent started it.
+    pub within: str = ""
 }
+
+/// How calls belong together: which subagent one starts, and which one makes it. Both are empty for most.
+struct Tie { mark: u64 = 0, starts: str = "", by: str = "" }
+
+/// Which cards hold the calls of subagents, all by their part. A subagent of a subagent is in the card of the outermost
+/// one, and so is what it does.
+struct Folds { owner: Map<u64, u64> = Map.new(), calls: Map<u64, Vec<u64>> = Map.new() }
+
+/// More of a subagent's calls are shown only when the user asks for them.
+const MOST_INNER: u64 = 6
 
 /// What a call of the reply has to do with subagents, read from its arguments only once.
 struct CrewCall { mark: u64, agent: Option<AgentWords> = .None, by: str = "", doing: str = "" }
@@ -38,6 +50,37 @@ priv const MOST_ABOUT: u64 = 200
 priv fn json_words(n: std.json.Value, names: Vec<str>) -> str {
     for name in names { if n.get_view(name) is .Some(v) && v.as_str_view() is .Some(t) && !t.trim().is_empty() { return t.trim() } }
     ""
+}
+
+/// Of each part of a message. Arguments are read only once. Empty when there is nothing to know.
+fn ties_of(m: protocol.Message, known: Vec<Tie>) -> Vec<Tie> {
+    let out: Vec<Tie> = []
+    for i in 0..m.parts.len() {
+        let .ToolCall { tool, arguments, .. } = m.parts[i].body else { continue }
+        if tool != protocol.HARNESS_TOOL { continue }
+        while out.len() < i { out.push(Tie {}) }
+        let mark = std.hash.wyhash(std.bytes.of_str(arguments), 0)
+        if i < known.len() && known[i].mark == mark { out.push(known[i].clone()); continue }
+        let c = protocol.harness_call(arguments)
+        out.push(Tie { mark, starts: c.starts.clone(), by: c.by.clone() })
+    }
+    out
+}
+
+/// A call belongs to the newest card before it that started its subagent. One that nobody started stays by itself.
+fn folds_of(ties: Vec<Tie>) -> Folds {
+    let f = Folds {}
+    let newest: Map<str, u64> = Map.new()
+    for i in 0..ties.len() {
+        if !ties[i].by.is_empty() && newest.lookup(ties[i].by) is .Some(card) {
+            let owner = f.owner.lookup(card) ?? card
+            f.owner.insert(i, owner)
+            if !f.calls.contains(owner) { f.calls.insert(owner, []) }
+            let _ = f.calls.modify(owner, { mut c => c.push(i) })
+        }
+        if !ties[i].starts.is_empty() { newest.insert(ties[i].starts.clone(), i) }
+    }
+    f
 }
 
 /// The value of `key` in lines such as `key: value`, which is how some adapters pass on what a call was made with. It ends
@@ -78,6 +121,9 @@ fn crew_subject(c: protocol.HarnessCall) -> str {
     if who.ends_with(":") { who = who[0..who.len() - 1].clone() }
     "${told(who, MOST_NAME + 20)} · ${harness_subject(protocol.HarnessCall { title: own, ..c.clone() })}"
 }
+
+/// The same without who made it, for its line in the card of that one.
+fn inner_subject(arguments: str) -> str { let c = protocol.harness_call(arguments); harness_subject(protocol.HarnessCall { title: own_title(c), ..c.clone() }) }
 
 /// `.None` for a call that starts no subagent.
 fn agent_words(c: protocol.HarnessCall) -> Option<AgentWords> {
@@ -129,6 +175,9 @@ pub fn Cards.member(c: Cards, id: str) -> Option<view CrewMember> {
 fn State.follow_crew(mut s: State) {
     let crew: Vec<CrewMember> = []
     let known = std.mem.replace(mut s.cards.crew_calls, Map.new())
+    s.cards.told_by_cards = Set.new()
+    // By key, the newest card and the one that holds it.
+    let cards: Map<str, (str, str)> = Map.new()
     if s.thread is .Some(t) && !t.messages.is_empty() && t.messages[t.messages.len() - 1].status == protocol.MessageStatus.Streaming {
         let m = t.messages[t.messages.len() - 1]
         let ended: Set<str> = Set.new()
@@ -143,17 +192,22 @@ fn State.follow_crew(mut s: State) {
                 CrewCall { mark, agent: agent.clone(), by: call.by.clone(), doing: if call.by.is_empty() { "" } else if agent is .Some(w) { "Starts ${w.who()}" } else { harness_subject(protocol.HarnessCall { title: own_title(call), ..call.clone() }) } }
             }
             let is_over = state == protocol.ToolState.Finished || ended.contains(id)
+            let within = ""
+            if !c.by.is_empty() && cards.lookup(c.by) is .Some((card, outer)) { within = if outer.is_empty() { card } else { outer } }
+            if c.agent.is_some() || !within.is_empty() { let _ = s.cards.told_by_cards.insert(id.clone()) }
             if !c.by.is_empty() {
                 // One that is told more has a card for each time, and it works on the newest.
                 for back in 0..crew.len() {
                     let i = crew.len() - 1 - back
                     if crew[i].words.key != c.by { continue }
                     crew[i].doing = c.doing.clone()
-                    if state == protocol.ToolState.Waiting { crew[i].asks = true }
+                    if state == protocol.ToolState.Waiting { crew[i].asks = id.clone() }
                     break
                 }
+                if state == protocol.ToolState.Waiting { for x in mut crew { if x.id == within { x.asks = id.clone() } } }
             }
-            if c.agent is .Some(w) && !is_over && state == protocol.ToolState.Running { crew.push(CrewMember { id: id.clone(), words: w.clone() }) }
+            if c.agent is .Some(w) && !w.key.is_empty() { cards.insert(w.key.clone(), (id.clone(), within.clone())) }
+            if c.agent is .Some(w) && !is_over && state == protocol.ToolState.Running { crew.push(CrewMember { id: id.clone(), words: w.clone(), within }) }
             s.cards.crew_calls.insert(id.clone(), move c)
         }
     }
@@ -187,6 +241,12 @@ fn Builder.agent(mut f: Builder, c: CardView, m: protocol.Message, mut b: Segmen
         f.words("Its task", .Small, .Muted, mut fonts)
         if task.len() <= SHORT_TASK { f.words(task, .Small, .Normal, mut fonts) } else { f.pane(task, .Input, std.num.clamp((room / fonts.sizes.line_h(.Code) / 3.0).to_u64(), 4, 12), mut fonts) }
     }
+    if !b.inner.is_empty() {
+        f.words(if b.state == .Running { "What it does" } else { "What it did" }, .Small, .Muted, mut fonts)
+        let last = b.inner[b.inner.len() - 1]
+        let lead = if b.earlier > 0 || c.all_calls { fonts.sizes.room(24.0) + 4.0 } else { 0.0 }
+        f.items.push(FaceItem { kind: .Inner { lead }, height: lead + last.y + last.height + GAP })
+    }
     let said = text_in(c, m, b, .Output).to_owned()
     if b.state == .Running { f.words("It hasn't reported yet.", .Small, .Muted, mut fonts) }
     else if said.trim().is_empty() { f.words("It reported nothing.", .Small, .Muted, mut fonts) }
@@ -206,10 +266,72 @@ fn Builder.agent(mut f: Builder, c: CardView, m: protocol.Message, mut b: Segmen
     if !task.is_empty() || !said.is_empty() { f.items.push(FaceItem { kind: .Tools { undo: false }, height: fonts.sizes.room(28.0) + GAP }) }
 }
 
+/// Lays out the calls that a subagent made, from top to bottom, the newest last. `parts` are all of them.
+fn Segment.lay_out_inner(mut b: Segment, m: protocol.Message, cards: Cards, parts: Vec<u64>, ties: Vec<Tie>, results: Map<str, u64>, width: f32, room: f32, mut fonts: Fonts, fits: bool) {
+    let known = std.mem.take(mut b.inner)
+    known.retain({ x => x.kind == SegmentKind.Card })
+    known.reverse()
+    b.earlier = 0
+    if !cards.shows_call(b.id) { return }
+    let streaming = m.status == protocol.MessageStatus.Streaming
+    let listed = parts.filter({ i => !stands_out(m, cards, i, results) })
+    let all = cards.view_of(b.id) is .Some(c) && c.all_calls
+    let across = std.num.max(width - FACE_PAD * 2.0, 24.0)
+    let y: f32 = 0.0
+    for n in 0..listed.len() {
+        let i = listed[n]
+        let .ToolCall { id, tool, arguments, .. } = m.parts[i].body else { continue }
+        // What the user reads stays, and who still works.
+        if !all && listed.len() > MOST_INNER + 1 && n + MOST_INNER < listed.len() && !cards.is_chosen(id) && cards.member(id).is_none() { b.earlier += 1; continue }
+        let x = next_known(mut known, .Card, id, i)
+        if x.words.tool.is_empty() || x.arguments_mark != ties[i].mark {
+            x.words = CallWords.of(tool, arguments)
+            x.arguments_mark = ties[i].mark
+            // The card says who it is. Those of a subagent of its own keep that.
+            if ties[i].by == b.words.key() { x.words.subject = inner_subject(arguments) }
+        }
+        x.state = call_state(m, i, results)
+        x.result = results.lookup(id)
+        x.hears = if streaming && cards.tells_subagents { x.words.hears } else { .Nothing }
+        x.lay_out_face(m, cards, across, room, mut fonts, fits)
+        x.y = y
+        y += x.height + 4.0
+        let made = made_by(m, x, across, fonts.sizes)
+        b.inner.push(move x)
+        if move made is .Some(p) { p.y = y + 2.0; y += p.height + 10.0; b.inner.push(move p) }
+    }
+}
+
+priv fn CallWords.key(w: CallWords) -> str { if w.agent is .Some(a) { a.key.clone() } else { "" } }
+
+/// How far a harness's call is, whose calls run beside each other.
+priv fn call_state(m: protocol.Message, i: u64, results: Map<str, u64>) -> CallState {
+    let .ToolCall { id, state, .. } = m.parts[i].body else { return .Done }
+    let outcome: Option<protocol.ToolOutcome> = if results.lookup(id) is .Some(at) && m.parts[at].body is .ToolResult { outcome, .. } { .Some(outcome) } else { .None }
+    state_of_call(state, outcome, m.status == .Streaming, true)
+}
+
+/// A call that has to be in plain sight in the conversation, whoever makes it: one that asks the user, or that did and
+/// that someone else answered.
+fn stands_out(m: protocol.Message, cards: Cards, i: u64, results: Map<str, u64>) -> bool {
+    let .ToolCall { id, .. } = m.parts[i].body else { return false }
+    call_state(m, i, results) == .Asking || (cards.view_of(id) is .Some(c) && c.elsewhere)
+}
+
+/// How far below the card's top the card of `id` is, which it holds.
+fn Segment.down_to(b: Segment, id: str) -> Option<f32> {
+    let .Some(x) = b.inner.find({ x => x.id == id }) else { return .None }
+    // Not in reach of the head's exact height, which only its sizes know.
+    let below: f32 = 0.0
+    let lead: Option<f32> = .None
+    for i in b.face { if i.kind is .Inner { lead: l } { lead = .Some(l) }; if lead.is_some() { below += i.height } }
+    .Some(b.height - below + (lead ?? 0.0) + x.y)
+}
+
 /// How long it has worked, or how it ended.
 priv fn agent_state(s: State, b: Segment) -> str {
     if b.state != .Running { return state_words(s, b) }
-    if s.cards.member(b.id) is .Some(x) && x.asks { return "Asks you" }
+    if s.cards.member(b.id) is .Some(x) && !x.asks.is_empty() { return "Asks you" }
     let ran = running_for(s, b.id)
     if ran.is_empty() { "Working" } else { "Working $ran" }
 }
@@ -230,8 +352,12 @@ fn draw_agent_head(s: State, at: Spot, b: Segment, open: bool, can_tell: bool, s
     v.row("head", ui.Box { h: .Fixed { pt: b.head_height(look.sizes) }, gap: 8.0, align: .Center, style }) { mut v =>
         let tile = if works { TILE } else { sign }
         v.row("tile", ui.Box { w: .Fixed { pt: tile }, h: .Fixed { pt: tile }, align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, bg: .Some(if works { ui.Color.over_srgb(look.c.bg, color, 0.18) } else { ui.Color.clear() }) }) }) { mut v => draw_icon(mut v, "icon", .Agent, if works { 17.0 } else { sign }, if works { color } else { look.c.muted }) }
-        let aside = if works { 0.0 } else { look.small.width(state) + 8.0 }
-        let room = std.num.max(at.width - FACE_PAD * 2.0 - tile - sign - 24.0 - aside - if can_tell { tell_button_width(look) } else { 0.0 }, 24.0)
+        let count = if b.calls.all == 0 { "" } else if b.calls.all == 1 { "1 call" } else { "${b.calls.all} calls" }
+        let most = at.width - FACE_PAD * 2.0 - tile - sign - 24.0 - if can_tell { tell_button_width(look) } else { 0.0 }
+        // Who it is matters more.
+        let ends = if count.is_empty() || most - look.small.width("$count · $state") < 160.0 { state.clone() } else { "$count · $state" }
+        let aside = if works { 0.0 } else { look.small.width(ends) + 8.0 }
+        let room = std.num.max(most - aside, 24.0)
         let ink = if works { look.c.text } else { look.c.muted }
         v.col("words", ui.Box { w: .Fill }) { mut v =>
             v.row("first", ui.Box { h: .Fixed { pt: look.small.line_h }, gap: 8.0, align: .Center }) { mut v =>
@@ -246,13 +372,21 @@ fn draw_agent_head(s: State, at: Spot, b: Segment, open: bool, can_tell: bool, s
                 v.row("second", ui.Box { h: .Fixed { pt: look.small.line_h + 2.0 }, gap: 6.0, align: .Center }) { mut v =>
                     dot(mut v, "dot", color, pulse(s.now_ms))
                     let said = look.small.fit(state, room - 13.0)
-                    v.text_box("state", said, .Hug, .Fixed { pt: look.small.line_h }, v.style(ui.Style { font: look.small.font, color: .Some(color) }))
+                    let place: Option<f32> = if s.cards.member(b.id) is .Some(x) && at.questions.find({ q => q.0 == x.asks }) is .Some((_, y)) { .Some(y) } else { .None }
+                    if place is .Some(y) {
+                        v.button_box("state", "Asks you. Show it", .Hug, .Fixed { pt: look.small.line_h }, v.style(ui.Style { font: look.small.font, color: .Some(color), hover_color: .Some(look.c.text), pad: ui.Insets.xy(0.0, 0.0), bg: .Some(ui.Color.clear()) }), .ScrollTo { to: .At { message: at.index, offset: y - 10.0 } })
+                        said = "Asks you. Show it"
+                    } else { v.text_box("state", said, .Hug, .Fixed { pt: look.small.line_h }, v.style(ui.Style { font: look.small.font, color: .Some(color) })) }
                     let left = room - 13.0 - look.small.width(said) - 14.0
+                    if !count.is_empty() && left > look.small.width(count) {
+                        v.text_box("count", count, .Hug, .Fixed { pt: look.small.line_h }, v.style(ui.Style { font: look.small.font, color: .Some(look.c.muted) }))
+                        left -= look.small.width(count) + 8.0
+                    }
                     if !doing.is_empty() && left > 40.0 { line(mut v, "doing", straight(look.small.fit(doing, left)), look.small.font, look.c.muted, look.small.line_h) }
                 }
             }
         }
-        if !works { v.text("state", state, v.style(ui.Style { font: look.small.font, color: .Some(color) })) }
+        if !works { v.text("state", ends, v.style(ui.Style { font: look.small.font, color: .Some(color) })) }
         if can_tell { draw_tell_button(at, b, look, mut v) }
         v.row("sign", ui.Box { w: .Fixed { pt: sign }, h: .Fixed { pt: look.small.line_h }, align: .Center }) { mut v => draw_icon(mut v, "icon", if open { Icon.Open } else { .Closed }, sign, look.c.muted) }
     }
@@ -265,21 +399,33 @@ fn draw_agent_head(s: State, at: Spot, b: Segment, open: bool, can_tell: bool, s
 priv const CREW_H: f32 = 32.0
 /// Between the bar and what is below it.
 priv const CREW_GAP: f32 = 6.0
+/// Between the conversation and the bar, so that what scrolls out of sight doesn't touch it.
+const CREW_TOP: f32 = 6.0
 /// Less of the conversation than this isn't given up for it.
 priv const LEAST_VIEW: f32 = 160.0
 priv const MOST_LABEL: f32 = 190.0
 
 /// Of the bar with the space below it. `room` is what the conversation has without it. 0 when there is none.
-fn crew_height(s: State, look: Look, room: f32) -> f32 { if s.cards.crew.is_empty() || s.no_data is .Some(_) || s.thread is .None || room < LEAST_VIEW + look.room(CREW_H) { 0.0 } else { look.room(CREW_H) + CREW_GAP } }
+fn crew_height(s: State, look: Look, room: f32) -> f32 { if s.cards.crew.is_empty() || s.no_data is .Some(_) || s.thread is .None || room < LEAST_VIEW + look.room(CREW_H) + CREW_TOP { 0.0 } else { CREW_TOP + look.room(CREW_H) + CREW_GAP } }
 
-/// The conversation with the card of `id` near its top.
-priv fn place_of_member(s: State, page: Transcript, id: str, mut cache: Cache) -> Scroll {
-    let .Some(t) = s.thread else { return s.scroll }
-    if t.messages.is_empty() { return s.scroll }
+/// Where the card or question of `id` is, from the top of the message.
+fn Laid.place_of_call(l: Laid, id: str) -> Option<f32> {
+    for b in l.segments { if b.id == id { return .Some(b.y) }; if b.down_to(id) is .Some(down) { return .Some(b.y + down) } }
+    .None
+}
+
+/// Leads to the card of a subagent and opens it, or to the question that it or one of its own asks.
+priv fn way_to_member(s: State, page: Transcript, m: CrewMember, mut cache: Cache) -> Msg {
+    let .Some(t) = s.thread else { return .ScrollTo { to: s.scroll } }
+    if t.messages.is_empty() { return .ScrollTo { to: s.scroll } }
     let last = t.messages.len() - 1
     let _ = page.measure(t.messages, s.cards, last, mut cache)
-    if cache.laid.get_view(last) is .Some(l) { for b in l.segments { if b.id == id { return .At { message: last, offset: b.y - 8.0 } } } }
-    s.scroll
+    let .Some(l) = cache.laid.get_view(last) else { return .ScrollTo { to: s.scroll } }
+    if !m.asks.is_empty() && l.place_of_call(m.asks) is .Some(y) { return .ScrollTo { to: .At { message: last, offset: y - 10.0 } } }
+    // One that isn't shown yet comes a little below the top of the card that holds it.
+    let place = if l.place_of_call(m.id) is .Some(y) { Option.Some(y) } else { l.place_of_call(m.within) }
+    let to: Scroll = if place is .Some(y) { .At { message: last, offset: y - 8.0 } } else { s.scroll }
+    .OpenCards { ids: if m.within.is_empty() { [m.id.clone()] } else { [m.within.clone(), m.id.clone()] }, to }
 }
 
 /// What tells one from the others in few words.
@@ -287,6 +433,8 @@ priv fn CrewMember.label(m: CrewMember, all: Vec<CrewMember>) -> str {
     let has_twin = all.any({ x => x.id != m.id && x.words.name == m.words.name })
     if !m.words.about.is_empty() && (m.words.name.is_empty() || has_twin) { m.words.about.clone() } else if m.words.name.is_empty() { "Subagent" } else { m.words.name.clone() }
 }
+
+priv fn CrewMember.shown(m: CrewMember, all: Vec<CrewMember>, look: Look) -> str { "${look.small.fit(m.label(all), MOST_LABEL)}${if m.asks.is_empty() { "" } else { " asks you" }}" }
 
 pub fn crew_button_id(id: str) -> ui.Id { ui.key("window").child("page").child("main").child("chat").child("crew").child("bar").child("member $id") }
 
@@ -298,16 +446,16 @@ fn draw_crew(s: State, page: Transcript, shared: Look, mut cache: Cache, mut v: 
     let width = page.width
     let style = v.style(ui.Style { bg: .Some(look.c.surface), border_w: 1.0, border: .Some(look.c.border), radius: 10.0, pad: ui.Insets.xy(12.0, 0.0) })
     v.row("bar", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: look.room(CREW_H) }, gap: 6.0, align: .Center, style }) { mut v =>
-        dot(mut v, "dot", look.info, pulse(s.now_ms))
+        dot(mut v, "dot", if all.any({ m => !m.asks.is_empty() }) { look.notable() } else { look.info }, pulse(s.now_ms))
         let count = if width < look.room(380.0) { "${all.len()} at work" } else if all.len() == 1 { "1 subagent at work" } else { "${all.len()} subagents at work" }
         v.text("count", count, v.style(ui.Style { font: look.text(-1.5, ui.FACE_MEDIUM), color: .Some(look.c.text) }))
         let room = width - 24.0 - 13.0 - look.small.width(count) * 1.05 - 8.0
         let shown = 0u64
         let whole = 0.0f32
-        for m in all { whole += look.small.width(look.small.fit(m.label(all), MOST_LABEL)) + 22.0 }
+        for m in all { whole += look.small.width(m.shown(all, look)) + 22.0 }
         for m in all {
             let left = all.len() - shown
-            let label = look.small.fit(m.label(all), MOST_LABEL)
+            let label = m.shown(all, look)
             // What names the rest needs its place too.
             let rest = if left > 1 && whole > room { look.small.width("and ${left - 1} more") + 22.0 } else { 0.0 }
             let need = look.small.width(label) + 22.0
@@ -316,7 +464,7 @@ fn draw_crew(s: State, page: Transcript, shared: Look, mut cache: Cache, mut v: 
                 label = look.small.fit(label, room - rest - 22.0)
                 need = room - rest
             }
-            quiet_button(mut v, "member ${m.id}", straight(label), look, .Card { id: m.id.clone(), act: .Toggle { open: true, pin: place_of_member(s, page, m.id, mut cache) } })
+            quiet_button(mut v, "member ${m.id}", straight(label), look, way_to_member(s, page, m, mut cache))
             v.describe(0, "Show ${m.words.who()}${if m.words.about.is_empty() { "" } else { ": ${m.words.about}" }}")
             room -= need
             whole -= need
@@ -324,7 +472,7 @@ fn draw_crew(s: State, page: Transcript, shared: Look, mut cache: Cache, mut v: 
         }
         if shown < all.len() {
             let m = all[shown]
-            quiet_button(mut v, "member ${m.id}", if shown == 0 { "Show" } else { "and ${all.len() - shown} more" }, look, .Card { id: m.id.clone(), act: .Toggle { open: true, pin: place_of_member(s, page, m.id, mut cache) } })
+            quiet_button(mut v, "member ${m.id}", if shown == 0 { "Show" } else { "and ${all.len() - shown} more" }, look, way_to_member(s, page, m, mut cache))
             v.describe(0, "Show ${m.words.who()}")
         }
     }

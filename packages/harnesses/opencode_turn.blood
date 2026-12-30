@@ -77,6 +77,20 @@ priv struct OcAdding {
     wakes: bool
 }
 
+/// A call that began a subagent in the background. For the program it is over at once. For the user it goes on for as long
+/// as the subagent works.
+priv struct OcBehind {
+    child: str
+    /// As [[OpenCode.key_of]] names it.
+    call: str
+    /// How the subagent's work ended, and when we heard of it.
+    ended: Option<OcEnd> = .None
+    at: u64 = 0
+}
+
+/// How long to wait for what a subagent reports once its work has ended. That comes as a message of its own.
+priv const OC_REPORT_NS: u64 = SECOND
+
 /// What is known of a turn.
 priv struct OcTurn {
     t: Turning = Turning {}
@@ -103,6 +117,7 @@ priv struct OcTurn {
     /// The conversations of subagents, by the calls that started them, as [[OpenCode.key_of]] names those. They stay when
     /// a subagent is done, because it can be told more.
     links: Map<str, str> = Map.new()
+    behind: Vec<OcBehind> = []
     /// It has answered, and only its subagents work on. A message would wait until one of them is done.
     rests: bool = false
     came_back: Set<str> = Set.new()
@@ -425,6 +440,8 @@ priv fn OpenCode.end_stopped(mut c: OpenCode, mut g: OcTurn, feed: std.sync.Mute
     c.stop()?
     for h in take_heard(feed) { if h is .Said { said } && said.news is .Step { .. } { c.count_step(mut g, said) } }
     c.settle_added(mut g, "", .None, on_event)?
+    // What still works is stopped, or nobody hears how it ends. Those calls are for the server to close.
+    g.close_ended(0, true, on_event)?
     c.tell(mut g, on_event)
     c.note_others(note)
     c.tended_at = 0
@@ -482,6 +499,7 @@ priv fn OpenCode.run(mut c: OpenCode, mut g: OcTurn, turn: protocol.HarnessTurn,
             // It may be done, or be so in a moment.
             c.add(mut g, child, id, text, true, cancel, on_event)?
         }
+        if !g.behind.is_empty() { g.close_ended(now, false, on_event)? }
         if g.t.due is .Some(at) && now >= at { c.tell(mut g, on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let heard = take_heard(feed)
@@ -505,6 +523,8 @@ priv fn OpenCode.run(mut c: OpenCode, mut g: OcTurn, turn: protocol.HarnessTurn,
         if move over is .Some(o) { break o }
     }
     c.settle_added(mut g, "", .None, on_event)?
+    // What still works is stopped, or nobody hears how it ends. Those calls are for the server to close.
+    g.close_ended(0, true, on_event)?
     c.tell(mut g, on_event)
     c.note_others(note)
     c.tended_at = 0
@@ -653,6 +673,8 @@ priv fn OpenCode.catch_up(mut c: OpenCode, mut g: OcTurn, now: u64, never_asks: 
             if c.hear(mut g, OcSaid { session: c.session.clone(), news }, now, never_asks, cancel, on_event)? is .Some(end) { return .Some(end) }
         }
     }
+    // They ended while we heard nothing. What they reported may still come.
+    for b in mut g.behind { if !active.contains(b.child) && b.ended.is_none() { b.ended = .Some(OcEnd { how: "succeeded" }); b.at = now } }
     let open = c.questions(cancel)?
     let gone = [o.request.clone() for o in g.open if !open.any({ s => match s.news { .Asks { asked } => asked.id == o.request, .Form { form } => form.id == o.request, _ => false } })]
     for id in gone { g.settle(id, on_event) }
@@ -673,7 +695,8 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .Settled { id } => { g.settle(id, on_event); return .None }
         .Step { .. } => { c.count_step(mut g, said); return .None }
         .Created { title, .. } => { if g.names.len() < MAX_CALLS { g.names.insert(said.session.clone(), title.clone()) }; return .None }
-        .Notice { message, child } => {
+        .Notice { message, child, report, is_well } => {
+            g.close_behind(child, is_well, report, now, on_event)?
             // It may be at the next thing already, and will be heard of again.
             if !g.working.contains(child) { let _ = g.children.remove(child) }
             let _ = g.came_back.insert(child.clone())
@@ -693,6 +716,7 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .Begins => if !ours { if g.is_ours { let _ = g.working.insert(said.session.clone()); let _ = g.children.insert(said.session.clone()) }; return .None }
         .Ends { how } => if !ours {
             let _ = g.working.remove(said.session)
+            for b in mut g.behind { if b.child == said.session && b.ended.is_none() { b.ended = .Some(how.clone()); b.at = now } }
             // After that it does nothing by itself, not even what waits for it.
             if how.how != "succeeded" { c.settle_added(mut g, said.session, .Some("The subagent stopped before it got this"), on_event)? }
             return .None
@@ -750,10 +774,33 @@ priv fn OpenCode.show_call(mut c: OpenCode, mut g: OcTurn, session: str, call: C
     if !child.is_empty() && child != c.session && g.t.places.lookup(change.id) is .Some(i) && g.t.calls[i].call.name is "subagent" | "task" { g.links.insert(change.id.clone(), child.clone()); change.hears = .Some(.Itself); change.starts = .Some(child.clone()) }
     // Its result is in the call, so no other message will bring it.
     if !goes_on && call.state is .Some(.Done) | .Some(.Failed) && g.links.lookup(change.id) is .Some(s) && !g.working.contains(s) { let _ = g.children.remove(s) }
+    if goes_on && call.state is .Some(.Done) && change.starts.is_some() && (!g.came_back.contains(child) || g.working.contains(child)) {
+        // It only says that the subagent works now.
+        change.state = .None
+        change.text = .None
+        change.output = .None
+        if !g.behind.any({ b => b.call == change.id }) { g.behind.push(OcBehind { child: child.clone(), call: change.id.clone() }) }
+    }
     if session != c.session { change.by = .Some(session.clone()) }
     if session != c.session && call.title is .Some(title) { change.title = .Some("${g.name_of(session)}: $title") }
     g.t.change(change, on_event)?
     if !g.t.changed.is_empty() { g.t.wait_until(now) }
+}
+
+/// Closes the calls whose subagent has done its work.
+priv fn OcTurn.close_behind(mut g: OcTurn, child: str, is_well: bool, report: str, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    for b in std.mem.take(mut g.behind) {
+        if b.child != child { g.behind.push(b.clone()); continue }
+        g.t.change(CallChange { id: b.call.clone(), state: .Some(if is_well { .Done } else { .Failed }), text: .Some(report.clone()) }, on_event)?
+        g.t.wait_until(now)
+    }
+}
+
+/// The same for those of which no report came in time, or `at_once`.
+priv fn OcTurn.close_ended(mut g: OcTurn, now: u64, at_once: bool, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let late: Vec<(str, OcEnd)> = []
+    for b in g.behind { if b.ended is .Some(how) && (at_once || now - b.at >= OC_REPORT_NS) { late.push((b.child.clone(), how.clone())) } }
+    for (child, how) in late { g.close_behind(child, how.how == "succeeded", how.message, now, on_event)? }
 }
 
 priv fn OcTurn.name_of(g: OcTurn, session: str) -> str { let name = g.names.lookup(session) ?? ""; if name.is_empty() { "Subagent" } else { "Subagent \"$name\"" } }
