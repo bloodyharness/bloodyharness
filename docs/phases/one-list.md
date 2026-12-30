@@ -54,10 +54,7 @@ So **where a project lives is a property of the project**. There is one list, an
 │     New header             ● │
 │ ⌄ api-server     build-box   │   connected
 │     Slow query               │
-│ ⌄ pi-lights           ○ pi   │   not connected, grey
-│     Needs your password      │
-│     Log in…                  │
-│     Blink on errors          │
+│ ○ pi   Offline       Try now │   not connected: only this line
 │ ──────────────────────────── │
 │ ▤  Archived threads          │
 │ ▥  Reports                   │
@@ -66,12 +63,13 @@ So **where a project lives is a property of the project**. There is one list, an
 ```
 
 - **A remote project shows its machine's name**, small, at the end of its row. Its place is always kept, so `⋯` on hover moves nothing.
-- **Connected is what one expects**, so it has no sign. `○` is not connected, and a blue dot is connecting. A tip says it in words, and so does VoiceOver.
+- **Connected is what one expects**, so it has no sign.
+- **A machine that isn't connected takes one line**, since 2026-12-31: its name, its state in a few words, and the one thing to do, such as "Try now", "Log in…" or "Install…". Its projects and threads come back with the connection. A break of less than 10 seconds changes nothing, so that the list doesn't jump. One that the user disconnected has no line, only its place in Machines. A thread that is open stays open.
 - **Projects stand in one order, the last used first**, wherever they are. The times come from each machine's own clock. One that lies in the future counts as now, so it stands beside what was just used. A clock that is far ahead can still keep its projects near the top, because servers don't tell their time.
 - **Two projects with the same name** on two machines stay two projects.
 - **Chats** without a project are grouped by machine only if another machine has some. Pinned threads of all machines stand together.
 - **A machine without projects and chats isn't in the list**, only in Settings. If it was never read, for example because it wants a password, it has one row of its own with what to do.
-- **What needs you stands under the first project of a machine**, once: "Needs your password", "Can't connect", "The server is too old", each with its button. Nothing opens by itself.
+- **What needs you stands in that line.** Nothing opens by itself.
 
 The server menu, its shortcut and "Add a server…" go. The line about the connection at the bottom goes too: it returns only when this computer's own server has a problem.
 

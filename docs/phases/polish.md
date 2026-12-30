@@ -29,3 +29,8 @@ Each is built on a branch of its own: `polish/subagents`, `polish/box`, `polish/
 - **Subagents:** `packages/app/crew.blood` has the card and the bar. A harness's call says with `starts` which subagent it began, and that subagent's own calls have the same in `by`. `started_at` says since when a call runs. Without it, no time is shown.
 - **The server on another machine:** that machine downloads it itself, see [client and server](../architecture/client-server.md#programs-for-other-machines). Nothing can be downloaded before the first release is published.
 - **After a crash:** commands carry a mark, so nothing that they started stays behind.
+- **A machine that isn't connected:** see [one list](one-list.md). Its line has its name, its state and what to do. It comes after 10 seconds without a connection. One that the user disconnected has none.
+- **An app from a checkout** had no servers for other machines, so nothing could be installed there. `scripts/install-dev.sh` builds and brings them now.
+- **The menu in text fields:** Cut, Copy, Paste and Select all, by right-click or Shift+F10. Notes and answers on cards have none yet.
+- **Choosing files on Linux** goes through `zenity` or `kdialog`. Without either there is no button. Tried with stand-ins only.
+- **Motion:** menus, dialogs, the palette and tips fade in for 0.12 s, switches slide, and closing is immediate.

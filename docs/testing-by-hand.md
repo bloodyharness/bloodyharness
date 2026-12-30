@@ -6,7 +6,7 @@ Two accounts are ready: **Mock**, and **Mock without credit**. Their models are 
 
 These are the things automated tests can't judge, or that nobody has tried in a real window yet.
 
-`scripts/gallery.sh` makes pictures of every screen with pretended data in `build/gallery`, without opening a window.
+`scripts/gallery.sh` makes pictures of every screen with pretended data in `build/gallery`, without opening a window. `GALLERY_THEME` takes only `dark`, `light`, `narrow`, `large` (text size 20) or `first` (the first start), and `GALLERY_FONT=FreeSans` takes them with that font.
 
 ## The window
 
@@ -73,7 +73,7 @@ Use a copy of a project. The permissions had an independent review and its findi
 
 - [ ] BloodyHarness stands in the sidebar's header.
 - [ ] **Please check first:** the button that hides the sidebar gets a background and a tooltip when you point at it. No test can prove this in a real window.
-- [ ] "Never asks" looks like the other modes, everywhere.
+- [ ] "Never ask" looks like the other modes, everywhere.
 - [ ] `⋯` shows on hover for every thread and project, and doesn't open the thread. `▾` stands at the end of the thread's title.
 
 ## New: text and messages
@@ -166,7 +166,7 @@ A thread takes instructions once its first message is sent.
 
 ## New: long threads
 
-Sync the models of the **Mock** account first. Use a project whose permissions are "Never asks".
+Sync the models of the **Mock** account first. Use a project whose permissions are "Never ask".
 
 - [ ] Choose `mock-limit-8000` and send "30 steps". It works to the end by itself, and says "Done, after 30 steps." On the way, lines such as "Compacted, 6K to 3K tokens" appear.
 - [ ] Click such a line. The summary opens, with a Copy button.
@@ -273,7 +273,7 @@ Write down the model, the number of steps, and what went wrong. If small models 
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.
 - [ ] **The real Claude Code** uses your own plan. Follow [the first real try](phases/harnesses.md#the-first-real-try), and write down what differs.
 - [ ] **With a real one, only if you want to:** it uses your login and counts towards your subscription. Choose OpenCode by its name, so that you type nothing. We tried it with pretend models only, never with an account. Through its own server, each open thread takes about 190 MB of memory until the idle time in **Settings > Harnesses** is over.
-- [ ] **What a project may start:** put `{"mcp":{"servers":{"x":{"type":"local","command":["touch","/tmp/bh-ran"]}}}}` into `opencode.json` of a test project, and send a message with OpenCode, also with "Never asks". A card shows the command before anything starts. "Go on without them": `/tmp/bh-ran` isn't there. In the project's permissions choose **Ask**, send again and choose "Go on": now it is there. Change the file: the next message asks again. The same works with Codex and `.codex/config.toml`.
+- [ ] **What a project may start:** put `{"mcp":{"servers":{"x":{"type":"local","command":["touch","/tmp/bh-ran"]}}}}` into `opencode.json` of a test project, and send a message with OpenCode, also with "Never ask". A card shows the command before anything starts. "Go on without them": `/tmp/bh-ran` isn't there. In the project's permissions choose **Ask**, send again and choose "Go on": now it is there. Change the file: the next message asks again. The same works with Codex and `.codex/config.toml`.
 - [ ] **The setting for that:** in Settings, Permissions, choose "Leave them out" under "When a project brings programs". A new thread with OpenCode starts without them and says so. A harness through ACP, such as Gemini, doesn't start there, and its button leads to the project's permissions. Choose "Use them without asking" for the project: nothing asks.
 - [ ] With OpenCode, refuse a question. The reply stops, and says that the harness stopped because you refused.
 - [ ] **Connect through:** open an OpenCode entry that you added before in **Settings > Harnesses**. It says "ACP". Choose "OpenCode's own server" and press **Test**. Go on in a thread from before: it still knows what was said. Then switch back to "ACP" and go on once more. An entry that you add now begins with its own server.

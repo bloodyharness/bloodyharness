@@ -113,11 +113,11 @@ For one that starts in the project, or runs a file of one:
 - **Where no sandbox holds it, each start asks,** unless commands run without a question there. Any file of the project could be a part of it, as with a command.
 - **Changing a file that the command names asks, also with "Allow edits",** and commands in the sandbox can't. So building a server that you are working on, and that runs from the project, needs a command outside of the sandbox.
 - **One that came from a project's `.mcp.json` follows the [setting for what a project brings](harnesses.md#what-a-project-can-make-them-run),** as harnesses do, wherever it starts. The project can have its own choice.
-  - **Ask** (first): it asks once for each project, and again after a change. **"Never asks" asks this too,** because trusting a project is another question than trusting the model.
+  - **Ask** (first): it asks once for each project, and again after a change. **"Never ask" asks this too,** because trusting a project is another question than trusting the model.
   - **Use them without asking:** it starts, also when a file has changed.
   - **Leave them out:** no model gets to know of it, unless you have allowed it as it is now. Your answer counts more than the setting, until something changes. Choosing something for the project forgets the answers.
   - One with an address starts no program, so only the rules for its tools count.
-- **One that you added yourself starts in "Never asks" without asking,** also when a file has changed.
+- **One that you added yourself starts in "Never ask" without asking,** also when a file has changed.
 - **Not seen, and no question at all:** a program outside of the project that by itself runs a file in it, without the command naming it. **Not watched:** a script whose name ends as one with data does, such as `x.log`.
 - **Not seen:** what those files load themselves, the packages that are installed, and what is in a folder that a variable names. The question says so. Someone who can write in the project can use that. **Even in the sandbox, a server has its keys, and the network as commands have it.** So another program in its place could send them away. A file can also change in the moment between our look and the start. Files that hold only data, such as `.sqlite`, `.csv` and `.log`, don't count, since servers write them.
 
@@ -137,8 +137,8 @@ The [rules](phase-3.md#permissions) get one more kind, with the same levels: thr
 
 - **Every tool of every server asks at first,** also one that only reads. A server can lie about that, and "reading" may still send your question to a stranger.
 - **Always and Never** can be set for a tool or a whole server. The closest level counts, and at the same level the tool before the server.
-- **"Allow edits"** says nothing about MCP, so it asks. **"Never asks"** runs them all, except those set to Never.
-- **"Always" is for the tool as it was.** We note a hash of its name, description, parameters and hints. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never asks" there is no question, so there the change is only shown on the card.
+- **"Allow edits"** says nothing about MCP, so it asks. **"Never ask"** runs them all, except those set to Never.
+- **"Always" is for the tool as it was.** We note a hash of its name, description, parameters and hints. If one of them changes, it asks again and says what changed, because a server can turn a harmless tool into another one. In "Never ask" there is no question, so there the change is only shown on the card.
 - **"Always" for a whole server** covers tools that come later. The button says so.
 
 Whoever adds a server trusts its program with everything that the user can do. The question before each call protects from a model that was tricked, not from a bad program. The page to add one says that in one sentence.
@@ -234,7 +234,7 @@ Each provider has its own way: Anthropic, Responses and Google take them inside 
 
 - **On:** each program starts in the sandbox of its project: writing only there and in two folders of its own for temporary files and caches, which go with it, our folder and your logins closed, the network as you set it. That works because each project has its own program.
 - **Folders of its own.** Many need one, such as `~/.npm` or a browser's profile. You add them on the server's page. Your home, the folders around it, those of the system and ours can't be added, or the sandbox would hold nothing. `npx` can't start without `~/.npm` unless what it needs is there already.
-- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never asks" its tools aren't offered and it isn't started, as nothing gets out there.
+- **"Run it outside of the sandbox"** is a switch of the server. Then each of its calls asks, whatever is set to Always. In "Never ask" its tools aren't offered and it isn't started, as nothing gets out there.
 - **Servers behind an address** aren't on this machine, so no sandbox holds them. When commands can't reach the network, they count as outside. One on this computer only does when commands reach nothing at all.
 - **Off,** as at first: they run as commands do, but our own folder is closed to them even then, with a sandbox that closes nothing else. That keeps the keys and our socket from a program that nobody has read, and takes about 15 ms for each start.
 - **Never with less:** if macOS can't do that, such as when our server is in a sandbox itself, the program isn't started and the settings say why.

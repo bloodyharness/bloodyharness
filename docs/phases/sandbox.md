@@ -38,7 +38,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 **Leaving it.** The question of a command has the button "Run outside of the sandbox", which counts once. The model can ask for it too, with a reason that the question shows. No list of allowed commands covers it.
 
-**In "Never asks"** nothing gets out. There the file tools keep to the same limits: the project only, nothing in our folders or the logins, and no change in a `.git`. Otherwise the model could write with them what a command can't. For `.git` they are stricter than commands: everything in one is closed to them, at any depth in the project, and whether it is there yet or not. So they can't make a repository out of a folder either.
+**In "Never ask"** nothing gets out. There the file tools keep to the same limits: the project only, nothing in our folders or the logins, and no change in a `.git`. Otherwise the model could write with them what a command can't. For `.git` they are stricter than commands: everything in one is closed to them, at any depth in the project, and whether it is there yet or not. So they can't make a repository out of a folder either.
 
 **Never silently without it.** If `sandbox-exec` is missing or refuses, the command doesn't run and says why. A server on Linux refuses the setting, and the app says that Linux has none yet. An older app that saves permissions leaves it as it is.
 
@@ -65,7 +65,7 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 - **Reading your other files,** and sending them away if the network is open.
 - **The environment of your other programs.** Any program of yours can read it on macOS, and no rule that we tried stopped that. So the key of an account that comes from an environment variable can be read from our server's process, in the sandbox and outside. We never pass it on to a command ourselves.
-- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. **A `git status` in the project is enough for that:** a command can enter the subfolder into Git's index, and Git then asks it with that configuration (`core.fsmonitor`, tried). Your terminal, an editor or a harness may do that by itself. Our own view of changes runs no Git and no programs. Closing it for commands would mean that `git clone` and `git init` can't be used anywhere in the project. The file tools in "Never asks" can't make or change one.
+- **A repository in a subfolder,** or one without `.git` in the project itself, can have a configuration that runs programs. **A `git status` in the project is enough for that:** a command can enter the subfolder into Git's index, and Git then asks it with that configuration (`core.fsmonitor`, tried). Your terminal, an editor or a harness may do that by itself. Our own view of changes runs no Git and no programs. Closing it for commands would mean that `git clone` and `git init` can't be used anywhere in the project. The file tools in "Never ask" can't make or change one.
 - **What you run later:** a build script, a test, `package.json`, `.envrc`, a hook that Git finds in the project, such as Husky's.
 - **The shared folders for temporary files** can be read: what your other programs have there, apart from ours.
 - **The keychain.** No rule of ours closes the way to it. Whether `security` gives a command a password without macOS asking you wasn't tried.
@@ -78,16 +78,16 @@ The last three count only in the sandbox. Each comes from the closest level that
 
 ### Files that others run
 
-What a program reads from the project and then starts something from. "Closed" means for writing, by commands, and by the file tools in "Never asks". In the other modes the file tools ask, also in "Allow edits". One list counts for all of it. Names are compared as a disk compares them: capitals, and letters such as `ſ` that it takes for an `s`, make no other name.
+What a program reads from the project and then starts something from. "Closed" means for writing, by commands, and by the file tools in "Never ask". In the other modes the file tools ask, also in "Allow edits". One list counts for all of it. Names are compared as a disk compares them: capitals, and letters such as `ſ` that it takes for an `s`, make no other name.
 
 | What | Who starts it | Without a further question? | In the sandbox |
 |---|---|---|---|
-| `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change, also in "Never asks" | Closed |
-| `.codex` with `config.toml` | Codex | By itself yes (tried with the real one). [We ask first](harnesses.md#what-a-project-can-make-them-run), also in "Never asks" | Closed |
-| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | By itself yes (tried with the real one): MCP servers and plugins. We ask first, also in "Never asks" | Closed |
+| `.claude` with `settings.json`, hooks, skills and agents, and `.mcp.json` | Claude Code | We ask before the first use, and again after a change, also in "Never ask" | Closed |
+| `.codex` with `config.toml` | Codex | By itself yes (tried with the real one). [We ask first](harnesses.md#what-a-project-can-make-them-run), also in "Never ask" | Closed |
+| `opencode.json`, `opencode.jsonc`, `.opencode` with plugins | OpenCode | By itself yes (tried with the real one): MCP servers and plugins. We ask first, also in "Never ask" | Closed |
 | `.gemini`, `.qwen`, `.cursor`, `.factory`, `.vibe`, `.goose`, `.crush`, `crush.json`, `.crushrc`, `crushrc`, `.grok`, `.kimi`, `.kimi-code`, `.copilot`, `.cline`, `.clinerules`, `.lsp.json`, `.agents`, `.agent`, `_agents`, `_agent`, and in `.github`: `mcp.json`, `hooks`, `copilot`, `extensions` | The other harnesses | We ask first, for the names in their documentation. None was tried | Closed by name |
 | `.vscode`, `.idea`, `.zed` | Editors | Not tried | Closed by name |
-| `.git/config`, `.git/hooks`, `.git/commondir`, and the same in `.git/modules` and `.git/worktrees` | Git | Yes | Closed in the project's own folder, also when it has no `.git` yet. In a subfolder: closed for the file tools in "Never asks", **open for commands** |
+| `.git/config`, `.git/hooks`, `.git/commondir`, and the same in `.git/modules` and `.git/worktrees` | Git | Yes | Closed in the project's own folder, also when it has no `.git` yet. In a subfolder: closed for the file tools in "Never ask", **open for commands** |
 | The desk of a harness in the shared temporary folder: `settings.json`, `instructions.md`, `lock` and the socket `s` | Claude Code runs the program that `settings.json` names for each question | Yes, by its documentation. What it does with a file that changes while it runs wasn't tried with the real one | Closed |
 | Our own files | Our server | Nothing of ours is kept in a project. Our folder holds the settings and the programs for updates | Closed |
 
@@ -246,14 +246,14 @@ A mode says **whether to ask**. The sandbox says **what a command can do** once 
 |---|---|
 | Ask | Asks as before, and the question says "in the sandbox". A second button, "Run outside", runs this one without it |
 | Allow edits | The same |
-| Never asks | Commands run in the sandbox without a question. What fails there stays failed: **nothing gets out by itself**, or the sandbox would be worth nothing |
+| Never ask | Commands run in the sandbox without a question. What fails there stays failed: **nothing gets out by itself**, or the sandbox would be worth nothing |
 | Custom | "Allow in the sandbox, ask outside" became a setting of its own, which counts in every mode. This is the most useful one: tests and builds go on by themselves, and a question comes only for the rest |
 
 - "Run outside" is a question for the user. The model can ask for it with a reason, and the question shows the whole command as today.
 - A list of commands that are always allowed means "in the sandbox" there. For "outside" the user has to say so.
-- **"Never asks" stays what it is.** It isn't given a sandbox without the user's choice, and its text says when it has none.
+- **"Never ask" stays what it is.** It isn't given a sandbox without the user's choice, and its text says when it has none.
 - **Folders that may be written too** are a list for each project, such as `~/.npm` and `~/.cargo`. We offer the usual ones and add none by ourselves. A shared cache is also a way out: something put there runs in another project later. A cache of our own for each project would be safer, and costs disk space and time.
-- Our own **file tools** are kept in the project by the server, except in "Never asks". This page first said that they are in every mode, which was wrong. With the sandbox on, they now are.
+- Our own **file tools** are kept in the project by the server, except in "Never ask". This page first said that they are in every mode, which was wrong. With the sandbox on, they now are.
 - **Terminals** are the user's own and stay outside.
 - **Programs of [MCP servers](mcp.md#with-the-sandbox)** run in the sandbox of their project too. Each server can have folders of its own there, or be let out. Then each of its calls asks.
 

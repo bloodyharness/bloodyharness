@@ -187,7 +187,7 @@ Before 2, someone with keys should send one small picture to each provider that 
 - **`tokens`** is an estimate the server makes once, for compacting.
 - **A new file** is in `data/files/new/` until a message, the queue or a draft of a thread names it. Then the thread gets its own, as a hard link or else a copy. So each thread can be deleted alone.
 - **Cleaning up** happens after a new file, at most once a day, and only takes what is older than a day and named by nothing. Drafts count, however old they are, and so does what only the server's memory has yet. A file that a draft has just let go stays for one more round, because the message that takes it may still be on its way. **A thread or a list of drafts that can't be read counts as naming everything**, and so does one of which only a copy is left. Nothing of it is deleted.
-- **Secrets:** for a file whose name usually means keys, the tile asks before anything of it is sent. Not with "Never asks". The list is the one for tools.
+- **Secrets:** for a file whose name usually means keys, the tile asks before anything of it is sent. Not with "Never ask". The list is the one for tools.
 - **The user's computer:** choosing, pasting and a written path mean files of the computer with the app. With a server on another machine, an offered path says "On this computer".
 - **Send waits** for files that are on their way, and says what stands in its way.
 - **A message can have only files.** Its title then comes from their names.

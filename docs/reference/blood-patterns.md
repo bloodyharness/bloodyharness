@@ -129,6 +129,10 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.
 - `Win.tick` in our app tests handles the turn with a draw that has a cache of its own. If nothing changed after that, the window's cache learns nothing, and messages that follow from drawing (`Cache.take_msgs`) never come. Call `w.pass(mut a, 0)` after it.
 - A `Ruler` guesses the width of characters it hasn't met, such as “ and ”. Call `learn` before `fit` or `width` on words from outside, or they are cut too early.
+- `paint_rect` must come before the children of a node.
+- Text that ends in a space can be shortened with "…" although its words fit. Leave that space out.
+- `read_stdout_some` waits. To look whether something is there, use `read_stdout_within` with a tiny time.
+- `ui` has no way to change its own text fields from outside. Our menu in them gives the field the keyboard and presses the shortcut (`packages/desktop/fields.blood`).
 - Colours mix as light does. A dark cover with 0.94 still lets a white page show clearly, and 0.985 hides it.
 
 ## `--lto full` builds everything again

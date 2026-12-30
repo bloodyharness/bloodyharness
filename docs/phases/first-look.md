@@ -18,9 +18,6 @@ The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14,
    - What the server keeps and what this computer keeps come together on one page. A page needs to say which of its settings are only for this computer, and "For: NAME" above it counts for the others.
    - `page_elsewhere` says which page another machine shows. `Go { to: .Alerts }` and the "Change…" lines of General need new places.
    - Two other changes need their place: what a project brings for harnesses goes with the harnesses and the permissions, and MCP servers are a line on Tools.
-7. **On Linux there is no button to add a file to a message.** The app hides it there, because it has no dialog to choose files.
-   *Proposal:* open our own folder list, which "Add a project" already has, with files in it.
-   *For whoever builds it:* `chooses_files` in the app's state is what hides the button, and is only true on a Mac. The folder list knows only folders so far, so the server has to list files too, or the list is read by the app itself. That is the question to settle first: files in a message are read by the app on this computer, while "Add a project" shows folders of the machine that is chosen.
 15. **Seven tabs, and nothing to search.** A setting that one has seen once is hard to find again. **Later**, noted in `docs/next.md`.
     *Proposal:* a search field that finds the lines of all pages. The palette (Ctrl+K) could offer them too.
 
@@ -28,6 +25,7 @@ The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14,
 
 | Was | Is now |
 |---|---|
+| On Linux there was no button to add a file to a message | It opens the file dialog of `zenity` or `kdialog`. Without either the button is hidden |
 | "Add a project…" opened "Open a folder", with "Open “name”" | "Add a project", with "Add “name”" |
 | "Pick a model" beside "Choose a model" | "Choose a model" |
 | "Use another harness", for somebody who has none | "Use a coding harness" |
