@@ -18,3 +18,4 @@ One short file per choice: what we decided, why, and what it costs. To reverse o
 | [0012](0012-system-ssh.md) | Reach other machines only with the system's SSH | Proposed |
 | [0013](0013-tool-permissions.md) | Tool permissions are configurable, and ask by default | Accepted |
 | [0014](0014-system-curl.md) | Make encrypted requests with the system's curl | Accepted |
+| [0015](0015-persistent-agent-tools-for-harnesses.md) | Give persistent agents on a harness our tools through an MCP server of our own | Accepted |

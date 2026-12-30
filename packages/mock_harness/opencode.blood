@@ -7,8 +7,8 @@ Usage: mock-harness opencode [--start HOW] serve --stdio --port 0
 
 It speaks as `opencode serve` does. HOW is `logged-out` (no models and no login), `free` (models, but no login), `mute`
 (it doesn't say where it listens), `far` (it names another computer), `old` (it doesn't know --stdio), `locked` (no
-password is right), `moved` (old conversations belong to another folder), `strict` (it takes no instructions) or
-`restless` (it works on after its reply, and asks something). The first word of a message says what the reply is:
+password is right), `moved` (old conversations belong to another folder), `strict` (it takes no instructions),
+`toolless` (it can't be given MCP servers) or `restless` (it works on after its reply, and asks something). The first word of a message says what the reply is:
 
   whole        Only the whole text at the end, no pieces
   think        Thinks first
@@ -52,6 +52,7 @@ password is right), `moved` (old conversations belong to another folder), `stric
   env          The value of the variable named after it
   about        Its conversation, process ID, settings and instructions
   recall       All that you said in this conversation
+  use T A      Calls the tool T of the MCP server that it was given, with the JSON A, as the real one does
   change F T   Writes the line T into the file F, or removes it without T, and says so in `diff`
 
 "
@@ -75,6 +76,8 @@ linear struct OcClient {
 
 /// A message of a conversation.
 priv struct OcEntry { id: str, is_own: bool, text: str = "", json: str }
+
+priv struct OcTools { name: str = "", url: str = "", login: str = "" }
 
 priv struct OcConversation { id: str, log: Vec<OcEntry>, model: str, variant: str, agent: str, instructions: str }
 
@@ -120,6 +123,8 @@ linear struct OcServer {
     mumbles: bool = false
     /// What it did to files: the ID of the user's message, and the entry of `diff`.
     changed: Vec<(str, str)> = []
+    /// The MCP server that it was given.
+    tools: OcTools = OcTools {}
     /// Files that others made between two turns, by the message that came next. The real one has them in a list over
     /// several turns.
     between: Vec<(str, str)> = []
@@ -261,6 +266,11 @@ priv fn OcServer.handle_request(mut s: OcServer, i: u64, head: str, body: str) n
         "GET /api/session/active" => s.answer(i, 200, "{\"data\":{${if s.working { "\"${s.session}\":{\"type\":\"running\"}" } else { "" }}}}")
         "GET /api/permission/request" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("per_")], ",")}]}")
         "GET /api/form" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("frm_")], ",")}]}")
+        "PUT /api/experimental/mcp/bloodyharness" if s.io.how != "toolless" => if n.get("config") is .Some(c) && c.get("headers") is .Some(h) {
+            s.tools = OcTools { name: "bloodyharness", url: text_at(c, "url"), login: text_at(h, "Authorization") }
+            s.answer(i, 204, "")
+        } else { s.answer(i, 400, fault("BadRequest", "No config")) }
+        "DELETE /api/experimental/mcp/bloodyharness" => { s.tools = OcTools {}; s.answer(i, 204, "") }
         "POST /api/session" => { s.use_new(); let about = s.about(); s.answer(i, 200, about) }
         _ => s.take_of_session(i, method, path, words[1][path.len()..words[1].len()].clone(), n)?
     }
@@ -495,6 +505,31 @@ priv fn OcServer.answer_to(mut s: OcServer, id: str) -> Option<str> needs { Serv
     }
 }
 
+/// What the MCP server that it was given answers to a call. `.None` when it was stopped first.
+priv fn OcServer.use_tool(mut s: OcServer, tool: str, input: str) -> Option<str> needs { ServeNeeds } fails { std.sys.IoError } {
+    let place = s.tools.url.split("/")[2].clone()
+    let port = std.num.parse_u64(place.split(":")[1]) ?? 0
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":${quoted(tool)},\"arguments\":$input,\"_meta\":{\"ai.opencode/sessionID\":\"${s.session}\"}}}"
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)?
+    defer { std.sys.Net.close(move fd) ?? () }
+    let output = std.bytes.Bytes.new()
+    output.push_str("POST /mcp HTTP/1.1\r\nHost: $place\r\nAuthorization: ${s.tools.login}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let sent = 0u64
+    while sent < output.len() { sent += std.sys.Net.send_from(fd, output, sent)? }
+    std.sys.Net.set_nonblocking(fd, true)?
+    let input = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut input, 65536) {
+            .Ok(0) => break
+            .Ok(_) => ()
+            .Err(e) => { if e.kind != .WouldBlock { break }; if s.io.ended || s.stopped { return .None }; s.pause(5)? }
+        }
+    }
+    let all = std.text.from_utf8_lossy(input.view_of())
+    let at = std.text.find(all, "\r\n\r\n") ?? return .Some(all)
+    .Some(all[at + 4..all.len()].clone())
+}
+
 priv const PATCH: str = "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-one\n+two\n"
 priv fn a_change() -> str { "{\"files\":[{\"file\":\"a.txt\",\"patch\":${quoted(PATCH)},\"status\":\"modified\",\"additions\":1,\"deletions\":1}]}" }
 
@@ -527,6 +562,19 @@ priv fn OcServer.reply(mut s: OcServer, text: str) -> str needs { ServeNeeds } f
             s.end_step("tool-calls")
             s.begin_step()
             s.say("text", "All done.", true)
+        }
+        "use" => {
+            if s.tools.name.is_empty() { s.say("text", "I have no such tools.", true); s.end_step("stop"); return "succeeded" }
+            let at = std.text.find(rest, " ") ?? rest.len()
+            let name = "${s.tools.name}_${rest[0..at]}"
+            let input = rest[at..rest.len()].trim()
+            let id = s.call(main, name, input)
+            let q = s.ask(main, id, name, "*", "")
+            let .Some(words) = s.answer_to(q)? else { return "interrupted" }
+            if words == "reject" { s.failed(main, id, "The user declined this tool call"); return "interrupted" }
+            let .Some(said) = s.use_tool(rest[0..at].clone(), input)? else { return "interrupted" }
+            if said.contains("\"isError\":false") { s.done(main, id, name, input, said, "{}") } else { s.failed(main, id, said) }
+            s.say("text", "It said: $said", true)
         }
         "fails" => { let id = s.call(main, "shell", "{\"command\":\"false\"}"); s.failed(main, id, "It didn't work"); s.say("text", "It failed.", true) }
         "ask" | "write" | "child" | "lostanswer" | "cutask" | "mumble" => {

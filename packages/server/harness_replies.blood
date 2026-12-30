@@ -5,7 +5,8 @@
 /// whether a call may run: the harness asks when it wants to.
 ///
 /// All that it says is data from outside, whatever it looks like. Its calls become [[protocol.HARNESS_TOOL]]
-/// calls with IDs of ours, never one of our tools.
+/// calls with IDs of ours, never one of our tools. When a persistent agent's harness really calls one of ours, that comes in another
+/// way: see `persistent_agent_door.blood`.
 namespace server
 
 /// The most of a call's output that goes in the thread. The rest is in its details.
@@ -31,6 +32,14 @@ struct HarnessReply {
     files: Option<protocol.ProjectFiles> = .None
     /// For which harness that is.
     trust_key: str = "claude"
+    /// It is a persistent agent's, and was offered our own tools.
+    has_tools: bool = false
+    /// The call of one of our own tools that is being worked on. They run one after the other, as in replies of ours.
+    own_call: str = ""
+    /// The tools of ours that it called, until it has said itself how each call ended.
+    own_begun: Vec<str> = []
+    /// Its own calls that are only its side of one of those, with the name of our tool.
+    own_side: Map<str, str> = Map.new()
 }
 
 struct HarnessQuestion {
@@ -134,7 +143,7 @@ fn State.begin_harness(mut s: State, i: u64, began: u64) {
 fn Core.waiting_harnesses(core: Core) -> u64 { core.state.with({ mut s => s.active.count({ a => a.by_harness && a.stage == .Waiting && !a.ended }) }) }
 
 /// What to ask of the harness.
-priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs } fails { protocol.Error } {
+priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn needs { protocol.Store, protocol.OtherHarnesses, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Error } {
     let found = core.state.with({ mut s => match s.find_reply(reply_id) { .Some(i) => Option.Some(s.active[i].thread.clone()), .None => Option.None } })
     let .Some(thread) = found else { fail error(.Busy, "The reply had ended") }
     let entry = usable_harness(thread.account_id)?
@@ -149,7 +158,12 @@ priv fn Core.harness_turn(core: Core, reply_id: str) -> protocol.HarnessTurn nee
     let names = if begins { names_for(thread, core.settings(), text, thread.messages[last - 1].names) } else { [] }
     let files: Vec<protocol.SentFile> = if begins { files_for_harness(thread.id, thread.messages[last - 1].attachments) } else { [] }
     files.append_move(core.named_for_harness(thread, entry, project, names, thread.messages[last - 1].attachments))
-    protocol.HarnessTurn { names, ..core.turn_for(thread, entry, project, text, files)? }
+    let turn = core.turn_for(thread, entry, project, text, files)?
+    if project.persistent_agent.is_none() { return protocol.HarnessTurn { names, ..turn } }
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].harness.has_tools = true } })
+    let rules = persistent_agent_rules(project.path)
+    let own = turn.instructions.clone() ?? ""
+    protocol.HarnessTurn { names, tools: .Some(core.tools_for_harness(thread)?), instructions: .Some(if own.is_empty() { rules } else { "$rules\n\n$own" }), ..turn }
 }
 
 /// The same for any text.
@@ -251,7 +265,8 @@ fn Core.run_harness(core: Core, reply_id: str, cancel: std.tasks.CancelSource) n
 /// Calls of a turn that ended well, of which the harness never said how they ended.
 priv fn State.close_silent_calls(mut s: State, i: u64) {
     let last = s.active[i].reply()
-    for (id, _) in open_calls(s.active[i].thread.messages[last].parts) { s.push_result(i, id, "The harness didn't say how this ended.", .Stopped) }
+    let ours = s.active[i].harness.own_call.clone()
+    for (id, _) in open_calls(s.active[i].thread.messages[last].parts) { if id != ours { s.push_result(i, id, "The harness didn't say how this ended.", .Stopped) } }
 }
 
 // ------------------------------------------------------------ what it says
@@ -329,8 +344,26 @@ priv fn Core.set_plan(core: Core, reply_id: str, steps: Vec<protocol.PlanStep>) 
     core.waker.wake()
 }
 
+/// Whether this is only the harness's side of a call of one of our own tools, which has a card already. If it ends without
+/// our having heard of it, it is shown like any other.
+priv fn State.is_own_side(mut s: State, reply_id: str, theirs: str, call: protocol.HarnessCall, state: protocol.HarnessCallState) -> bool {
+    let .Some(i) = s.find_reply(reply_id) else { return false }
+    if s.active[i].harness.calls.contains(theirs) || !s.active[i].harness.has_tools { return false }
+    let known = s.active[i].harness.own_side.lookup(theirs)
+    let .Some(tool) = (if known.is_some() { known } else { own_tool(call) }) else { return false }
+    if tool.is_empty() { return true }
+    s.active[i].harness.own_side.insert(theirs.clone(), tool.clone())
+    if state == .Running { return true }
+    let .Some(at) = s.active[i].harness.own_begun.find_index({ t => t == tool }) else { return theirs.starts_with("q:") }
+    let _ = s.active[i].harness.own_begun.try_remove(at)
+    // It can say so twice.
+    s.active[i].harness.own_side.insert(theirs.clone(), "")
+    true
+}
+
 /// Shows a call as it is now. When it has ended, its details are stored before clients can see that.
 priv fn Core.take_call(core: Core, reply_id: str, thread_id: str, theirs: str, call: protocol.HarnessCall, state: protocol.HarnessCallState, output: str, detail: protocol.ToolDetail, now: u64) -> Option<protocol.Error> needs { protocol.Store, std.sys.Random } {
+    if core.state.with({ mut s => s.is_own_side(reply_id, theirs, call, state) }) { return .None }
     let fresh = try { new_id("c")? } catch { e => return .Some(e.clone()) }
     let arguments = std.json.encode(call)
     let shown = core.state.with({ mut s => s.show_call(reply_id, theirs, fresh, arguments, now) })
@@ -428,7 +461,7 @@ priv fn State.show_call(mut s: State, reply_id: str, theirs: str, fresh: str, ar
 }
 
 /// Counts the time from now on as waiting for the user, as work of tools, or as neither.
-priv fn State.look_at_clock(mut s: State, i: u64, now: u64) {
+fn State.look_at_clock(mut s: State, i: u64, now: u64) {
     s.active[i].clock.close(now)
     s.active[i].clock.piece_at = now
     let last = s.active[i].reply()
@@ -441,6 +474,11 @@ priv fn State.look_at_clock(mut s: State, i: u64, now: u64) {
 priv fn Core.take_question(core: Core, reply_id: str, thread_id: str, question: str, theirs: str, choices: Vec<protocol.AnswerChoice>, shown: protocol.ToolDetail, now: u64) needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock } {
     core.hold(thread_id)
     defer core.let_go(thread_id)
+    // The harness wants to call one of our own tools. The server asks for those itself, where that is needed.
+    if core.state.with({ mut s => s.find_reply(reply_id) is .Some(i) && !s.active[i].harness.calls.contains(theirs) && s.active[i].harness.own_side.contains(theirs) }) {
+        protocol.OtherHarnesses.answer(thread_id, question, if choice_for(choices, true) is .Some(yes) { .Some(yes.id.clone()) } else { .None }, "")
+        return
+    }
     let asked = ""
     let found = core.state.with({ mut s =>
         let .Some(i) = s.find_reply(reply_id) else { return Option.None }
@@ -538,17 +576,19 @@ priv fn choice_for(choices: Vec<protocol.AnswerChoice>, yes: bool) -> Option<pro
 priv fn State.drop_question(mut s: State, i: u64, call: str) {
     if !s.active[i].harness.questions.any({ q => q.call == call }) { return }
     s.active[i].harness.questions.retain({ q => q.call != call })
-    if s.active[i].harness.questions.is_empty() { s.active[i].stage = .Working }
+    if s.active[i].harness.questions.is_empty() && !(s.active[i].asking is .Some(a) && a.answer.is_none()) { s.active[i].stage = .Working }
     s.set_call(i, call, .Running)
     let summary = s.active[i].summary()
     s.emit(.ThreadChanged { thread: summary })
 }
 
-/// Answers a question of a harness. False when this thread's reply isn't written by one. The caller holds
+/// Answers a question of a harness. False when this thread's reply isn't written by one, or when one of our own tools
+/// asks, which is answered as in any reply. The caller holds
 /// the thread, which makes the first answer count.
 fn Core.answer_harness(core: Core, work: Work, thread_id: str, call_id: str, answer: protocol.Answer) -> bool needs { protocol.Store, protocol.OtherHarnesses, std.sys.Clock } fails { protocol.Error } {
     let asked = core.state.with({ mut s =>
         let .Some(i) = s.find(thread_id) else { return Option.None }
+        if s.active[i].asking is .Some(a) && a.call == call_id { return Option.None }
         if s.active[i].by_harness { Option.Some(if s.active[i].halted { [] } else { s.active[i].harness.questions.clone() }) } else { Option.None }
     })
     let .Some(questions) = asked else { return false }

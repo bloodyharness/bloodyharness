@@ -1,0 +1,528 @@
+/// Persistent agents that delegate work, over pretend models and harnesses.
+namespace server
+
+/// `boss` calls `delegate_task` with whatever the user says, and says `Noted` to a report. `chain` answers a report by
+/// delegating again. `worker` works, `slow` until it is stopped, and `broken` fails.
+layer Staff: protocol.Provider needs { protocol.Provider, std.tasks.Tasks } {
+    fn stream(request: protocol.ChatRequest, cancel: std.tasks.CancelToken, on_piece: |protocol.Piece| -> ()) -> protocol.Ending fails { protocol.Error } {
+        let last = request.messages[request.messages.len() - 1]
+        let text = protocol.joined_text(last.parts)
+        match request.model {
+            "worker" => on_piece(.Text { text: "I changed a.txt" })
+            "broken" => fail error(.Provider, "no luck")
+            // Does what a message says: a tool and its arguments.
+            "does" => {
+                if last.role == .Assistant { on_piece(.Text { text: "Ok." }); return protocol.Ending { finish: .Complete } }
+                let space = std.text.find(text, " {") ?? { on_piece(.Text { text: "Heard." }); return protocol.Ending { finish: .Complete } }
+                if text.starts_with("[") || text.starts_with("Task from") || text.starts_with("The persistent agent") { on_piece(.Text { text: "Heard." }); return protocol.Ending { finish: .Complete } }
+                on_piece(testkit.a_call(text[0..space].clone(), text[space + 1..text.len()].clone()))
+                return protocol.Ending { finish: .ToolCalls }
+            }
+            // Asks before it works.
+            "unsure" => {
+                if last.role == .Assistant { on_piece(.Text { text: "Waiting." }); return protocol.Ending { finish: .Complete } }
+                if text.starts_with("Task from") { on_piece(testkit.a_call(protocol.ASK_ABOVE, "{\"question\":\"Blue or green?\"}")); return protocol.Ending { finish: .ToolCalls } }
+                on_piece(.Text { text: "It is ${if text.contains("Blue") { "blue" } else { "green" }} now." })
+            }
+            "slow" => { while !cancel.is_cancelled() { std.tasks.sleep(std.time.millis(1)) catch { _ => () } }; return protocol.Ending { finish: .Cancelled } }
+            "boss" | "chain" => {
+                if last.role == .Assistant { on_piece(.Text { text: "Delegated." }); return protocol.Ending { finish: .Complete } }
+                if text.starts_with("[The task") && request.model == "boss" { on_piece(.Text { text: "Noted." }); return protocol.Ending { finish: .Complete } }
+                on_piece(testkit.a_call(protocol.DELEGATE_TASK, if text.starts_with("[The task") { work("Site") } else { text }))
+                return protocol.Ending { finish: .ToolCalls }
+            }
+            _ => { return protocol.Provider.stream(request, cancel, { p => on_piece(p) })? }
+        }
+        protocol.Ending { finish: .Complete }
+    }
+    ..
+}
+
+/// Finds files as the real tools do, as far as a delegated task needs it.
+layer Shelves: protocol.Tools needs { protocol.Tools } {
+    fn prepare(place: protocol.ToolPlace, tool: str, arguments: str) -> protocol.ToolPlan fails { protocol.Error } {
+        let plan = protocol.Tools.prepare(place, tool, arguments)?
+        if tool != "read" { return plan }
+        let name = arguments.replace("{\"path\":\"", "").replace("\"}", "")
+        plan.path = std.path.join(place.root, name)
+        plan
+    }
+    ..
+}
+
+fn work(to: str) -> str { "{\"to\":\"$to\",\"title\":\"Fix it\",\"goal\":\"Make the test pass\"}" }
+
+/// Makes the first project a persistent agent with rank 1, and adds a project "Site" whose newest thread has `model`. Answers with
+/// a thread of the persistent agent.
+fn Tester.staff(mut t: Tester, b: Bench, account: str, project: str, model: str) -> str needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team" }) })
+    let _ = try protocol.Store.save_project(protocol.Project { id: "site", name: "Site", path: "/site" })
+    if !model.is_empty() { let _ = t.project_thread(b, account, "site", model) }
+    t.project_thread(b, account, project, "boss")
+}
+
+fn tasks_in(project: str) -> Vec<protocol.Thread> needs { protocol.Store } {
+    let all: Vec<protocol.Thread> = []
+    for s in protocol.Store.thread_summaries() { if s.project_id == .Some(project.clone()) && (try protocol.Store.thread(s.id)) is .Ok(t) && t.task.is_some() { all.push(t.clone()) } }
+    all
+}
+
+/// The tasks whose report for this thread waits for the user.
+fn held_for(id: str) -> Vec<str> needs { protocol.Store } { [t.id.clone() for t in protocol.Store.thread_summaries() if t.task is .Some(k) && k.waits && k.from_thread == id] }
+
+/// Clicks "Pass on" wherever a report for this thread waits.
+fn pass_all(b: Bench, id: str) needs { Services } {
+    for task in held_for(id) { if !b.core.is_active(task) { try { b.core.pass_report(Work { client: 0, id: 0, command: .ListProjects }, task, true)? } catch { _ => () } } }
+}
+
+/// Clicks "Allow" on what this thread wants to send to another one, if it asks that now.
+fn allow_passing(b: Bench, id: str) needs { Services } {
+    let call = b.core.state.with({ mut s => if s.find(id) is .Some(i) && s.active[i].asking is .Some(a) && a.answer.is_none() && a.plan.action is .Delegate { .. } | .PassOn { a.call.clone() } else { "" } })
+    if !call.is_empty() { try { b.core.answer_tool(Work { client: 0, id: 0, command: .ListProjects }, id, call, .Allow)? } catch { _ => () } }
+}
+
+/// Until the thread has a reply to a report, which it then answers with. The user allows and passes on all there is.
+fn noted(b: Bench, id: str, count: u64) -> bool needs { Services } {
+    for _ in 0..5000 {
+        allow_passing(b, id)
+        pass_all(b, id)
+        if (try protocol.Store.thread(id)) is .Ok(t) && t.messages.count({ m => said(m) == "Noted." && m.status == .Complete }) == count && b.core.state.with({ mut s => s.active.is_empty() }) { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    false
+}
+
+/// What the model was told of its last call.
+fn told(id: str) -> str needs { protocol.Store } {
+    let .Ok(t) = try protocol.Store.thread(id) else { return "" }
+    let last = ""
+    for m in t.messages { for p in m.parts { if p.body is .ToolResult { output, .. } { last = output.clone() } } }
+    last
+}
+
+test "a persistent agent delegates work after one question, and hears how it ended" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "worker")
+            let root = protocol.Store.projects()?.find({ p => p.id == project }) ?? protocol.Project { id: "", name: "", path: "" }
+            std.sys.write_text(std.path.join(root.path, "spec.md"), "Blue, not green")?
+            assert is_started(t.say(b, id, "{\"to\":\" site\",\"title\":\"Fix it\",\"goal\":\"Make the test pass\",\"files\":[\"spec.md\"]}"))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question.starts_with("To Site, done by worker") && detail.question.contains("Make the test pass") && detail.question.contains("spec.md")
+            assert tasks_in("site").is_empty()
+            assert refused_with(t.reply_with(b, id, call, .AllowInThread)) == .Some(.Invalid)
+            assert is_done(t.reply_with(b, id, call, .Allow)) && noted(b, id, 1)
+
+            let done = tasks_in("site")
+            assert done.len() == 1 && done[0].title == "Fix it" && done[0].permissions == protocol.Permissions {}
+            assert done[0].task is .Some(k) && k.from_thread == id && k.root == id && k.depth == 1 && k.reported
+            let asked = said(done[0].messages[0])
+            assert asked.contains("Make the test pass") && asked.contains("Blue, not green")
+            let report = said(protocol.Store.thread(id)?.messages[2])
+            assert report.starts_with("[The task \"Fix it\" is done.") && report.ends_with("I changed a.txt")
+
+            // More words in the task's thread are between the user and it.
+            assert is_started(t.say(b, done[0].id, "thanks")) && t.wait_finished(b, done[0].id) && noted(b, id, 1)
+            // Once means once.
+            assert is_started(t.say(b, id, work("Site")))
+            assert is_done(t.reply_with(b, id, t.question(b, id), .Refuse { note: "later" })) && t.wait_finished(b, id) && tasks_in("site").len() == 1
+        }?
+    }
+}
+
+test "each delegated task asks, also to a project on the list and where nothing asks" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "worker")
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: ["site"] }) }) is .Reply { .. }
+            // Neither the list nor a mode without questions answers for the user, and there is no "always".
+            for mode in [protocol.Mode.Ask, .NeverAsk] {
+                for p in ["site", project.clone()] { assert t.ask(b, .SetProjectPermissions { project_id: p.clone(), permissions: protocol.Permissions { mode: .Some(mode) } }) is .Reply { .. } }
+                assert is_started(t.say(b, id, work("Site")))
+                let call = t.question(b, id)
+                for more in [protocol.Answer.AllowInThread, .AllowInProject] { assert refused_with(t.reply_with(b, id, call, more)) == .Some(.Invalid) }
+                assert tasks_in("site").is_empty() && is_done(t.reply_with(b, id, call, .Refuse { note: "" })) && t.wait_finished(b, id)
+            }
+            // The user hears when the other project asks nothing and this one does.
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions {} }) is .Reply { .. }
+            assert is_started(t.say(b, id, work("Site")))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.reason.contains("nothing asks")
+            assert is_done(t.reply_with(b, id, call, .Allow)) && noted(b, id, 1) && tasks_in("site").len() == 1
+        }?
+    }
+}
+
+test "nothing goes to another thread until the user clicks" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            let id = t.project_thread(b, account, project, "does")
+            assert is_started(t.say(b, id, "delegate_task ${work("Site")}")) && is_done(t.reply_with(b, id, t.question(b, id), .Allow))
+            // The task ends, and its report stays there.
+            for _ in 0..5000 { if !held_for(id).is_empty() && b.core.state.with({ mut s => s.active.is_empty() }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            let task = tasks_in("site")[0].id.clone()
+            std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+            let before = protocol.Store.thread(id)?.messages.len()
+            assert before == 2 && held_for(id) == [task.clone()] && protocol.Store.thread(id)?.queue.messages.is_empty()
+            // Another start of the server changes nothing about that.
+            b.core.hold_left()
+            assert protocol.Store.thread(id)?.messages.len() == before && protocol.Store.thread(task)?.task is .Some(k) && k.waits && !k.cut_off
+            // Nor can the one who gave it look around the user.
+            assert t.does(b, id, "task {\"id\":\"$task\"}").contains("waits for the user") && !told(id).contains("I changed a.txt")
+            assert t.does(b, id, "read_thread {\"id\":\"$task\"}").contains("hasn't passed on anything") && !told(id).contains("I changed a.txt")
+
+            // More words to the task ask too, and a no sends nothing.
+            assert is_started(t.say(b, id, "tell_task {\"id\":\"$task\",\"text\":\"Faster\"}"))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question.contains("Faster") && detail.question.contains("Fix it")
+            assert refused_with(t.reply_with(b, id, call, .AllowInProject)) == .Some(.Invalid)
+            assert is_done(t.reply_with(b, id, call, .Refuse { note: "" })) && t.wait_finished(b, id) && protocol.Store.thread(task)?.messages.len() == 2
+
+            // One click, one report. A second click finds nothing.
+            assert is_done(t.ask(b, .PassReport { thread_id: task.clone(), pass: true })) && hears(b, id, "\"Fix it\" is done")
+            assert refused_with(t.ask(b, .PassReport { thread_id: task.clone(), pass: true })) == .Some(.NotFound)
+            assert protocol.Store.thread(id)?.messages.count({ m => m.is_from_persistent_agent() }) == 1 && t.does(b, id, "task {\"id\":\"$task\"}").contains("I changed a.txt")
+
+            // What is kept back is never told, also not when asked for.
+            assert is_started(t.say(b, id, "delegate_task ${work("Site")}")) && is_done(t.reply_with(b, id, t.question(b, id), .Allow))
+            for _ in 0..5000 { if !held_for(id).is_empty() && b.core.state.with({ mut s => s.active.is_empty() }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            let kept = held_for(id)[0].clone()
+            assert is_done(t.ask(b, .PassReport { thread_id: kept.clone(), pass: false })) && held_for(id).is_empty()
+            b.core.hold_left()
+            assert held_for(id).is_empty() && !t.does(b, id, "task {\"id\":\"$kept\"}").contains("I changed a.txt") && protocol.Store.thread(id)?.messages.count({ m => m.is_from_persistent_agent() }) == 1
+            for wrong in [id.clone(), "nobody"] { assert refused_with(t.ask(b, .PassReport { thread_id: wrong.clone(), pass: true })) == .Some(.NotFound) }
+
+            // A question to the one above asks the user, and so does its answer.
+            protocol.Store.save_project(protocol.Project { id: "spec", name: "Spec", path: "/spec", persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 2 }) })?
+            let low = t.project_thread(b, account, "spec", "does")
+            assert is_started(t.say(b, low, "ask_above {\"question\":\"Blue?\"}"))
+            let call = t.question(b, low)
+            assert !call.is_empty() && tasks_in(project).is_empty() && is_done(t.reply_with(b, low, call, .Allow))
+            for _ in 0..5000 { if !held_for(low).is_empty() && b.core.state.with({ mut s => s.active.is_empty() }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert tasks_in(project).len() == 1 && protocol.Store.thread(low)?.messages.len() == 2 && hears(b, low, "Heard.")
+        }?
+    }
+}
+
+test "who can't get work, and what can't go along" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "")
+            for p in [protocol.Project { id: "p-spec", name: "Spec", path: "/spec", persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 2 }) }, protocol.Project { id: "p-hush", name: "Hush", path: "/hush" }] { protocol.Store.save_project(p)? }
+            // It hears of persistent agents, and never of a project that the user hasn't named.
+            for (arguments, answer) in [
+                (work(""), "You know of: Spec."), (work("Nobody"), "no such persistent agent or project for you"), (work("Site"), "Nobody has worked in Site yet"), ("{\"to\":\"Site\"}", "needs a title"), ("nonsense", "can't be read")
+                ("{\"to\":\"Spec\",\"title\":\"a\",\"goal\":\"b\",\"files\":[\".env\"]}", "may hold secrets"), ("{\"to\":\"Spec\",\"title\":\"a\",\"goal\":\"b\",\"worker\":\"Codex\"}", "There is no harness here")
+            ] {
+                assert is_started(t.say(b, id, arguments)) && t.wait_finished(b, id)
+                assert told(id).contains(answer) && !told(id).contains("Hush")
+            }
+            // Down is fine, and a persistent agent without threads uses the model of the one who asks. Up isn't.
+            let _ = t.project_thread(b, account, "p-spec", "worker")
+            let low = t.project_thread(b, account, "p-spec", "boss")
+            let main = protocol.Store.projects()?.find({ p => p.id == project }) ?? protocol.Project { id: "", name: "", path: "" }
+            assert is_started(t.say(b, low, work(main.name))) && t.wait_finished(b, low) && told(low).contains("higher rank")
+            assert tasks_in(project).is_empty() && tasks_in("p-spec").is_empty()
+            // A project that is no persistent agent has no such tool.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .None }) is .Reply { .. }
+            assert is_started(t.say(b, id, work("Spec"))) && t.wait_finished(b, id) && told(id).contains("There is no tool")
+        }?
+    }
+}
+
+test "tasks stop at their limits, and one that fails or is stopped is told too" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "broken")
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: ["site"] }) }) is .Reply { .. }
+            assert is_started(t.say(b, id, work("Site"))) && noted(b, id, 1)
+            assert said(protocol.Store.thread(id)?.messages[2]).contains("failed") && said(protocol.Store.thread(id)?.messages[2]).contains("no luck")
+
+            // One at a time in a project.
+            let _ = t.project_thread(b, account, "site", "slow")
+            assert is_started(t.say(b, id, work("Site"))) && is_done(t.reply_with(b, id, t.question(b, id), .Allow)) && t.wait_finished(b, id)
+            let second = t.project_thread(b, account, project, "boss")
+            assert is_started(t.say(b, second, work("Site"))) && is_done(t.reply_with(b, second, t.question(b, second), .Allow)) && t.wait_finished(b, second) && told(second).contains("Another task is at work there")
+            let busy = b.core.state.with({ mut s => match s.active.find_index({ a => a.thread.task.is_some() }) { .Some(i) => s.active[i].thread.id.clone(), .None => "" } })
+            assert is_done(t.ask(b, .StopReply { thread_id: busy })) && noted(b, id, 2)
+
+            // One that always delegates again comes to an end, also when the user allows all of it.
+            let _ = t.project_thread(b, account, "site", "worker")
+            let chain = t.project_thread(b, account, project, "chain")
+            let before = tasks_in("site").len()
+            assert is_started(t.say(b, chain, work("Site")))
+            for _ in 0..10000 { allow_passing(b, chain); pass_all(b, chain); if told(chain).contains("There have been 20 tasks") { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            assert told(chain).contains("There have been 20 tasks") && tasks_in("site").len() == before + 20
+        }?
+    }
+}
+
+test "a harness does the work in its project" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        let d = std.r#test.TempDir.with_prefix("shop")?
+        defer std.r#test.TempDir.close(move d)?
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "worker")
+            let shop = t.project(b, d.path())
+            assert t.ask(b, .RenameProject { project_id: shop.clone(), name: "Shop" }) is .Reply { .. }
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: [shop.clone()] }) }) is .Reply { .. }
+            assert is_started(t.say(b, id, "{\"to\":\"Shop\",\"title\":\"Fix it\",\"goal\":\"Make the test pass\",\"worker\":\"pretend\"}")) && noted(b, id, 1)
+            // Any harness will do, also one that people log in to with a plan: in a thread of its own, and for a task.
+            let .Reply { reply: .Harness { harness: codex }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Codex", known: "codex", program: "x" } }) else { assert false; return }
+            let own = t.project_thread(b, codex.harness.id, project, "")
+            assert is_started(t.say(b, own, "from a person")) && t.wait_finished(b, own)
+            assert is_started(t.say(b, id, "{\"to\":\"Shop\",\"title\":\"a\",\"goal\":\"b\",\"worker\":\"codex\"}")) && noted(b, id, 2)
+            assert tasks_in(shop).len() == 2 && tasks_in(shop).any({ x => x.title == "a" && x.account_id == codex.harness.id })
+
+            let done = [x.clone() for x in tasks_in(shop) if x.title == "Fix it"]
+            assert done.len() == 1 && done[0].harness.is_some() && done[0].account_id == harness.harness.id
+            assert said(protocol.Store.thread(id)?.messages[2]).contains("Before Task from the persistent agent")
+        }?
+    }
+}
+
+/// Sends it, allows what goes to another thread, waits for the end, and answers what the last tool said.
+fn Tester.does(mut t: Tester, b: Bench, id: str, words: str) -> str needs { Services, std.sys.Stdio } {
+    // Reports can start replies of their own, so an end that is heard may be that of another one.
+    for _ in 0..5000 { if b.core.state.with({ mut s => s.find(id).is_none() }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    if !is_started(t.say(b, id, words)) { return "" }
+    for _ in 0..5000 { allow_passing(b, id); if b.core.state.with({ mut s => s.find(id).is_none() }) { return told(id) }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    ""
+}
+
+/// Until a message of this thread contains `words`. The user passes on all that waits for it.
+fn hears(b: Bench, id: str, words: str) -> bool needs { Services } {
+    for _ in 0..5000 {
+        pass_all(b, id)
+        if (try protocol.Store.thread(id)) is .Ok(t) && t.messages.any({ m => m.role == .User && said(m).contains(words) }) && b.core.state.with({ mut s => s.active.is_empty() }) { return true }
+        std.tasks.sleep(std.time.millis(1)) catch { _ => () }
+    }
+    false
+}
+
+test "groups know nothing of each other, and a persistent agent that works alone knows nobody" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            let id = t.project_thread(b, account, project, "does")
+            for (own, group) in [("Spec", "Team"), ("Butler", "Home"), ("Loner", "")] { protocol.Store.save_project(protocol.Project { id: std.text.lower(own), name: own.clone(), path: "/$own", persistent_agent: .Some(protocol.PersistentAgent { group: group.clone(), rank: if group.is_empty() { 0 } else { 2 } }) })? }
+            let seen = t.does(b, id, "reach {}")
+            assert seen.contains("Spec, a persistent agent of rank 2") && !seen.contains("Butler") && !seen.contains("Loner")
+            for name in ["Butler", "Loner"] { assert t.does(b, id, "delegate_task ${work(name)}").contains("no such persistent agent or project for you") }
+            // The user links two all the same.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: ["butler"] }) }) is .Reply { .. }
+            assert t.does(b, id, "delegate_task ${work("Butler")}").contains("The task has started") && hears(b, id, "is done")
+            // On its own, it knows nobody, also not its old group.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { rank: 1 }) }) is .Reply { reply: .Project { project }, .. } && project.persistent_agent == .Some(protocol.PersistentAgent {})
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("no such persistent agent or project for you") && t.does(b, id, "ask_above {\"question\":\"x\"}").contains("no persistent agent above you")
+        }?
+    }
+}
+
+test "a persistent agent looks after its tasks, answers their questions and asks the user" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "")
+            let team = protocol.PersistentAgent { group: "Team", rank: 2, runs_on: .Some(protocol.DefaultModel { account_id: account.clone(), model: "unsure" }) }
+            protocol.Store.save_project(protocol.Project { id: "spec", name: "Spec", path: "/spec", persistent_agent: .Some(team.clone()) })?
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1 }) }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "does")
+            assert t.does(b, id, "task {}").contains("gave no task")
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("The task has started") && hears(b, id, "Blue or green?")
+            let task = tasks_in("spec")[0].id.clone()
+            assert !protocol.Store.thread(id)?.messages.any({ m => said(m).contains("is done") }) && t.does(b, id, "task {}").contains("$task: \"Fix it\" is done")
+            assert t.does(b, id, "tell_task {\"id\":\"$task\",\"text\":\"Blue\"}").contains("It was told") && hears(b, id, "It is blue now.")
+            assert t.does(b, id, "task {\"id\":\"$task\"}").contains("It is blue now.")
+            // Another thread of the same persistent agent has no say in it.
+            let other = t.project_thread(b, account, project, "does")
+            for call in ["task {\"id\":\"$task\"}", "stop_task {\"id\":\"$task\"}"] { assert t.does(b, other, call).contains("no task with this ID") }
+            // But it can read it, to see whether to go on with it.
+            assert t.does(b, other, "read_thread {\"id\":\"$task\"}").contains("It is blue now.")
+
+            // The user's answer to a question, chosen or typed. Allowing means nothing here.
+            let ask = "ask_user {\"question\":\"Which name?\",\"tried\":\"The notes\",\"choices\":[\"Ant\",\"Bee\"],\"would_take\":\"Bee\"}"
+            assert is_started(t.say(b, id, ask))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question.contains("What it tried: The notes") && detail.choices.len() == 3
+            for wrong in [protocol.Answer.Allow, .AllowInProject, .Choose { id: "c9" }, .Typed { id: "typed", text: " " }] { assert refused_with(t.reply_with(b, id, call, wrong)) == .Some(.Invalid) }
+            assert is_done(t.reply_with(b, id, call, .Choose { id: "c1" })) && t.wait_finished(b, id) && told(id) == "The user answers: Bee"
+            assert is_started(t.say(b, id, ask)) && is_done(t.reply_with(b, id, t.question(b, id), .Typed { id: "typed", text: "Cat" })) && t.wait_finished(b, id) && told(id) == "The user answers: Cat"
+
+            // Stopped by the one who gave it, it reports nothing.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: "spec", persistent_agent: .Some(protocol.PersistentAgent { runs_on: .Some(protocol.DefaultModel { account_id: account.clone(), model: "slow" }), ..team.clone() }) }) is .Reply { .. }
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("The task has started")
+            let slow = tasks_in("spec").find({ x => x.id != task }) ?? protocol.Thread { id: "" }
+            assert t.does(b, id, "stop_task {\"id\":\"${slow.id}\"}") == "It was stopped."
+            let now = protocol.Store.thread(slow.id)?
+            assert now.task is .Some(k) && k.reported && now.messages[1].status == .Stopped && !protocol.Store.thread(id)?.messages.any({ m => said(m).contains("was stopped") })
+        }?
+    }
+}
+
+test "a persistent agent sees what the user allows or tags, and no more" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            let id = t.project_thread(b, account, project, "does")
+            let talk = t.project_thread(b, account, "site", "worker")
+            assert is_started(t.say(b, talk, "a secret plan")) && t.wait_finished(b, talk)
+            assert t.does(b, id, "read_thread {\"id\":\"$talk\"}").contains("no such conversation") && !t.does(b, id, "reach {}").contains("/site")
+            // A tag counts for this thread only, and gives reading.
+            assert is_done(t.ask(b, .TagInThread { thread_id: id.clone(), projects: ["site"], threads: [talk.clone()] }))
+            let seen = t.does(b, id, "reach {}")
+            assert seen.contains("\"/site\", only to read") && seen.contains(talk) && t.does(b, id, "read_thread {\"id\":\"$talk\"}").contains("a secret plan")
+            let other = t.project_thread(b, account, project, "does")
+            assert !t.does(b, other, "reach {}").contains("/site")
+            // The list counts everywhere.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", can_work: ["site"], threads: [talk.clone()] }) }) is .Reply { .. }
+            assert t.does(b, other, "reach {}").contains("\"/site\", to read and change") && t.does(b, other, "read_thread {\"id\":\"$talk\"}").contains("a secret plan")
+            assert refused_with(t.ask(b, .TagInThread { thread_id: talk.clone(), projects: ["site"], threads: [] })) == .Some(.Invalid)
+        }?
+    }
+}
+
+test "what an earlier server cut off or didn't report is told once" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "worker")
+            let task = protocol.Task { from_thread: id.clone(), root: id.clone() }
+            for (own, status) in [("t-cut", protocol.MessageStatus.Streaming), ("t-done", .Complete)] {
+                protocol.Store.save_thread(protocol.Thread { id: own.clone(), title: own.clone(), project_id: .Some("site"), account_id: account.clone(), model: "worker", task: .Some(task.clone()), messages: [protocol.Message { id: "a-$own", role: .User, parts: [protocol.text_part("go")] }, protocol.Message { id: "b-$own", role: .Assistant, status, parts: [protocol.text_part("half")] }] })?
+            }
+            b.core.hold_left()
+            assert hears(b, id, "\"t-cut\" was cut off, because the server ended") && hears(b, id, "\"t-done\" is done")
+            let count = protocol.Store.thread(id)?.messages.len()
+            b.core.hold_left()
+            assert noted(b, id, 2) && protocol.Store.thread(id)?.messages.len() == count
+        }?
+    }
+}
+
+test "a persistent agent that can run commands still calls its own tools as tools" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: ["site"], run: true }) }) is .Reply { .. }
+            let id = t.project_thread(b, account, project, "does")
+            // As small models do it. Neither a shell nor the user hears of it.
+            for command in ["delegate_task --to Site --title x", "tell_task", "ask_user(1)"] {
+                let answer = t.does(b, id, "run {\"command\":\"$command\"}")
+                assert answer.contains("is a tool of yours, not a command")
+            }
+            assert tasks_in("site").is_empty()
+            assert t.does(b, id, "delegate_task ${work("Site")}").contains("The task has started") && hears(b, id, "is done")
+            // Another persistent agent works with what this one runs on, whatever wrote there last, unless it is set.
+            protocol.Store.save_project(protocol.Project { id: "spec", name: "Spec", path: "/spec", persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 2 }) })?
+            let _ = t.project_thread(b, account, "spec", "broken")
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, run: true }) }) is .Reply { .. }
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("The task has started") && hears(b, id, "Heard.") && tasks_in("spec")[0].model == "does"
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: "spec", persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 2, runs_on: .Some(protocol.DefaultModel { account_id: account.clone(), model: "worker" }) }) }) is .Reply { .. }
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("The task has started") && hears(b, id, "I changed a.txt") && tasks_in("spec").any({ x => x.model == "worker" })
+        }?
+    }
+    for command in ["ls delegate_task", "delegate_task_all x", "task list", "./delegate_task", "reach"] { assert tool_as_command("{\"command\":\"$command\"}") == .None }
+    assert tool_as_command("nonsense") == .None && tool_as_command("{\"command\":\" list_threads\"}") == .Some("list_threads")
+    assert persistent_agent_prompt("/b", "", true).contains("never through run") && !persistent_agent_prompt("/b", "").contains("never through run")
+}
+
+test "a persistent agent finds its earlier tasks and has one go on with new work" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1, delegates_to: ["site"] }) }) is .Reply { .. }
+            let first = t.project_thread(b, account, project, "does")
+            assert t.does(b, first, "list_threads {}").contains("There is none")
+            assert t.does(b, first, "delegate_task ${work("Site")}").contains("The task has started") && hears(b, first, "is done")
+            let task = tasks_in("site")[0].id.clone()
+            let call = if tasks_in("site")[0].task is .Some(k) { k.from_call.clone() } else { "" }
+
+            // Another thread of the persistent agent finds it, reads it, and goes on in it. No other thread starts.
+            let id = t.project_thread(b, account, project, "does")
+            let private = t.project_thread(b, account, "site", "worker")
+            assert is_started(t.say(b, private, "a word of the user's")) && t.wait_finished(b, private)
+            let seen = t.does(b, id, "list_threads {\"to\":\"site\"}")
+            assert seen.contains("- $task: \"Fix it\" in Site, is done. It can go on") && !seen.contains(private) && !seen.contains(first)
+            assert t.does(b, id, "list_threads {\"to\":\"Nobody\"}").contains("There is none there")
+            assert t.does(b, id, "read_thread {\"id\":\"$task\"}").contains("I changed a.txt")
+            let more = "\"title\":\"Then this\",\"goal\":\"Paint it\",\"thread\":\"$task\"}"
+            assert t.does(b, id, "delegate_task {\"to\":\"Site\",$more").contains("goes on with this") && hears(b, id, "[The task \"Then this\" is done")
+            let now = protocol.Store.thread(task)?
+            assert tasks_in("site").len() == 1 && now.title == "Fix it" && now.messages.len() == 4 && said(now.messages[2]).contains("Paint it")
+            assert now.task is .Some(k) && k.from_thread == id && k.root == id && k.depth == 1 && k.reported && k.earlier == [call.clone()] && k.mark().is_from(call) && k.mark().is_from(k.from_call) && !k.mark().is_from("")
+            assert protocol.Store.thread(first)?.messages.count({ m => m.is_from_persistent_agent() }) == 1
+            // It has changed hands, so the first can't steer it any more, but can have it go on again.
+            assert t.does(b, first, "tell_task {\"id\":\"$task\",\"text\":\"x\"}").contains("no task with this ID")
+
+            // What can't go on, each with a reason.
+            for (arguments, answer) in [
+                ("{\"to\":\"Site\",\"title\":\"a\",\"goal\":\"b\",\"thread\":\"$private\"}", "You gave no task with this ID"), ("{\"to\":\"Site\",\"title\":\"a\",\"goal\":\"b\",\"thread\":\"../x\"}", "You gave no task with this ID")
+                ("{\"to\":\"Site\",\"worker\":\"Other\",$more", "it stays with it")
+            ] { let got = t.does(b, id, "delegate_task $arguments"); assert got.contains(answer) }
+            protocol.Store.save_project(protocol.Project { id: "hush", name: "Hush", path: "/hush" })?
+            assert t.does(b, id, "delegate_task {\"to\":\"Hush\",$more").contains("isn't in Hush")
+            protocol.Store.save_thread(protocol.Thread { archived: true, ..protocol.Store.thread(task)? })?
+            assert t.does(b, id, "delegate_task {\"to\":\"Site\",$more").contains("has put it away")
+
+            // At work, it belongs to the thread that waits for it.
+            let _ = t.project_thread(b, account, "site", "slow")
+            assert t.does(b, first, "delegate_task ${work("Site")}").contains("The task has started")
+            let slow = tasks_in("site").find({ x => x.id != task }) ?? protocol.Thread { id: "" }
+            assert t.does(b, id, "delegate_task {\"to\":\"Site\",\"title\":\"a\",\"goal\":\"b\",\"thread\":\"${slow.id}\"}").contains("it is at work") && t.does(b, id, "list_threads {}").contains("${slow.id}: \"Fix it\" in Site, works. It can't go on")
+            assert is_done(t.ask(b, .StopReply { thread_id: slow.id.clone() })) && hears(b, first, "was stopped")
+        }?
+    }
+}
+
+test "going on asks like a new task, and says so" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let _ = t.staff(b, account, project, "worker")
+            let id = t.project_thread(b, account, project, "does")
+            assert is_started(t.say(b, id, "delegate_task ${work("Site")}")) && is_done(t.reply_with(b, id, t.question(b, id), .Allow)) && hears(b, id, "is done")
+            let task = tasks_in("site")[0].id.clone()
+            let again = "delegate_task {\"to\":\"Site\",\"title\":\"More\",\"goal\":\"Paint it\",\"thread\":\"$task\"}"
+            assert is_started(t.say(b, id, again))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question.contains("going on in the thread Fix it") && detail.choices.is_empty()
+            assert is_done(t.reply_with(b, id, call, .Allow)) && hears(b, id, "\"More\" is done") && tasks_in("site").len() == 1
+            // Where the thread itself never asks, it asks each time.
+            protocol.Store.save_thread(protocol.Thread { permissions: protocol.Permissions { mode: .Some(.NeverAsk) }, ..protocol.Store.thread(task)? })?
+            assert is_started(t.say(b, id, again))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.reason.contains("nothing asks")
+            assert is_done(t.reply_with(b, id, call, .Refuse { note: "" })) && t.wait_finished(b, id) && protocol.Store.thread(task)?.messages.len() == 4
+        }?
+    }
+}

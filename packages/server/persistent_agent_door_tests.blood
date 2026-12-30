@@ -1,0 +1,215 @@
+/// Persistent agents on a harness that call our own tools, over real connections to 127.0.0.1.
+namespace server
+
+/// Asks the server for something as an MCP client does, and answers the whole answer. Empty when `cancel` came first.
+priv fn at_door(tools: protocol.HarnessTools, head: str, body: str, cancel: std.tasks.CancelToken, give_up: bool = false) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let port = std.num.parse_u64((tools.url.split(":")[2]).split("/")[0]) ?? 0
+    let opened = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), .None)
+    let .Ok(fd) = move opened else { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("$head\r\nHost: x\r\ncontent-length: ${body.len()}\r\n\r\n$body")
+    let sent = 0u64
+    while sent < out.len() { sent += std.sys.Net.send_from(fd, out, sent) ?? out.len() }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let input = std.bytes.Bytes.new()
+    let is_whole = false
+    let since = std.sys.Clock.now()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut input, 65536) {
+            .Ok(0) => { is_whole = true; break }
+            .Ok(_) => ()
+            .Err(e) => { if e.kind != .WouldBlock || cancel.wait_timeout(1000000) || (give_up && std.sys.Clock.now() > since + 300000000) { break } }
+        }
+    }
+    std.sys.Net.close(move fd) ?? ()
+    if is_whole { std.text.from_utf8_lossy(input.view_of()) } else { "" }
+}
+
+priv fn post(tools: protocol.HarnessTools) -> str { "POST /mcp HTTP/1.1\r\nAUTHORIZATION: Bearer ${tools.key}" }
+priv fn a_request(method: str, params: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"$method\",\"params\":$params}" }
+priv fn a_tool_call(tool: str, arguments: str, session: str = "s1") -> str { a_request("tools/call", "{\"name\":\"$tool\",\"arguments\":$arguments,\"_meta\":{\"ai.opencode/sessionID\":\"$session\"}}") }
+
+/// Does what a message says: a tool of ours and its arguments. `late` says first that it calls it, and `unheard` never
+/// calls. `leaves` hangs up while the user is asked, and `both` asks something itself meanwhile. `seen` keeps the answers.
+layer CallingHarness(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        if !note(.Runs { record: protocol.CommandRecord { session: 4000000, started: "then" } }) { fail error(.Storage, "not noted") }
+        on_event(.Session { id: "s1" })
+        let .Some(tools) = turn.tools else {
+            seen.with_mutex { mut s => s.push("no tools ${turn.instructions ?? "none"}") }
+            on_event(.Text { text: "Heard.", starts: true })
+            return protocol.HarnessEnding { finish: .Complete }
+        }
+        seen.with_mutex { mut s => s.push("told ${turn.instructions_with(true) ?? ""}") }
+        let text = turn.text.clone()
+        let how = ""
+        for word in ["late", "unheard", "leaves", "both", "subagent"] { if text.starts_with("$word ") { how = word.clone(); text = text[word.len() + 1..text.len()].clone() } }
+        let is_order = !(text.starts_with("[") || text.starts_with("Task from") || text.starts_with("The persistent agent") || text.starts_with("New work") || text.starts_with("From the persistent agent"))
+        let space = std.text.find(text, " {") ?? 0
+        if !is_order || space == 0 { on_event(.Text { text: "Heard.", starts: true }); return protocol.HarnessEnding { finish: .Complete } }
+        let tool = text[0..space].clone()
+        let side = protocol.HarnessCall { name: "bloodyharness_$tool", title: "bloodyharness_$tool" }
+        on_event(.Text { text: "Now.", starts: true })
+        if how == "late" || how == "unheard" {
+            on_event(.Call { id: "x", call: side.clone(), state: .Running, output: "", diff: "", cut: false })
+            on_event(.Question { id: "q1", call_id: "x", choices: [protocol.AnswerChoice { id: "yes", name: "Yes", kind: .AllowOnce }], text: "", diff: "", cut: false })
+        }
+        if how == "both" {
+            on_event(.Call { id: "z", call: protocol.HarnessCall { title: "ls", kind: .Run }, state: .Running, output: "", diff: "", cut: false })
+            on_event(.Question { id: "q2", call_id: "z", choices: [protocol.AnswerChoice { id: "yes", name: "Yes", kind: .AllowOnce }], text: "", diff: "", cut: false })
+        }
+        let answer = if how == "unheard" { "" } else { at_door(tools, post(tools), a_tool_call(tool, text[space + 1..text.len()].clone(), if how == "subagent" { "s2" } else { "s1" }), cancel, how == "leaves") }
+        seen.with_mutex { mut s => s.push("got $answer") }
+        // Time to notice it, as a harness that goes on gives.
+        if how == "leaves" { let _ = cancel.wait_timeout(1000000000) }
+        if cancel.is_cancelled() { return protocol.HarnessEnding { finish: .Cancelled } }
+        for _ in 0..(if how == "unheard" || how == "subagent" { 1u64 } else { 2u64 }) { on_event(.Call { id: "x", call: side.clone(), state: if answer.contains("\"isError\":false") { .Done } else { .Failed }, output: "its own words", diff: "", cut: false }) }
+        if how == "both" { on_event(.Call { id: "z", call: protocol.HarnessCall { title: "ls", kind: .Run }, state: .Done, output: "a", diff: "", cut: false }) }
+        on_event(.Text { text: "Ok.", starts: true })
+        protocol.HarnessEnding { finish: .Complete }
+    }
+    ..
+}
+
+priv fn got(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> str { let all = seen.with_mutex { mut s => [x.clone() for x in s if x.starts_with("got ")] }; if all.is_empty() { "" } else { all[all.len() - 1].clone() } }
+
+/// Makes the first project a persistent agent that delegates, and answers with the ID of a harness and a thread of it.
+priv fn Tester.on_harness(mut t: Tester, b: Bench, account: str, project: str, persistent_agent: protocol.PersistentAgent) -> (str, str) needs { protocol.Store, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let _ = t.staff(b, account, project, "worker")
+    let _ = t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(persistent_agent.clone()) })
+    let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { return ("", "") }
+    (harness.harness.id.clone(), t.project_thread(b, harness.harness.id, project, ""))
+}
+
+test "a persistent agent on a harness delegates work as any other, and hears how it ended" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), CallingHarness(seen), testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let (harness, id) = t.on_harness(b, account, project, protocol.PersistentAgent { group: "Team", rank: 1 })
+            assert is_started(t.say(b, id, "late delegate_task ${work("Site")}"))
+            let call = t.question(b, id)
+            assert t.ask(b, .GetToolDetail { thread_id: id.clone(), call_id: call.clone() }) is .Reply { reply: .ToolDetail { detail }, .. } && detail.question.contains("Make the test pass")
+            assert protocol.Store.thread_summaries().len() > 0 && b.core.state.with({ mut s => s.active[0].summary().state == .Waiting }) && b.core.waiting_harnesses() == 1 && b.core.open_doors() == 1
+            assert refused_with(t.reply_with(b, id, call, .AllowInThread)) == .Some(.Invalid) && tasks_in("site").is_empty()
+            assert is_done(t.reply_with(b, id, call, .Allow)) && refused_with(t.reply_with(b, id, call, .Allow)) == .Some(.NotFound)
+            assert hears(b, id, "[The task \"Fix it\" is done") && got(seen).contains("The task has started") && got(seen).contains("\"isError\":false")
+
+            // One card, and it is ours, though the harness has told of the call too. It never asked the user a second time.
+            let reply = protocol.Store.thread(id)?.messages[1]
+            assert outline(reply) == "Now. delegate_task Done Ok." && !results(reply)[0].contains("its own words")
+            assert seen.with_mutex({ mut s => s.contains("answer q1 yes") })
+            assert tasks_in("site")[0].task is .Some(k) && k.from_call == call && k.from_thread == id
+            // Told the rules of persistent agents and how to use these tools.
+            assert seen.with_mutex({ mut s => s.any({ x => x.starts_with("told ") && x.contains("list_threads names them") && x.contains("Read AGENTS.md before anything else") && x.contains("MCP server bloodyharness") }) })
+
+            // The same tools find the task, and have it go on.
+            let task = tasks_in("site")[0].id.clone()
+            assert t.does(b, id, "list_threads {}").contains("$task: \"Fix it\" in Site, is done. It can go on")
+            assert t.does(b, id, "delegate_task {\"to\":\"Site\",\"title\":\"More\",\"goal\":\"Paint it\",\"thread\":\"$task\"}").contains("goes on with this") && hears(b, id, "\"More\" is done") && tasks_in("site").len() == 1
+            // Another persistent agent works on the same harness.
+            protocol.Store.save_project(protocol.Project { id: "spec", name: "Spec", path: "/spec", persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 2 }) })?
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .Some(protocol.PersistentAgent { group: "Team", rank: 1 }) }) is .Reply { .. }
+            assert t.does(b, id, "delegate_task ${work("Spec")}").contains("The task has started") && hears(b, id, "Heard.") && tasks_in("spec")[0].account_id == harness
+
+            // A project that is no persistent agent gets neither tools nor rules.
+            let plain = t.project_thread(b, harness, "site", "")
+            assert is_started(t.say(b, plain, "hello")) && t.wait_finished(b, plain) && seen.with_mutex({ mut s => s.contains("no tools none") })
+        }?
+    }
+}
+
+test "a harness's call of a persistent agent's tool asks the user, and ends with the reply" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), CallingHarness(seen), testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let (_, id) = t.on_harness(b, account, project, protocol.PersistentAgent { group: "Team", rank: 1 })
+            // The mode that never asks doesn't answer for the user.
+            assert t.ask(b, .SetProjectPermissions { project_id: project.clone(), permissions: protocol.Permissions { mode: .Some(.NeverAsk) } }) is .Reply { .. }
+            let ask = "ask_user {\"question\":\"Which name?\",\"choices\":[\"Ant\",\"Bee\"]}"
+            assert is_started(t.say(b, id, ask))
+            let call = t.question(b, id)
+            for wrong in [protocol.Answer.Allow, .AllowInProject, .Choose { id: "c9" }] { assert refused_with(t.reply_with(b, id, call, wrong)) == .Some(.Invalid) }
+            assert is_done(t.reply_with(b, id, call, .Choose { id: "c1" })) && t.wait_finished(b, id) && got(seen).contains("The user answers: Bee")
+            assert is_started(t.say(b, id, ask)) && is_done(t.reply_with(b, id, t.question(b, id), .Typed { id: "typed", text: "Cat" })) && t.wait_finished(b, id) && got(seen).contains("The user answers: Cat")
+            assert is_started(t.say(b, id, ask)) && is_done(t.reply_with(b, id, t.question(b, id), .Refuse { note: "You decide" })) && t.wait_finished(b, id) && got(seen).contains("They said: You decide")
+
+            // With a question of its own at the same time, each has its own answer, and it waits until both have one.
+            assert is_started(t.say(b, id, "both $ask"))
+            for _ in 0..3000 { if b.core.state.with({ mut s => s.find(id) is .Some(i) && s.active[i].asking.is_some() && s.active[i].harness.questions.len() == 1 }) { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            let (own, theirs) = b.core.state.with({ mut s => if s.find(id) is .Some(i) && s.active[i].asking is .Some(a) && s.active[i].harness.questions.len() == 1 { (a.call.clone(), s.active[i].harness.questions[0].call.clone()) } else { ("", "") } })
+            if !theirs.is_empty() {
+                assert is_done(t.reply_with(b, id, theirs, .Choose { id: "yes" })) && b.core.state.with({ mut s => s.find(id) is .Some(i) && s.active[i].stage == .Waiting })
+                assert is_done(t.reply_with(b, id, own, .Choose { id: "c0" })) && t.wait_finished(b, id) && got(seen).contains("The user answers: Ant")
+            } else { assert is_done(t.reply_with(b, id, t.question(b, id), .Choose { id: "c0" })) && t.wait_finished(b, id) }
+
+            // It hangs up, so nobody is asked any more, and it goes on.
+            assert is_started(t.say(b, id, "leaves $ask")) && !t.question(b, id).is_empty() && t.wait_finished(b, id)
+            assert told(id).contains("stopped waiting") && t.last(b, id).status == .Complete
+
+            // A Stop ends the question, its card and the connection.
+            assert is_started(t.say(b, id, ask))
+            let call = t.question(b, id)
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && t.wait_finished(b, id)
+            let last = protocol.Store.thread(id)?.messages[protocol.Store.thread(id)?.messages.len() - 1]
+            assert last.status == .Stopped && outline(last).starts_with("Now. ask_user Stopped") && results(last).len() == 1 && results(last)[0].contains("before the user answered whether")
+            assert refused_with(t.reply_with(b, id, call, .Choose { id: "c0" })) == .Some(.NotFound)
+            assert protocol.Store.waiting_calls()?.is_empty()
+
+            // A call that never reached us is shown like any other, and no subagent speaks for the persistent agent.
+            assert is_started(t.say(b, id, "unheard $ask")) && t.wait_finished(b, id) && outline(t.last(b, id)) == "Now. harness Failed Ok."
+            assert is_started(t.say(b, id, "subagent $ask")) && t.wait_finished(b, id) && got(seen).contains("not a subagent") && outline(t.last(b, id)) == "Now. harness Failed Ok."
+            // Nor does a tool that isn't there, such as a command.
+            assert is_started(t.say(b, id, "run {\"command\":\"ls\"}")) && t.wait_finished(b, id) && got(seen).contains("There is no tool") && got(seen).contains("\"isError\":true") && testkit.lines_of(log).is_empty()
+            assert is_started(t.say(b, id, "decide {\"allow\":true}")) && t.wait_finished(b, id) && got(seen).contains("There is no tool")
+        }?
+    }
+}
+
+test "the door for persistent agents lets in who has a key, and speaks MCP" {
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, testkit.NoHarnesses, testkit.NoServers, testkit.PretendTools(log), Shelves, testkit.ScriptedModels(scripts()), Staff } {
+        with_tools { b, mut t, account, project =>
+            let id = t.staff(b, account, project, "worker")
+            let never = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move never)
+            let tools = b.core.tools_for_harness(protocol.Store.thread(id)?)?
+            assert tools.key.len() == 64 && tools.url.starts_with("http://127.0.0.1:") && b.core.tools_for_harness(protocol.Store.thread(id)?)? == tools
+            let other = b.core.tools_for_harness(protocol.Store.thread(t.project_thread(b, account, project, "boss"))?)?
+            assert other.key != tools.key && other.url == tools.url && !tools.words.contains(tools.key)
+
+            let head = post(tools)
+            for (first, body, answer) in [
+                ("POST /mcp HTTP/1.1", a_request("ping", "{}"), "HTTP/1.1 401"), ("POST /mcp HTTP/1.1\r\nAuthorization: Bearer x", a_request("ping", "{}"), "HTTP/1.1 401"), ("POST /mcp HTTP/1.1\r\nAuthorization: Bearer ", a_request("ping", "{}"), "HTTP/1.1 401")
+                (head.replace("/mcp", "/"), a_request("ping", "{}"), "HTTP/1.1 404"), (head.replace("POST", "GET"), "", "HTTP/1.1 405"), (head.replace("POST", "DELETE"), "", "HTTP/1.1 405"), (head.clone(), "{", "-32700"), (head.clone(), "[]", "-32600"), (head.clone(), a_request("nonsense", "{}"), "-32601")
+                (head.clone(), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "HTTP/1.1 202"), (head.clone(), a_request("ping", "{}"), "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}")
+                (head.clone(), a_request("initialize", "{\"protocolVersion\":\"2025-06-18\"}"), "\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}}")
+                // Nobody writes a reply there now, or it isn't one of a harness.
+                (head.clone(), a_tool_call("reach", "{}"), "This reply has ended")
+            ] { assert at_door(tools, first, body, never.token()).contains(answer) }
+
+            let list = at_door(tools, head, a_request("tools/list", "{}"), never.token())
+            let text = list[(std.text.find(list, "\r\n\r\n")?) + 4..list.len()].clone()
+            let doc = std.json.Doc.parse(text)?
+            let .Some(result) = doc.root().get("result") else { assert false; return }
+            let .Some(all) = result.get("tools") else { assert false; return }
+            assert all.len() == persistent_agent_specs().len() && all.at(0) is .Some(first) && first.get("inputSchema") is .Some(s) && s.is_object() && !text.contains("\"decide\"")
+            // Once it is no persistent agent any more, there is nothing.
+            assert t.ask(b, .SetProjectPersistentAgent { project_id: project.clone(), persistent_agent: .None }) is .Reply { .. }
+            assert at_door(tools, head, a_request("tools/list", "{}"), never.token()).ends_with("\"result\":{\"tools\":[]}}")
+        }?
+    }
+}
+
+test "a harness's names for a persistent agent's tools are known, and nothing else is taken for one" {
+    for name in ["bloodyharness_delegate_task", "mcp__bloodyharness__delegate_task", "delegate_task (bloodyharness MCP Server)", "bloodyharness-delegate_task", "bloodyharness/delegate_task", "BloodyHarness: delegate_task"] { assert own_tool(protocol.HarnessCall { title: name.clone() }) == .Some("delegate_task") }
+    assert own_tool(protocol.HarnessCall { name: "bloodyharness_read_thread", title: "Read" }) == .Some("read_thread")
+    for title in ["delegate_task", "bloodyharness", "bloodyharness_delegate_task --to x", "echo bloodyharness_delegate_task", "other_delegate_task", "bloodyharness_run"] { assert own_tool(protocol.HarnessCall { title: title.clone() }) == .None }
+    assert own_tool(protocol.HarnessCall { title: "bloodyharness_task", kind: .Run }) == .None && own_tool(protocol.HarnessCall { title: "bloodyharness_task", paths: ["/x"] }) == .None && own_tool(protocol.HarnessCall { name: "bash", title: "bloodyharness_task" }) == .None
+}

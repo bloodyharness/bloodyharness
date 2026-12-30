@@ -613,6 +613,19 @@ Use a folder that you don't need, not the one with your threads.
 - [ ] It shows the command. **Run it** changes the line to **Keeps running after logout**, and there **Stop this** takes it back.
 - [ ] With it on, stop the server of that machine, connect again, start a long reply, and quit the app. After a minute the reply is complete. *This has never been tried on a real machine.*
 
+## Persistent agents that delegate work
+
+You need two persistent agents in one group.
+
+- [ ] Turn on commands for the first one, and ask it to delegate something to the second. A card asks you, and a thread of the second begins. *Wrong: it runs `delegate_task` as a command.*
+- [ ] The card offers **Allow** and nothing like "Always allow".
+- [ ] When the task is done, nothing happens in the first thread. The sidebar counts the task among those that need you. Its thread has a bar with **Pass on** and **Don't pass on**, and the card in the first thread has **Pass on its report**.
+- [ ] Click **Pass on**. The report comes to the first thread, and a reply begins there.
+- [ ] Have it delegate something else and choose **Don't pass on**. Ask the first persistent agent how that task ended: it doesn't know what it said.
+- [ ] Ask for a change to the same work. The card says "going on in the thread …", and no new thread begins.
+- [ ] Open a new thread of the first persistent agent and ask which threads it can reach. It names the task.
+- [ ] Do the first two with the first persistent agent on OpenCode. There is one card for each task, and OpenCode asks nothing about it itself.
+
 ## Not in this version
 
 A terminal doesn't open links that a program hides behind other words.

@@ -251,7 +251,7 @@ On Linux there is no sandbox yet, so none for these either, and our own folder i
 3. **Signing in with OAuth,** for Linear, Notion, Sentry and others. It is a piece of its own: finding the login server, registering, a browser on the app's computer while our server is on another machine, and renewing keys. Until then, a server that takes a key in a header works, such as GitHub's.
 4. **When someone asks for them:** resources to attach to a message, prompts in our [list of prompts](small-features.md), the providers' own tool search, plain chats without a project.
 
-**Left out:** roots, sampling, logging, the old transport with two addresses, a shop to find servers, and making our own server an MCP server.
+**Left out:** roots, sampling, logging, the old transport with two addresses, a shop to find servers, and making our own server an MCP server. The one exception is for persistent agents that run on a harness ([decision 0015](../decisions/0015-persistent-agent-tools-for-harnesses.md)).
 
 **Threads without a project** have no tools today, and the permissions hang on that. I would keep it so in the first step.
 

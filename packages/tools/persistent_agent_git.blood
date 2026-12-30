@@ -1,0 +1,217 @@
+/// The Git repository in a persistent agent's folder, which keeps its memory. This is the only place where we run `git` by
+/// ourselves, without a question, so it must not start anything that a file in the folder names.
+///
+/// A repository's own settings can name programs in dozens of ways, and new versions of Git add more. So we don't
+/// look for the bad ones. Every setting that isn't on [[PLAIN_SETTINGS]] has us refuse the repository. What the user
+/// has set for all repositories counts as always: it is theirs. Hooks are never run.
+namespace tools
+
+priv const QUICK_NS: u64 = 20000000000
+priv const FAR_NS: u64 = 60000000000
+/// Larger files don't belong into a memory of texts.
+priv const MOST_BYTES: u64 = 20971520
+priv const AT_ONCE: u64 = 200
+priv const MOST_FILES: u64 = 4000
+
+/// `git config --list` writes them in small letters, apart from the middle part.
+priv const PLAIN_SETTINGS: [str; 14] = ["core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates", "core.ignorecase", "core.precomposeunicode", "core.symlinks", "core.autocrlf", "core.eol", "user.name", "user.email", "pull.rebase", "pull.ff", "push.default"]
+/// The same for a remote and a branch.
+priv const PLAIN_ENDS: [str; 8] = ["remote url", "remote pushurl", "remote fetch", "remote tagopt", "branch remote", "branch merge", "branch rebase", "branch description"]
+
+priv fn is_plain(name: str) -> bool {
+    if PLAIN_SETTINGS.to_vec().contains(name) { return true }
+    let parts = std.text.split(name, ".")
+    parts.len() >= 3 && PLAIN_ENDS.to_vec().contains("${parts[0]} ${parts[parts.len() - 1]}")
+}
+
+/// Addresses that only fetch and push. Git knows others that run a command.
+pub fn is_plain_remote(url: str) -> bool {
+    if url.is_empty() || url.len() > 2000 || url.starts_with("-") || std.bytes.of_str(url).any({ b => b <= 32 || b == 127 }) { return false }
+    if url.starts_with("https://") || url.starts_with("ssh://") || url.starts_with("/") { return !url.starts_with("ssh://-") && !url.contains("::") }
+    // As in `git@example.com:me/memory.git`.
+    let .Ok(colon) = try url.find(":") else { return false }
+    let host = url[0..colon].clone()
+    host.contains("@") && !host.contains("/") && !url.contains("::") && !host.contains("@-")
+}
+
+/// Without the name and password that an address can hold.
+priv fn shown_remote(url: str) -> str {
+    let .Ok(at) = try url.find("://") else { return visible_name(url) }
+    let rest = url[at + 3..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let host = rest[0..end].clone()
+    let from = if try { host.rfind("@")? } is .Ok(i) { i + 1 } else { 0 }
+    visible_name("${url[0..at + 3]}${rest[from..rest.len()]}")
+}
+
+priv struct GitRan { code: u64, out: str, said: str }
+priv struct Repository { root: str, git: str, env: Vec<str> }
+
+/// All that Git takes from the environment to work elsewhere or to start something is left out.
+priv fn git_environment(vars: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = []
+    for v in vars { if !(v.starts_with("GIT_") && !v.starts_with("GIT_SSH") && !v.starts_with("GIT_AUTHOR_") && !v.starts_with("GIT_COMMITTER_")) && !v.starts_with("SSH_ASKPASS") && !v.starts_with("LC_ALL=") { all.push(v.clone()) } }
+    for v in ["GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS_REQUIRE=never", "LC_ALL=C", "GIT_LITERAL_PATHSPECS=1"] { all.push(v.clone()) }
+    all
+}
+
+priv fn Repository.run(r: Repository, args: Vec<str>, limit: u64 = QUICK_NS) -> GitRan needs { std.sys.Process } fails { protocol.Error } {
+    let whole: Vec<str> = ["-C", r.root.clone()]
+    for c in ["core.hooksPath=/dev/null", "core.fsmonitor=false", "commit.gpgSign=false", "push.gpgSign=false", "submodule.recurse=false", "protocol.ext.allow=never", "gc.auto=0", "maintenance.auto=false", "init.defaultBranch=main"] { whole.push("-c"); whole.push(c.clone()) }
+    whole.append_cloned(args)
+    match try std.sys.Process.run_status(std.sys.Command { args: whole, env: .Some(r.env.clone()), timeout_ns: limit, ..std.sys.command(r.git) }) {
+        .Ok(done) => GitRan { code: if done.status is .Code { code } { code.to_u64() } else { 255 }, out: done.stdout, said: done.stderr }
+        .Err(e) => { if e.kind is .TimedOut { fail trouble("Git took longer than ${limit / 1000000000} seconds. It may wait for a password, which it can't ask for here") } else { fail trouble("Git couldn't be started") } }
+    }
+}
+
+priv fn trouble(message: str) -> protocol.Error { protocol.Error { kind: .Invalid, message: message.clone() } }
+
+/// The first line that Git says about what went wrong. An address in it can hold a password, so those are left out.
+priv fn why(r: GitRan) -> str {
+    let lines = [l.trim() for l in r.said.lines() if !l.trim().is_empty() && !l.starts_with("hint:")]
+    let line = lines.find({ l => l.starts_with("fatal:") || l.starts_with("error:") }) ?? if lines.is_empty() { "it didn't say why" } else { lines[lines.len() - 1].clone() }
+    let words = [if w.contains("://") { shown_remote(w) } else { w.clone() } for w in std.text.split(line, " ")]
+    let text = visible_name(std.text.join(words, " "))
+    text[0..text.floor_char_boundary(std.num.min(text.len(), 300))].clone()
+}
+
+priv fn Repository.must(r: Repository, args: Vec<str>, what: str, limit: u64 = QUICK_NS) -> str needs { std.sys.Process } fails { protocol.Error } {
+    let ran = r.run(args, limit)?
+    if ran.code != 0 { fail trouble("$what didn't work: ${why(ran)}") }
+    ran.out
+}
+
+/// Fails unless nothing in the repository can have Git start a program or work in another place.
+priv fn Repository.check(r: Repository) needs { std.sys.Process, std.sys.Fs } fails { protocol.Error } {
+    let own = std.path.join(r.root, ".git")
+    if !(try { std.sys.Fs.lstat(own)? } is .Ok(st) && st.kind is .Dir) { fail trouble("The repository of this folder is kept in another place, so it is left alone") }
+    if (try std.sys.Fs.lstat(std.path.join(own, "commondir"))) is .Ok(_) { fail trouble("The repository of this folder shares its settings with another one, so it is left alone") }
+    let config = std.path.join(own, "config")
+    if !(try { std.sys.Fs.lstat(config)? } is .Ok(st) && st.kind is .File) { fail trouble("The settings of this repository can't be read") }
+    let names = r.must(["config", "--file", config, "--no-includes", "--list", "--name-only", "-z"], "Reading the repository's settings")?
+    for n in std.text.split(names, "\0") { if !n.is_empty() && !is_plain(n) { fail trouble("This repository has the setting ${visible_name(n)}, which could start a program. So it is left alone. Remove it from .git/config, or commit by yourself") } }
+    for x in ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] { if (try std.sys.Fs.lstat(std.path.join(own, x))) is .Ok(_) { fail trouble("The repository is in the middle of a merge or something like it. End that first") } }
+}
+
+/// What has changed, and what of it we leave out: secrets, large files and repositories in the folder.
+priv fn Repository.changes(r: Repository, place: protocol.ToolPlace) -> (Vec<str>, Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { protocol.Error } {
+    let out = r.must(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"], "Looking at what has changed")?
+    let (files, left) = (Vec.new<str>(), Vec.new<str>())
+    for entry in std.text.split(out, "\0") {
+        if entry.len() < 4 { continue }
+        let (state, path) = (entry[0..2].clone(), entry[3..entry.len()].clone())
+        if state.contains("U") || state == "AA" || state == "DD" { fail trouble("${visible_name(path)} has a conflict. Solve that first") }
+        let size = if try { std.sys.Fs.lstat(std.path.join(r.root, path))? } is .Ok(st) { st.len } else { 0 }
+        if path.ends_with("/") || size > MOST_BYTES || is_secret_path(path, place.secret_patterns) { left.push(path) } else { files.push(path) }
+    }
+    (files, left)
+}
+
+priv fn Repository.branch(r: Repository) -> str needs { std.sys.Process } fails { protocol.Error } {
+    let ran = r.run(["symbolic-ref", "--short", "-q", "HEAD"])?
+    let name = ran.out.trim()
+    if ran.code != 0 || name.is_empty() || name.starts_with("-") { fail trouble("The repository has no branch checked out") }
+    name
+}
+
+/// The remote of the branch, and what the branch is called there.
+priv fn Repository.upstream(r: Repository, branch: str) -> (str, str) needs { std.sys.Process } fails { protocol.Error } {
+    let remote = r.run(["config", "--get", "branch.$branch.remote"])?.out.trim()
+    let there = r.run(["config", "--get", "branch.$branch.merge"])?.out.trim()
+    (if remote.is_empty() || remote == "." { "origin" } else { remote }, if there.starts_with("refs/heads/") { there } else { "refs/heads/$branch" })
+}
+
+/// The address of a remote, or nothing. Fails for one that isn't plain.
+priv fn Repository.address(r: Repository, remote: str) -> str needs { std.sys.Process } fails { protocol.Error } {
+    if remote.starts_with("-") { fail trouble("The repository has a remote with a strange name") }
+    let ran = r.run(["config", "--get-all", "remote.$remote.url"])?
+    let urls = [u.trim() for u in ran.out.lines() if !u.trim().is_empty()]
+    urls.append_move([u.trim() for u in r.run(["config", "--get-all", "remote.$remote.pushurl"])?.out.lines() if !u.trim().is_empty()])
+    for u in urls { if !is_plain_remote(u) { fail trouble("The repository's address isn't one that we use: ${shown_remote(u)}") } }
+    if urls.is_empty() { "" } else { urls[0].clone() }
+}
+
+priv fn Repository.look(r: Repository, place: protocol.ToolPlace) -> protocol.MemoryState needs { std.sys.Process, std.sys.Fs } fails { protocol.Error } {
+    r.check()?
+    let branch = r.branch()?
+    let (remote, _) = r.upstream(branch)?
+    let (files, left_out) = r.changes(place)?
+    let last = r.run(["log", "-1", "--format=%ct"])?
+    protocol.MemoryState { is_repository: true, branch: visible_name(branch), remote: shown_remote(r.address(remote)?), changed: files.len(), left_out: [visible_name(f) for f in left_out], last_at: (std.num.parse_u64(last.out.trim()) ?? 0).to_i64() * 1000 }
+}
+
+priv fn Repository.commit(r: Repository, place: protocol.ToolPlace, message: str) needs { std.sys.Process, std.sys.Fs } fails { protocol.Error } {
+    let _ = r.branch()?
+    let (files, _) = r.changes(place)?
+    if files.len() > MOST_FILES { fail trouble("${files.len()} files have changed, which is more than a memory has. Look at them, and commit or ignore them by yourself") }
+    let at = 0u64
+    while at < files.len() {
+        let end = std.num.min(at + AT_ONCE, files.len())
+        let some = [f.clone() for f in files[at..end]]
+        let add: Vec<str> = ["add", "-A", "--"]
+        add.append_cloned(some)
+        let _ = r.must(add, "Adding what has changed")?
+        // Only these: what the user has prepared for a commit of their own stays as it is.
+        let commit: Vec<str> = ["commit", "-q", "--no-verify", "-m", message.clone(), "--"]
+        commit.append_cloned(some)
+        let _ = r.must(commit, "Committing")?
+        at = end
+    }
+}
+
+priv fn Repository.fetch(r: Repository) needs { std.sys.Process } fails { protocol.Error } {
+    let branch = r.branch()?
+    let (remote, there) = r.upstream(branch)?
+    if r.address(remote)?.is_empty() { fail trouble("The repository isn't connected to another one") }
+    let got = r.run(["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--", remote, there], FAR_NS)?
+    if got.code != 0 {
+        // A new and empty one has nothing for us.
+        if got.said.contains("couldn't find remote ref") { return }
+        fail trouble("Fetching didn't work: ${why(got)}")
+    }
+    if r.run(["rev-parse", "-q", "--verify", "HEAD"])?.code == 0 && r.run(["merge-base", "--is-ancestor", "FETCH_HEAD", "HEAD"])?.code == 0 { return }
+    let merged = r.run(["merge", "-q", "--ff-only", "FETCH_HEAD"])?
+    if merged.code != 0 { fail trouble("There is something new elsewhere that doesn't fit with what is here: ${why(merged)}. Bring both together by yourself") }
+}
+
+priv fn Repository.push(r: Repository) needs { std.sys.Process } fails { protocol.Error } {
+    let branch = r.branch()?
+    let (remote, there) = r.upstream(branch)?
+    if r.address(remote)?.is_empty() { fail trouble("The repository isn't connected to another one") }
+    if r.run(["rev-parse", "-q", "--verify", "HEAD"])?.code != 0 { return }
+    let args: Vec<str> = ["push", "-q", "--no-verify", "--recurse-submodules=no", "-u"]
+    // On this computer the other side would run its own hooks, as whoever pushes.
+    if r.address(remote)?.starts_with("/") { args.push("--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.autogc=false -c receive.denyCurrentBranch=refuse receive-pack") }
+    for a in ["--", remote.clone(), "HEAD:$there"] { args.push(a.clone()) }
+    let _ = r.must(args, "Pushing", FAR_NS)?
+}
+
+/// See [[protocol.Tools.remember]].
+fn remember(vars: Vec<str>, place: protocol.ToolPlace, act: protocol.MemoryAct) -> protocol.MemoryState needs { std.sys.Process, std.sys.Fs } fails { protocol.Error } {
+    let is_there = (try std.sys.Fs.lstat(std.path.join(place.root, ".git"))) is .Ok(_)
+    if !is_there && act is .Look { return protocol.MemoryState {} }
+    let env = git_environment(vars)
+    let r = Repository { root: place.root.clone(), git: find_program("git", env)?, env }
+    if !is_there {
+        if !(act is .Make) { fail trouble("This folder has no repository") }
+        // Else its files belong to the repository around it.
+        if r.run(["rev-parse", "--show-toplevel"])?.code == 0 { fail trouble("This folder is a part of another repository. Its files are kept there") }
+        let _ = r.must(["init", "-q"], "Making a repository")?
+        return r.look(place)?
+    }
+    r.check()?
+    match act {
+        .Look | .Make => ()
+        .Connect { remote } => {
+            let url = remote.trim()
+            if !is_plain_remote(url) { fail trouble("That isn't the address of a repository. It begins with https:// or ssh://, or looks like git@example.com:me/memory.git") }
+            let is_known = r.run(["config", "--get", "remote.origin.url"])?.code == 0
+            let _ = r.must(if is_known { ["remote", "set-url", "origin", url] } else { ["remote", "add", "origin", url] }, "Connecting it")?
+        }
+        .Commit { message } => r.commit(place, message)?
+        .Fetch => r.fetch()?
+        .Push => r.push()?
+    }
+    r.look(place)?
+}

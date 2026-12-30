@@ -1,0 +1,95 @@
+/// Keeps the memory of persistent agents in Git: commits what a reply has changed, and brings it to and from another place if the
+/// user has turned that on. What Git may do is in `packages/tools/persistent_agent_git.blood`.
+namespace server
+
+/// Not asked again sooner. A persistent agent often gets several messages in a row.
+priv const FETCH_AGAIN_NS: u64 = 300000000000
+
+struct MemoryNote {
+    project_id: str
+    /// Someone works on the repository. One at a time, because Git locks it.
+    busy: bool = false
+    /// Something changed while it was busy.
+    again: bool = false
+    fetched: Option<u64> = .None
+    problem: str = ""
+}
+
+priv fn State.memory_of(mut s: State, project_id: str) -> u64 {
+    if s.memory.find_index({ m => m.project_id == project_id }) is .Some(i) { return i }
+    s.memory.push(MemoryNote { project_id: project_id.clone() })
+    s.memory.len() - 1
+}
+
+priv fn Core.memory_place(core: Core, p: protocol.Project) -> protocol.ToolPlace {
+    let tools = core.settings().tools
+    // Without patterns the user could commit everything, but then nobody has looked at it.
+    let patterns = tools.secret_files ?? protocol.SECRET_PATTERNS.to_vec()
+    protocol.ToolPlace { root: p.path.clone(), folder: p.folder.clone(), limits: tools.limits, secret_patterns: if patterns.is_empty() { protocol.SECRET_PATTERNS.to_vec() } else { patterns } }
+}
+
+priv fn Core.take_memory(core: Core, project_id: str) -> bool { core.state.with({ mut s => let i = s.memory_of(project_id); if s.memory[i].busy { s.memory[i].again = true; false } else { s.memory[i].busy = true; true } }) }
+
+/// True when something changed in the meantime.
+priv fn Core.give_memory(core: Core, project_id: str, problem: str) -> bool { core.state.with({ mut s => let i = s.memory_of(project_id); s.memory[i].busy = false; s.memory[i].problem = problem.clone(); std.mem.replace(mut s.memory[i].again, false) }) }
+
+/// The message of a commit: one line about what the conversation was.
+priv fn commit_words(title: str) -> str { let words = tidy(title, 70); if words.is_empty() { "Update memory" } else { "Update memory: $words" } }
+
+/// After a reply of a persistent agent's.
+fn Core.keep_memory(core: Core, project_id: str, title: str) needs { Services } {
+    let .Ok(p) = try find_project(project_id) else { return }
+    let .Some(m) = (p.persistent_agent ?? protocol.PersistentAgent {}).memory else { return }
+    if !m.commit || !core.take_memory(project_id) { return }
+    let place = core.memory_place(p)
+    let problem = try {
+        let now = protocol.Tools.remember(place, .Commit { message: commit_words(title) })?
+        if m.sync && !now.remote.is_empty() { let _ = protocol.Tools.remember(place, .Push)? }
+        ""
+    } catch { e => e.message }
+    if core.give_memory(project_id, problem) { core.state.with({ mut s => s.add_job(.KeepMemory { project_id: project_id.clone(), title: title.clone() }) }); core.waker.wake() }
+}
+
+/// Before a reply of a persistent agent's. It never keeps the persistent agent from working: what goes wrong is only noted.
+fn Core.fetch_memory(core: Core, reply_id: str) needs { Services } {
+    let now = std.sys.Clock.now()
+    let asked = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        let .Some(id) = s.active[i].thread.project_id.clone() else { return Option.None }
+        // Files don't change below another reply that has just read them.
+        if s.active.count({ a => a.thread.project_id == .Some(id.clone()) }) > 1 { return Option.None }
+        Option.Some(id)
+    })
+    let .Some(id) = asked else { return }
+    let .Ok(p) = try find_project(id) else { return }
+    if !(p.persistent_agent is .Some(b) && b.memory is .Some(m) && m.sync) { return }
+    let is_due = core.state.with({ mut s => let i = s.memory_of(id); let due = !(s.memory[i].fetched is .Some(at) && now < at.saturating_add(FETCH_AGAIN_NS)); if due { s.memory[i].fetched = .Some(now) }; due })
+    if !is_due || !core.take_memory(id) { return }
+    let problem = try { let _ = protocol.Tools.remember(core.memory_place(p), .Fetch)?; "" } catch { e => e.message }
+    if core.give_memory(id, problem) { core.state.with({ mut s => s.add_job(.KeepMemory { project_id: id.clone(), title: "" }) }) }
+}
+
+/// What the user asks for on the persistent agent's page.
+fn Core.keep_persistent_agent_memory(core: Core, work: Work, id: str, act: protocol.MemoryAct) needs { Services } fails { protocol.Error } {
+    let p = find_project(id)?
+    if p.persistent_agent.is_none() { fail error(.Invalid, "This project isn't a persistent agent") }
+    let place = core.memory_place(p)
+    if act is .Look {
+        let state = try { protocol.Tools.remember(place, .Look)? } catch { e => protocol.MemoryState { is_repository: true, problem: e.message } }
+        if state.problem.is_empty() { state.problem = core.state.with({ mut s => let i = s.memory_of(id); s.memory[i].problem.clone() }) }
+        core.answer(work, .PersistentAgentMemory { state })
+        return
+    }
+    if !core.take_memory(id) { fail error(.Invalid, "Its memory is being kept right now. Try again in a moment") }
+    let done = try {
+        let now = protocol.Tools.remember(place, if act is .Commit { message } { .Commit { message: commit_words(message) } } else { act.clone() })?
+        // Now means all of it.
+        if act is .Commit { .. } && p.persistent_agent is .Some(b) && b.memory is .Some(m) && m.sync && !now.remote.is_empty() { let _ = protocol.Tools.remember(place, .Fetch)?; now = protocol.Tools.remember(place, .Push)? }
+        now
+    }
+    let problem = if done is .Err(e) { e.message.clone() } else { "" }
+    let _ = core.give_memory(id, problem)
+    let state = if done is .Ok(now) { now.clone() } else { protocol.Tools.remember(place, .Look) ?? protocol.MemoryState { is_repository: true } }
+    state.problem = problem
+    core.answer(work, .PersistentAgentMemory { state })
+}

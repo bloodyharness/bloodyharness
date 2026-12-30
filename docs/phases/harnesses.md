@@ -248,6 +248,8 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 3. `POST /api/session/{id}/prompt` with a message ID of ours. The same ID sent twice counts once, so after an error we can safely send it again.
 4. Read events until `session.execution.succeeded`, `failed` or `interrupted`.
 
+**For a persistent agent, before step 2:** `PUT /api/experimental/mcp/bloodyharness` with the folder gives it [our tools for persistent agents](persistent-agents.md#persistent-agents-on-a-harness), in every turn, because OpenCode forgets them when it reads the project anew. It connects before it answers. A 404 means that this version can't, and the turn goes on without them. OpenCode's question whether it may call one of these tools is answered with "once", because our server asks the user itself where that is needed.
+
 | OpenCode says | We show |
 |---|---|
 | `session.text.delta`, `session.reasoning.delta`, and their `ended` with the whole text | Text and thinking. The whole text corrects what was missed |

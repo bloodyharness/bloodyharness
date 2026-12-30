@@ -1,0 +1,390 @@
+/// How a persistent agent that runs on a harness calls the tools in [[persistent_agent_specs]]: over MCP, from a server that we are ourselves. See
+/// `docs/decisions/0015-persistent-agent-tools-for-harnesses.md`.
+///
+/// 1. [[Core.tools_for_harness]] gives each turn of such a persistent agent an address and a key. The first one opens the door.
+/// 2. [[Core.serve_persistent_agents]] listens at 127.0.0.1, for as long as the server lives. Each connection has a task of its own
+///    and carries one request.
+/// 3. [[Core.call_of_harness]] puts a call in the reply that the harness is writing, as a call of ours and not one of
+///    [[protocol.HARNESS_TOOL]]. From there on it goes the way of every call, through [[Core.handle_call]]. So who has to
+///    agree, what the user sees and what comes of it is the same for all persistent agents.
+///
+/// The key says which thread calls. It is only in memory and in the harness, and it is worth nothing while the thread has
+/// no reply of a harness's. What a persistent agent may do is looked up at each call.
+namespace server
+
+/// The name of the server, which harnesses put before those of the tools.
+const DOOR_NAME: str = "bloodyharness"
+/// Connections at the same time. Most of them wait for the user.
+priv const MAX_AT_DOOR: u64 = 128
+/// A request with its head.
+priv const MAX_AT_ONCE: u64 = 2097152
+priv const MAX_HEAD: u64 = 65536
+/// How long somebody may take to say or to read something.
+priv const DOOR_NS: u64 = 10000000000u64
+/// How often to look whether the server ends. Whoever calls is heard at once.
+priv const DOOR_LOOK_NS: u64 = 500000000u64
+/// How often the harness is told that a call of ours still goes on.
+priv const SIGN_NS: u64 = 5000000000u64
+/// The newest version of MCP that has a handshake, for whoever doesn't say which one it speaks.
+priv const DOOR_VERSION: str = "2025-11-25"
+
+struct PersistentAgentDoor {
+    /// 0 while it is closed.
+    port: u64 = 0
+    is_opening: bool = false
+    /// Why it couldn't be opened.
+    problem: str = ""
+    /// The thread of each key.
+    keys: Map<str, str> = Map.new()
+}
+
+/// 1 while the door is open, or about to be. Its task doesn't keep a server without clients from ending.
+fn Core.open_doors(core: Core) -> u64 { core.state.with({ mut s => if s.door.is_opening { 1 } else { 0 } }) }
+
+/// What the harness of this persistent agent's thread needs to call its tools.
+fn Core.tools_for_harness(core: Core, thread: protocol.Thread) -> protocol.HarnessTools needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { protocol.Error } {
+    let port = core.open_door()?
+    let fresh = std.bytes.Bytes.new()
+    for b in (try { std.sys.Random.bytes(32)? } catch { e => fail error(.Internal, "No random numbers: $e") }) { fresh.push_hex(b.to_u64(), 2, .Lower) }
+    let new = fresh.to_str() ?? fail error(.Internal, "Could not make a key")
+    let key = core.state.with({ mut s =>
+        for k in s.door.keys.keys() { if s.door.keys.lookup(k) == .Some(thread.id.clone()) { return k.clone() } }
+        s.door.keys.insert(new.clone(), thread.id.clone())
+        new.clone()
+    })
+    protocol.HarnessTools {
+        name: DOOR_NAME, url: "http://127.0.0.1:$port/mcp", key, tools: [t.name.clone() for t in persistent_agent_specs()]
+        words: "${persistent_agent_tool_rules()}\n- These tools are delegate_task, list_threads, tell_task and so on. They come from the MCP server $DOOR_NAME, so its name may stand before theirs. Call them as tools. They aren't commands, and no shell knows them. If your MCP servers are only reachable from inside another tool, such as Code Mode, call them there.\n- After delegate_task, tell_task or ask_above, end your reply. What comes of it reaches you once the user passes it on, and starts a new one. Don't use subagents of your own for work that belongs to another persistent agent."
+        words_without: "You have no tools here to delegate work to another persistent agent or to ask one. Say in your last message what should be delegated, and what you need to know."
+    }
+}
+
+/// The port, once somebody listens there.
+priv fn Core.open_door(core: Core) -> u64 needs { std.sys.Clock, std.tasks.Tasks } fails { protocol.Error } {
+    let until = std.sys.Clock.now() + DOOR_NS
+    let is_asked = false
+    loop {
+        let (port, problem, begins) = core.state.with({ mut s =>
+            if s.door.port > 0 { return (s.door.port, "", false) }
+            if s.stopping { return (0u64, "the server is stopping", false) }
+            if s.door.is_opening { return (0u64, "", false) }
+            if is_asked { return (0u64, s.door.problem.clone(), false) }
+            s.door.is_opening = true
+            s.door.problem = ""
+            s.add_job(.ServePersistentAgents)
+            (0u64, "", true)
+        })
+        if port > 0 { return port }
+        if !problem.is_empty() || std.sys.Clock.now() > until { fail error(.Internal, "The tools for persistent agents can't be offered to the harness: ${if problem.is_empty() { "nobody answers" } else { problem }}") }
+        is_asked = true
+        if begins { core.waker.wake() }
+        std.tasks.sleep(std.time.millis(2)) catch { _ => fail error(.Busy, "The server is stopping") }
+    }
+}
+
+/// Listens until the server ends.
+fn Core.serve_persistent_agents(core: Core) needs { Services } {
+    let served = try { core.keep_door()? }
+    core.state.with({ mut s =>
+        s.door.port = 0
+        s.door.is_opening = false
+        s.door.problem = if served is .Err(e) { "${e.kind}" } else { "it was closed" }
+    })
+}
+
+priv const AT_DOOR: std.sys.Token = std.sys.Token { raw: 1 }
+
+priv struct AtDoor { number: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+priv fn AtDoor.join(move c: AtDoor) needs { std.tasks.Tasks } { let AtDoor { task, .. } = move c; std.tasks.Task.join_ok(move task) }
+
+priv fn Core.keep_door(core: Core) needs { Services } fails { std.sys.IoError } {
+    // Only this computer reaches it.
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), AT_DOOR, std.sys.Interest.of(.Readable))?
+    let port = std.sys.Net.local_port(listener)?.to_u64()
+    core.state.with({ mut s => s.door.port = port })
+    let finished: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move finished) }
+    // A task can't be given a connection, so it takes one from here.
+    let waiting: std.sync.Mutex<Vec<std.os.Fd>> = std.sync.Mutex.new(Vec.new_linear<std.os.Fd>())
+    defer { let left = std.sync.Mutex.into_inner(move waiting); for fd in move left { std.sys.Net.close(move fd) ?? () } }
+    let events: Vec<std.sys.PollEvent> = []
+    let next = 0u64
+    scope {
+        let callers = Vec.new_linear<AtDoor>()
+        while !core.is_stopping() && !std.tasks.scope_cancelled() {
+            try { let _ = std.sys.Poll.wait(mut poller, mut events, .Some(DOOR_LOOK_NS))? } catch { _ => std.tasks.sleep(std.time.millis(20)) catch { _ => () } }
+            for number in finished.with({ mut f => std.mem.take(mut f) }) { if callers.find_index({ c => c.number == number }) is .Some(i) { if callers.try_remove(i) is .Some(c) { c.join() } } }
+            loop {
+                let came = try std.sys.Net.accept_nonblocking(listener)
+                let .Ok(fd) = move came else { break }
+                if callers.len() >= MAX_AT_DOOR { std.sys.Net.close(move fd) ?? (); continue }
+                next += 1
+                let number = next
+                waiting.with({ mut w => w.push_linear(move fd) })
+                callers.push_linear(AtDoor { number, task: fork { if waiting.with({ mut w => w.try_remove(0) }) is .Some(one) { core.receive(move one) }; finished.with({ mut f => f.push(number) }) } })
+            }
+        }
+        for c in move callers { c.join() }
+    }
+}
+
+// --------------------------------------------------------------------- HTTP
+
+/// Hears one request, and answers it.
+priv fn Core.receive(core: Core, move fd: std.os.Fd) needs { Services } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Ok(_) && core.read_request(fd) is .Some((head, body)) { core.send(fd, core.answer_at_door(head, body, fd)) }
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// The head and the body. `.None` when it never came as a whole, or is too long.
+priv fn Core.read_request(core: Core, fd: std.os.Fd) -> Option<(str, str)> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + DOOR_NS
+    let input = std.bytes.Bytes.new()
+    let head = ""
+    let from = 0u64
+    loop {
+        let got = try std.sys.Net.recv_upto(fd, mut input, 65536)
+        match got {
+            .Ok(0) => return .None
+            .Ok(_) => ()
+            .Err(e) => {
+                if e.kind != .WouldBlock || std.sys.Clock.now() > until || core.is_stopping() { return .None }
+                std.tasks.sleep(std.time.millis(1)) catch { _ => return .None }
+                continue
+            }
+        }
+        if input.len() > MAX_AT_ONCE { return .None }
+        if from == 0 {
+            // What is behind it can end in the middle of a letter. That doesn't matter for finding its end.
+            let text = std.text.from_utf8_lossy(input.view_of())
+            if (try std.text.find(text, "\r\n\r\n")) is .Ok(at) {
+                let words = text[0..at].clone()
+                // One that isn't text would move all that follows.
+                if words.len() > MAX_HEAD || words.contains("\u{fffd}") { return .None }
+                head = words
+                from = at + 4
+            } else if input.len() > MAX_HEAD { return .None }
+        }
+        if from == 0 { continue }
+        let size = std.num.parse_u64(header_of(head, "content-length")) ?? 0
+        if size > MAX_AT_ONCE { return .None }
+        if input.len() >= from + size { return .Some((head.clone(), std.text.from_utf8_lossy(input.view_range(from, from + size)))) }
+    }
+}
+
+/// Empty when there is none.
+priv fn header_of(head: str, name: str) -> str {
+    for l in head.split("\r\n") { if l.len() > name.len() && l.is_char_boundary(name.len() + 1) && std.text.lower(l[0..name.len() + 1]) == "$name:" { return l[name.len() + 1..l.len()].trim() } }
+    ""
+}
+
+priv fn http_text(status: str, body: str) -> str {
+    let kind = if body.is_empty() { "" } else { "Content-Type: application/json\r\n" }
+    "HTTP/1.1 $status\r\n${kind}Connection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+}
+
+priv fn Core.send(core: Core, fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    let sent = 0u64
+    let until = std.sys.Clock.now() + DOOR_NS
+    while sent < bytes.len() {
+        match try std.sys.Net.send_from(fd, bytes, sent) {
+            .Ok(n) => sent += n
+            .Err(e) => { if e.kind != .WouldBlock || std.sys.Clock.now() > until { return }; std.tasks.sleep(std.time.millis(1)) catch { _ => return } }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------- MCP
+
+/// The answer to one request, with its head.
+priv fn Core.answer_at_door(core: Core, head: str, body: str, fd: std.os.Fd) -> str needs { Services } {
+    let first = head.split("\r\n")[0]
+    let words = first.split(" ")
+    if words.len() < 2 || words[1] != "/mcp" { return http_text("404 Not Found", "") }
+    let given = header_of(head, "authorization")
+    let key = given.strip_prefix("Bearer ") ?? ""
+    let .Some(thread_id) = core.state.with({ mut s => s.door.keys.lookup(key) }) else { return http_text("401 Unauthorized", "") }
+    // Nothing comes from us without having been asked for, and nothing is kept between two requests.
+    if words[0] != "POST" { return http_text("405 Method Not Allowed", "") }
+    let doc = try { std.json.Doc.parse(body)? } catch { _ => return http_text("400 Bad Request", rpc_error("null", -32700, "This isn't JSON")) }
+    let n = doc.root()
+    let method = if n.get("method") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if !n.is_object() || method.is_empty() { return http_text("400 Bad Request", rpc_error("null", -32600, "Send one request at a time")) }
+    // It wants no answer.
+    let .Some(id) = n.get("id") else { return http_text("202 Accepted", "") }
+    let own = std.text.from_utf8_lossy(id.raw_bytes())
+    if !(id.is_str() || id.is_number()) || own.len() > 1000 { return http_text("400 Bad Request", rpc_error("null", -32600, "This ID can't be used")) }
+    let result = match method {
+        "initialize" => {
+            let speaks = if n.get("params") is .Some(p) && p.get("protocolVersion") is .Some(v) { v.as_str() ?? DOOR_VERSION } else { DOOR_VERSION }
+            "{\"protocolVersion\":${std.json.encode(speaks)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$DOOR_NAME\",\"version\":\"$VERSION\"}}"
+        }
+        "ping" => "{}"
+        "tools/list" => {
+            let known = try core.current_thread(thread_id)
+            let specs = if known is .Ok(t) && project_of(t) is .Some(p) && p.persistent_agent.is_some() { persistent_agent_specs() } else { [] }
+            "{\"tools\":[${std.text.join(["{\"name\":${std.json.encode(t.name)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${t.schema}}" for t in specs], ",")}]}"
+        }
+        "tools/call" => {
+            let .Some(p) = n.get("params") else { return http_text("200 OK", rpc_error(own, -32602, "Say which tool")) }
+            let tool = if p.get("name") is .Some(t) { t.as_str() ?? "" } else { "" }
+            let arguments = if p.get("arguments") is .Some(a) && a.is_object() { std.text.from_utf8_lossy(a.raw_bytes()) } else { "{}" }
+            let session = if p.get("_meta") is .Some(m) && m.get(OPENCODE_SESSION) is .Some(x) { x.as_str() ?? "" } else { "" }
+            let (text, is_error) = core.call_of_harness(thread_id, tool, arguments, session, fd)
+            "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$is_error}"
+        }
+        _ => return http_text("200 OK", rpc_error(own, -32601, "There is no such method"))
+    }
+    http_text("200 OK", "{\"jsonrpc\":\"2.0\",\"id\":$own,\"result\":$result}")
+}
+
+/// OpenCode says here which of its conversations calls. The model can't change that.
+priv const OPENCODE_SESSION: str = "ai.opencode/sessionID"
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}" }
+
+// -------------------------------------------------------------------- a call
+
+/// The tool of ours that a call of a harness is about, whatever way it has to write that: `bloodyharness_delegate_task`,
+/// `mcp__bloodyharness__delegate_task` or `delegate_task (bloodyharness MCP Server)`. Nothing else may stand there.
+fn own_tool(call: protocol.HarnessCall) -> Option<str> {
+    if call.kind is .Run | .Edit | .Delete | .Move || !call.paths.is_empty() { return .None }
+    let said = if call.name.is_empty() { call.title } else { call.name }
+    if said.len() > 100 { return .None }
+    let bare = ""
+    for w in std.text.lower(said).replace("_", " ").replace("-", " ").replace("(", " ").replace(")", " ").replace("/", " ").replace(".", " ").replace(":", " ").split(" ") { if !w.is_empty() && w != "mcp" && w != "server" && w != "tool" { bare.push(w) } }
+    let rest = bare.strip_prefix(DOOR_NAME) ?? bare.strip_suffix(DOOR_NAME) ?? return .None
+    [t.name.clone() for t in persistent_agent_specs()].find({ t => t.replace("_", "") == rest })
+}
+
+/// Does what a harness asks of one of our tools, and answers when it is done. That can take as long as the user does. True
+/// when it went wrong. `fd` is the connection that waits for it.
+priv fn Core.call_of_harness(core: Core, thread_id: str, tool: str, arguments: str, session: str, fd: std.os.Fd) -> (str, bool) needs { Services } {
+    let ended = "This reply has ended, so nothing was done."
+    let found = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return Option.None }
+        if !s.active[i].by_harness || s.active[i].halted || s.active[i].ended { return Option.None }
+        Option.Some((s.active[i].thread.messages[s.active[i].reply()].id.clone(), s.active[i].cancel.share()))
+    })
+    let .Some((reply_id, cancel)) = move found else { return (ended.clone(), true) }
+    let answer = core.work_for_harness(reply_id, thread_id, tool, arguments, session, fd, cancel)
+    cancel.close()
+    answer ?? (ended.clone(), true)
+}
+
+/// `.None` when the reply has ended before.
+priv fn Core.work_for_harness(core: Core, reply_id: str, thread_id: str, tool: str, arguments: str, session: str, fd: std.os.Fd, cancel: std.tasks.CancelSource) -> Option<(str, bool)> needs { Services } {
+    let thread = core.thread_of(reply_id) ?? return .None
+    if !(project_of(thread) is .Some(p) && p.persistent_agent.is_some()) { return .Some(("This project isn't a persistent agent any more, so it has no such tools. Nothing was done.", true)) }
+    if !persistent_agent_specs().any({ t => t.name == tool }) { return .Some(("There is no tool ${std.json.encode(start_and_end(tool, 100))}. Nothing was done.", true)) }
+    let is_opencode = (protocol.Store.harnesses() ?? []).any({ h => h.id == thread.account_id && h.kind == .OpenCode })
+    let own = if thread.harness is .Some(h) { h.session_id.clone() } else { "" }
+    // A subagent would speak for the persistent agent, and its card would stand in the wrong conversation.
+    if (is_opencode || !session.is_empty()) && (session.is_empty() || session != own) { return .Some(("Only the conversation of the persistent agent itself can use this tool, and not a subagent. Nothing was done.", true)) }
+
+    let id = try { new_id("c")? } catch { e => return .Some((e.message.clone(), true)) }
+    let call = OpenCall { id, tool: tool.clone(), arguments: arguments.clone() }
+    // One after the other, as in a reply of ours.
+    loop {
+        let (is_on, is_ours) = core.state.with({ mut s =>
+            let .Some(i) = s.find_reply(reply_id) else { return (false, false) }
+            if !s.active[i].harness.own_call.is_empty() { return (true, false) }
+            s.active[i].harness.own_call = call.id.clone()
+            (true, true)
+        })
+        if !is_on { return .None }
+        if is_ours { break }
+        if cancel.token().wait_timeout(20000000) || is_gone(fd) { return .None }
+    }
+    let answer = core.follow_call(reply_id, thread_id, call, fd, cancel)
+    let now = std.sys.Clock.now()
+    core.state.with({ mut s => if s.find_reply(reply_id) is .Some(i) { s.active[i].harness.own_call = ""; s.look_at_clock(i, now) } })
+    answer
+}
+
+/// Puts the call in the reply, and works on it until it has a result.
+priv fn Core.follow_call(core: Core, reply_id: str, thread_id: str, call: OpenCall, fd: std.os.Fd, cancel: std.tasks.CancelSource) -> Option<(str, bool)> needs { Services } {
+    let now = std.sys.Clock.now()
+    let fits = core.state.with({ mut s => s.add_own_call(reply_id, call, now) })
+    core.waker.wake()
+    if !fits { return .Some(("Nothing was done, because this reply has got too long. End it now.", true)) }
+    let told_at = now
+    loop {
+        let _ = core.handle_call(reply_id, call, cancel)
+        if core.result_in(reply_id, call.id) is .Some((output, outcome)) { return .Some((output, outcome == .Failed || outcome == .Stopped)) }
+        if core.state.with({ mut s => s.find_reply(reply_id).is_none() }) { return .None }
+        // It asks the user. An answer, or a new setting that allows it, has it go on.
+        while core.still_asks(reply_id, call.id) {
+            if cancel.token().wait_timeout(50000000) { return .None }
+            if is_gone(fd) { core.take_back(reply_id, thread_id, call.id); return .None }
+            let now = std.sys.Clock.now()
+            if now > told_at + SIGN_NS { told_at = now; protocol.OtherHarnesses.answer(thread_id, "", .None, "") }
+        }
+    }
+}
+
+/// Shows a call of one of our own tools. False when there is no room for it.
+priv fn State.add_own_call(mut s: State, reply_id: str, call: OpenCall, now: u64) -> bool {
+    let .Some(i) = s.find_reply(reply_id) else { return true }
+    let part = protocol.Part { body: .ToolCall { id: call.id.clone(), tool: call.tool.clone(), arguments: call.arguments.clone(), state: .Running } }
+    let size = part_size(part)
+    if s.active[i].size + size > MAX_REPLY_BYTES { return false }
+    // Text before it that wasn't sent yet has to arrive first.
+    s.send_text(i)
+    let last = s.active[i].reply()
+    let place = s.active[i].thread.messages[last].parts.len()
+    s.active[i].size += size
+    s.active[i].unsaved = true
+    s.active[i].thread.messages[last].parts.push(part.clone())
+    s.active[i].text_part = .None
+    s.active[i].writing = .Nothing
+    s.active[i].thinking = .None
+    s.active[i].harness.own_begun.push(call.tool.clone())
+    if s.active[i].clock.first.is_none() { s.active[i].clock.first = .Some(now.saturating_sub(s.active[i].clock.began)) }
+    s.look_at_clock(i, now)
+    let event: protocol.Event = .PartSet { thread_id: s.active[i].thread.id.clone(), message_id: reply_id.clone(), part: place, value: part }
+    s.emit(event)
+    true
+}
+
+priv fn Core.still_asks(core: Core, reply_id: str, call_id: str) -> bool { core.state.with({ mut s => s.find_reply(reply_id) is .Some(i) && s.active[i].asking is .Some(a) && a.call == call_id && a.answer.is_none() }) }
+
+priv fn Core.result_in(core: Core, reply_id: str, call_id: str) -> Option<(str, protocol.ToolOutcome)> {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return Option.None }
+        for p in s.active[i].thread.messages[s.active[i].reply()].parts { if p.body is .ToolResult { id, output, outcome, .. } && id == call_id { return Option.Some((output.clone(), outcome)) } }
+        Option.None
+    })
+}
+
+/// The harness has stopped waiting, so an answer would reach nobody.
+priv fn Core.take_back(core: Core, reply_id: str, thread_id: str, call_id: str) needs { Services } {
+    let now = std.sys.Clock.now()
+    let is_open = core.state.with({ mut s =>
+        let .Some(i) = s.find_reply(reply_id) else { return false }
+        if !(s.active[i].asking is .Some(a) && a.call == call_id && a.answer.is_none()) { return false }
+        s.active[i].asking = .None
+        s.active[i].stage = if s.active[i].harness.questions.is_empty() { .Working } else { .Waiting }
+        s.push_result(i, call_id, "Nothing was done, because the harness stopped waiting before you answered.", .Stopped)
+        s.look_at_clock(i, now)
+        let summary = s.active[i].summary()
+        s.emit(.ThreadChanged { thread: summary })
+        true
+    })
+    core.waker.wake()
+    if is_open && (try core.save_reply(reply_id)) is .Ok(_) { let _ = try core.end_wait(reply_id, thread_id, call_id) }
+}
+
+/// Whoever called has closed the connection.
+priv fn is_gone(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let more = std.bytes.Bytes.new()
+    match try std.sys.Net.recv_upto(fd, mut more, 1024) { .Ok(n) => n == 0, .Err(e) => e.kind != .WouldBlock }
+}

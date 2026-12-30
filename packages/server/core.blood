@@ -20,7 +20,7 @@ priv const MAX_SLOW_COMMANDS: u64 = 16u64
 priv const TEXT_GROUP_NS: u64 = 30000000u64
 
 /// Everything that the server uses from outside.
-pub bundle Services = { protocol.Store, protocol.Provider, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+pub bundle Services = { protocol.Store, protocol.Provider, protocol.Tools, protocol.OtherHarnesses, protocol.McpServers, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
 
 /// A command waiting for a task to run it.
 struct Work {
@@ -34,6 +34,14 @@ enum Job {
     Run { work: Work },
     /// Go on with a reply whose question was answered.
     GoOn { reply_id: str },
+    /// See [[Core.report]].
+    Report { thread_id: str, reply_id: str },
+    /// See [[Core.keep_memory]].
+    KeepMemory { project_id: str, title: str },
+    /// See [[Core.hold_left]].
+    ReportLeft,
+    /// See [[Core.serve_persistent_agents]].
+    ServePersistentAgents,
     /// See [[Core.find_prices]].
     FindPrices,
     SaveDrafts,
@@ -249,6 +257,13 @@ struct State {
     /// Replies that the queue started when another ended, by the ID of that one, until its task goes on
     /// with them.
     next_replies: Map<str, str> = Map.new()
+    /// The projects where a task is just starting. See [[State.begin_delegating]].
+    delegating: Vec<str> = []
+    /// See [[Core.hold_left]].
+    has_reported: bool = false
+    memory: Vec<MemoryNote> = []
+    /// How many tasks came of the user's last message, by the thread where it was.
+    chains: Map<str, u64> = Map.new()
     /// The threads for which a harness has a turn, each with the ID of its reply or compaction. That goes on after a
     /// Stop until the harness has confirmed it or was ended. See [[Core.turn_ended]].
     turns: Vec<(str, str)> = []
@@ -309,6 +324,8 @@ struct State {
     /// Tasks that save drafts. What one of them is writing may no longer be in `drafts`.
     draft_saves: u64 = 0
     panels: Panels = Panels {}
+    /// Where harnesses reach the tools of persistent agents.
+    door: PersistentAgentDoor = PersistentAgentDoor {}
 }
 
 pub struct Core {
@@ -412,6 +429,7 @@ fn is_id(text: str) -> bool {
 /// The ID that a client made for a message or thread. Empty if it leaves that to us.
 priv fn own_id(id: str) -> str fails { protocol.Error } {
     if !id.is_empty() && !is_id(id) { fail error(.Invalid, "An ID has only small letters, digits, - and _, and at most 64 of them") }
+    if id.starts_with(protocol.FROM_PERSISTENT_AGENT) { fail error(.Invalid, "An ID can't begin with ${protocol.FROM_PERSISTENT_AGENT}") }
     id.clone()
 }
 
@@ -529,6 +547,10 @@ pub fn Core.run_next(core: Core) needs { Services } {
             if is_slow(work.command) { core.state.with({ mut s => s.slow -= 1 }) }
         }
         .GoOn { reply_id } => core.work_on(reply_id)
+        .Report { thread_id, reply_id } => core.hold_report(thread_id, reply_id)
+        .KeepMemory { project_id, title } => core.keep_memory(project_id, title)
+        .ReportLeft => core.hold_left()
+        .ServePersistentAgents => core.serve_persistent_agents()
         .DoLater { thread_id } => core.do_later(thread_id)
         .FindPrices => core.find_prices()
         .SaveDrafts => core.save_drafts(true)
@@ -582,7 +604,7 @@ fn Core.run(core: Core, work: Work) needs { Services } {
             .SendQueued { thread_id, queued_id } => core.send_now(work, thread_id, .Queued { queued_id: queued_id.clone() })?
             .AddToReply { thread_id, queued_id } => core.add_to_reply(work, thread_id, queued_id)?
             .SendNow { thread_id, text, attachments, id, names } => core.send_now(work, thread_id, .Send { text: text.clone(), attachments: attachments.clone(), id: own_id(id)?, names: names.clone() })?
-            .StopReply { thread_id } => core.stop_reply(work, thread_id)
+            .StopReply { thread_id } => { core.stop_reply(work, thread_id); if protocol.Store.thread_summary(thread_id) is .Some(t) && t.task.is_some() { core.stop_below(thread_id) } }
             .ContinueReply { thread_id } => core.reply_to(work, thread_id, .Continue)?
             .SetThreadPermissions { thread_id, permissions } => core.set_thread_permissions(work, thread_id, permissions)?
             .AnswerTool { thread_id, call_id, answer } => core.answer_tool(work, thread_id, call_id, answer)?
@@ -612,6 +634,13 @@ fn Core.run(core: Core, work: Work) needs { Services } {
             .Search { text, project_id, archived, from } => core.search(work, text, project_id, archived, from)?
             .SetThreadInstructions { thread_id, instructions } => core.set_thread_instructions(work, thread_id, instructions)?
             .SetProjectFiles { project_id, ask } => core.set_project_programs(work, project_id, .Some(if ask { .Ask } else { .LeaveOut }))?
+            .StartPersistentAgent { project_id, start, write } => core.start_persistent_agent(work, project_id, start, write)?
+            .KeepPersistentAgentMemory { project_id, act } => core.keep_persistent_agent_memory(work, project_id, act)?
+            .SetPersistentAgentStyle { project_id, style, write } => core.set_persistent_agent_style(work, project_id, style, write)?
+            .TagInThread { thread_id, projects, threads } => core.tag_in_thread(work, thread_id, projects, threads)?
+            .PassReport { thread_id, pass } => core.pass_report(work, thread_id, pass)?
+            .StopTasks { thread_id } => { core.stop_below(thread_id); core.answer(work, .Done) }
+            .SetProjectPersistentAgent { project_id, persistent_agent } => core.set_project_persistent_agent(work, project_id, persistent_agent)?
             .SetProjectPrograms { project_id, programs } => core.set_project_programs(work, project_id, programs)?
             .SetProjectInstructions { project_id, instructions } => core.set_project_instructions(work, project_id, instructions)?
             .CompactNow { thread_id, hint } => core.compact_now(work, thread_id, hint)?
@@ -705,6 +734,8 @@ priv fn Core.save_settings(core: Core, work: Work, sent: protocol.Settings, was:
     if new.attachments.is_none() { new.attachments = core.settings().attachments }
     if new.names.is_none() { new.names = core.settings().names }
     if new.project_programs.is_none() { new.project_programs = core.settings().project_programs }
+    if new.persistent_agents.is_none() { new.persistent_agents = core.settings().persistent_agents }
+    if new.persistent_agents is .Some(b) && b.problem() is .Some(why) { fail error(.Invalid, why) }
     if new.updates.is_none() { new.updates = core.settings().updates }
     let moves = new.data_dir != core.settings().data_dir
     if moves && !core.folders.is_fixed { protocol.Store.take_data_folder(new.data_dir, core.folders.home, new_id("d")?)? }
