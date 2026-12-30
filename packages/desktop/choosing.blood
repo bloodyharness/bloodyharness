@@ -1,0 +1,123 @@
+/// Lets the user choose files on Linux, where `ui.desktop` has no dialog: with `zenity` or `kdialog`, if one is there.
+/// The window goes on meanwhile. What the program answers is only a list of paths, never part of a command.
+namespace desktop
+
+/// More than this is no answer to such a question.
+const MOST_ANSWER: u64 = 1000000
+
+/// So short that nobody notices, once each turn of the window. 0 could mean forever.
+const LOOK_NS: u64 = 1000
+
+/// What the files are for: the message of the server with this ID, or the key of a machine.
+@derive(Eq, Show)
+enum ChosenFor { Message { server: str }, Key { server: str } }
+
+@derive(Eq, Show)
+enum Dialog { Zenity, Kdialog }
+
+/// What came of it. No paths if the user closed the dialog.
+@derive(Eq, Show)
+struct Choice { of: ChosenFor, paths: Vec<str> = [], has_failed: bool = false }
+
+/// At most one dialog is open.
+struct Chooser { priv child: Vec<std.sys.IoChild>, priv of: ChosenFor = .Key { server: "" }, priv dialog: Dialog = .Zenity, priv answer: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Chooser.new() -> Chooser { Chooser { child: Vec.new_linear<std.sys.IoChild>() } }
+
+/// The dialog that is there. KDE has its own.
+fn dialog_here() -> Option<(Dialog, str)> needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .MacOs { return .None }
+    let kde = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").split(":").contains("KDE")
+    for (dialog, name) in if kde { [(Dialog.Kdialog, "kdialog"), (.Zenity, "zenity")] } else { [(Dialog.Zenity, "zenity"), (.Kdialog, "kdialog")] } {
+        if program_at(name) is .Some(program) { return .Some((dialog, program)) }
+    }
+    .None
+}
+
+/// No path has two slashes in a row, so `zenity` may put them between the paths. `kdialog` only knows lines.
+fn dialog_args(dialog: Dialog, home: str, many: bool) -> Vec<str> {
+    let title = if many { "Add files" } else { "Choose a key file" }
+    match dialog {
+        .Zenity => { let args: Vec<str> = ["--file-selection", "--title=$title"]; if many { args.push("--multiple"); args.push("--separator=//") }; args }
+        .Kdialog => { let args: Vec<str> = ["--title", title]; if many { args.push("--multiple"); args.push("--separate-output") }; args.push("--getopenfilename"); args.push(home.clone()); args }
+    }
+}
+
+/// Asks the user. A dialog that is still open makes room, so that the new one comes to the front. Answers false if
+/// none can be opened.
+fn Chooser.ask(mut c: Chooser, of: ChosenFor) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some((dialog, program)) = dialog_here() else { return false }
+    c.stop()
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let args = dialog_args(dialog, home, of is .Message { .. })
+    let command = std.sys.Command { args, cwd: if is_there(home) { home.clone() } else { "/" }, env: protocol.server_environment(std.sys.Env.vars_bytes()), timeout_ns: 0, ..std.sys.command(program) }
+    let child = try { std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })? } catch { _ => return false }
+    c.child.push_linear(move child)
+    c.of = of.clone()
+    c.dialog = dialog
+    true
+}
+
+/// The answer, once there is one. Never waits.
+fn Chooser.take(mut c: Chooser) -> Option<Choice> needs { std.sys.Fs, std.sys.Process } {
+    if c.child.is_empty() { return .None }
+    let failed = false
+    loop {
+        let read = try c.child[0].read_stdout_within(mut c.answer, LOOK_NS)
+        match read {
+            .Ok(0) => break
+            .Ok(_) => { if c.answer.len() > MOST_ANSWER { failed = true; break } }
+            .Err(e) => { if e.kind == .TimedOut || e.kind == .WouldBlock { return .None }; failed = true; break }
+        }
+    }
+    let status = std.sys.Exit.Unknown
+    if !failed {
+        // It has closed its output, so it is about to end.
+        let ended = try c.child[0].try_wait()
+        match ended { .Ok(.None) => return .None, .Ok(.Some(how)) => { status = how }, .Err(_) => { failed = true } }
+    }
+    // What isn't text names no file that we could read.
+    let text = std.text.from_utf8_slice(c.answer.view_of()) ?? "\0"
+    let of = c.of.clone()
+    let dialog = c.dialog
+    let out = Choice { of }
+    match status {
+        .Code { code: 0 } if !failed => { if paths_of(dialog, text) is .Some(paths) { out.paths = move paths } else { out.has_failed = true } }
+        // The user closed it.
+        .Code { code: 1 } if !failed => ()
+        _ => out.has_failed = true
+    }
+    c.stop()
+    .Some(out)
+}
+
+/// Closes the dialog that is open, if any.
+fn Chooser.stop(mut c: Chooser) needs { std.sys.Process } {
+    if c.child.try_remove(0) is .Some(child) { std.sys.IoChild.abort(move child) }
+    c.answer.clear()
+}
+
+fn Chooser.close(move c: Chooser) needs { std.sys.Process } {
+    let Chooser { child, .. } = move c
+    for x in move child { std.sys.IoChild.abort(move x) }
+}
+
+/// `.None` if it isn't certain what was chosen.
+fn paths_of(dialog: Dialog, answer: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    // It ends with a line break of its own. A name may end with one too.
+    let text = if answer.ends_with("\n") { answer[0..answer.len() - 1].clone() } else { answer.clone() }
+    if text.is_empty() { return .Some([]) }
+    if text.contains("\0") { return .None }
+    let all: Vec<str> = []
+    match dialog {
+        .Zenity => {
+            for part in text.split("//") { all.push(part.clone()) }
+        }
+        .Kdialog => {
+            for part in text.split("\n") { all.push(part.clone()) }
+            // A folder whose name ends with a line break would make one path look like two, the second of them anywhere.
+            for i in 0..all.len() - 1 { if is_there("${all[i]}\n") { return .None } }
+        }
+    }
+    if all.any({ p => !p.starts_with("/") }) { .None } else { .Some(all) }
+}

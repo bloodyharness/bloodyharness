@@ -6,6 +6,7 @@ priv const MAX_UNDO: u64 = 100
 
 priv struct Snapshot {
     text: str
+    anchor: u64
     caret: u64
     places: Vec<u64>
     names: Vec<protocol.NamedFile> = []
@@ -14,6 +15,10 @@ priv struct Snapshot {
 /// Where the caret was when the wheel moved the text, and how much of a line is still to be moved.
 @derive(Copy, Eq)
 pub struct Rolled { pub caret: u64, pub len: u64, pub rest: f32 }
+
+/// The last change, which more of the same kind joins into one undo step.
+@derive(Copy, Eq)
+priv enum LastEdit { Other, Typing, Erasing { right: bool } }
 
 /// Offsets are bytes and always lie between whole characters.
 pub struct Editor {
@@ -28,10 +33,15 @@ pub struct Editor {
     /// The wheel moved the text, so the caret may be out of sight until something happens to it or to the text.
     pub rolled: Option<Rolled> = .None
     pub dragging: bool = false
+    /// What a drag grows by, and the word or paragraph that it began with.
+    grain: Grain = .Letter
+    first_from: u64 = 0
+    first_to: u64 = 0
+    /// Where Up and Down want to be across the line, while shorter lines are passed.
+    pub goal: Option<f32> = .None
     undo: Vec<Snapshot> = []
     redo: Vec<Snapshot> = []
-    /// The last change was typing, so more typing joins the same undo step.
-    typing: bool = false
+    last: LastEdit = .Other
     /// The files that go with the text, all on the server already. See [[AddedFile]] for others.
     pub files: Vec<protocol.Attachment> = []
     /// Where the places of a saved prompt begin that are still to be filled in, in order. See [[protocol.Draft]].
@@ -56,7 +66,8 @@ pub fn Editor.selected(e: Editor) -> str { e.text[e.start()..e.end()].clone() }
 pub fn Editor.place(mut e: Editor, at: u64, extend: bool) {
     e.caret = ui.edit_snap(e.text, 0, e.text.len(), at)
     if !extend { e.anchor = e.caret }
-    e.typing = false
+    e.last = .Other
+    e.goal = .None
 }
 
 pub fn Editor.select(mut e: Editor, from: u64, to: u64) {
@@ -64,18 +75,18 @@ pub fn Editor.select(mut e: Editor, from: u64, to: u64) {
     e.place(to, true)
 }
 
-priv fn Editor.snapshot(e: Editor) -> Snapshot { Snapshot { text: e.text.clone(), caret: e.caret, places: e.places.clone(), names: e.names.clone() } }
+priv fn Editor.snapshot(e: Editor) -> Snapshot { Snapshot { text: e.text.clone(), anchor: e.anchor, caret: e.caret, places: e.places.clone(), names: e.names.clone() } }
 
 priv fn Editor.go_back(mut e: Editor, move to: Snapshot) {
     e.text = move to.text
     e.places = move to.places
     e.names = move to.names
     e.filling = .None
-    e.place(to.caret, false)
+    e.select(to.anchor, to.caret)
 }
 
 fn Editor.remember(mut e: Editor) {
-    if e.undo.len() >= MAX_UNDO { let _ = e.undo.remove(0) catch { std.NotFound { .. } => Snapshot { text: "", caret: 0, places: [] } } }
+    if e.undo.len() >= MAX_UNDO { let _ = e.undo.remove(0) catch { std.NotFound { .. } => Snapshot { text: "", anchor: 0, caret: 0, places: [] } } }
     e.undo.push(e.snapshot())
     e.redo.clear()
 }
@@ -98,9 +109,11 @@ pub fn Editor.insert(mut e: Editor, text: str) {
     e.composing = ""
     if clean.is_empty() { return }
     let typed = clean.len() <= 4 && clean != "\n"
-    if !(typed && e.typing && e.anchor == e.caret) { e.remember() }
+    // Undo takes back a word at a time.
+    let begins = !is_blank_at(clean, 0) && e.caret > 0 && is_blank_at(e.text, e.caret - 1)
+    if !(typed && e.last == .Typing && !begins && e.anchor == e.caret) { e.remember() }
     e.replace_selection(clean)
-    e.typing = typed
+    e.last = if typed { .Typing } else { .Other }
 }
 
 /// Where one step from the caret leads. A line step stops at the nearest line break.
@@ -119,21 +132,56 @@ pub fn Editor.step(mut e: Editor, right: bool, unit: ui.CaretUnit, extend: bool)
 }
 
 pub fn Editor.delete(mut e: Editor, right: bool, unit: ui.CaretUnit) {
-    if e.anchor == e.caret {
-        let to = e.reach(right, unit)
+    let selected = e.anchor != e.caret
+    let to = e.anchor
+    if !selected {
+        to = e.reach(right, unit)
         if to == e.caret { to = e.reach(right, .Grapheme) }
         if to == e.caret { return }
-        e.anchor = to
     }
-    e.remember()
+    let now: LastEdit = if selected || unit != .Grapheme { .Other } else { .Erasing { right } }
+    // One character after the other, as with a key that is held down.
+    if now == .Other || e.last != now { e.remember() }
+    e.anchor = to
     e.replace_selection("")
+    e.last = now
 }
 
-/// Selects the word or run of spaces at `at`.
-pub fn Editor.select_word(mut e: Editor, at: u64) {
-    let (lo, hi) = ui.edit_run(e.text, 0, e.text.len(), at)
-    e.select(lo, hi)
+priv fn is_blank_at(text: str, at: u64) -> bool { let c = text.byte(at); c == ' ' || c == '\n' || c == '\t' }
+
+/// All of what `at` is in: the word or run of spaces, or the paragraph.
+priv fn Editor.whole(e: Editor, at: u64, grain: Grain) -> (u64, u64) {
+    match grain {
+        .Letter => (at, at)
+        .Word => ui.edit_run(e.text, 0, e.text.len(), at)
+        .Paragraph => {
+            let to = e.text.floor_char_boundary(std.num.min(at, e.text.len()))
+            let from: u64 = try { std.text.rfind(e.text[0..to], "\n")? + 1 } catch { std.NotFound { .. } => 0 }
+            (from, e.text.find_from("\n", to) ?? e.text.len())
+        }
+    }
 }
+
+/// Selects the word or paragraph at `at`, and a drag goes on by those.
+priv fn Editor.select_whole(mut e: Editor, at: u64, grain: Grain) {
+    let (lo, hi) = e.whole(at, grain)
+    e.select(lo, hi)
+    e.first_from = lo
+    e.first_to = hi
+    e.grain = grain
+    e.dragging = true
+}
+
+/// What was pressed first stays selected as a whole.
+priv fn Editor.drag_to(mut e: Editor, at: u64) {
+    if e.grain == .Letter { e.place(at, true); return }
+    let (from, to) = (e.first_from, e.first_to)
+    let (lo, hi) = e.whole(at, e.grain)
+    if lo < from { e.select(to, lo) } else { e.select(from, std.num.max(hi, to)) }
+}
+
+/// For a menu at `at`: what is selected there stays so, and elsewhere the caret goes there.
+priv fn Editor.point_at(mut e: Editor, at: u64) { if !(e.start() < e.end() && at >= e.start() && at <= e.end()) { e.place(at, false) } }
 
 pub fn Editor.undo(mut e: Editor) {
     let last = e.undo.pop() catch { std.NotFound { .. } => return }
@@ -152,11 +200,13 @@ pub fn Editor.apply(mut e: Editor, move what: Compose) -> Option<Want> {
     if !(what is .Roll { .. } | .Release | .Focus { .. }) { e.rolled = .None }
     match move what {
         .Insert { text } => e.insert(text)
-        .Place { at, extend } => { e.place(at, extend); e.dragging = true }
-        .Move { to, extend } => e.place(to, extend)
-        .SelectWord { at } => { e.select_word(at); e.dragging = false }
+        .Place { at, extend } => { e.place(at, extend); e.grain = .Letter; e.dragging = true }
+        .Move { to, extend, goal } => { e.place(to, extend); e.goal = goal }
+        .SelectWord { at } => e.select_whole(at, .Word)
+        .SelectParagraph { at } => e.select_whole(at, .Paragraph)
+        .Menu { at, .. } => { e.dragging = false; if at is .Some(at) { e.point_at(at) } }
         .SelectAll => e.select(0, e.text.len())
-        .Drag { at } => e.place(at, true)
+        .Drag { at } => e.drag_to(at)
         .Release => { e.dragging = false }
         .Roll { top, rest } => { e.top = top; e.rolled = .Some(Rolled { caret: e.caret, len: e.text.len(), rest }) }
         .Composing { text } => { e.composing = printable(text) }
