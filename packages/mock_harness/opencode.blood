@@ -1,5 +1,5 @@
-/// `mock-harness opencode`: a pretend `opencode serve`, made after what version 2.6.3 sent on 26 December 2026. It uses
-/// no model, listens only on this computer, and changes no file.
+/// `mock-harness opencode`: a pretend `opencode serve`, made after what version 2.6.3 sent on 26 December 2026, and for
+/// subagents after version 2.6.7. It uses no model, listens only on this computer, and changes no file.
 namespace mock_harness
 
 priv const OPENCODE_HELP: str = "
@@ -23,6 +23,12 @@ password is right), `moved` (old conversations belong to another folder), `stric
   number       A question for a number, and one for a text
   oddform      A question that a client may not know
   background   A subagent that goes on after the reply, which is then answered again
+  helper       Rests while a subagent works, which does what you tell it, and then says what came of it
+  cuthelper    The same, and the connection breaks when you tell it something
+  helped       Works while its subagent is done, until you tell that something, and rests before it has done it
+  helpless     A subagent that is stopped when you tell it something
+  helpbusy     Rests while a subagent works without an end, and never takes what you tell it
+  hold         Told to a subagent, it works without an end, until it is stopped
   retry        An error that it gets over
   shorten      Shortens the conversation
   limit        The model refuses
@@ -106,6 +112,15 @@ linear struct OcServer {
     texts: u64 = 0
     /// What was added to the reply that is being written, and that it didn't take yet.
     added: Vec<(str, str)> = []
+    /// One of those begins a new answer when it rests.
+    is_woken: bool = false
+    /// Only its subagent works.
+    rests: bool = false
+    /// The same for the subagent, which has a conversation of its own.
+    sub_added: Vec<(str, str)> = []
+    sub_woken: bool = false
+    sub_works: bool = false
+    sub_log: Vec<OcEntry> = []
     next: u64 = 0
     /// The user's message to answer: its ID, and its text.
     waiting: Option<(str, str)> = .None
@@ -263,7 +278,7 @@ priv fn OcServer.handle_request(mut s: OcServer, i: u64, head: str, body: str) n
         "GET /api/model" => s.answer(i, 200, if empty { "$list]}" } else { "$list${std.text.join([("{\"id\":\"$id\",\"providerID\":\"$provider\",\"name\":\"${if id == "deep" { "Deep" } else { "Small" }}\",\"enabled\":true,\"variants\":$variants,\"limit\":{\"context\":1000,\"output\":100}}") for (provider, id, variants) in OC_MODEL_NAMES], ",")}]}" })
         "GET /api/integration" => s.answer(i, 200, "$list{\"id\":\"mock\",\"name\":\"Mock\",\"connections\":[${if empty || s.io.how == "free" { "" } else { "{\"id\":\"1\"}" }}]}]}")
         "GET /api/command" => s.answer(i, 200, "$list{\"name\":\"review\",\"description\":\"Looks at the changes\"}]}")
-        "GET /api/session/active" => s.answer(i, 200, "{\"data\":{${if s.working { "\"${s.session}\":{\"type\":\"running\"}" } else { "" }}}}")
+        "GET /api/session/active" => s.answer(i, 200, "{\"data\":{${std.text.join(["\"$x\":{\"type\":\"running\"}" for x in s.at_work()], ",")}}}")
         "GET /api/permission/request" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("per_")], ",")}]}")
         "GET /api/form" => s.answer(i, 200, "$list${std.text.join([j.clone() for (id, j) in s.open if id.starts_with("frm_")], ",")}]}")
         "PUT /api/experimental/mcp/bloodyharness" if s.io.how != "toolless" => if n.get("config") is .Some(c) && c.get("headers") is .Some(h) {
@@ -274,6 +289,13 @@ priv fn OcServer.handle_request(mut s: OcServer, i: u64, head: str, body: str) n
         "POST /api/session" => { s.use_new(); let about = s.about(); s.answer(i, 200, about) }
         _ => s.take_of_session(i, method, path, words[1][path.len()..words[1].len()].clone(), n)?
     }
+}
+
+priv fn OcServer.at_work(s: OcServer) -> Vec<str> {
+    let all: Vec<str> = []
+    if s.working && !s.rests { all.push(s.session.clone()) }
+    if s.sub_works { all.push("${s.session}sub") }
+    all
 }
 
 priv fn OcServer.about(s: OcServer) -> str {
@@ -329,7 +351,8 @@ priv fn OcServer.take_of_session(mut s: OcServer, i: u64, method: str, path: str
             // The newest first.
             let own_only = query.contains("type=user")
             let all: Vec<str> = []
-            for k in 0..s.log.len() { let e = s.log[s.log.len() - 1 - k]; if e.is_own || !own_only { all.push(e.json.clone()) } }
+            let log = if id == s.session { s.log.clone() } else { s.sub_log.clone() }
+            for k in 0..log.len() { let e = log[log.len() - 1 - k]; if e.is_own || !own_only { all.push(e.json.clone()) } }
             // In parts of two, so that the next one has to be asked for.
             let from = if query.contains("cursor=") { std.num.parse_u64(query[(std.text.find(query, "cursor=") ?? 0) + 7..query.len()]) ?? 0 } else { 0 }
             let end = if own_only { std.num.min(from + 2, all.len()) } else { all.len() }
@@ -368,11 +391,15 @@ priv fn OcServer.take_of_session(mut s: OcServer, i: u64, method: str, path: str
             if n.get("files") is .Some(files) { text = "$text\n\n${words_of(files)}" }
             if !m.starts_with("msg_") { s.answer(i, 400, fault("InvalidRequestError", "Expected a string matching the RegExp ^msg_")); return }
             if text == "unwanted" { s.answer(i, 400, fault("InvalidRequestError", "not now")); return }
-            // Waits for the next step, and never begins a reply. With the same ID it counts once.
-            if text_at(n, "delivery") == "steer" && n.get("resume") is .Some(r) && r.as_bool() == .Some(false) {
-                if text == "drop me" { s.answer(i, 200, "{\"data\":{\"id\":\"$m\",\"type\":\"user\"}}"); s.tell("session.inbox.cancelled", "\"inboxID\":\"$m\""); return }
-                let is_new = !s.added.any({ a => a.0 == m }) && !s.log.any({ e => e.id == m })
-                if is_new { s.added.push((m.clone(), text.clone())); s.tell("session.inbox.enqueued", "\"inboxID\":\"$m\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":${quoted(text)}}}") }
+            // Waits for the next step. Only without `resume: false` it begins a reply. With the same ID it counts once, and
+            // then it wakes nobody.
+            if text_at(n, "delivery") == "steer" {
+                if text == "drop me" { s.answer(i, 200, "{\"data\":{\"id\":\"$m\",\"type\":\"user\"}}"); s.tell_of(id, "session.inbox.cancelled", "\"inboxID\":\"$m\""); return }
+                let is_sub = id != s.session
+                let is_new = ![s.added.clone(), s.sub_added.clone()].any({ l => l.any({ a => a.0 == m }) }) && ![s.log.clone(), s.sub_log.clone()].any({ l => l.any({ e => e.id == m }) })
+                let wakes = !(n.get("resume") is .Some(r) && r.as_bool() == .Some(false))
+                if is_new && wakes { if is_sub { s.sub_woken = true } else { s.is_woken = true } }
+                if is_new { if is_sub { s.sub_added.push((m.clone(), text.clone())) } else { s.added.push((m.clone(), text.clone())) }; s.tell_of(id, "session.inbox.enqueued", "\"inboxID\":\"$m\",\"item\":{\"type\":\"user\",\"payload\":{\"text\":${quoted(text)}}}") }
                 if is_new && text == "lostsend" { s.lose(i) } else { s.answer(i, 200, "{\"data\":{\"id\":\"$m\",\"type\":\"user\"}}") }
                 return
             }
@@ -396,9 +423,11 @@ priv fn OcServer.take_answer(mut s: OcServer, i: u64, method: str, rest: Vec<str
     }
     let id = rest[2].clone()
     if rest[1] == "inbox" {
-        let .Some(at) = s.added.find_index({ a => a.0 == id }) else { s.answer(i, 404, fault("InboxItemNotFoundError", "Not found: $id")); return }
-        let _ = s.added.try_remove(at)
-        s.tell("session.inbox.cancelled", "\"inboxID\":\"$id\"")
+        // The answer is the same when it isn't waiting there.
+        let before = s.added.len() + s.sub_added.len()
+        s.added.retain({ a => a.0 != id })
+        s.sub_added.retain({ a => a.0 != id })
+        if s.added.len() + s.sub_added.len() < before { s.tell_of(rest[0], "session.inbox.cancelled", "\"inboxID\":\"$id\"") }
         s.answer(i, 204, "")
         return
     }
@@ -427,8 +456,78 @@ priv fn OcServer.take_added(mut s: OcServer) -> str needs { std.sys.Fs } {
         s.log.push(OcEntry { id: id.clone(), is_own: true, text: text.clone(), json: "{\"id\":\"$id\",\"type\":\"user\",\"text\":${quoted(text)}}" })
         all.push(text.clone())
     }
+    s.is_woken = false
     note_after_hold(".taken")
     std.text.join(all, "|")
+}
+
+/// Begins a subagent, as a call that is over at once.
+priv fn OcServer.begin_sub(mut s: OcServer) needs { std.sys.Process } {
+    let (main, sub) = (s.session.clone(), "${s.session}sub")
+    let input = "{\"agent\":\"general\",\"description\":\"Look\",\"prompt\":\"Look\"}"
+    let id = s.call(main, "subagent", input)
+    let link = "{\"sessionID\":\"$sub\",\"status\":\"running\"}"
+    s.tell_of(sub, "session.created", "\"parentID\":\"$main\",\"title\":\"Look\"")
+    s.tell("session.tool.progress", "\"assistantMessageID\":\"${s.message()}\",\"id\":\"$id\",\"metadata\":$link")
+    s.done(main, id, "subagent", input, "The subagent is working in the background", link)
+    s.sub_works = true
+    s.tell_of(sub, "session.execution.started", "")
+}
+
+/// Its work ends, and the conversation itself will hear of that.
+priv fn OcServer.end_sub(mut s: OcServer, how: str) needs { std.sys.Process, std.sys.Fs } {
+    let sub = "${s.session}sub"
+    s.sub_works = false
+    s.tell_of(sub, "session.execution.$how", "")
+    if s.stopped { return }
+    let m = s.new_id("msg")
+    let more = "\"metadata\":{\"source\":\"subagent\",\"childID\":\"$sub\",\"state\":\"${if how == "succeeded" { "completed" } else { "cancelled" }}\"}"
+    s.tell("session.inbox.enqueued", "\"inboxID\":\"$m\",\"item\":{\"type\":\"synthetic\",\"payload\":{\"text\":\"done\",$more}}")
+    if s.rests { s.rests = false; s.tell("session.execution.started", "") }
+    let _ = s.take_added()
+    s.tell("session.inbox.delivered", "\"inboxID\":\"$m\"")
+    s.log.push(OcEntry { id: m, is_own: false, json: "{\"id\":\"$m\",\"type\":\"synthetic\",\"text\":\"done\",$more}" })
+}
+
+/// The subagent takes what it was told and does it. Answers with that, or nothing when it was stopped.
+priv fn OcServer.work_sub(mut s: OcServer) -> Option<str> needs { ServeNeeds } fails { std.sys.IoError } {
+    let sub = "${s.session}sub"
+    if !s.sub_works { s.sub_works = true; s.tell_of(sub, "session.execution.started", "") }
+    let all: Vec<str> = []
+    for (id, text) in std.mem.take(mut s.sub_added) {
+        s.tell_of(sub, "session.inbox.delivered", "\"inboxID\":\"$id\"")
+        s.sub_log.push(OcEntry { id: id.clone(), is_own: true, text: text.clone(), json: "{\"id\":\"$id\",\"type\":\"user\",\"text\":${quoted(text)}}" })
+        all.push(text.clone())
+    }
+    s.sub_woken = false
+    let told = std.text.join(all, "|")
+    let call = s.call(sub, "shell", "{\"command\":${quoted("echo $told")}}")
+    s.pause(100)?
+    while told == "hold" && !s.io.ended && !s.stopped { s.pause(5)? }
+    if s.io.ended || s.stopped { s.end_sub("interrupted"); return .None }
+    s.done(sub, call, "", "", told, "{}")
+    .Some(told)
+}
+
+/// The conversation itself has answered, and its subagent works on.
+priv fn OcServer.rest(mut s: OcServer) needs { std.sys.Process } { s.end_step("stop"); s.finish("succeeded"); s.rests = true }
+
+/// Waits until the subagent is told something. Meanwhile only what wakes the conversation is answered. False when it is
+/// stopped before.
+priv fn OcServer.wait_told(mut s: OcServer) -> bool needs { ServeNeeds } fails { std.sys.IoError } {
+    while s.sub_added.is_empty() || (!s.sub_works && !s.sub_woken) {
+        if s.io.ended || s.stopped { if s.sub_works { s.end_sub("interrupted") }; return false }
+        if s.rests && s.is_woken && !s.added.is_empty() {
+            s.rests = false
+            s.tell("session.execution.started", "")
+            let more = s.take_added()
+            s.begin_step()
+            s.say("text", "You added: $more.", true)
+            s.rest()
+        }
+        s.pause(5)?
+    }
+    true
 }
 
 priv fn OcServer.message(s: OcServer) -> str { "msg_a${s.steps}" }
@@ -633,6 +732,34 @@ priv fn OcServer.reply(mut s: OcServer, text: str) -> str needs { ServeNeeds } f
             s.begin_step()
             s.say("text", "It is done.", true)
         }
+        "helper" | "cuthelper" | "helpless" | "helpbusy" => {
+            s.begin_sub()
+            s.say("text", "I'll tell you.", true)
+            s.rest()
+            if !s.wait_told()? { return "interrupted" }
+            if text == "helpbusy" { while !s.io.ended && !s.stopped { s.pause(5)? }; s.end_sub("interrupted"); return "interrupted" }
+            if text == "cuthelper" { s.cut(300) }
+            let came = if text == "helpless" { s.end_sub("interrupted"); "It was stopped." } else {
+                let .Some(told) = s.work_sub()? else { return "interrupted" }
+                s.end_sub("succeeded")
+                "It says: $told."
+            }
+            s.begin_step()
+            s.say("text", came, true)
+        }
+        "helped" => {
+            s.begin_sub()
+            s.end_step("tool-calls")
+            s.end_sub("succeeded")
+            s.begin_step()
+            s.say("text", "It is done.", true)
+            if !s.wait_told()? { return "interrupted" }
+            s.rest()
+            let .Some(told) = s.work_sub()? else { return "interrupted" }
+            s.end_sub("succeeded")
+            s.begin_step()
+            s.say("text", "It says: $told.", true)
+        }
         "retry" => { let m = s.message(); s.tell("session.retry.scheduled", "\"assistantMessageID\":\"$m\",\"attempt\":1,\"at\":1,\"error\":{\"type\":\"provider.rate-limit\",\"message\":\"Too many\"}"); s.pause(20)?; s.say("text", "Still here.", true) }
         "shorten" => { s.tell("session.compaction.started", "\"reason\":\"auto\""); s.tell("session.compaction.ended", "\"reason\":\"auto\",\"text\":\"Summary\",\"cost\":0.5"); s.say("text", "Still here.", true) }
         "limit" => return "provider.invalid-request: The model says no"
@@ -731,6 +858,9 @@ priv fn OcServer.run(mut s: OcServer) needs { ServeNeeds } fails { std.sys.IoErr
         s.working = true
         s.stopped = false
         s.is_deaf = false
+        s.rests = false
+        s.is_woken = false
+        s.sub_woken = false
         s.answers.clear()
         s.open.clear()
         s.messages += 1
@@ -745,6 +875,7 @@ priv fn OcServer.run(mut s: OcServer) needs { ServeNeeds } fails { std.sys.IoErr
         if text == "unheard" { s.working = false; continue }
         s.finish(if s.stopped { "interrupted" } else { how })
         s.working = false
+        s.rests = false
         note_after_hold(".over")
     }
 }

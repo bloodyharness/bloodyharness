@@ -66,6 +66,17 @@ priv struct OcOpen {
 @derive(Copy)
 priv struct OcItem { shown: u64, round: u64 }
 
+/// What the user added, and the model doesn't have yet. `id` is ours, and `message` that of the message there. `session` is
+/// the conversation that it is for: the thread's own, or that of a subagent.
+priv struct OcAdding {
+    id: str
+    message: str
+    session: str
+    text: str
+    /// It makes a conversation that rests work again, so the reply waits for what comes of it.
+    wakes: bool
+}
+
 /// What is known of a turn.
 priv struct OcTurn {
     t: Turning = Turning {}
@@ -73,8 +84,7 @@ priv struct OcTurn {
     ours: str = ""
     /// The model has it, so what is said now belongs to it.
     is_ours: bool = false
-    /// What the user added that the model doesn't have yet: our ID, and that of the message there.
-    adding: Vec<(str, str)> = []
+    adding: Vec<OcAdding> = []
     open: Vec<OcOpen> = []
     /// Questions that are over.
     settled: Set<str> = Set.new()
@@ -86,7 +96,15 @@ priv struct OcTurn {
     cost: f64 = 0.0
     finish: str = ""
     /// Subagents that go on after their call. What came of one arrives as another message, for which it answers again.
+    /// That happens each time that one has worked, also when a message of the user's made it work.
     children: Set<str> = Set.new()
+    /// The conversations of subagents that work now.
+    working: Set<str> = Set.new()
+    /// The conversations of subagents, by the calls that started them, as [[OpenCode.key_of]] names those. They stay when a subagent is done,
+    /// because it can be told more.
+    links: Map<str, str> = Map.new()
+    /// It has answered, and only its subagents work on. A message would wait until one of them is done.
+    rests: bool = false
     came_back: Set<str> = Set.new()
     /// Such messages that the model doesn't have yet.
     notices: Set<str> = Set.new()
@@ -389,6 +407,8 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
                 c.door.most_ms = 0
                 ending = if stopped is .Err(_) { .Err(.Broken { message: if ending is .Err(.Refused { message, .. }) { message.clone() } else { "It went on after it was stopped" } }) } else if ending is .Err(.Stopped) { stopped.clone() } else { ending.clone() }
             }
+            // They came too late to be passed on.
+            for a in adds(0) { on_event(.NotAdded { id: a.id.clone() }) }
             done.cancel()
             std.tasks.Task.join_ok(move reader)
             ending
@@ -404,7 +424,7 @@ fn OpenCode.turn(mut c: OpenCode, turn: protocol.HarnessTurn, cancel: std.tasks.
 priv fn OpenCode.end_stopped(mut c: OpenCode, mut g: OcTurn, feed: std.sync.Mutex<OcFeed>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding needs { OcNeeds } fails { Trouble } {
     c.stop()?
     for h in take_heard(feed) { if h is .Said { said } && said.news is .Step { .. } { c.count_step(mut g, said) } }
-    c.settle_added(mut g, on_event)?
+    c.settle_added(mut g, "", .None, on_event)?
     c.tell(mut g, on_event)
     c.note_others(note)
     c.tended_at = 0
@@ -455,7 +475,13 @@ priv fn OpenCode.run(mut c: OpenCode, mut g: OcTurn, turn: protocol.HarnessTurn,
             quiet_since = now
         }
         // Before it has our message, it could take both in the wrong order.
-        for protocol.ForTurn { id, text, to } in if g.is_ours { adds(0) } else { [] } { if !to.is_empty() { on_event(.NotAdded { id: id.clone(), why: .Some("Its subagents can't get messages yet") }); continue }; c.add(mut g, id, text, cancel, on_event)?; quiet_since = now }
+        for protocol.ForTurn { id, text, to } in if g.is_ours { adds(0) } else { [] } {
+            quiet_since = now
+            if to.is_empty() { let wakes = g.rests; c.add(mut g, c.session.clone(), id, text, wakes, cancel, on_event)?; continue }
+            let .Some(child) = g.links.lookup(to) else { on_event(.NotAdded { id: id.clone(), why: .Some("This subagent can't get messages") }); continue }
+            // It may be done, or be so in a moment.
+            c.add(mut g, child, id, text, true, cancel, on_event)?
+        }
         if g.t.due is .Some(at) && now >= at { c.tell(mut g, on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let heard = take_heard(feed)
@@ -478,7 +504,7 @@ priv fn OpenCode.run(mut c: OpenCode, mut g: OcTurn, turn: protocol.HarnessTurn,
         }
         if move over is .Some(o) { break o }
     }
-    c.settle_added(mut g, on_event)?
+    c.settle_added(mut g, "", .None, on_event)?
     c.tell(mut g, on_event)
     c.note_others(note)
     c.tended_at = 0
@@ -524,42 +550,55 @@ priv fn oc_message_id() -> str needs { std.sys.Clock, std.sys.Random } {
     "msg_${std.text.from_utf8_lossy(id.view_of())}${random_hex(7)}"
 }
 
-/// Gives the running reply something more from the user. It says when the model has it.
-priv fn OpenCode.add(mut c: OpenCode, mut g: OcTurn, id: str, text: str, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+/// Gives the running reply, or one of its subagents, something more from the user. It says when the model has it.
+priv fn OpenCode.add(mut c: OpenCode, mut g: OcTurn, session: str, id: str, text: str, wakes: bool, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
     let message = oc_message_id()
-    g.adding.push((id.clone(), message.clone()))
-    let refused = c.put(.Post, c.at("/prompt"), oc_steer(message, text), 3, cancel)?
-    if refused is .Some(why) { g.adding.retain({ a => a.1 != message }); on_event(.NotAdded { id: id.clone(), why: .Some(one_line(masked(why, c.secrets))) }) }
+    g.adding.push(OcAdding { id: id.clone(), message: message.clone(), session: session.clone(), text: text.clone(), wakes })
+    let refused = c.put(.Post, "/api/session/$session/prompt", oc_steer(message, text, wakes), 3, cancel)?
+    if refused is .Some(why) { g.adding.retain({ a => a.message != message }); on_event(.NotAdded { id: id.clone(), why: .Some(one_line(masked(why, c.secrets))) }) }
 }
 
-/// The model has a message now, which may be one that the user added.
-priv fn OpenCode.take_added(c: OpenCode, mut g: OcTurn, message: str, on_event: |protocol.HarnessEvent| -> ()) {
-    let .Some(i) = g.adding.find_index({ a => a.1 == message }) else { return }
-    let .Some((id, _)) = g.adding.try_remove(i) else { return }
+/// The model of a conversation has a message now, which may be one that the user added.
+priv fn OpenCode.take_added(c: OpenCode, mut g: OcTurn, session: str, message: str, on_event: |protocol.HarnessEvent| -> ()) {
+    let .Some(i) = g.adding.find_index({ a => a.message == message && a.session == session }) else { return }
+    let .Some(a) = g.adding.try_remove(i) else { return }
     c.tell(mut g, on_event)
     g.t.message = .None
-    on_event(.Added { id })
-    // Going back to what follows this reply has to leave it in.
-    on_event(.Placed { message_id: message.clone() })
+    on_event(.Added { id: a.id.clone() })
+    // Going back to what follows this reply has to leave it in. What a subagent got isn't in this conversation.
+    if session == c.session { on_event(.Placed { message_id: message.clone() }) }
 }
 
-/// The turn is over. Takes back what it didn't get to, or the next turn would answer it.
-priv fn OpenCode.settle_added(mut c: OpenCode, mut g: OcTurn, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
-    if g.adding.is_empty() { return }
+/// Takes back what a conversation didn't get to, or its next turn would answer it. With an empty `session`, from all of
+/// them. `why` as in `NotAdded`.
+priv fn OpenCode.settle_added(mut c: OpenCode, mut g: OcTurn, session: str, why: Option<str>, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    for a in [a.clone() for a in g.adding if session.is_empty() || a.session == session] {
+        if c.take_back(mut g, a, on_event)? { on_event(.NotAdded { id: a.id.clone(), why: why.clone() }) }
+    }
+}
+
+/// Whether it could be taken back. Otherwise the model has it.
+priv fn OpenCode.take_back(mut c: OpenCode, mut g: OcTurn, a: OcAdding, on_event: |protocol.HarnessEvent| -> ()) -> bool needs { OcNeeds } fails { Trouble } {
     let never = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move never)
-    for (id, message) in g.adding.clone() {
-        let (status, _) = c.ask(.Delete, c.at("/inbox/$message"), "", 3, never.token())?
-        // It isn't waiting there. Either the model has it, or it never arrived.
-        if status >= 300 && c.has_message(message, never.token())? { c.take_added(mut g, message, on_event) } else { on_event(.NotAdded { id: id.clone() }) }
-    }
-    g.adding.clear()
+    // Newer versions answer the same whether it was waiting there or not, so only the messages say it.
+    let _ = c.ask(.Delete, "/api/session/${a.session}/inbox/${a.message}", "", 3, never.token())?
+    if c.own_messages(a.session, never.token())?.contains(a.message) { c.take_added(mut g, a.session, a.message, on_event); return false }
+    g.adding.retain({ x => x.message != a.message })
+    true
 }
 
-/// Whether the user's newest messages have this one.
-priv fn OpenCode.has_message(mut c: OpenCode, message: str, cancel: std.tasks.CancelToken) -> bool needs { OcNeeds } fails { Trouble } {
-    let .Some((ids, _)) = read_oc_ids(c.get(c.at("/message?type=user&limit=200&order=desc"), cancel)?) else { fail .Broken { message: "Its list of messages can't be read" } }
-    ids.contains(message)
+/// It rests while its subagents work on. What was added just before would wait for one of them, so it is sent anew.
+priv fn OpenCode.rouse(mut c: OpenCode, mut g: OcTurn, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) needs { OcNeeds } fails { Trouble } {
+    for a in [a.clone() for a in g.adding if a.session == c.session && !a.wakes] {
+        if c.take_back(mut g, a, on_event)? { c.add(mut g, a.session, a.id, a.text, true, cancel, on_event)? }
+    }
+}
+
+/// The user's newest messages in a conversation.
+priv fn OpenCode.own_messages(mut c: OpenCode, session: str, cancel: std.tasks.CancelToken) -> Vec<str> needs { OcNeeds } fails { Trouble } {
+    let .Some((ids, _)) = read_oc_ids(c.get("/api/session/$session/message?type=user&limit=200&order=desc", cancel)?) else { fail .Broken { message: "Its list of messages can't be read" } }
+    ids
 }
 
 /// Ends all that works there. Fails when something goes on, so that the program is ended.
@@ -595,11 +634,24 @@ priv fn OpenCode.look_whether_over(mut c: OpenCode, mut g: OcTurn, now: u64, nev
 /// The connection stands again. Reads what was said meanwhile, and which questions are open.
 priv fn OpenCode.catch_up(mut c: OpenCode, mut g: OcTurn, now: u64, never_asks: bool, cancel: std.tasks.CancelToken, on_event: |protocol.HarnessEvent| -> ()) -> Option<OcEnd> needs { OcNeeds } fails { Trouble } {
     g.round += 1
+    let active = c.active(cancel)?
+    let works = active.contains(c.session)
+    if g.is_ours {
+        g.working = Set.new()
+        for s in active { if s != c.session { let _ = g.working.insert(s.clone()); let _ = g.children.insert(s.clone()) } }
+        g.rests = !works
+    }
+    for session in [a.session.clone() for a in g.adding if a.session != c.session] { for id in c.own_messages(session, cancel)? { c.take_added(mut g, session, id, on_event) } }
     if !g.ours.is_empty() {
         let text = c.get(c.at("/message?limit=$OC_MISSED&order=desc"), cancel)?
         // In a long turn, our own message isn't among the newest any more.
         let missed = read_oc_missed(text, g.ours) ?? if g.is_ours { read_oc_missed(text, "") ?? [] } else { [] }
-        for news in missed { if c.hear(mut g, OcSaid { session: c.session.clone(), news: news.clone() }, now, never_asks, cancel, on_event)? is .Some(end) { return .Some(end) } }
+        for i in 0..missed.len() {
+            let news = missed[i].clone()
+            // It has worked again since.
+            if news is .Ends { .. } && (works || i + 1 < missed.len()) { continue }
+            if c.hear(mut g, OcSaid { session: c.session.clone(), news }, now, never_asks, cancel, on_event)? is .Some(end) { return .Some(end) }
+        }
     }
     let open = c.questions(cancel)?
     let gone = [o.request.clone() for o in g.open if !open.any({ s => match s.news { .Asks { asked } => asked.id == o.request, .Form { form } => form.id == o.request, _ => false } })]
@@ -621,23 +673,42 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .Settled { id } => { g.settle(id, on_event); return .None }
         .Step { .. } => { c.count_step(mut g, said); return .None }
         .Created { title, .. } => { if g.names.len() < MAX_CALLS { g.names.insert(said.session.clone(), title.clone()) }; return .None }
-        .Notice { message, child } => { if ours { let _ = g.children.remove(child); let _ = g.came_back.insert(child.clone()); let _ = g.notices.insert(message.clone()) }; return .None }
+        .Notice { message, child } => {
+            // It may be at the next thing already, and will be heard of again.
+            if !g.working.contains(child) { let _ = g.children.remove(child) }
+            let _ = g.came_back.insert(child.clone())
+            let _ = g.notices.insert(message.clone())
+            return .None
+        }
         .Dropped { message } => {
-            if ours && !g.notices.remove(message) && g.adding.find_index({ a => a.1 == message }) is .Some(i) && g.adding.try_remove(i) is .Some((id, _)) { on_event(.NotAdded { id: id.clone(), why: .Some("") }) }
+            if !g.notices.remove(message) && g.adding.find_index({ a => a.message == message && a.session == said.session }) is .Some(i) && g.adding.try_remove(i) is .Some(a) { on_event(.NotAdded { id: a.id.clone(), why: .Some("") }) }
             return .None
         }
         .Delivered { message } => {
-            if ours { c.take_added(mut g, message, on_event) }
-            if ours && !g.notices.remove(message) && !g.is_ours && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true; on_event(.Placed { message_id: message.clone() }) }
+            c.take_added(mut g, said.session, message, on_event)
+            if !g.notices.remove(message) && ours && !g.is_ours && (g.ours.is_empty() || message == g.ours) { g.ours = message.clone(); g.is_ours = true; on_event(.Placed { message_id: message.clone() }) }
             return .None
         }
-        .Call { call, .. } => if !ours { c.show_call(mut g, said.session, call, now, on_event)?; return .None }
+        .Call { call, child, goes_on } => if !ours { c.show_call(mut g, said.session, call, child, goes_on, now, on_event)?; return .None }
+        .Begins => if !ours { if g.is_ours { let _ = g.working.insert(said.session.clone()); let _ = g.children.insert(said.session.clone()) }; return .None }
+        .Ends { how } => if !ours {
+            let _ = g.working.remove(said.session)
+            // After that it does nothing by itself, not even what waits for it.
+            if how.how != "succeeded" { c.settle_added(mut g, said.session, .Some("The subagent stopped before it got this"), on_event)? }
+            return .None
+        }
         _ => if !ours { return .None }
     }
     // It may still be at something from before our message.
     if !g.is_ours { return .None }
     match said.news {
-        .Ends { how } => if how.how != "succeeded" || (g.children.is_empty() && g.notices.is_empty()) { return .Some(how.clone()) }
+        .Begins => g.rests = false
+        .Ends { how } => {
+            if how.how != "succeeded" || (g.children.is_empty() && g.notices.is_empty() && !g.adding.any({ a => a.wakes })) { return .Some(how.clone()) }
+            g.rests = true
+            // Otherwise it works again in a moment.
+            if g.notices.is_empty() { c.rouse(mut g, cancel, on_event)? }
+        }
         .Uses { mode, model, effort } => {
             let has_changed = false
             if !mode.is_empty() && mode != c.mode { c.mode = mode.clone(); has_changed = true }
@@ -650,10 +721,10 @@ priv fn OpenCode.hear(mut c: OpenCode, mut g: OcTurn, said: OcSaid, now: u64, ne
         .WholeText { item, text } => g.say(item, text, true, false, on_event)
         .Thinking { item, text } => g.say(item, text, false, true, on_event)
         .WholeThinking { item, text } => g.say(item, text, true, true, on_event)
-        .Call { call, child } => {
-            if !child.is_empty() && !g.came_back.contains(child) { let _ = g.children.insert(child.clone()) }
+        .Call { call, child, goes_on } => {
+            if goes_on && !g.came_back.contains(child) { let _ = g.children.insert(child.clone()) }
             g.t.message = .None
-            c.show_call(mut g, said.session, call, now, on_event)?
+            c.show_call(mut g, said.session, call, child, goes_on, now, on_event)?
         }
         .Retry { message, number, why } => g.t.change(CallChange { id: "retry:$message:$number", title: .Some("Try again (${number})"), kind: .Some(.Other), state: .Some(.Done), text: .Some(why.clone()) }, on_event)?
         .Shortens { state, cost, why } => {
@@ -673,8 +744,12 @@ priv fn OpenCode.tell(c: OpenCode, mut g: OcTurn, on_event: |protocol.HarnessEve
     if std.mem.replace(mut g.t.offers, false) { on_event(c.offers()) }
 }
 
-priv fn OpenCode.show_call(mut c: OpenCode, mut g: OcTurn, session: str, call: CallChange, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+priv fn OpenCode.show_call(mut c: OpenCode, mut g: OcTurn, session: str, call: CallChange, child: str, goes_on: bool, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
     let change = CallChange { id: c.key_of(session, call.id), ..call.clone() }
+    // Another tool may name a conversation too, which is nobody's subagent.
+    if !child.is_empty() && child != c.session && g.t.places.lookup(change.id) is .Some(i) && g.t.calls[i].call.name is "subagent" | "task" { g.links.insert(change.id.clone(), child.clone()); change.hears = .Some(.Itself) }
+    // Its result is in the call, so no other message will bring it.
+    if !goes_on && call.state is .Some(.Done) | .Some(.Failed) && g.links.lookup(change.id) is .Some(s) && !g.working.contains(s) { let _ = g.children.remove(s) }
     if session != c.session && call.title is .Some(title) { change.title = .Some("${g.name_of(session)}: $title") }
     g.t.change(change, on_event)?
     if !g.t.changed.is_empty() { g.t.wait_until(now) }

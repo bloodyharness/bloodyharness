@@ -200,6 +200,123 @@ test "a queued message is added to the running reply of OpenCode's server, and i
     }
 }
 
+/// The card of the subagent in the running reply, once it can get messages.
+priv fn Workshop.subagent(mut w: Workshop, id: str, says: str) -> str needs { Wire, std.tasks.Tasks } fails { protocol.Error } {
+    let t = w.c.until(id, { t => said(last_message(t)) == says && harness_calls(last_message(t)).any({ k => k.hears == .Itself }) })?
+    let m = last_message(t)
+    let at = harness_calls(m).find_index({ k => k.hears == .Itself }) ?? fail told("No subagent")
+    calls_of(m)[at].clone()
+}
+
+priv fn Workshop.tell_subagent(mut w: Workshop, id: str, call: str, text: str, own: str) needs { Wire } fails { protocol.Error } { let _ = w.c.ask(.TellSubagent { thread_id: id.clone(), call_id: call.clone(), text: text.clone(), id: own.clone() })? }
+
+/// What subagents were told: the text, and why one never got it.
+priv fn told_to(m: protocol.Message, call: str) -> Vec<(str, Option<str>)> { [(text.clone(), why.clone()) for p in m.parts if p.body is .Added { text, to, why, .. } && to == call] }
+
+@tag("e2e")
+test "a subagent of OpenCode's server gets the user's messages while it works and when it is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // Also when the answer to it gets lost, and when we don't hear that it was taken. One that is done works again,
+        // longer than the conversation itself, and the reply waits for it.
+        for (word, says, text, own) in [("helper", "I'll tell you.", "Look left", "s1"), ("helper", "I'll tell you.", "lostsend", "s2"), ("cuthelper", "I'll tell you.", "Still there?", "s3"), ("helped", "It is done.", "Look again", "s4")] {
+            w.c.say(id, word)?
+            let call = w.subagent(id, says)?
+            w.tell_subagent(id, call, text, own)?
+            let t = w.c.until(id, { t => is_settled(t) })?
+            let m = last_message(t)
+            assert ok(said_in_order(m) == "$says +$text+ It says: $text." && told_to(m, call) == [(text.clone(), .None)] && m.status == .Complete && t.queue.messages.is_empty(), "$word $m")
+            // After a lost connection, what a subagent did meanwhile isn't there.
+            assert ok(word == "cuthelper" || harness_calls(m).any({ k => k.title == "Subagent \"Look\": echo $text" }), "$word $m")
+        }
+        // The conversation itself never got them.
+        let all_said = w.recalls(id)?
+        assert ok(all_said == "You said helper|helper|cuthelper|helped|recall", all_said)
+        assert w.c.is_unbroken()
+    }
+}
+
+@tag("e2e")
+test "a message that a subagent of OpenCode's server never gets says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        // Refused, taken in and then dropped, and then one that it gets.
+        w.c.say(id, "helper")?
+        let call = w.subagent(id, "I'll tell you.")?
+        for (text, own) in [("unwanted", "n1"), ("drop me", "n2")] {
+            w.tell_subagent(id, call, text, own)?
+            let _ = w.c.until(id, { t => told_to(last_message(t), call).any({ x => x.0 == text }) })?
+        }
+        w.tell_subagent(id, call, "Go on", "n3")?
+        let m = last_message(w.c.until(id, { t => is_settled(t) })?)
+        assert ok(told_to(m, call) == [("unwanted", .Some("not now")), ("drop me", .Some("")), ("Go on", .None)] && said(m).ends_with("It says: Go on."), "$m")
+        // It stops before it takes it.
+        w.c.say(id, "helpless")?
+        let other = w.subagent(id, "I'll tell you.")?
+        w.tell_subagent(id, other, "Hello?", "n4")?
+        let m = last_message(w.c.until(id, { t => is_settled(t) })?)
+        assert ok(told_to(m, other) == [("Hello?", .Some("The subagent stopped before it got this"))] && said(m).ends_with("It was stopped.") && m.status == .Complete, "$m")
+        assert w.c.is_unbroken()
+    }
+}
+
+@tag("e2e")
+test "Stop ends a subagent of OpenCode's server that a message set to work, and forgets what it didn't get" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        let program = what_of(w.tell(id, "about")?, "process")
+        for (word, says, text, has_it) in [("helper", "I'll tell you.", "hold", true), ("helped", "It is done.", "hold", true), ("helpbusy", "I'll tell you.", "too late", false)] {
+            w.c.say(id, word)?
+            let call = w.subagent(id, says)?
+            w.tell_subagent(id, call, text, "stop $word".replace(" ", "-"))?
+            if has_it { let _ = w.c.until(id, { t => harness_calls(last_message(t)).any({ k => k.title.contains("echo hold") }) })? }
+            let from = std.sys.Clock.now()
+            let _ = w.c.ask(.StopReply { thread_id: id.clone() })?
+            let t = w.c.until(id, { t => is_settled(t) && !told_to(last_message(t), call).is_empty() })?
+            let m = last_message(t)
+            assert ok(std.sys.Clock.now() - from < 2 * SECOND && m.status == .Stopped && t.queue.messages.is_empty(), "$word $m")
+            assert ok(told_to(m, call) == [(text.clone(), if has_it { Option<str>.None } else { .Some("The reply ended before") })], "$word $m")
+            assert ok(what_of(w.tell(id, "about")?, "process") == program, word)
+        }
+        assert w.c.is_unbroken()
+    }
+}
+
+@tag("e2e")
+test "OpenCode's server takes what is added to a reply also while only a subagent works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.opencode_served("")? else { return }
+        defer w.close()
+        let id = w.thread()?
+        w.c.say(id, "helper")?
+        let call = w.subagent(id, "I'll tell you.")?
+        // It answers at once, and doesn't wait for the subagent.
+        w.c.add_to_reply(id, "And you?", "m1")?
+        let _ = w.c.until(id, { t => said(last_message(t)).ends_with("You added: And you?.") })?
+        w.tell_subagent(id, call, "Go on", "m2")?
+        let t = w.c.until(id, { t => is_settled(t) })?
+        let m = last_message(t)
+        assert ok(said_in_order(m) == "I'll tell you. +And you?+ You added: And you?. +Go on+ It says: Go on." && t.messages.len() == 2 && t.queue.messages.is_empty() && m.status == .Complete, "$t")
+        let all_said = w.recalls(id)?
+        assert ok(all_said == "You said helper|And you?|recall", all_said)
+        assert w.c.is_unbroken()
+    }
+}
+
 @tag("e2e")
 test "Stop ends a turn of OpenCode's server, and the conversation goes on" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
