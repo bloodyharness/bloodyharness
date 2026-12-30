@@ -1,0 +1,153 @@
+/// Messages that wait while Claude Code works, above all when something of it works on in the background.
+namespace e2e
+
+/// Puts `text` into the queue as `own`.
+priv fn Workshop.queues(mut w: Workshop, id: str, text: str, own: str) needs { Wire } fails { protocol.Error } { let _ = w.c.ask(.QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() })? }
+
+/// All that the user wrote, by where it is now.
+priv fn places_of(t: protocol.Thread) -> str {
+    let all: Vec<str> = []
+    for m in t.messages {
+        if m.role == .User { all.push(said(m)) }
+        for p in m.parts { if p.body is .Added { text, .. } { all.push("+$text") } }
+    }
+    for q in t.queue.messages { all.push("?${q.text}") }
+    std.text.join(all, ", ")
+}
+
+/// The whole thread in a few words, for a test that fails.
+priv fn told_whole(t: protocol.Thread) -> str { "${places_of(t)} | ${std.text.join(["${m.status} ${said(m)} ${if m.error is .Some(e) { e.message } else { "" }}" for m in t.messages if m.role == .Assistant], " | ")} | paused ${t.queue.paused}" }
+
+/// Waits until the reply is there and nothing is left in the queue.
+priv fn Workshop.is_done(mut w: Workshop, id: str) -> protocol.Thread needs { Wire, std.tasks.Tasks } fails { protocol.Error } { w.c.until(id, { t => t.queue.messages.is_empty() && last_message(t).status != .Streaming })? }
+
+@tag("e2e")
+test "the queue goes on beside what Claude Code left running, in the same program and without a question" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        w.c.say(id, "server")?
+        w.queues(id, "about", "own-1")?
+        w.queues(id, "ask", "own-2")?
+        w.queues(id, "about again", "own-3")?
+        w.c.answer_tool(id, w.c.question(id)?, .Allow)?
+        let t = w.is_done(id)?
+        let left = left_id(t.messages[1])
+        assert ok(places_of(t) == "server, about, ask, about again" && t.messages.all({ m => m.status == .Complete }), told_whole(t))
+        assert ok(home.lives(left) && w.becomes(id, .Working)?, left)
+        assert ok(what_of(t.messages[3], "process") == what_of(t.messages[7], "process") && what_of(t.messages[7], "message") == "4", told_whole(t))
+        assert ok(calls_of(t.messages[3]).is_empty() && said(t.messages[5]) == "You answered: allow", told_whole(t))
+        // It costs what it says, once.
+        for i in [1u64, 3, 5, 7] { assert ok(t.messages[i].stats is .Some(s) && s.estimate is .Some(e) && std.f64.abs(e - 0.01) < 0.0001, "$i ${t.messages[i].stats}") }
+
+        // Other settings need another run, so then it asks.
+        let _ = w.c.ask(.SetHarnessOptions { thread_id: id.clone(), effort: .Some("low"), mode: .Some("plan") })?
+        w.c.say(id, "about")?
+        let question = w.c.question(id)?
+        assert ok("${w.c.detail(id, question)?}".contains("npm run dev"), "$question")
+        w.c.answer_tool(id, question, .Allow)?
+        w.c.wait_finished(id)?
+        assert ok(wait_gone(home, left) && said(last_message(w.c.open_thread(id)?)).contains("effort low, mode plan"), left)
+
+        // Once nothing runs any more, the program ends too.
+        assert said(w.tell(id, "job 1500")?) == "It works."
+        assert said(w.tell(id, "about")?).contains("message 7")
+        assert w.becomes(id, .Idle)? && home.notes() == 0
+        // What it says by itself belongs to no reply.
+        assert said(last_message(w.c.open_thread(id)?)).starts_with("session ")
+    }
+}
+
+@tag("e2e")
+test "a message that waits goes to Claude Code when only its subagent still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        let id = w.thread()?
+        w.c.say(id, "helper 3000")?
+        w.queues(id, "one", "own-1")?
+        w.queues(id, "two", "own-2")?
+        // Both are answered long before the subagent is done.
+        let early = w.c.until(id, { t => said(last_message(t)).contains("You said: two") })?
+        assert ok(last_message(early).status == .Streaming && places_of(early) == "helper 3000, +one, +two", told_whole(early))
+        w.queues(id, "three", "own-3")?
+        let t = w.is_done(id)?
+        assert ok(places_of(t) == "helper 3000, +one, +two, +three" && t.messages.len() == 2 && said(t.messages[1]) == "It looks around.You said: oneYou said: twoYou said: threeThe subagent is done.", told_whole(t))
+
+        // A command can't be added, so it waits for the subagent, and keeps its place before what comes after it.
+        w.c.say(id, "helper 1500")?
+        w.queues(id, "/context", "own-4")?
+        w.queues(id, "four", "own-5")?
+        let after = w.is_done(id)?
+        assert ok(places_of(after).ends_with("helper 1500, /context, four") && said(last_message(after)) == "You said: four", told_whole(after))
+    }
+}
+
+@tag("e2e")
+test "a run that takes no more messages is asked about, and the message is answered once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        defer w.close()
+        w.c.patience = 40 * SECOND
+        let id = w.thread()?
+        // It says that something runs on, and never reads again.
+        w.c.say(id, "grows")?
+        w.queues(id, "about", "own-1")?
+        let question = w.c.question(id)?
+        assert "${w.c.detail(id, question)?}".contains("npm run dev")
+        w.c.answer_tool(id, question, .Allow)?
+        let t = w.is_done(id)?
+        assert ok(places_of(t) == "grows, about" && said(t.messages[3]).contains("message 2") && said(t.messages[3]).contains("resumed"), told_whole(t))
+    }
+}
+
+@tag("e2e")
+test "a program that dies, a Stop and a killed server leave the queue whole, also beside what still runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(home) = Home.open()? else { return }
+        defer home.close()
+        let .Some(w) = home.claude([])? else { return }
+        let Workshop { server, c, first: id, entry, project } = move w
+        let left = ""
+        {
+            defer std.sys.IoChild.abort(move server)
+            defer c.close()
+            let _ = (entry, project)
+            c.say(id, "server")?
+            for (text, own) in [("crash", "own-1"), ("one", "own-2"), ("two", "own-3")] { let _ = c.ask(.QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() })? }
+            // The message goes to the run that is there, which then dies of it.
+            let dead = c.until(id, { t => last_message(t).status == .Failed })?
+            assert ok(places_of(dead) == "server, crash, ?one, ?two" && dead.queue.paused, told_whole(dead))
+            left = left_id(dead.messages[1])
+            // What the dead program left running is ended with it, so nothing is asked when the user sends them on.
+            assert wait_gone(home, left)
+            let _ = c.ask(.SendQueued { thread_id: id.clone(), queued_id: "own-2" })?
+            let done = c.until(id, { t => t.queue.messages.is_empty() && last_message(t).status == .Complete })?
+            assert ok(places_of(done) == "server, crash, one, two" && done.messages[5].status == .Complete, told_whole(done))
+
+            c.say(id, "slow")?
+            for (text, own) in [("three", "own-4"), ("four", "own-5")] { let _ = c.ask(.QueueMessage { thread_id: id.clone(), text: text.clone(), id: own.clone() })? }
+            let _ = c.ask(.StopReply { thread_id: id.clone() })?
+            let stopped = c.until(id, { t => last_message(t).status == .Stopped })?
+            assert ok(stopped.queue.paused && places_of(stopped).ends_with("slow, ?three, ?four"), told_whole(stopped))
+            signal(server, std.sys.SIGKILL)
+            let _ = ending(mut server)
+        }
+        let next = home.serve()?
+        defer std.sys.IoChild.abort(move next)
+        let again = home.join()?
+        defer again.close()
+        let there = again.open_thread(id)?
+        assert ok(there.queue.paused && places_of(there).ends_with("slow, ?three, ?four"), told_whole(there))
+        let _ = again.ask(.SendQueued { thread_id: id.clone(), queued_id: "own-4" })?
+        let t = again.until(id, { t => t.queue.messages.is_empty() && last_message(t).status == .Complete })?
+        assert ok(places_of(t) == "server, crash, one, two, slow, three, four", told_whole(t))
+    }
+}

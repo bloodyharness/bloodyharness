@@ -1,6 +1,7 @@
 /// Claude Code: one run of `claude -p` for each turn, and what comes of it. A run is a program that reads one
 /// message, and more while it answers, and ends once nothing more can come, unless it left something running in the background: then it stays until that has ended.
-/// The reply ends with its result, and the run is kept like one of `agent.blood`.
+/// The reply ends with its result, and the run is kept like one of `agent.blood`. What it left running would end with it, so the next
+/// message goes to the same run if that can take it.
 ///
 /// See `docs/phases/harnesses.md`. The facts are from the pages named in `claude.blood`.
 namespace harnesses
@@ -16,6 +17,8 @@ priv const LEAVING_NS: u64 = 3 * SECOND
 priv const NO_RESULT_NS: u64 = 5 * SECOND
 /// How long a question waits for the message with its call, which comes another way.
 priv const MATCH_NS: u64 = 300 * MS
+/// How long a run that stayed may say nothing before it counts as one that takes no more messages.
+priv const TAKING_NS: u64 = 20 * SECOND
 /// `headless`: more input than 10 MB is refused.
 priv const MAX_PROMPT: u64 = 10000000
 /// How long to look at what it leaves running, so that what is just ending isn't named.
@@ -71,6 +74,28 @@ linear struct Claude {
     unfit: Option<Unfit> = .None
     /// The MCP server with our own tools, if it was given them.
     own_tools: str = ""
+    /// What it was started with.
+    set: RunSet
+    /// Its last turn ended well while something runs in the background, so its input stays open for the next message.
+    goes_on: bool = false
+    /// A turn has begun and not ended.
+    is_at_work: bool = false
+    /// Something in the background has ended, and it has yet to answer that.
+    has_news: bool = false
+}
+
+/// What only a new run could change.
+priv struct RunSet {
+    model: str
+    effort: Option<str> = .None
+    mode: Option<str> = .None
+    instructions: Option<str> = .None
+    tools: Option<protocol.HarnessTools> = .None
+    reads_names: bool = false
+    loading: Loading
+    /// What it said that it uses by itself. From then on the thread has these.
+    own_effort: str = ""
+    own_mode: str = ""
 }
 
 /// `uuid` is what Claude Code calls it.
@@ -95,6 +120,8 @@ enum Unfit {
     NoHooks { is_late: bool },
     /// It went back into a worktree, which brings something that nobody has allowed.
     Elsewhere { path: str, brought: Bringing },
+    /// It stayed from the turn before, and didn't take the message.
+    Deaf,
 }
 
 /// Whether and how a run loads what the project brings.
@@ -210,7 +237,7 @@ priv fn start_claude(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.Harne
             unsent.push_str(claude_input(turn))
             let secrets = secrets_of(entry, environment)
             if own_tools is .Some(t) { secrets.push(t.key.clone()) }
-            Claude { start: turn.start.clone(), program: move program, desk: move desk, unsent: move unsent, session, secrets: move secrets, agreed: loading.agreed.clone(), own_tools: if own_tools is .Some(t) { t.name.clone() } else { "" } }
+            Claude { start: turn.start.clone(), program: move program, desk: move desk, unsent: move unsent, session, secrets: move secrets, agreed: loading.agreed.clone(), set: RunSet { model: turn.model.clone(), effort: turn.effort.clone(), mode: turn.mode.clone(), instructions: turn.instructions.clone(), tools: turn.tools.clone(), reads_names: turn.reads_names, loading: loading.clone() }, own_tools: if own_tools is .Some(t) { t.name.clone() } else { "" } }
         }
     }
 }
@@ -259,12 +286,23 @@ priv fn Claude.next(mut c: Claude, wait_ns: u64) -> Heard needs { AgentNeeds, De
 /// Keeps what a message says about the background.
 priv fn Claude.note_background(mut c: Claude, said: Said) {
     match said {
-        .Background { tasks, has_agent } => { c.tasks = .Some(tasks.clone()); c.has_agent = has_agent; if tasks.is_empty() { c.commands.clear() } }
+        .Background { tasks, has_agent } => { if tasks.len() < (c.tasks ?? []).len() { c.has_news = true }; c.tasks = .Some(tasks.clone()); c.has_agent = has_agent; if tasks.is_empty() { c.commands.clear() } }
         .Whole { parts, .. } => for p in parts { if p is .Call { id, name, input } && background_command(name, input) is .Some(command) && c.commands.len() < 100 { c.commands.push((id.clone(), command)) } }
         .Results { results } => for r in results { if r.failed { c.commands.retain({ x => x.0 != r.id }) } }
+        .Message { .. } => c.is_at_work = true
+        .Ended { .. } => { c.is_at_work = false; c.has_news = false }
         _ => ()
     }
 }
+
+/// Whether it can answer another message as it was started. `loading` is what the project may bring now.
+priv fn Claude.fits(c: Claude, turn: protocol.HarnessTurn, loading: Loading) -> bool needs { AgentNeeds } {
+    let s = c.set
+    c.may_go_on(turn) && s.model == turn.model && (s.effort == turn.effort || (s.effort.is_none() && turn.effort == .Some(s.own_effort.clone()))) && (s.mode == turn.mode || (s.mode.is_none() && turn.mode == .Some(s.own_mode.clone()))) && s.instructions == turn.instructions && s.tools == turn.tools && s.reads_names == turn.reads_names && s.loading.with_project == loading.with_project && c.agreed == loading.agreed
+}
+
+/// The same as far as it is known before anything of the project is looked at.
+priv fn Claude.may_go_on(c: Claude, turn: protocol.HarnessTurn) -> bool needs { AgentNeeds } { c.goes_on && c.is_open && c.program.outcome().is_none() && c.session == turn.session_id && is_same_start(c.start, turn.start) }
 
 priv fn Claude.has_background(c: Claude) -> bool { if c.tasks is .Some(tasks) { !tasks.is_empty() } else { !c.commands.is_empty() } }
 
@@ -319,6 +357,8 @@ fn Claude.tend(mut c: Claude) -> bool needs { AgentNeeds, DeskNeeds } fails { Tr
         match c.next(0)? { .Said { said } => c.note_background(said), .Quiet => break, .End => fail .Broken { message: "" } }
     }
     c.desk.refuse_all("The reply had ended, so nobody could be asked.", false)
+    // Nothing runs any more, and it has said what it had to say about that. So it may end.
+    if c.goes_on && !c.has_background() && !c.is_at_work && (!c.has_news || std.sys.Clock.now() > c.spoke_at + FOLLOW_NS) { c.goes_on = false; c.is_told_all = true }
     c.spoke_at != before
 }
 
@@ -485,57 +525,98 @@ priv fn Claude.keep_rules(mut c: Claude, variables: Vec<std.sys.EnvEntryBytes>, 
 
 /// Writes a whole reply. `kept` is the run before this one, if it hasn't ended. Answers with the run if it works on.
 fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntryBytes>, move kept: Option<Claude>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> (Option<Claude>, Result<protocol.HarnessEnding, protocol.Error>) needs { ClaudeNeeds, std.tasks.Tasks } {
-    let stopped: Result<protocol.HarnessEnding, protocol.Error> = .Ok(protocol.HarnessEnding { finish: .Cancelled })
     if move kept is .Some(run) {
-        // Two of them in one conversation can lose messages (`sessions`).
         let old = move run
-        if !old.leaves(cancel) {
-            let answer = old.may_end(turn.start.entry.name, cancel, answers, on_event)
-            if answer is .None { return (.Some(move old), stopped) }
-            if answer is .Some(false) { return (.Some(move old), .Err(problem(.Busy, "Your message wasn't sent, because ${turn.start.entry.name} still has something running. Try again when that has ended, or allow it to be ended"))) }
+        if old.may_go_on(turn) {
+            let ready = prepare(checked, variables, turn, cancel, answers, note, on_event)
+            let .Ok(loading) = ready else { return (.Some(move old), if ready is .Err(why) { why.clone() } else { stopped() }) }
+            let made = try new_session()
+            if made is .Ok(uuid) && old.fits(turn, loading) {
+                old.start = turn.start.clone()
+                old.unsent.push_str(claude_input(turn, uuid))
+                old.goes_on = false
+                let result = try old.go(turn, uuid, cancel, answers, adds, note, on_event)
+                // Otherwise it never took the message, and a new run gets it.
+                if !(result is .Ok(t) && t.unfit is .Some(_)) { return old.finish(variables, turn, loading, move result, cancel, note, on_event) }
+            }
+            if old.makes_room(turn, cancel, answers, on_event) is .Some(why) { return (.Some(move old), why) }
+            let _ = note(program_after(old.end(END_NS)))
+            return answer_anew(variables, turn, loading, cancel, answers, adds, note, on_event)
         }
+        if old.makes_room(turn, cancel, answers, on_event) is .Some(why) { return (.Some(move old), why) }
         let _ = note(program_after(old.end(END_NS)))
     }
+    let ready = prepare(checked, variables, turn, cancel, answers, note, on_event)
+    match ready { .Err(why) => (.None, why.clone()), .Ok(loading) => answer_anew(variables, turn, loading, cancel, answers, adds, note, on_event) }
+}
+
+priv fn stopped() -> Result<protocol.HarnessEnding, protocol.Error> { .Ok(protocol.HarnessEnding { finish: .Cancelled }) }
+
+/// Waits for its end, or asks whether to end it, because two of them in one conversation can lose messages (`sessions`). Answers
+/// with how the turn ends if it stays.
+priv fn Claude.makes_room(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Result<protocol.HarnessEnding, protocol.Error>> needs { AgentNeeds, DeskNeeds, std.tasks.Tasks } {
+    if c.leaves(cancel) { return .None }
+    let answer = c.may_end(turn.start.entry.name, cancel, answers, on_event)
+    if answer is .None { return .Some(stopped()) }
+    if answer is .Some(false) { return .Some(.Err(problem(.Busy, "Your message wasn't sent, because ${turn.start.entry.name} still has something running. Try again when that has ended, or allow it to be ended"))) }
+    .None
+}
+
+/// What the project may bring, once the user has answered all about that. `.Err` with how the turn ends instead.
+priv fn prepare(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Result<Loading, Result<protocol.HarnessEnding, protocol.Error>> needs { ClaudeNeeds, std.tasks.Tasks } {
     // Before anything of the project is looked at, because it takes a moment, and the project could change meanwhile.
     let fits = try check_least(checked, variables, turn.start, cancel, note)
-    if is_stopped(cancel) { return (.None, stopped) }
-    if fits is .Err(e) { return (.None, .Err(e.clone())) }
-    let .Some(loading) = may_load(variables, turn, cancel, answers, on_event) else { return (.None, stopped) }
+    if is_stopped(cancel) { return .Err(stopped()) }
+    if fits is .Err(e) { return .Err(.Err(e.clone())) }
+    let .Some(loading) = may_load(variables, turn, cancel, answers, on_event) else { return .Err(stopped()) }
     if typed_skill(turn.text) is .Some(name) {
         let answer = may_call(variables, turn, name, mut loading, cancel, answers, on_event)
-        if answer is .None { return (.None, stopped) }
-        if answer is .Some(false) { return (.None, .Err(problem(.Busy, "Your message wasn't sent, because you refused the skill ${one_line(name)}"))) }
+        if answer is .None { return .Err(stopped()) }
+        if answer is .Some(false) { return .Err(.Err(problem(.Busy, "Your message wasn't sent, because you refused the skill ${one_line(name)}"))) }
     }
-    let hint = claude_login(turn.start.entry)
+    .Ok(loading)
+}
+
+/// The turn in a run of its own.
+priv fn answer_anew(variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, may: Loading, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> (Option<Claude>, Result<protocol.HarnessEnding, protocol.Error>) needs { ClaudeNeeds, std.tasks.Tasks } {
+    let loading = may.clone()
     loop {
         let started = try start_claude(variables, turn, loading, note)
         let run = match move started { .Err(e) => return (.None, .Err(e.clone())), .Ok(c) => move c }
-        let result = try run.go(turn, cancel, answers, adds, note, on_event)
-        run.settle_added(on_event)
-        run.keep_rules(variables, loading, on_event)
-        let secrets = run.secrets.clone()
+        let result = try run.go(turn, "", cancel, answers, adds, note, on_event)
         if result is .Ok(t) && t.unfit is .Some(why) {
+            run.settle_added(on_event)
+            run.keep_rules(variables, loading, on_event)
             // It has said nothing yet. So it ends, and begins again as it may.
             let _ = note(program_after(run.end(0)))
             let next = without_project(turn, why, loading, cancel, answers, on_event)
             if next is .Some(l) { loading = l; continue }
-            return (.None, stopped)
+            return (.None, stopped())
         }
-        // Commands started with `&` belong to nothing that it told us of, and they end with it.
-        if !is_stopped(cancel) && !(result is .Ok(t) && t.stays) {
-            let left = run.programs_left()
-            if !left.is_empty() { tell_user("${turn.start.entry.name} has ended, and with it what it had started", std.text.join(counted_lines(left), "\n"), on_event) }
+        return run.finish(variables, turn, loading, move result, cancel, note, on_event)
+    }
+}
+
+/// What a turn came to, with the run if it stays.
+priv fn Claude.finish(move c: Claude, variables: Vec<std.sys.EnvEntryBytes>, turn: protocol.HarnessTurn, loading: Loading, move result: Result<Turned, Trouble>, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> (Option<Claude>, Result<protocol.HarnessEnding, protocol.Error>) needs { ClaudeNeeds } {
+    let run = move c
+    run.settle_added(on_event)
+    run.keep_rules(variables, loading, on_event)
+    let secrets = run.secrets.clone()
+    // Commands started with `&` belong to nothing that it told us of, and they end with it.
+    if !is_stopped(cancel) && !(result is .Ok(t) && t.stays) {
+        let left = run.programs_left()
+        if !left.is_empty() { tell_user("${turn.start.entry.name} has ended, and with it what it had started", std.text.join(counted_lines(left), "\n"), on_event) }
+    }
+    match move result {
+        .Ok(turned) => {
+            if turned.stays { return (.Some(move run), .Ok(turned.ending)) }
+            let _ = note(program_after(run.end(if turned.ending.finish == .Cancelled { 0 } else { END_NS })))
+            (.None, .Ok(turned.ending))
         }
-        match move result {
-            .Ok(turned) => {
-                if turned.stays { return (.Some(move run), .Ok(turned.ending)) }
-                let _ = note(program_after(run.end(if turned.ending.finish == .Cancelled { 0 } else { END_NS })))
-                return (.None, .Ok(turned.ending))
-            }
-            .Err(t) => {
-                let _ = note(program_after(run.end(0)))
-                return (.None, if t is .Stopped { stopped } else { .Err(told(turn.start.entry.name, secrets, t, hint)) })
-            }
+        .Err(t) => {
+            let _ = note(program_after(run.end(0)))
+            (.None, if t is .Stopped { stopped() } else { .Err(told(turn.start.entry.name, secrets, t, claude_login(turn.start.entry))) })
         }
     }
 }
@@ -543,6 +624,8 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
 /// How to begin again after a run that couldn't go on. `.None` when the turn was stopped.
 priv fn without_project(turn: protocol.HarnessTurn, why: Unfit, before: Loading, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, on_event: |protocol.HarnessEvent| -> ()) -> Option<Loading> needs { ClaudeNeeds, std.tasks.Tasks } {
     match why {
+        // Never said of a new one.
+        .Deaf => return .None
         .NoHooks { .. } if before.agreed.is_none() => {
             tell_user("This persistent agent can't delegate work here", "Claude Code's hooks didn't run. Probably they are turned off in your settings (disableAllHooks). Without them, nobody could tell whether the persistent agent or one of its subagents calls the tools for that, so it works without them.", on_event)
             return .Some(Loading { without_tools: true, ..before.clone() })
@@ -590,6 +673,8 @@ struct Going {
     /// The kind of the last failed request.
     problem: str = ""
     end: Option<RunEnd> = .None
+    /// It said that it rests.
+    rests: bool = false
     /// When to count the turn as over, after its result.
     over_at: u64 = 0
     /// When nothing more can be added.
@@ -626,8 +711,9 @@ fn add_usage(a: protocol.Usage, b: protocol.Usage) -> protocol.Usage {
     protocol.Usage { input_tokens: a.input_tokens + b.input_tokens, output_tokens: a.output_tokens + b.output_tokens, cached_tokens: a.cached_tokens + b.cached_tokens, cache_write_tokens: a.cache_write_tokens + b.cache_write_tokens, reasoning_tokens: a.reasoning_tokens + b.reasoning_tokens }
 }
 
-/// Follows the run until its turn is over.
-priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
+/// Follows the run until its turn is over. `uuid` is that of the message, for a run that stayed from the turn before. What such a
+/// one says before it takes the message belongs to no reply.
+priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, uuid: str, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
     // A conversation that we know nothing of the cost of, but that goes on, can't say what this turn costs.
     let g = Going { never_asks: turn.never_asks, is_new: turn.session_id.is_empty(), spent: if turn.session_id.is_empty() { .Some(0.0) } else { turn.spent } }
     let stopping: Option<u64> = .None
@@ -638,6 +724,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     // The model or a tool has done something. From then on the message is never sent again.
     let has_worked = false
     let has_ended = false
+    let is_waiting = !uuid.is_empty()
     loop {
         let now = std.sys.Clock.now()
         if stopping.is_none() && is_stopped(cancel) {
@@ -648,6 +735,13 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             c.program.interrupt()
         }
         if stopping is .Some(at) && now > at + STOP_NS { break }
+        if is_waiting {
+            let got = c.next(LOOK_NS)?
+            if got is .Said { said } { c.note_background(said); if c.has_taken(said, uuid, turn.text) { is_waiting = false; quiet_since = now; has_worked = true; g.has_begun = true } }
+            c.desk.refuse_all("The reply had ended, so nobody could be asked.", stopping.is_some())
+            if got is .End { if stopping.is_some() { break }; return Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(.Deaf) } }
+            if is_waiting { if stopping.is_none() && now > std.num.max(c.spoke_at, noted_at) + TAKING_NS { return Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(.Deaf) } }; continue }
+        }
         // First, or an answer could count that nobody gets any more.
         c.drop_gone(mut g, on_event)
         for (question, choice) in answers(0) {
@@ -678,7 +772,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         // Before that it isn't sure whether this run goes on.
         for more in if stopping.is_none() && g.has_begun { adds(0) } else { [] } { c.add(mut g, more, on_event)?; quiet_since = now }
         // Whatever begins by itself after a subagent has its end too, and by then nothing more may come.
-        if g.end.is_some() && !c.has_agent && c.adding.is_empty() && now >= g.close_at { c.is_told_all = true }
+        if g.end.is_some() && !c.has_agent && c.adding.is_empty() && now >= g.close_at && !c.leaves_work() { c.is_told_all = true }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let got = c.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
@@ -700,6 +794,11 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         if stopping.is_none() && c.unfit is .Some(why) { return unfit_turn(why, has_worked)? }
         if stopping.is_none() && !c.is_proven && c.begun_at is .Some(at) && now > at + PROOF_NS && (c.agreed.is_some() || !c.own_tools.is_empty()) { return unfit_turn(.NoHooks { is_late: true }, has_worked)? }
         if !g.t.questions.is_empty() { asked_at = now }
+        if stopping.is_none() {
+            let rests = g.end is .Some(e) && !e.failed && c.has_agent && c.adding.is_empty()
+            if rests && !g.rests { on_event(.Rests) }
+            g.rests = rests
+        }
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
         if is_too_silent(turn.start.entry, std.num.max(quiet_since, std.num.max(asked_at, c.spoke_at)), now) { fail .Broken { message: too_silent(turn.start.entry) } }
         if c.has_agent && !(g.end is .Some(e) && e.failed) { continue }
@@ -725,7 +824,17 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     // One that only answers a command of its own says so in its result alone.
     if !g.has_text && !end.text.trim().is_empty() { g.begin(c.session, on_event); on_event(.Text { text: end.text.clone(), starts: true }) }
     // One that stays could still take up what we say it never got, and then it would count twice.
-    Turned { ending, stays: !has_ended && c.adding.is_empty() }
+    let stays = !has_ended && c.adding.is_empty()
+    c.goes_on = stays && !c.is_told_all && c.leaves_work()
+    Turned { ending, stays }
+}
+
+/// Whether it told us of commands that go on, and will tell when they end. An older one may not, and then it has to end by itself.
+priv fn Claude.leaves_work(c: Claude) -> bool { c.tasks is .Some(tasks) && !tasks.is_empty() }
+
+/// Whether this says that it has the message `text`, sent as `uuid`. A command of its own may only show that a turn begins.
+priv fn Claude.has_taken(c: Claude, said: Said, uuid: str, text: str) -> bool {
+    match said { .Taken { uuid: theirs } => theirs == uuid, .Begins { .. } => !c.is_at_work && !c.has_news && typed_skill(text).is_some(), _ => false }
 }
 
 priv fn unfit_turn(why: Unfit, has_worked: bool) -> Turned fails { Trouble } {
@@ -779,9 +888,9 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
             if is_first { c.begun_at = .Some(now) }
             // Each message starts the program anew, so this would come with every reply.
             if is_first && g.is_new && !failed_servers.is_empty() { let _ = g.t.own_card(CallChange { id: "", title: .Some(if failed_servers.len() == 1 { "The MCP server ${failed_servers[0]} didn't start" } else { "${failed_servers.len()} MCP servers didn't start" }), kind: .Some(.Other), state: .Some(.Failed), text: .Some("Their tools are missing: ${std.text.join(failed_servers, ", ")}. \"claude mcp list\" in a terminal may say why.") }, "servers-${g.t.question_id(now)}", on_event)? }
-            if is_first { c.skills = .Some(skills.clone()) }
+            if is_first { c.skills = .Some(skills.clone()); c.set.own_effort = effort.clone(); c.set.own_mode = own_mode(mode) }
             if !session.is_empty() { c.session = session.clone() }
-            on_event(.Offers { can: claude_can(), efforts: claude_efforts(), modes: claude_modes(), commands: commands.clone(), effort: if effort.is_empty() { .None } else { .Some(effort.clone()) }, mode: if mode.is_empty() || !is_first { .None } else if mode == "manual" { .Some("default") } else { .Some(mode.clone()) } })
+            on_event(.Offers { can: claude_can(), efforts: claude_efforts(), modes: claude_modes(), commands: commands.clone(), effort: if effort.is_empty() { .None } else { .Some(effort.clone()) }, mode: if mode.is_empty() || !is_first { .None } else { .Some(own_mode(mode)) } })
         }
         .Taken { uuid } => if c.adding.find_index({ a => a.uuid == uuid }) is .Some(i) && !uuid.is_empty() {
             c.adding[i].is_taken = true
@@ -881,6 +990,9 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
     }
 }
 
+/// Two names for one.
+priv fn own_mode(mode: str) -> str { if mode == "manual" { "default" } else { mode.clone() } }
+
 /// Gives it something more from the user. It says when the model has it.
 priv fn Claude.add(mut c: Claude, mut g: Going, more: protocol.ForTurn, on_event: |protocol.HarnessEvent| -> ()) needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
     if !c.is_open || c.is_told_all { on_event(.NotAdded { id: more.id.clone() }); return }
@@ -921,7 +1033,7 @@ priv fn Claude.passed_on(mut c: Claude, r: CallResult, on_event: |protocol.Harne
 
 /// The turn is over, and with it what was still to come.
 priv fn Claude.settle_added(mut c: Claude, on_event: |protocol.HarnessEvent| -> ()) {
-    c.is_told_all = true
+    if !c.goes_on { c.is_told_all = true }
     for a in std.mem.take(mut c.adding) { on_event(if a.is_told { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone() } }) }
 }
 

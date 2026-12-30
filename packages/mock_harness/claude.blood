@@ -16,7 +16,7 @@ The first word of a message says what the reply is:
 
 "
 
-const CLAUDE_BEHAVIOURS: [(str, str); 61] = [
+const CLAUDE_BEHAVIOURS: [(str, str); 63] = [
     ("slow", "20 words, 10 each second"),
     ("think", "Thinks first"),
     ("tools", "Reads, edits, and keeps a list of things to do"),
@@ -36,7 +36,9 @@ const CLAUDE_BEHAVIOURS: [(str, str); 61] = [
     ("choose", "Asks for more than a yes or no"),
     ("broken", "Asks with something that isn't a question"),
     ("impatient", "Asks, and doesn't wait for the answer"),
-    ("server", "Leaves a server running: the result comes, and the process stays"),
+    ("server", "Leaves a server running: the result comes, and the process stays and takes more messages"),
+    ("job", "Leaves a job running for so many milliseconds. It says when that has ended"),
+    ("helper", "The same with a subagent"),
     ("withheld", "The same, but the result comes only when that has ended"),
     ("again", "Leaves a job running that ends soon after the result, and then says more"),
     ("late-ask", "The same, but it asks something then"),
@@ -98,7 +100,13 @@ linear struct Run {
     place: str = ""
     /// Hooks are turned off.
     is_mute: bool = false
+    /// No more input comes.
+    is_closed: bool = false
+    behind: Vec<Behind> = []
 }
+
+/// What works in the background: the call that started it, and when it ends. 0 is never.
+struct Behind { call: str, about: str, is_agent: bool = false, until: u64 = 0 }
 
 priv fn value_of(args: Vec<str>, name: str) -> str {
     let .Some(i) = args.find_index({ a => a == name }) else { return "" }
@@ -132,9 +140,46 @@ priv fn read_line(mut input: std.bytes.Bytes) -> Option<str> needs { std.sys.Std
     }
 }
 
+/// The next line of its input. What works in the background ends meanwhile, and is told. `.None` once nothing more can come.
+priv fn Run.next_line(mut r: Run) -> Option<str> needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
+    loop {
+        let end = std.bytes.find_byte(r.input.view_of(), 0, r.input.len(), 10u8)
+        if end < r.input.len() {
+            let line = std.text.from_utf8_lossy(r.input.view_range(0, end))
+            r.input.consume(end + 1)
+            return .Some(line)
+        }
+        if r.is_closed && r.behind.is_empty() { return .None }
+        r.end_behind()?
+        if !r.pause(5)? { return .None }
+        if r.is_closed { continue }
+        let got = try std.sys.read_fd_within(0, "input", mut r.input, 5000000, false)
+        match got { .Ok(0) => r.is_closed = true, .Ok(_) => (), .Err(e) => if !(e.kind is .TimedOut) { fail e.clone() } }
+    }
+}
+
+/// The model is told when something in the background has ended, and answers that in a turn that nobody asked for.
+priv fn Run.end_behind(mut r: Run) needs { Needs } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let .Some(i) = r.behind.find_index({ b => b.until > 0 && now >= b.until }) else { return }
+    let .Some(b) = r.behind.try_remove(i) else { return }
+    if b.is_agent {
+        r.whole("{\"type\":\"text\",\"text\":\"There is a.txt.\"}", "\"${b.call}\"")?
+        r.line("system", "\"subtype\":\"task_notification\",\"task_id\":\"t-${b.call}\",\"tool_use_id\":\"${b.call}\",\"status\":\"completed\",\"summary\":\"Done\"")?
+    }
+    r.tell_behind()?
+    r.text(if b.is_agent { "The subagent is done." } else { "The job is done." })?
+    r.end("Done")?
+}
+
+priv fn Run.tell_behind(r: Run) needs { Needs } fails { std.sys.IoError } {
+    let all = std.text.join(["{\"task_id\":\"t-${b.call}\",\"task_type\":\"${if b.is_agent { "local_agent" } else { "local_bash" }}\",\"description\":${quoted(b.about)}}" for b in r.behind], ",")
+    r.line("system", "\"subtype\":\"background_tasks_changed\",\"tasks\":[$all]")?
+}
+
 /// Waits for something more, and says it again as the real one does when the model gets it.
-priv fn Run.hear(mut r: Run) -> Option<str> needs { Needs } fails { std.sys.IoError } {
-    let .Some(line) = read_line(mut r.input)? else { return .None }
+priv fn Run.hear(mut r: Run) -> Option<str> needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
+    let .Some(line) = r.next_line()? else { return .None }
     let doc = std.json.Doc.parse(line) ?? return .None
     let words = if doc.root().get("message") is .Some(m) && m.get("content") is .Some(c) { words_of(c) } else { "" }
     say("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${quoted(words)}}]},\"parent_tool_use_id\":null,\"session_id\":${quoted(r.session)},\"isReplay\":true,\"uuid\":${quoted(text_at(doc.root(), "uuid"))}}")?
@@ -184,14 +229,19 @@ priv fn Run.go(mut r: Run, text: str, is_old: bool, args: Vec<str>) -> u8 needs 
     r.is_mute = r.hooks_are_off(args)
     r.run_start_hooks(args, if is_old { "resume" } else { "startup" })?
     r.messages += 1
-    let mode = value_of(args, "--permission-mode")
     say("{\"type\":\"system\",\"subtype\":\"hook_started\",\"session_id\":${quoted(r.session)}}")?
-    say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":${quoted(r.session)},\"model\":${quoted(r.model)},\"permissionMode\":${quoted(if mode.is_empty() { "default" } else { mode })},\"effort\":\"high\",\"mcp_servers\":[{\"name\":\"docs\",\"status\":\"connected\"}${if (std.sys.Env.var("MOCK_LAME") ?? "").is_empty() { "" } else { ",{\"name\":\"lame\",\"status\":\"failed\"},{\"name\":\"mail\",\"status\":\"needs-auth\"}" }}],\"slash_commands\":[\"compact\",\"context\",\"doctor\"${std.text.join([",${quoted(s)}" for s in r.skills_at_start(args)], "")}],\"skills\":[${std.text.join([quoted(s) for s in r.skills_at_start(args)], ",")}],\"terminal_slash_commands\":[\"doctor\"],\"tools\":[\"Bash\"]}")?
+    r.tell_start(args)?
     // As it goes, because it may be ended at any time.
     r.save()?
     let code = r.reply(text, args)?
     r.save()?
     code
+}
+
+/// Each turn begins with it.
+priv fn Run.tell_start(r: Run, args: Vec<str>) needs { ClaudeNeeds } fails { std.sys.IoError } {
+    let mode = value_of(args, "--permission-mode")
+    say("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":${quoted(r.session)},\"model\":${quoted(r.model)},\"permissionMode\":${quoted(if mode.is_empty() { "default" } else { mode })},\"effort\":\"high\",\"mcp_servers\":[{\"name\":\"docs\",\"status\":\"connected\"}${if (std.sys.Env.var("MOCK_LAME") ?? "").is_empty() { "" } else { ",{\"name\":\"lame\",\"status\":\"failed\"},{\"name\":\"mail\",\"status\":\"needs-auth\"}" }}],\"slash_commands\":[\"compact\",\"context\",\"doctor\"${std.text.join([",${quoted(s)}" for s in r.skills_at_start(args)], "")}],\"skills\":[${std.text.join([quoted(s) for s in r.skills_at_start(args)], ",")}],\"terminal_slash_commands\":[\"doctor\"],\"tools\":[\"Bash\"]}")?
 }
 
 priv fn Run.save(r: Run) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
@@ -603,15 +653,31 @@ priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNee
             let _ = r.pause(700)?
             r.text("I went on.")?
         }
-        "server" | "withheld" => {
+        "server" | "job" => {
+            let is_job = word == "job"
+            let about = if is_job { "make" } else { "npm run dev" }
+            let id = r.call("Bash", "{\"command\":\"$about\",\"run_in_background\":true}")?
+            let pid = if is_job { 0u32 } else { leave_running("60")? }
+            r.result(id, "Running in the background")?
+            r.behind.push(Behind { call: id, about, until: if is_job { std.sys.Clock.now() + (std.num.parse_u64(rest) ?? 0) * 1000000 } else { 0 } })
+            r.tell_behind()?
+            r.text(if is_job { "It works." } else { "It runs as $pid," })?
+        }
+        "helper" => {
+            let id = r.call("Agent", "{\"description\":\"Look around\",\"prompt\":\"Look\",\"subagent_type\":\"Explore\"}")?
+            r.line("system", "\"subtype\":\"task_started\",\"task_id\":\"t-$id\",\"tool_use_id\":\"$id\",\"task_type\":\"local_agent\",\"is_backgrounded\":true")?
+            r.result(id, "Async agent launched successfully.")?
+            r.behind.push(Behind { call: id, about: "Look around", is_agent: true, until: std.sys.Clock.now() + (std.num.parse_u64(rest) ?? 0) * 1000000 })
+            r.tell_behind()?
+            r.text("It looks around.")?
+        }
+        "withheld" => {
             let id = r.call("Bash", "{\"command\":\"npm run dev\",\"run_in_background\":true}")?
             let pid = leave_running("60")?
             r.result(id, "Running in the background")?
             r.tasks(["npm run dev"])?
             r.text("It runs as $pid,")?
-            if word == "server" { r.end("It runs")?; r.save()? }
             while r.pause(1000)? {}
-            if word == "server" { return 0 }
         }
         "again" | "late-ask" => {
             let id = r.call("Bash", "{\"command\":\"make\",\"run_in_background\":true}")?
@@ -804,9 +870,13 @@ priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNee
     }
     if r.stopped { r.end("", "\"subtype\":\"error_during_execution\",\"is_error\":true,\"terminal_reason\":\"aborted_streaming\"")?; return 0 }
     r.end("Done")?
-    // It ends when its input does, and until then a message begins another turn.
-    while r.hear()? is .Some(more) { r.text("Then I got: $more")?; r.end("Done")? }
-    0
+    r.save()?
+    // It ends when its input does and nothing works in the background. Until then a message begins another turn.
+    let .Some(more) = r.hear()? else { return 0 }
+    r.messages += 1
+    r.save()?
+    r.tell_start(args)?
+    r.reply(more, args)?
 }
 
 fn claude_help() -> str {

@@ -9,10 +9,12 @@ layer Steered(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.
         on_event(.Session { id: "s1" })
         on_event(.Offers { can: protocol.HarnessCan { steer: !turn.text.starts_with("deaf") }, efforts: [], modes: [], commands: [protocol.HarnessCommand { name: "review" }], effort: .None, mode: .None })
         on_event(.Text { text: "Before ${turn.text}.", starts: true })
-        while turn.text.starts_with("wait") || turn.text.starts_with("deaf") {
+        if turn.text.starts_with("rest") { on_event(.Rests) }
+        while turn.text.starts_with("wait") || turn.text.starts_with("rest") || turn.text.starts_with("deaf") {
             if cancel.wait_timeout(1000000) { return protocol.HarnessEnding { finish: .Cancelled } }
             for (id, text) in std.sync.Shared.with_mutex(adds, { mut a => std.mem.take(mut a) }) {
                 if text.starts_with("hold") { continue }
+                if id == "now" { on_event(.Added { id: text.clone() }); continue }
                 if text.starts_with("refused") { on_event(.NotAdded { id: id.clone(), why: .Some("not now") }); continue }
                 if text.starts_with("no") { on_event(.NotAdded { id: id.clone() }); return protocol.HarnessEnding { finish: .Complete } }
                 on_event(.Added { id: id.clone() })
@@ -86,7 +88,9 @@ test "a queued message goes into the running reply of a harness, once" {
             assert is_done(t.adds(b, id, "hold it", "own-3"))
             assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "later", id: "own-4" }))
             assert queue_words(t.open(b, id).0) == "hold it* later"
-            for command in [protocol.Command.EditQueued { thread_id: id.clone(), queued_id: "own-3", text: "x" }, .RemoveQueued { thread_id: id.clone(), queued_id: "own-3" }, .SendQueued { thread_id: id.clone(), queued_id: "own-3" }, .AddToReply { thread_id: id.clone(), queued_id: "own-3" }] { assert refused_with(t.ask(b, command)) == .Some(.Busy) }
+            for command in [protocol.Command.EditQueued { thread_id: id.clone(), queued_id: "own-3", text: "x" }, .RemoveQueued { thread_id: id.clone(), queued_id: "own-3" }, .SendQueued { thread_id: id.clone(), queued_id: "own-3" }] { assert refused_with(t.ask(b, command)) == .Some(.Busy) }
+            // The harness doesn't get it a second time.
+            assert is_done(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: "own-3" })) && std.sync.Shared.with_mutex(adds, { mut a => a.is_empty() })
             assert is_done(t.ask(b, .MoveQueued { thread_id: id.clone(), queued_id: "own-3", to: 1 }))
             assert t.last(b, id).status == .Streaming
             assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
@@ -122,6 +126,106 @@ test "a queued message goes into the running reply of a harness, once" {
             t.begins(b, id, "deaf")
             assert refused_with(t.adds(b, id, "more", "own-8")) == .Some(.Invalid)
             assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && queue_words(t.wait_quiet(b, id)) == "more (paused)"
+        }?
+    }
+}
+
+/// Until the queue is `want`, for a client that only listens.
+priv fn Tester.hears(mut t: Tester, b: Bench, id: str, want: str) -> bool needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    for _ in 0..5000 { let _ = t.ask(b, .Status); if queue_words(protocol.Thread { id: id.clone(), queue: heard(t.log, id) }) == want { return true }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+    false
+}
+
+test "a harness whose subagents alone still work gets the next message by itself, and one that it can't take keeps its place" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoTools, testkit.NoServers, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            t.begins(b, id, "rest")
+            assert is_done(t.queue(b, id, "more"))
+            assert words(t.wait_quiet(b, id).messages[1]) == "Before rest. +more After."
+            // One that it refuses says why, and what comes after it waits behind it.
+            t.begins(b, id, "rest")
+            assert is_done(t.queue(b, id, "refused")) && t.hears(b, id, "refused") && is_done(t.queue(b, id, "later"))
+            let q = t.open(b, id).0.queue
+            assert q.messages[0].refused == .Some("not now") && !q.messages[1].adding && t.last(b, id).status == .Streaming
+            // Without it, the way is free.
+            assert is_done(t.ask(b, .RemoveQueued { thread_id: id.clone(), queued_id: q.messages[0].id.clone() }))
+            assert words(t.wait_quiet(b, id).messages[3]) == "Before rest. +later After."
+            // Not a command, and nothing before it.
+            t.begins(b, id, "rest")
+            assert is_done(t.queue(b, id, "/review it")) && is_done(t.queue(b, id, "later")) && queue_words(t.open(b, id).0) == "/review it later"
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() })) && queue_words(t.wait_quiet(b, id)) == "/review it later (paused)"
+
+            // Sent by hand, a message leaves them waiting. Once more is queued beside it, they all go on.
+            t.begins(b, id, "wait")
+            assert queue_words(t.open(b, id).0) == "/review it later (paused)"
+            assert is_done(t.adds(b, id, "also", "own-1"))
+            assert t.hears(b, id, "")
+        }?
+    }
+}
+
+test "a queue that can't go on tells why at its first message" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoTools, testkit.NoServers, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            t.begins(b, id, "wait")
+            assert is_done(t.queue(b, id, "one")) && is_done(t.queue(b, id, "two"))
+            assert t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { enabled: false, ..harness.harness.clone() } }) is .Reply { .. }
+            let last = t.open(b, id).0.queue.messages[1].id.clone()
+            assert is_done(t.ask(b, .AddToReply { thread_id: id.clone(), queued_id: last }))
+            assert t.hears(b, id, "one (paused)")
+            assert heard(t.log, id).messages[0].refused is .Some(why) && why.contains("turned off")
+        }?
+    }
+}
+
+/// While the message `second` is saved, the harness takes `own-1`.
+layer Meanwhile(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.Store needs { protocol.Store, std.tasks.Tasks } {
+    fn save_thread(thread: protocol.Thread) fails { protocol.Error } {
+        protocol.Store.save_thread(thread)?
+        if !thread.queue.messages.any({ q => q.text == "second" }) || !thread.queue.messages.any({ q => q.id == "own-1" }) { return }
+        std.sync.Shared.with_mutex(adds, { mut a => a.push(("now", "own-1")) })
+        std.tasks.sleep(std.time.millis(100)) catch { _ => () }
+    }
+    ..
+}
+
+test "a message that the harness takes while another is queued doesn't come back into the queue" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), Steered(adds), testkit.NoTools, testkit.NoServers, testkit.ScriptedModels(scripts()), Meanwhile(adds) } {
+        let d = std.r#test.TempDir.with_prefix("adding")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            t.begins(b, id, "wait")
+            assert is_done(t.adds(b, id, "hold first", "own-1"))
+            assert is_done(t.ask(b, .QueueMessage { thread_id: id.clone(), text: "second", id: "own-2" }))
+            assert words(t.last(b, id)) == "Before wait. +hold first"
+            assert [q.id.clone() for q in t.open(b, id).0.queue.messages] == ["own-2"]
+            assert [q.id.clone() for q in heard(t.log, id).messages] == ["own-2"]
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
         }?
     }
 }
