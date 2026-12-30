@@ -57,6 +57,12 @@ size_t bloodyharness_system_italic(const uint8_t *family, size_t family_len, int
     }
 }
 
+size_t bloodyharness_system_letters(const uint8_t *family, size_t family_len, const uint8_t *letters, size_t letters_len, const uint8_t *lang, size_t lang_len,
+                                    int32_t bold, int32_t only, uint8_t *out, size_t cap) {
+    (void)family; (void)family_len; (void)letters; (void)letters_len; (void)lang; (void)lang_len; (void)bold; (void)only; (void)out; (void)cap;
+    return 0;
+}
+
 // ------------------------------------------------------------------ the keychain
 
 static NSString *text(const uint8_t *bytes, size_t len) { return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding]; }
