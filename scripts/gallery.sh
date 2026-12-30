@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes pictures of every screen with pretended data, without a window on the screen, and without touching any data.
-# $1: the folder for them, build/gallery if left out. GALLERY_THEME=dark, light or narrow makes only those, and
-# GALLERY_ONLY=words only those whose name has these words. Needs a computer that can draw. See docs/testing-by-hand.md.
+# $1: the folder for them, build/gallery if left out. GALLERY_THEME=dark, light, narrow or large (larger text) makes
+# only those, and GALLERY_ONLY=words only those whose name has these words. Needs a computer that can draw. See docs/testing-by-hand.md.
 set -eu
 cd "$(dirname "$0")/.."
 folder=${1:-$PWD/build/gallery}
