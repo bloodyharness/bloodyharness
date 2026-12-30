@@ -51,7 +51,14 @@ layer PretendHarness(seen: std.sync.Shared<std.sync.Mutex<Vec<str>>>): protocol.
     fn add(_thread_id: str, id: str, text: str, _to: str) -> bool { seen.with_mutex { mut s => s.push("add $id $text") }; true }
     fn close(thread_id: str, gone: |str, Option<protocol.CommandRecord>| -> ()) { seen.with_mutex { mut s => s.push("close") }; gone(thread_id, .None) }
     /// Nothing is over the first time, and everything the second.
-    fn look_after(now: u64, note: |str, protocol.HarnessProgram| -> (), _works: |str, bool| -> ()) -> Option<u64> {
+    fn look_after(now: u64, note: |str, protocol.HarnessProgram| -> (), tell: |str, protocol.Alone| -> ()) -> Option<u64> {
+        // Until the test says something else, it goes on with the same.
+        if seen.with_mutex({ mut s => s.contains("works alone") }) {
+            let speaks = seen.with_mutex { mut s => let has = s.contains("speaks"); s.retain({ x => x != "speaks" }); has }
+            let words = protocol.OwnWords { text: "The tests passed.", calls: ["Read: log.txt"], ended: ["npm test"] }
+            for p in protocol_threads(seen) { tell(p, protocol.Alone { works: true, tasks: [protocol.BackgroundTask { text: "npm run dev", since: 7 }], said: if speaks { [words.clone()] } else { [] } }) }
+            return .Some(now + 5000000)
+        }
         let times = seen.with_mutex { mut s => s.push("idle"); s.count({ x => x == "idle" }) }
         if times == 1 { .Some(now + 30000000) } else { for p in protocol_threads(seen) { note(p, .Gone) }; .None }
     }
@@ -100,6 +107,70 @@ test "a harness's reply is kept as its parts, and its program is let go when it 
             assert t.last(b, id).status == .Complete && marks_of(t.open(b, id).0) == 0
             assert !t.log.any({ o => o is .Event { notice } && notice.event is .Compacting { .. } })
         }
+    }
+}
+
+priv fn Tester.background(mut t: Tester, b: Bench, id: str) -> Option<protocol.Background> needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let .Reply { reply: .Threads { threads, .. }, .. } = t.ask(b, .ListThreads) else { return .None }
+    if threads.find({ x => x.id == id }) is .Some(x) { x.background.clone() } else { .None }
+}
+
+test "what a harness runs and says after its reply is told and kept, without a message of the user's, until its program ends" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex(["works alone"])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), testkit.NoServers, testkit.NoTools, testkit.ScriptedProvider(letters(1), 1) } {
+        let d = std.r#test.TempDir.with_prefix("harness")?
+        defer std.r#test.TempDir.close(move d)?
+        let b = Bench.new()?
+        defer b.close()
+        scope {
+            let pump = fork { b.pump() }
+            defer std.tasks.Task.cancel(move pump)
+            let t = b.join(1)
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            seen.with_mutex { mut s => s.push("thread $id") }
+            let first = t.run_all(b, id)
+            let want = Option.Some(protocol.Background { alone: true, tasks: [protocol.BackgroundTask { text: "npm run dev", since: 7 }] })
+            for _ in 0..1000 { if t.background(b, id) == want { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+            assert t.background(b, id) == want
+            // Whoever sees only the event knows it too. An older app takes the thread for one at work.
+            assert t.log.any({ o => o is .Event { notice } && notice.event is .ThreadChanged { thread } && thread.id == id && thread.background == want && thread.state == .Working })
+
+            t.log.clear()
+            seen.with_mutex { mut s => s.push("speaks") }
+            for _ in 0..1000 { if t.last(b, id).parts.len() > first.parts.len() { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+            let (thread, _) = t.open(b, id)
+            let after = thread.messages[thread.messages.len() - 1].clone()
+            assert thread.messages.len() == 2 && after.status == first.status && after.stats == first.stats && outline(after) == "${outline(first)} harness Done The tests passed."
+            assert results(after)[2] == "What it did:\nRead: log.txt"
+            assert after.parts.any({ p => p.body is .ToolCall { arguments, .. } && protocol.harness_call(arguments).title == "Pretend went on by itself, after this had ended: npm test" })
+            // Each app gets the new parts, and then hears that there is something to read. It is on disk.
+            assert t.log.count({ o => o is .Event { notice } && notice.event is .PartSet { part, .. } && part >= first.parts.len() }) == 3 && t.log.any({ o => o is .Event { notice } && notice.event is .ReplyFinished { .. } })
+            assert protocol.Store.thread(id)?.messages == thread.messages
+            // It was said once. The next message goes on after it.
+            let next = t.told(b, .SendMessage { thread_id: id.clone(), text: "And?" }, id)
+            assert next.messages.len() == 4 && next.messages[1].parts == after.parts
+
+            seen.with_mutex { mut s => s.retain({ x => x != "works alone" }) }
+            assert is_done(t.ask(b, .StopReply { thread_id: id.clone() }))
+            for _ in 0..1000 { if t.background(b, id).is_none() { break }; std.tasks.sleep(std.time.millis(1)) ?? () }
+            assert t.background(b, id).is_none() && seen.with_mutex({ mut s => s.contains("close") })
+        }
+    }
+}
+
+test "what a harness said by itself just before a reply began stands before that, and nothing brings back a deleted thread" {
+    let old = protocol.Thread { id: "t", messages: [protocol.Message { id: "a", role: .User }, protocol.Message { id: "b", role: .Assistant, parts: [protocol.text_part("x")] }, protocol.Message { id: "c", role: .User }, protocol.Message { id: "d", role: .Assistant }] }
+    provide { std.sys.Host, testkit.MemoryStore } {
+        let words = protocol.OwnWords { text: "By myself" }
+        let t = old.clone()
+        let .Some((id, first, parts)) = add_own_words(mut t, 3, "k", words) else { assert false; return }
+        assert id == "b" && first == 1 && parts.len() == 3 && t.messages[1].parts.len() == 4 && t.messages[3] == old.messages[3]
+        // Before any reply there is no place for it.
+        let none = old.clone()
+        assert add_own_words(mut none, 1, "k", words).is_none() && none == old
     }
 }
 

@@ -230,7 +230,7 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 
 ## Programs for other machines
 
-`scripts/build-servers.sh` builds the server for both kinds of Mac and of Linux on one Mac, into `build/servers/`. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list.
+`scripts/build-servers.sh` builds the servers into `build/servers/`: on a Mac for both kinds of Mac and of Linux, and on Linux the two for Linux. With `changed` it builds only if something in them has changed. `programs.json` there has the version with the [number of the build](../phases/one-list.md#keeping-our-server-up-to-date), size and SHA-256 of each. The app looks for that folder beside itself, or in the resources of the macOS app, and sends only a program that matches the list.
 
 **A released app has only the list.** `scripts/release.sh` puts the address of the app's own release into it as `from`, and the programs lie there as files of their own. Once the user has said yes to installing, or when the app updates a server by itself, the other machine downloads the one it needs with its own `curl`. If it has no `curl` or can't reach the release, the app downloads the program and sends it through SSH. Either way only exactly the bytes in the list are taken, so neither GitHub nor anybody between can give it another program. It never asks for the latest release, because the server has to fit this app.
 
@@ -238,7 +238,8 @@ To stay inside them: no UI, image or font code in the server; a reason for every
 - The download goes through [the system's `curl`](../decisions/0014-system-curl.md). Only one of the two computers needs internet for it. A program that is already on the computer of the app is always sent from there.
 - While it downloads, the other machine says every second how much has arrived. One that says nothing for a minute is given up on.
 - Without internet: put the programs from the release beside `programs.json`, or into another folder with that list and name it in `BLOODYHARNESS_SERVERS`.
-- Builds of our own, such as `build/latest/`, have the programs beside the list, since those are in no release.
+- Builds of our own, such as `build/latest/` and what `scripts/install-dev.sh` installs, have the programs beside the list, since those are in no release.
+- An app without a list sends its own server to machines with the same system. On Linux that one needs a C library as new as the one here. A machine that can't start it keeps what it has.
 
 After adding a C function to a package of the server, run `scripts/build-servers.sh`. Checking types for Linux doesn't show that musl lacks a function: musl 1.2.5 has no `renameat2`, so `packages/tools/rename_linux.c` calls the kernel itself. To look without building: `nm build/linux-parts/x86_64/usr/lib/libc.a | grep -w NAME`.
 

@@ -16,7 +16,7 @@ Status: agreed, 2026-12-26. All five steps are built. It changes how [remote ser
 - **Choosing several threads** stays on one machine.
 - **"Nothing runs there"** means no reply and no program in a terminal. The app looks once a minute, and each look is a login.
 - **An old server tells how busy it is** only to an app of its own version. So the app greets it a second time with that version, and sends nothing but `server.status`, which never changes. One that doesn't answer is left alone.
-- **When the way there breaks** or a login needs you, that isn't a failed update. It begins again with the next connection, at most three times in a row. A failure is noted in `computer.json` with the version, so it isn't tried again after a restart either.
+- **When the way there breaks** or a login needs you, that isn't a failed update. It begins again with the next connection, at most three times in a row. A failure is noted in `computer.json` with the version, so it isn't tried again after a restart either. Not noted is a failure where only the app lacked the server or the download didn't work: that is tried again after the next start.
 - **Update now…** in the list first says what it stops.
 - **The switches** "Updates our server there by itself" and "Connects when the app starts" are in **Machines**. "Remember the lists of other machines" is in Settings, **On this computer**.
 - **The known lists** are written when a list has changed, at most every 30 seconds, on **Disconnect** and when the window closes. After a crash, the last half minute may be missing.

@@ -1,0 +1,109 @@
+/// What a harness does without a turn: what runs in the background, and what it says by itself.
+namespace server
+
+/// More than this isn't named.
+priv const MOST_TASKS: u64 = 50
+
+/// What a program without a turn has come to since the last look. Nothing when it is gone.
+fn Core.take_alone(core: Core, thread_id: str, alone: protocol.Alone) needs { protocol.Store } {
+    core.state.with({ mut s =>
+        // Later, because whoever holds the thread may wait for its program, and that waits for this.
+        if !alone.said.is_empty() { for words in alone.said { s.own_words.push((thread_id.clone(), words.clone())) }; s.add_job(.KeepOwnWords { thread_id: thread_id.clone() }) }
+        // What the store knows in this moment, because the thread may just have been deleted.
+        let known = protocol.Store.thread_summary(thread_id)
+        let on = alone.works && known.is_some()
+        let is_new = if on { s.loose.insert(thread_id.clone()) } else { s.loose.remove(thread_id) }
+        if s.set_behind(thread_id, if on { alone.tasks.clone() } else { [] }) || is_new { if known is .Some(t) { s.tell_state(t) } }
+    })
+    core.waker.wake()
+}
+
+/// The same for the commands that go on beside a reply.
+fn Core.take_behind(core: Core, thread_id: str, tasks: Vec<protocol.BackgroundTask>) needs { protocol.Store } {
+    core.state.with({ mut s => if s.set_behind(thread_id, tasks) && protocol.Store.thread_summary(thread_id) is .Some(t) { s.tell_state(t) } })
+    core.waker.wake()
+}
+
+/// True when that is news.
+priv fn State.set_behind(mut s: State, thread_id: str, tasks: Vec<protocol.BackgroundTask>) -> bool {
+    let new = [t.clone() for t in tasks[0..std.num.min(tasks.len(), MOST_TASKS)]]
+    if new == (s.behind.get_cloned(thread_id) ?? []) { return false }
+    if new.is_empty() { let _ = s.behind.remove(thread_id) } else { s.behind.insert(thread_id.clone(), new) }
+    true
+}
+
+priv fn State.tell_state(mut s: State, t: protocol.ThreadSummary) { let now = s.current(t); s.emit(.ThreadChanged { thread: now }) }
+
+/// `t` with what its harness still runs.
+fn State.with_background(s: State, t: protocol.ThreadSummary) -> protocol.ThreadSummary {
+    let tasks = s.behind.get_cloned(t.id) ?? []
+    let is_loose = s.loose.contains(t.id)
+    if tasks.is_empty() && !is_loose { return protocol.ThreadSummary { background: .None, ..t.clone() } }
+    protocol.ThreadSummary { background: .Some(protocol.Background { alone: s.find(t.id).is_none() && s.find_idle(t.id).is_none() && !s.taking_up.contains(t.id), tasks }), ..t.clone() }
+}
+
+// ------------------------------------------------------ what it says by itself
+
+/// All that a thread's harness has said since the last time.
+fn Core.keep_own_words(core: Core, thread_id: str) needs { protocol.Store, std.sys.Clock, std.sys.Random } {
+    core.hold(thread_id)
+    defer core.let_go(thread_id)
+    let all = core.state.with({ mut s =>
+        let ours = [w.clone() for (id, w) in s.own_words if id == thread_id]
+        s.own_words.retain({ x => x.0 != thread_id })
+        ours
+    })
+    for words in all { core.take_own_words(thread_id, words) }
+}
+
+/// Puts it at the end of the last reply that has ended. There is no message of the user's that it could answer, and nobody made
+/// one up: a card says that the harness went on by itself. The caller holds the thread, or is its reply.
+fn Core.take_own_words(core: Core, thread_id: str, words: protocol.OwnWords) needs { protocol.Store, std.sys.Clock, std.sys.Random } {
+    let id = new_id("c") ?? return
+    let changed = core.state.with({ mut s =>
+        let .Some(i) = s.find(thread_id) else { return false }
+        // A reply has begun meanwhile, so this comes before its message.
+        let from = s.active[i].reply()
+        let .Some((message_id, first, parts)) = add_own_words(mut s.active[i].thread, from, id, words) else { return true }
+        s.active[i].unsaved = true
+        s.tell_parts(thread_id, message_id, first, parts)
+        true
+    })
+    core.waker.wake()
+    if changed || core.state.with({ mut s => s.find_idle(thread_id).is_some() }) { return }
+    let thread = load_thread(thread_id) ?? return
+    let .Some((message_id, first, parts)) = add_own_words(mut thread, thread.messages.len(), id, words) else { return }
+    if json_size(thread) > MAX_THREAD_BYTES { return }
+    thread.updated_at = wall_ms()
+    protocol.Store.save_thread(thread) ?? return
+    core.state.with({ mut s =>
+        s.tell_parts(thread_id, message_id, first, parts)
+        // Its reply is longer now, so whoever isn't looking has something new to read.
+        if thread.messages.find({ m => m.id == message_id }) is .Some(m) { s.emit(.ReplyFinished { thread_id: thread_id.clone(), message_id: message_id.clone(), status: m.status, finish: m.finish, error: m.error.clone(), stats: m.stats }) }
+        s.tell_state(summary(thread))
+    })
+    core.waker.wake()
+}
+
+priv fn State.tell_parts(mut s: State, thread_id: str, message_id: str, first: u64, parts: Vec<protocol.Part>) {
+    for i in 0..parts.len() { s.emit(.PartSet { thread_id: thread_id.clone(), message_id: message_id.clone(), part: first + i, value: parts[i].clone() }) }
+}
+
+/// Adds it to the last reply before message `end`. Answers with that reply, and its new parts with the place of the first.
+priv fn add_own_words(mut t: protocol.Thread, end: u64, id: str, words: protocol.OwnWords) -> Option<(str, u64, Vec<protocol.Part>)> needs { protocol.Store } {
+    let at = end
+    while at > 0 && t.messages[at - 1].role != .Assistant { at -= 1 }
+    if at == 0 { return .None }
+    let name = if (try find_harness(t.account_id)) is .Ok(a) { a.name } else { "The harness" }
+    let after = if words.ended.is_empty() { "" } else { ", after this had ended: ${tidy(std.text.join(words.ended, ", "), 200)}" }
+    let call = protocol.HarnessCall { title: "$name went on by itself$after" }
+    let did = if words.calls.is_empty() { "" } else { "What it did:\n${std.text.join(words.calls, "\n")}" }
+    let parts: Vec<protocol.Part> = [
+        protocol.Part { body: .ToolCall { id: id.clone(), tool: protocol.HARNESS_TOOL, arguments: std.json.encode(call), state: .Finished } }
+        protocol.Part { body: .ToolResult { id: id.clone(), output: did, outcome: .Done, cut: false } }
+    ]
+    if !words.text.is_empty() { parts.push(protocol.text_part(words.text)) }
+    let first = t.messages[at - 1].parts.len()
+    for p in parts { t.messages[at - 1].parts.push(p.clone()) }
+    .Some((t.messages[at - 1].id.clone(), first, parts))
+}
