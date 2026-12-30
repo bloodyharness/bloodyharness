@@ -23,3 +23,9 @@ Each is built on a branch of its own: `polish/subagents`, `polish/box`, `polish/
 - **Subagents** get a card that says who works on what, how long, and what it does right now. While any run, a small bar above the message box names how many, and leads to them.
 - **A machine that isn't connected** takes one line in the sidebar, with its state and what to do. Its projects and threads come back with the connection. A short break changes nothing, so that the list doesn't jump.
 - **Motion** is short (under 200 ms), only where it explains a change, and never draws while nothing happens.
+
+## Built
+
+- **Subagents:** `packages/app/crew.blood` has the card and the bar. A harness's call says with `starts` which subagent it began, and that subagent's own calls have the same in `by`. `started_at` says since when a call runs. Without it, no time is shown.
+- **The server on another machine:** that machine downloads it itself, see [client and server](../architecture/client-server.md#programs-for-other-machines). Nothing can be downloaded before the first release is published.
+- **After a crash:** commands carry a mark, so nothing that they started stays behind.

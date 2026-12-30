@@ -128,6 +128,7 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - `text_box` ignores a background colour. Wrap it in a stack.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.
 - `Win.tick` in our app tests handles the turn with a draw that has a cache of its own. If nothing changed after that, the window's cache learns nothing, and messages that follow from drawing (`Cache.take_msgs`) never come. Call `w.pass(mut a, 0)` after it.
+- A `Ruler` guesses the width of characters it hasn't met, such as “ and ”. Call `learn` before `fit` or `width` on words from outside, or they are cut too early.
 - Colours mix as light does. A dark cover with 0.94 still lets a white page show clearly, and 0.985 hides it.
 
 ## `--lto full` builds everything again
