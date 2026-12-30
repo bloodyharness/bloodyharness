@@ -65,6 +65,7 @@ build/BloodyHarness/bloodyharness
 ```
 
 The script says what is missing before it builds, and fetches the one library that draws the window.
+If Clang 19 or newer isn't on `PATH`, set `BLOOD_CLANG` to its absolute path. When staging the downloaded wgpu-native headers, the script also makes a user-local Clang's built-in headers available to Blood in the same temporary mount.
 
 To look around first, with pretend accounts and replies, add `--demo`:
 

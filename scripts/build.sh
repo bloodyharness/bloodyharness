@@ -12,7 +12,7 @@ root=$PWD
 # and checks that fetched packages' headers live inside their root or a system include dir). On
 # Linux without root, show $WGPU_PREFIX/include there for the build using a user namespace; the
 # compiler wrapper puts $WGPU_PREFIX/lib on the link and runtime search paths.
-blood_build() {
+blood_build() (
     if [ "$(uname -s)" = Linux ] && [ ! -f /usr/local/include/webgpu/wgpu.h ] && [ ! -f /usr/include/webgpu/wgpu.h ]; then
         prefix=${WGPU_PREFIX:-}
         if [ -z "$prefix" ]; then
@@ -37,12 +37,20 @@ blood_build() {
             stage=$(mktemp -d /tmp/bh-include.XXXXXX) || exit 1
             trap 'rm -rf "$stage"' EXIT
             cp -R "$prefix/include/." "$stage/"
+            # Blood checks Clang's own headers too. A user-local Clang keeps them outside /usr.
+            resource=$("${BLOOD_CLANG:-clang}" -print-resource-dir)
+            case "$resource" in
+                /usr/*) ;;
+                *) mkdir "$stage/clang-resource"
+                   cp -R "$resource/include" "$stage/clang-resource/"
+                   export BH_CLANG_RESOURCE=/usr/local/include/clang-resource ;;
+            esac
             unshare -rm sh -c 'mount --bind "$1" /usr/local/include && shift && "$@"' sh "$stage" "$@"
             return
         fi
     fi
     "$@"
-}
+)
 
 # What the programs in build/ were made from: the committed files, the number of the server's build and the
 # compiler, and what the programs are. If all of that is still so, there is nothing to build, also when they were
