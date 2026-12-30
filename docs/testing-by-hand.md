@@ -6,6 +6,8 @@ Two accounts are ready: **Mock**, and **Mock without credit**. Their models are 
 
 These are the things automated tests can't judge, or that nobody has tried in a real window yet.
 
+End-to-end tests started by hand need the programs of `build/` copied elsewhere first, as `scripts/check.sh` does. Inside `build/` the server keeps its data in the checkout, and the second run finds the first one's.
+
 `scripts/gallery.sh` makes pictures of every screen with pretended data in `build/gallery`, without opening a window. `GALLERY_THEME` takes only `dark`, `light`, `narrow`, `large` (text size 20) or `first` (the first start), and `GALLERY_FONT=FreeSans` takes them with that font.
 
 ## The window
