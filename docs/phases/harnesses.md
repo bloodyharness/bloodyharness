@@ -269,7 +269,7 @@ Status: part 1 of the order below is built, 26 December 2026. Tested with the pr
 
 - **When the connection to the events is lost,** or OpenCode drops us for reading too slowly, we connect again and read the messages, the open questions and `/api/session/active` once. If the turn ended meanwhile, the reply is completed from its messages. That is what ACP can't do.
 - **Stop** is `POST …/interrupt`. It is repeated until `/api/session/active` is empty twice, because the first one can come before the turn has begun. If that takes more than 5 seconds, the program is ended.
-- **Sending during a turn** is a prompt with `delivery: "steer"` and `resume: false`, so that it never starts a turn that nobody follows. Our own queue stays, and OpenCode's isn't used.
+- **Sending during a turn** is a prompt with `delivery: "steer"`. While the main agent works it has `resume: false`, so that it never starts a turn that nobody follows. When only subagents work it goes without that, because it has to wake the main agent. Our own queue stays, and OpenCode's isn't used.
 - **Going back** is described [below](#going-back-in-opencode), with undo and sending during a turn.
 - **Modes** are OpenCode's agents that aren't hidden and not only subagents, such as `build` and `plan`. **Efforts** are the variants of a model. Our "Never asks" answers its questions with yes and changes no rule in OpenCode.
 - **Instructions** go in through `/api/experimental/session/{id}/instructions/entries`. This part is marked as experimental. If it is missing, we say that the instructions aren't used.
@@ -376,6 +376,14 @@ Built on 30 December 2026. While a reply is written, the card of a subagent has 
 | OpenCode's own server | Directly: `POST …/prompt` in the session of the subagent. The call names that session |
 | Claude Code | The main agent passes it on with `SendMessage`, and the card says so. There is no direct way |
 | ACP | Not at all. Its documentation says ["The Client cannot prompt a child"](https://agentclientprotocol.com/protocol/v1/subagents.md), and version 1 has no message during a running turn either (read on 30 December 2026) |
+
+What we found, on 30 December 2026:
+
+- **Codex 0.180.0:** `turn/start` in a thread whose turn still runs adds to that turn. An interrupt drops what was accepted and not yet read. `canAcceptDirectInput` is only in the experimental schema, but is sent anyway. It is false for subagents of `multi_agent_v2`.
+- **OpenCode 2.6.7:** `session.tool.progress` links a call to the session of its subagent. A message with `resume: false` for one that has finished only waits in its inbox. While a subagent waits for an answer to its question, a message waits too, and after a no it stays in the inbox. `DELETE …/inbox/{id}` answers 204 even for a message that was delivered, so only the list of messages says which. With an older version, a subagent that was woken may not report to the main agent. That wasn't tried.
+- **Claude Code 2.1.358:** a call of `SendMessage` counts for each message whose words it has. If Claude used other words, it counts for the oldest one.
+
+How it behaves:
 
 - **It never waits in the queue** (`TellSubagent`). It is sent at once, and ends as a part of the reply (`Added` with `to`): "To Explore: …". If it didn't get there, the reason stands below it (`why`).
 - **A subagent that has finished works again** with such a message, as long as the reply runs. The reply stays open until it is done. After the reply no subagent can be reached.
