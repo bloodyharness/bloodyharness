@@ -60,6 +60,13 @@ linear struct Claude {
     has_agent: bool = false
     /// Commands that it said it starts there, by their calls.
     commands: Vec<(str, str)> = []
+    /// The calls of what runs there, by its own IDs.
+    task_calls: Vec<(str, str)> = []
+    /// What runs in the background, for people, with its own IDs.
+    runs: Vec<(str, protocol.BackgroundTask)> = []
+    /// What it says without a turn, until that has ended, and what of it wasn't passed on yet.
+    own: protocol.OwnWords = protocol.OwnWords {}
+    said: Vec<protocol.OwnWords> = []
     /// When it said anything last.
     spoke_at: u64 = 0
     /// The skills that were there when it began, as it says. `.None` before that.
@@ -284,15 +291,66 @@ priv fn Claude.next(mut c: Claude, wait_ns: u64) -> Heard needs { AgentNeeds, De
 }
 
 /// Keeps what a message says about the background.
-priv fn Claude.note_background(mut c: Claude, said: Said) {
+priv fn Claude.note_background(mut c: Claude, said: Said) needs { std.sys.Clock } {
     match said {
-        .Background { tasks, has_agent } => { if tasks.len() < (c.tasks ?? []).len() { c.has_news = true }; c.tasks = .Some(tasks.clone()); c.has_agent = has_agent; if tasks.is_empty() { c.commands.clear() } }
+        .Background { tasks, has_agent } => { if tasks.len() < (c.tasks ?? []).len() { c.has_news = true }; c.tasks = .Some([t.about.clone() for t in tasks]); c.has_agent = has_agent; c.follow_tasks(tasks); if tasks.is_empty() { c.commands.clear(); c.task_calls.clear() } }
         .Whole { parts, .. } => for p in parts { if p is .Call { id, name, input } && background_command(name, input) is .Some(command) && c.commands.len() < 100 { c.commands.push((id.clone(), command)) } }
         .Results { results } => for r in results { if r.failed { c.commands.retain({ x => x.0 != r.id }) } }
+        .Starts { call, task, .. } => if !task.is_empty() && c.task_calls.len() < 1000 { c.task_calls.push((task.clone(), call.clone())) }
         .Message { .. } => c.is_at_work = true
         .Ended { .. } => { c.is_at_work = false; c.has_news = false }
         _ => ()
     }
+}
+
+/// Keeps since when each one runs. A command says more than what the model called it.
+priv fn Claude.follow_tasks(mut c: Claude, tasks: Vec<ClaudeTask>) needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1000000
+    let old = std.mem.take(mut c.runs)
+    for t in tasks {
+        let call = if c.task_calls.find({ x => x.0 == t.id && !t.id.is_empty() }) is .Some((_, call)) { call.clone() } else { "" }
+        let text = if c.commands.find({ x => x.0 == call }) is .Some((_, command)) { command.clone() } else { t.about.clone() }
+        let key = if t.id.is_empty() { t.about.clone() } else { t.id.clone() }
+        let since = if old.find({ x => x.0 == key }) is .Some((_, before)) { before.since } else { now }
+        c.runs.push((key, protocol.BackgroundTask { text: masked(shortened(text, 300), c.secrets), is_agent: t.is_agent, since }))
+    }
+}
+
+/// What it runs in the background now. Without `agents` only the commands.
+fn Claude.background(c: Claude, agents: bool) -> Vec<protocol.BackgroundTask> { [t.clone() for (_, t) in c.runs if agents || !t.is_agent] }
+
+/// Takes in what it says without a turn, and keeps that for the conversation.
+priv fn Claude.hear_alone(mut c: Claude, said: Said) needs { std.sys.Clock } {
+    let before = [x.clone() for x in c.runs]
+    c.note_background(said)
+    match said {
+        .Background { .. } => for (key, t) in before { if !c.runs.any({ x => x.0 == key }) && c.own.ended.len() < 20 { c.own.ended.push(t.text.clone()) } }
+        .Whole { parent: "", problem: "", parts, .. } => for p in parts {
+            match p {
+                .Text { text } => if !text.trim().is_empty() { c.own.text = start_and_end(if c.own.text.is_empty() { text.trim() } else { "${c.own.text}\n\n${text.trim()}" }, MAX_OUTPUT) }
+                .Call { id, name, input } => if c.own.calls.len() < 100 { c.own.calls.push(masked(claude_call(id, name, input, "", .Nothing).title ?? name.clone(), c.secrets)) }
+                .Thinking { .. } => ()
+            }
+        }
+        .Ended { .. } => c.close_own()
+        _ => ()
+    }
+}
+
+priv fn Claude.close_own(mut c: Claude) {
+    if c.own.text.is_empty() && c.own.calls.is_empty() { return }
+    let words = std.mem.replace(mut c.own, protocol.OwnWords {})
+    words.text = masked(words.text, c.secrets)
+    c.said.push(words)
+}
+
+/// What it said and nobody has heard yet.
+fn Claude.take_said(mut c: Claude) -> Vec<protocol.OwnWords> { std.mem.take(mut c.said) }
+
+/// The same in a turn that comes after it, with what it was in the middle of.
+priv fn Claude.tell_said(mut c: Claude, on_event: |protocol.HarnessEvent| -> ()) {
+    c.close_own()
+    for words in c.take_said() { on_event(.Alone { words: words.clone() }) }
 }
 
 /// Whether it can answer another message as it was started. `loading` is what the project may bring now.
@@ -354,7 +412,7 @@ priv fn Claude.may_end(mut c: Claude, name: str, cancel: std.tasks.CancelToken, 
 fn Claude.tend(mut c: Claude) -> bool needs { AgentNeeds, DeskNeeds } fails { Trouble } {
     let before = c.spoke_at
     for _ in 0u64..500 {
-        match c.next(0)? { .Said { said } => c.note_background(said), .Quiet => break, .End => fail .Broken { message: "" } }
+        match c.next(0)? { .Said { said } => c.hear_alone(said), .Quiet => break, .End => fail .Broken { message: "" } }
     }
     c.desk.refuse_all("The reply had ended, so nobody could be asked.", false)
     // Nothing runs any more, and it has said what it had to say about that. So it may end.
@@ -369,7 +427,7 @@ priv fn Claude.leaves(mut c: Claude, cancel: std.tasks.CancelToken) -> bool need
     let until = std.sys.Clock.now() + LEAVING_NS
     while std.sys.Clock.now() < until && !is_stopped(cancel) {
         let got = try c.next(LOOK_NS)
-        match got { .Ok(.Said { said }) => c.note_background(said), .Ok(.Quiet) => c.desk.refuse_all("The reply had ended, so nobody could be asked.", false), _ => return true }
+        match got { .Ok(.Said { said }) => c.hear_alone(said), .Ok(.Quiet) => c.desk.refuse_all("The reply had ended, so nobody could be asked.", false), _ => return true }
     }
     c.program.outcome().is_some()
 }
@@ -540,10 +598,12 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
                 if !(result is .Ok(t) && t.unfit is .Some(_)) { return old.finish(variables, turn, loading, move result, cancel, note, on_event) }
             }
             if old.makes_room(turn, cancel, answers, on_event) is .Some(why) { return (.Some(move old), why) }
+            old.tell_said(on_event)
             let _ = note(program_after(old.end(END_NS)))
             return answer_anew(variables, turn, loading, cancel, answers, adds, note, on_event)
         }
         if old.makes_room(turn, cancel, answers, on_event) is .Some(why) { return (.Some(move old), why) }
+        old.tell_said(on_event)
         let _ = note(program_after(old.end(END_NS)))
     }
     let ready = prepare(checked, variables, turn, cancel, answers, note, on_event)
@@ -675,6 +735,8 @@ struct Going {
     end: Option<RunEnd> = .None
     /// It said that it rests.
     rests: bool = false
+    /// The commands in the background that were told last.
+    behind: Option<Vec<protocol.BackgroundTask>> = .None
     /// When to count the turn as over, after its result.
     over_at: u64 = 0
     /// When nothing more can be added.
@@ -712,7 +774,7 @@ fn add_usage(a: protocol.Usage, b: protocol.Usage) -> protocol.Usage {
 }
 
 /// Follows the run until its turn is over. `uuid` is that of the message, for a run that stayed from the turn before. What such a
-/// one says before it takes the message belongs to no reply.
+/// one says before it takes the message belongs to the reply before.
 priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, uuid: str, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
     // A conversation that we know nothing of the cost of, but that goes on, can't say what this turn costs.
     let g = Going { never_asks: turn.never_asks, is_new: turn.session_id.is_empty(), spent: if turn.session_id.is_empty() { .Some(0.0) } else { turn.spent } }
@@ -737,11 +799,13 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, uuid: str, cancel: 
         if stopping is .Some(at) && now > at + STOP_NS { break }
         if is_waiting {
             let got = c.next(LOOK_NS)?
-            if got is .Said { said } { c.note_background(said); if c.has_taken(said, uuid, turn.text) { is_waiting = false; quiet_since = now; has_worked = true; g.has_begun = true } }
+            if got is .Said { said } { let is_ours = c.has_taken(said, uuid, turn.text); if is_ours { c.tell_said(on_event); c.note_background(said) } else { c.hear_alone(said) }; if is_ours { is_waiting = false; quiet_since = now; has_worked = true; g.has_begun = true } }
             c.desk.refuse_all("The reply had ended, so nobody could be asked.", stopping.is_some())
             if got is .End { if stopping.is_some() { break }; return Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(.Deaf) } }
             if is_waiting { if stopping.is_none() && now > std.num.max(c.spoke_at, noted_at) + TAKING_NS { return Turned { ending: protocol.HarnessEnding { finish: .Cancelled }, stays: false, unfit: .Some(.Deaf) } }; continue }
         }
+        let behind = c.background(false)
+        if stopping.is_none() && g.behind != .Some(behind.clone()) { g.behind = .Some(behind.clone()); on_event(.Behind { tasks: behind }) }
         // First, or an answer could count that nobody gets any more.
         c.drop_gone(mut g, on_event)
         for (question, choice) in answers(0) {
