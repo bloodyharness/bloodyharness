@@ -107,8 +107,9 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 **A reply ends with its `result` message,** which closes each turn (`headless`), and not with the process. That one can stay, because it waits for commands that it left in the background, such as a development server (`headless`). The thread then shows as working, as with ACP. "End the harness's program" or Stop ends the process and what it started. So does the idle time, counted from its last word. A question that it asks meanwhile is refused.
 
 - What it says within a second after its result still belongs to the reply, since another turn can follow by itself (`headless`).
-- **Guess: the result comes before the background work ends.** If it is held back instead, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
+- **The result is held back while a subagent works** (tried with 2.1.358, 30 December 2026). It comes at once only when the input stays open (`--input-format stream-json`). For other work we still expect both orders. If it is held back, the reply ends 5 seconds after an answer that calls no more tools, while something runs in the background. Both orders are tested. The cost of such a reply is counted with the next one.
 - **A subagent in the background always ends,** and then Claude goes on with its answer (`agent-sdk/typescript`, task messages). So the reply waits for it, and up to 15 seconds longer for the answer to begin.
+- **`-p` has a limit of its own for that:** 10 minutes after Claude's last turn it stops its subagents, what they did is lost, and the run still ends as a success (`headless`, tried with a short limit). So we set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`, unless the user has set it. The time without a sign and Stop still end a reply.
 - **The next message** needs a new process. If the old one still runs, the thread first asks whether to end it, and names the commands and programs that end with it. If more of them run by the time of your yes, it asks again. Several with the same name are counted.
 - **When the process ends by itself,** what a command started with `&` ends too, and the reply names those programs.
 - **The mode is what the first message of a run says.** When the run begins again by itself, its mode doesn't change yours.
@@ -130,7 +131,9 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 
 **Subagents** (`sub-agents`, `agent-sdk/typescript`): the card "Start subagent Explore: …" stays open while it works in the background, and then shows what it said last. If it failed, Claude Code's word about that comes first. Its calls and questions name it. Two of the same kind get numbers.
 
-- **Guess:** `task_notification` carries the ID of the call that started it. If it doesn't come, the card closes when nothing works in the background any more.
+- One that began in the foreground can move to the background later. `task_updated` says so, and names only the task, so we keep its ID from `task_started`.
+- A user message with `parent_tool_use_id` doesn't reach a subagent: Claude itself gets it (tried with 2.1.358).
+- `task_notification` carries the ID of the call that started it. If it doesn't come, the card closes when nothing works in the background any more.
 - **Guess:** if two of the same kind ask, a question that belongs to no known call names only the kind.
 - `AskUserQuestion` and `ExitPlanMode` are only offered to programs that answer through `--permission-prompt-tool` (`hooks`), so they don't appear with us. That would be worth a try later.
 
