@@ -6,6 +6,8 @@ Two accounts are ready: **Mock**, and **Mock without credit**. Their models are 
 
 These are the things automated tests can't judge, or that nobody has tried in a real window yet.
 
+`scripts/gallery.sh` makes pictures of every screen with pretended data in `build/gallery`, without opening a window.
+
 ## The window
 
 - [ ] Typing, selecting, copying, pasting and undo in the message box feel normal.
