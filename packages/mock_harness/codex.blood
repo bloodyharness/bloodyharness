@@ -28,6 +28,9 @@ server doesn't start), `early` (it can't list turns), `greedy` (it copies whole 
   page         An MCP server wants a page to be opened
   web          Searches the web, opens a page and looks for words in it
   team         Two subagents that go on after the reply. One of them asks
+  crew         Three subagents that go on after the reply, until each gets a message. One with `go on` lets it work
+               on, `unwanted` is refused, and `never` is never read. The third takes none, and ends with the others.
+               After `crew late`, the first takes a while to begin
   long-team    A subagent that works until it is stopped
   settled      Asks, and then wants no answer any more
   form         Asks in a way that a client may not know
@@ -93,7 +96,13 @@ struct CodexState {
     added: Vec<(str, str)> = []
     /// The turns of its subagents that were stopped.
     stopped_turns: Vec<str> = []
+    crew: Vec<CodexMate> = []
+    /// Turns to begin while the crew is at work: the request, the client's ID of the message, and its text.
+    more: Vec<(str, str, str)> = []
 }
+
+/// A subagent that takes messages. `turn` is empty while it has nothing to do, and `turns` counts them.
+priv struct CodexMate { thread: str, turn: str = "", turns: u64 = 1, added: Vec<(str, str)> = [], begins_at: u64 = 0 }
 
 priv struct CodexLog { thread: str, turns: Vec<(str, str)> = [] }
 
@@ -182,6 +191,16 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
             // What the turn before had used, once more.
             if s.is_resumed { s.turn = "turn-old"; s.total = 5000; s.use_tokens()? }
         }
+        "turn/start" if !s.crew.is_empty() => {
+            let (of, text) = (text_at(p, "threadId"), if p.get("input") is .Some(i) { words_of(i) } else { "" })
+            if text == "unwanted" { no_to(id, "not now, ${std.sys.Env.var("MOCK_SECRET") ?? "nobody"}")?; return }
+            let at = s.crew.find_index({ m => m.thread == of }) ?? { s.more.push((id, text_at(p, "clientUserMessageId"), text)); return }
+            let is_new = s.crew[at].turn.is_empty()
+            if is_new { s.crew[at].turns += 1; s.crew[at].turn = "$of-${s.crew[at].turns}" }
+            answer_to(id, "{\"turn\":{\"id\":\"${s.crew[at].turn}\",\"status\":\"inProgress\",\"items\":[]}}")?
+            if is_new { s.begin_mate(at)? }
+            s.crew[at].added.push((text_at(p, "clientUserMessageId"), text))
+        }
         "turn/start" if line.contains("\"text\":\"unwanted\"") => no_to(id, "not now")?
         "turn/start" => {
             if text_at(p, "model") != "" { s.model = text_at(p, "model") }
@@ -193,6 +212,13 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
         }
         "turn/steer" => {
             let text = if p.get("input") is .Some(i) && i.at(0) is .Some(one) { text_at(one, "text") } else { "" }
+            if s.crew.find_index({ m => m.thread == text_at(p, "threadId") }) is .Some(at) {
+                if text == "unwanted" { no_to(id, "not now, ${std.sys.Env.var("MOCK_SECRET") ?? "nobody"}")?; return }
+                if s.crew[at].turn.is_empty() || text_at(p, "expectedTurnId") != s.crew[at].turn || s.crew[at].begins_at > 0 { no_to(id, "no active turn to steer")?; return }
+                s.crew[at].added.push((text_at(p, "clientUserMessageId"), text))
+                answer_to(id, "{\"turnId\":\"${s.crew[at].turn}\"}")?
+                return
+            }
             if !s.works || text_at(p, "expectedTurnId") != s.turn || text == "unwanted" { no_to(id, "no active turn to steer")?; return }
             s.added.push((text_at(p, "clientUserMessageId"), text))
             if when == "after" { note_held(); return }
@@ -200,7 +226,7 @@ priv fn CodexState.take(mut s: CodexState, line: str) needs { Needs } fails { st
         }
         "thread/compact/start" => if s.io.how == "old" { no_to(id, "Invalid request: unknown variant `thread/compact/start`")? } else { answer_to(id, "{}")?; s.compacts = true }
         "turn/interrupt" => { answer_to(id, "{}")?; if text_at(p, "turnId") == s.turn { s.stopped = true } else { s.stopped_turns.push(text_at(p, "turnId")) } }
-        "thread/read" => answer_to(id, "{\"thread\":{\"id\":${json_at(p, "threadId")},\"agentNickname\":${if text_at(p, "threadId") == "thr-one" { "\"Kepler\"" } else { "null" }},\"turns\":[]}}")?
+        "thread/read" => answer_to(id, "{\"thread\":{\"id\":${json_at(p, "threadId")},\"agentNickname\":${if text_at(p, "threadId") == "thr-one" { "\"Kepler\"" } else { "null" }},\"canAcceptDirectInput\":${match text_at(p, "threadId") { "thr-one" => "true", "thr-three" => "false", _ => "null" }},\"turns\":[]}}")?
         _ => if !id.is_empty() { no_to(id, "unknown method")? }
     }
 }
@@ -304,12 +330,69 @@ priv fn CodexState.act_as(mut s: CodexState, thread: str, turn: str) -> (str, st
 
 /// A call that gives work to the subagent `thread`, which begins with it.
 priv fn CodexState.hire(mut s: CodexState, thread: str, turn: str, task: str) needs { Needs } fails { std.sys.IoError } {
+    s.call_for(thread, task)?
+    s.begin_as(thread, turn)?
+}
+
+priv fn CodexState.call_for(mut s: CodexState, thread: str, task: str) needs { Needs } fails { std.sys.IoError } {
     let id = s.item()
     let own = quoted(s.thread)
     for (method, status, more) in [("item/started", "inProgress", "[]"), ("item/completed", "completed", "[\"$thread\"]")] { s.tell(method, "\"item\":{\"type\":\"collabAgentToolCall\",\"id\":\"$id\",\"tool\":\"spawnAgent\",\"status\":\"$status\",\"senderThreadId\":$own,\"receiverThreadIds\":$more,\"prompt\":${quoted(task)}}")? }
+}
+
+priv fn CodexState.begin_as(mut s: CodexState, thread: str, turn: str) needs { Needs } fails { std.sys.IoError } {
     let (a, b) = s.act_as(thread, turn)
     s.tell("turn/started", "\"turn\":{\"id\":\"$turn\",\"status\":\"inProgress\",\"items\":[]}")?
     let _ = s.act_as(a, b)
+}
+
+priv fn CodexState.begin_mate(mut s: CodexState, at: u64) needs { Needs } fails { std.sys.IoError } {
+    s.crew[at].begins_at = 0
+    let (thread, turn) = (s.crew[at].thread.clone(), s.crew[at].turn.clone())
+    s.begin_as(thread, turn)?
+}
+
+/// Has subagents work until each got a message, or was stopped. The main conversation takes messages meanwhile.
+priv fn CodexState.lead(mut s: CodexState, is_late: bool) needs { Needs } fails { std.sys.IoError } {
+    for (thread, task) in [("thr-one", "Look at it"), ("thr-two", "Change it"), ("thr-three", "Keep quiet")] {
+        s.call_for(thread, task)?
+        s.crew.push(CodexMate { thread: thread.clone(), turn: "$thread-1", begins_at: if is_late && thread == "thr-one" { std.sys.Clock.now() + 1000000000 } else { 0 } })
+        if s.crew[s.crew.len() - 1].begins_at == 0 { s.begin_mate(s.crew.len() - 1)? }
+    }
+    s.text("They are at work.")?
+    s.end_turn("completed", "null")?
+    s.works = false
+    while !s.io.ended {
+        s.pause(20)?
+        for (request, client, text) in std.mem.take(mut s.more) {
+            s.turns += 1
+            s.turn = "turn-${s.turns}"
+            for l in mut s.known { if l.thread == s.thread { l.turns.push((s.turn.clone(), text.clone())) } }
+            answer_to(request, "{\"turn\":{\"id\":\"${s.turn}\",\"status\":\"inProgress\",\"items\":[]}}")?
+            s.tell("turn/started", "\"turn\":{\"id\":\"${s.turn}\",\"status\":\"inProgress\",\"items\":[]}")?
+            s.user_message(client, text)?
+            s.text("You said: $text")?
+            s.end_turn("completed", "null")?
+        }
+        let others = s.crew.any({ m => m.thread != "thr-three" && !m.turn.is_empty() })
+        for at in 0..s.crew.len() {
+            if s.crew[at].begins_at > 0 { if std.sys.Clock.now() < s.crew[at].begins_at { continue }; s.begin_mate(at)? }
+            let turn = s.crew[at].turn.clone()
+            if turn.is_empty() { continue }
+            let own = s.act_as(s.crew[at].thread.clone(), turn)
+            let end = if s.stopped_turns.contains(turn) { "interrupted" } else if s.crew[at].thread == "thr-three" && !others { "completed" } else { "" }
+            for (client, text) in if end.is_empty() { std.mem.take(mut s.crew[at].added) } else { [] } {
+                if text == "never" { continue }
+                s.user_message(client, text)?
+                s.text("I was told: $text.")?
+                if !text.contains("go on") { end = "completed" }
+            }
+            if !end.is_empty() { s.end_turn(end, "null")?; s.crew[at].turn = "" }
+            let _ = s.act_as(own.0, own.1)
+        }
+        if s.crew.all({ m => m.turn.is_empty() }) { break }
+    }
+    s.crew.clear()
 }
 
 priv fn CodexState.end_turn(mut s: CodexState, status: str, error: str) needs { Needs } fails { std.sys.IoError } { s.tell("turn/completed", "\"turn\":{\"id\":\"${s.turn}\",\"status\":\"$status\",\"items\":[],\"error\":$error}")? }
@@ -410,6 +493,7 @@ priv fn CodexState.reply(mut s: CodexState, text: str) -> Option<str> needs { Ne
             for action in ["\"search\",\"query\":\"blood\",\"queries\":[\"blood\",\"blood ui\"]", "\"openPage\",\"url\":\"https://example.com/a\"", "\"findInPage\",\"url\":\"https://example.com/a\",\"pattern\":\"ui\""] { s.tell("item/completed", "\"item\":{\"type\":\"webSearch\",\"id\":\"${s.item()}\",\"query\":\"blood\",\"action\":{\"type\":$action}}")? }
             s.text("Found.")?
         }
+        "crew" => { s.lead(rest == "late")?; return .Some("over") }
         "team" | "long-team" => {
             s.hire("thr-one", "turn-one", "Look at it")?
             if how == "team" { s.hire("thr-two", "turn-two", "Change it")? }

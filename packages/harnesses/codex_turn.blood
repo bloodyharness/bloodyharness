@@ -70,13 +70,19 @@ struct Apart { lost: u64 = 0, all: bool = false, more: u64 = 0 }
 /// A subagent, which has a conversation of its own.
 priv struct CodexHelper {
     thread: str
-    /// Such as "Kepler". Codex tells it when it is asked, in the answer to `asked`.
+    /// Such as "Kepler". Codex tells it when it is asked, in the answer to `asked`, and also whether it is `deaf`.
     name: str = ""
     asked: u64 = 0
+    /// It takes no messages from us.
+    deaf: bool = false
+    /// The first call of this reply that gave it work, also when that is done. The user's messages to it name this call.
+    call: str = ""
     /// It has work since `since`, and `turn` once it has begun with it.
     works: bool = false
     since: u64 = 0
     turn: str = ""
+    /// The turn that ended last.
+    over: str = ""
     was_stopped: bool = false
     /// The card of the call that gave it the work, which stays open until it is done.
     card: str = ""
@@ -100,19 +106,26 @@ priv struct CodexOpen {
 
 /// What the user added, until the model has it.
 @derive(Eq)
-priv struct CodexAdded {
+struct CodexAdded {
     id: str
-    /// The number of our request.
-    request: u64
+    text: str
+    /// The conversation of the subagent that it is for. Empty for the main one.
+    to: str = ""
+    /// The number of our request. 0 while it waits for the subagent to begin with its work.
+    request: u64 = 0
+    /// When that was sent.
+    at: u64 = 0
+    /// The request began a turn, if none was running.
+    starts: bool = false
     /// Codex has it, and gives it to the model with its next step.
     accepted: bool = false
 }
 
-/// How long to wait for the answer about something added after the turn has ended.
+/// How long to wait for the answer about something added, once nothing else is waited for.
 priv const ADDED_NS: u64 = 2 * SECOND
 
 /// What is known of a turn.
-priv struct CodexTurn {
+struct CodexTurn {
     adding: Vec<CodexAdded> = []
     t: Turning = Turning {}
     asked: Vec<CodexOpen> = []
@@ -125,6 +138,10 @@ priv struct CodexTurn {
     turn: str = ""
     /// The user's side knows its ID.
     is_placed: bool = false
+    /// It was asked to stop.
+    was_stopped: bool = false
+    /// The turn that ended last.
+    over: str = ""
     /// How it ended. Its subagents may still be at work.
     end: Option<protocol.Finish> = .None
     usage: Option<protocol.Usage> = .None
@@ -269,7 +286,7 @@ priv fn Codex.meet(mut c: Codex, thread: str, name: str) -> Option<u64> fails { 
         c.helpers.push(CodexHelper { thread: thread.clone() })
     }
     if !name.is_empty() { c.helpers[i].name = name.clone() }
-    if c.helpers[i].name.is_empty() && c.helpers[i].asked == 0 {
+    if c.helpers[i].asked == 0 {
         c.helpers[i].asked = c.next_id
         c.next_id += 1
         c.send(codex_request(c.helpers[i].asked, "thread/read", codex_read_params(thread)))?
@@ -277,12 +294,17 @@ priv fn Codex.meet(mut c: Codex, thread: str, name: str) -> Option<u64> fails { 
     .Some(i)
 }
 
-priv fn Codex.name_helper(mut c: Codex, id: u64, result: str) { if c.helpers.find_index({ h => h.asked == id }) is .Some(i) && c.helpers[i].name.is_empty() { c.helpers[i].name = read_codex_name(result) } }
+priv fn Codex.name_helper(mut c: Codex, id: u64, result: str) {
+    let .Some(i) = c.helpers.find_index({ h => h.asked == id }) else { return }
+    if c.helpers[i].name.is_empty() { c.helpers[i].name = read_codex_name(result) }
+    c.helpers[i].deaf = !read_codex_hears(result)
+}
 
 /// The same during a turn. Its card gets the name too, which comes a moment after it.
 priv fn Codex.rename_helper(mut c: Codex, mut g: CodexTurn, id: u64, result: str, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
     c.name_helper(id, result)
     let .Some(i) = c.helpers.find_index({ h => h.asked == id }) else { return }
+    if c.helpers[i].deaf && !c.helpers[i].call.is_empty() { g.t.change(CallChange { id: c.helpers[i].call.clone(), hears: .Some(.Nothing) }, on_event)?; g.t.wait_until(now) }
     if c.helpers[i].card.is_empty() || c.helpers[i].name.is_empty() { return }
     let title = c.team_title(c.helpers[i].act, [CodexMember { thread: c.helpers[i].thread.clone() }], c.helpers[i].task)
     g.t.change(CallChange { id: c.helpers[i].card.clone(), title: .Some(title) }, on_event)?
@@ -316,6 +338,10 @@ priv fn Codex.show_team(mut c: Codex, mut g: CodexTurn, of: str, call: CallChang
         c.helpers[i].task = task.clone()
         if !c.helpers[i].works { c.helpers[i].works = true; c.helpers[i].since = now; c.helpers[i].turn = ""; c.helpers[i].said = "" }
     }
+    if (act == .Start || act == .Write) && !(call.state is .Some(.Failed)) && members.len() == 1 && first is .Some(i) {
+        if c.helpers[i].call.is_empty() { c.helpers[i].call = change.id.clone() }
+        if c.helpers[i].call == change.id { change.hears = .Some(if c.helpers[i].deaf { .Nothing } else { .Itself }) }
+    }
     change.title = .Some(c.team_title(act, members, task))
     c.show_call(mut g, change, now, on_event)?
 }
@@ -327,6 +353,10 @@ priv fn Codex.end_helper(mut c: Codex, mut g: CodexTurn, i: u64, status: str, me
     let turn = std.mem.replace(mut c.helpers[i].turn, "")
     c.helpers[i].works = false
     c.helpers[i].was_stopped = false
+    c.helpers[i].over = turn.clone()
+    // An older one doesn't say when it takes a message. One that it had taken is forgotten when it is stopped.
+    let has_all = status == "completed" || status.is_empty()
+    while g.adding.find_index({ a => a.accepted && a.to == c.helpers[i].thread }) is .Some(at) { g.settle(at, has_all, "The subagent ended before it got this", on_event) }
     let words = if status == "failed" && !message.trim().is_empty() { message.clone() } else if status == "interrupted" { "It was stopped.${if said.is_empty() { "" } else { "\n\n$said" }}" } else { said }
     // Work that no call gave it, as far as we saw.
     if card.is_empty() && words.is_empty() { return }
@@ -360,6 +390,97 @@ priv fn Codex.hear_helper(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNe
     }
     true
 }
+
+// ----------------------------------------------------- what the user adds
+
+/// Takes in what the user gives to the running turn. Answers follow for each: see [[CodexTurn.settle]].
+priv fn Codex.add(mut c: Codex, mut g: CodexTurn, thread: str, new: protocol.ForTurn, compacts: bool, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let to = ""
+    if !new.to.is_empty() {
+        let .Some(i) = c.helpers.find_index({ h => h.call == new.to }) else { g.refuse(new, "This subagent can't get messages", on_event); return }
+        if c.helpers[i].deaf { g.refuse(new, "This subagent takes messages only from Codex itself", on_event); return }
+        to = c.helpers[i].thread.clone()
+    } else if compacts { g.refuse(new, "It shortens the conversation", on_event); return }
+    g.adding.push(CodexAdded { id: new.id.clone(), text: new.text.clone(), to, at: now })
+    c.hand_on(mut g, g.adding.len() - 1, thread, now)?
+}
+
+/// Sends it to whom it is for, unless that is a subagent that is about to begin with its work.
+priv fn Codex.hand_on(mut c: Codex, mut g: CodexTurn, at: u64, thread: str, now: u64) fails { Trouble } {
+    let to = g.adding[at].to.clone()
+    if to.is_empty() { c.put_to(mut g, at, thread, if g.end.is_none() { g.turn.clone() } else { "" }, now)?; return }
+    let .Some(i) = c.helper(to) else { return }
+    if c.helpers[i].works && c.helpers[i].turn.is_empty() && now < c.helpers[i].since + BEGIN_NS { return }
+    c.put_to(mut g, at, to, if c.helpers[i].works { c.helpers[i].turn.clone() } else { "" }, now)?
+}
+
+/// Adds it to `turn` of the conversation `of`, or begins one with it. That is a part of this reply too.
+priv fn Codex.put_to(mut c: Codex, mut g: CodexTurn, at: u64, of: str, turn: str, now: u64) fails { Trouble } {
+    let number = c.next_id
+    c.next_id += 1
+    let (id, text) = (g.adding[at].id.clone(), g.adding[at].text.clone())
+    g.adding[at].request = number
+    g.adding[at].at = now
+    g.adding[at].starts = turn.is_empty()
+    if !turn.is_empty() { c.send(codex_request(number, "turn/steer", codex_steer_params(of, turn, id, text)))?; return }
+    if c.helper(of) is .Some(i) && !c.helpers[i].works { c.helpers[i].works = true; c.helpers[i].since = now; c.helpers[i].turn = ""; c.helpers[i].said = ""; c.helpers[i].was_stopped = false }
+    c.send(codex_request(number, "turn/start", codex_more_params(of, id, text)))?
+}
+
+/// The answer to the request for the one at `at`.
+priv fn Codex.hear_added(mut c: Codex, mut g: CodexTurn, at: u64, line: CodexLine, thread: str, can_retry: bool, now: u64, on_event: |protocol.HarnessEvent| -> ()) fails { Trouble } {
+    let (to, starts) = (g.adding[at].to.clone(), g.adding[at].starts)
+    if line is .Refusal { message, .. } {
+        // It had just ended with its work.
+        if !starts && !to.is_empty() && can_retry && message.contains("active turn") { c.put_to(mut g, at, to, "", now)?; return }
+        // So nobody waits for work that never begins.
+        if starts && c.helper(to) is .Some(i) && c.helpers[i].turn.is_empty() { c.helpers[i].works = !c.helpers[i].card.is_empty(); c.helpers[i].since = 0 }
+        g.settle(at, false, one_line(masked(message, c.secrets)), on_event)
+        return
+    }
+    g.adding[at].accepted = true
+    let .Answer { result, .. } = line else { return }
+    if !starts { return }
+    // From now on it can be stopped.
+    let turn = read_codex_turn(result)
+    if turn.is_empty() { return }
+    if to.is_empty() { if turn != g.turn && turn != g.over { c.go_on(mut g, thread, turn, false, on_event) } }
+    else if c.helper(to) is .Some(i) && turn != c.helpers[i].turn && turn != c.helpers[i].over { c.helpers[i].works = true; c.helpers[i].turn = turn; c.helpers[i].since = now; c.helpers[i].was_stopped = false }
+}
+
+/// Another turn of the main conversation belongs to this reply.
+priv fn Codex.go_on(mut c: Codex, mut g: CodexTurn, thread: str, turn: str, compacts: bool, on_event: |protocol.HarnessEvent| -> ()) {
+    g.end = .None
+    g.turn = turn.clone()
+    g.was_stopped = false
+    g.is_placed = compacts
+    c.place(mut g, thread, on_event)
+}
+
+/// Says what became of the one at `at`. `why` it wasn't taken may be empty.
+priv fn CodexTurn.settle(mut g: CodexTurn, at: u64, is_taken: bool, why: str, on_event: |protocol.HarnessEvent| -> ()) {
+    let .Some(a) = g.adding.try_remove(at) else { return }
+    if !is_taken { g.refuse(protocol.ForTurn { id: a.id.clone(), text: "", to: a.to.clone() }, why, on_event); return }
+    g.t.tell_changes(on_event)
+    g.t.message = .None
+    on_event(.Added { id: a.id.clone() })
+}
+
+priv fn CodexTurn.refuse(mut g: CodexTurn, new: protocol.ForTurn, why: str, on_event: |protocol.HarnessEvent| -> ()) {
+    // One for a subagent is shown at this place of the reply, and one for the harness goes back into the queue.
+    if !new.to.is_empty() { g.t.tell_changes(on_event); g.t.message = .None }
+    on_event(.NotAdded { id: new.id.clone(), why: if why.is_empty() { .None } else { .Some(why.clone()) } })
+}
+
+/// Leaves nothing without an answer when the reply ends, also what came too late. `is_whole` when it wasn't stopped.
+fn CodexTurn.settle_all(mut g: CodexTurn, is_whole: bool, adds: |u64| -> Vec<protocol.ForTurn>, on_event: |protocol.HarnessEvent| -> ()) {
+    // One that it had taken is forgotten with a stop.
+    while !g.adding.is_empty() { let is_taken = is_whole && g.adding[0].accepted; g.settle(0, is_taken, "", on_event) }
+    for new in adds(0) { g.refuse(new, "", on_event) }
+}
+
+/// Whether a turn may have begun that we don't know yet, so that it can't be stopped.
+priv fn CodexTurn.is_beginning(g: CodexTurn) -> bool { g.adding.any({ a => a.starts && a.request > 0 && !a.accepted }) }
 
 /// Remembers how an MCP server started.
 priv fn Codex.note_server(mut c: Codex, name: str, trouble: str) {
@@ -635,12 +756,13 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     }
     c.loose.open = Set.new()
     c.loose.spoke = false
-    for h in mut c.helpers { h.card = ""; h.works = false; h.turn = "" }
+    for h in mut c.helpers { h.card = ""; h.call = ""; h.works = false; h.turn = "" }
     let rights = c.set_up(turn)?
     let .Some(CodexThread { id: thread, .. }) = c.thread.clone() else { fail .Broken { message: "It has no conversation" } }
     on_event(c.offers())
     if c.context is .Some(context) { on_event(.Context { context }) }
     let g = CodexTurn {}
+    errdefer g.settle_all(false, adds, on_event)
     c.tell_servers(mut g, std.sys.Clock.now(), on_event)?
     // A compaction has no reply that could show it.
     if !turn.compacts { c.tell_apart(mut g, std.sys.Clock.now(), on_event)? }
@@ -657,7 +779,6 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
     let noted_at = quiet_since
     let stopping: Option<u64> = .None
     let ended_at = quiet_since
-    let has_asked_to_stop = false
     let finish: protocol.Finish = loop {
         let now = std.sys.Clock.now()
         if stopping.is_none() && is_stopped(cancel) {
@@ -667,15 +788,17 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         }
         // It can only be stopped once we know which turn it is.
         if stopping.is_some() {
-            if !has_asked_to_stop && !g.turn.is_empty() && g.end.is_none() { has_asked_to_stop = true; c.interrupt(thread, g.turn)? }
+            if !g.was_stopped && !g.turn.is_empty() && g.end.is_none() { g.was_stopped = true; c.interrupt(thread, g.turn)? }
             // Its subagents would go on.
             for i in 0..c.helpers.len() { if c.helpers[i].works && !c.helpers[i].turn.is_empty() && !c.helpers[i].was_stopped { c.helpers[i].was_stopped = true; c.interrupt(c.helpers[i].thread, c.helpers[i].turn)? } }
         }
+        // Their subagents have begun by now, or won't.
+        if stopping.is_none() { for at in 0..g.adding.len() { if g.adding[at].request == 0 { c.hand_on(mut g, at, thread, now)? } } }
         if g.end is .Some(end) {
             // One that never began can't be told to stop.
             // An item that is still open may be a command, but not while it compacts.
-            if stopping.is_some() && !c.helpers.any({ h => h.works && !h.turn.is_empty() }) { c.is_spent = (!g.open.is_empty() && !turn.compacts) || c.helpers.any({ h => h.works }); break .Cancelled }
-            if stopping.is_none() && !c.is_helped(now) && (g.adding.all({ a => a.accepted }) || now > ended_at + ADDED_NS) { for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
+            if stopping.is_some() && !g.is_beginning() && !c.helpers.any({ h => h.works && !h.turn.is_empty() }) { c.is_spent = (!g.open.is_empty() && !turn.compacts) || c.helpers.any({ h => h.works }); break .Cancelled }
+            if stopping.is_none() && !c.is_helped(now) && g.adding.all({ a => a.accepted || now > std.num.max(ended_at, a.at) + ADDED_NS }) { if g.is_beginning() { c.is_spent = true }; for i in 0..c.helpers.len() { if c.helpers[i].works { c.end_helper(mut g, i, "", "", now, on_event)? } }; break end }
         }
         if stopping is .Some(at) && now > at + STOP_NS { fail .Broken { message: "It went on after it was stopped" } }
         for (question, choice) in if stopping.is_none() { answers(0) } else { [] } {
@@ -685,16 +808,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
             c.answer(mut g, q, decided, now, on_event)?
             quiet_since = now
         }
-        for protocol.ForTurn { id, text, to } in if stopping.is_none() && !g.turn.is_empty() { adds(0) } else { [] } {
-            if !to.is_empty() { on_event(.NotAdded { id: id.clone(), why: .Some("Its subagents can't get messages yet") }); continue }
-            // While it compacts, or when only its subagents work on, nobody is there to take it.
-            if turn.compacts || g.end.is_some() { on_event(.NotAdded { id: id.clone(), why: .Some("It only waits for its subagents") }); continue }
-            let number = c.next_id
-            c.next_id += 1
-            g.adding.push(CodexAdded { id: id.clone(), request: number })
-            c.send(codex_request(number, "turn/steer", codex_steer_params(thread, g.turn, id, text)))?
-            quiet_since = now
-        }
+        for new in if stopping.is_none() && !g.turn.is_empty() { adds(0) } else { [] } { c.add(mut g, thread, new, turn.compacts, now, on_event)?; quiet_since = now }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let got = c.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
@@ -705,7 +819,7 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
         quiet_since = now
         let answered = match line { .Answer { id: i, .. } => i, .Refusal { id: i, .. } => i, _ => 0 }
         if answered > 0 && g.adding.find_index({ a => a.request == answered }) is .Some(at) {
-            if line is .Refusal { message, .. } { if g.adding.try_remove(at) is .Some(a) { on_event(.NotAdded { id: a.id.clone(), why: .Some(one_line(masked(message, c.secrets))) }) } } else { g.adding[at].accepted = true }
+            c.hear_added(mut g, at, line, thread, stopping.is_none(), now, on_event)?
             continue
         }
         match line {
@@ -738,19 +852,19 @@ priv fn Codex.run(mut c: Codex, turn: protocol.HarnessTurn, cancel: std.tasks.Ca
                     if status == "failed" && stopping.is_none() { c.is_spent = c.is_helped(now); g.t.tell_changes(on_event); fail codex_trouble(message, reason) }
                     // What its subagents do still belongs to this reply.
                     ended_at = now
+                    g.over = g.turn.clone()
                     g.end = .Some(if status == "interrupted" { .Cancelled } else { .Complete })
                     continue
                 }
                 // It went on by itself.
-                if news is .Begins { turn: next } && of == thread && g.end.is_some() { g.end = .None; g.turn = next.clone(); has_asked_to_stop = false; g.is_placed = turn.compacts; c.place(mut g, thread, on_event) }
+                if news is .Begins { turn: next } && of == thread && g.end.is_some() { c.go_on(mut g, thread, next, turn.compacts, on_event) }
                 if stopping.is_none() { c.pass_on(mut g, of, news, now, on_event)? } else if news is .Usage { .. } { c.count_usage(mut g, of, news) } else if news is .Delivered { .. } { c.pass_on(mut g, of, news, now, on_event)? }
             }
             .Other | .Nonsense => ()
         }
     }
     g.t.tell_changes(on_event)
-    // One that it had taken is forgotten with a stop.
-    for a in g.adding { on_event(if a.accepted && finish == .Complete { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone() } }) }
+    g.settle_all(finish == .Complete, adds, on_event)
     c.note_others(note)
     protocol.HarnessEnding { finish, usage: g.usage }
 }
@@ -895,12 +1009,7 @@ priv fn Codex.pass_on(mut c: Codex, mut g: CodexTurn, of: str, news: CodexNews, 
         .Team { call, act, members } => { if ours { c.begin(of, on_event) }; c.show_team(mut g, of, call, act, members, now, on_event)? }
         .Server { name, trouble } => if ours { c.note_server(name, trouble); c.tell_servers(mut g, now, on_event)? }
         .Plan { steps } => if ours { g.t.plan = .Some(steps.clone()); g.t.wait_until(now) }
-        .Delivered { id } => if ours && g.adding.find_index({ a => a.id == id }) is .Some(i) {
-            let _ = g.adding.try_remove(i)
-            g.t.tell_changes(on_event)
-            g.t.message = .None
-            on_event(.Added { id: id.clone() })
-        }
+        .Delivered { id } => if g.adding.find_index({ a => a.id == id && (a.to == of || (ours && a.to.is_empty())) }) is .Some(i) { g.settle(i, true, "", on_event) }
         .Settled { request } => if g.t.questions.find_index({ q => q.request == request }) is .Some(i) && g.t.questions.try_remove(i) is .Some(q) { g.t.withdraw(q, on_event) }
         _ => ()
     }
