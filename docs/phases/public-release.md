@@ -84,7 +84,7 @@ The app is signed "ad hoc", which costs nothing. What that means:
 
 1. The fault in Codex
 2. The user creates the repository. History scan, `SECURITY.md` and the other files, pictures
-3. The first run of the workflow. Actions that check every change
+3. The first run of the workflow. `check.yml` checks every change on Linux: written on 2026-12-31, and not run on GitHub yet
 4. `0.1.0` on GitHub, then the AUR package that points to it
 5. Reports from Ubuntu, `.deb`, then Snap
 
