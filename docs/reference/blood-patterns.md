@@ -122,6 +122,9 @@ Use `std.sys.spawn_io` with `detached: true` and all streams `.Null`, then `std.
 - `v.on_key` belongs to the last closed node, so call it right after the control.
 - `v.measure_text` gives a stand-in width until the real one is known. `packages/app/fonts.blood` recognises it by its value, so check that after upgrading Blood.
 - Never wait for a real width before doing something: many code fonts are exactly as wide as the stand-in, and `ui` then draws no second time. Use the first width and correct it when it changes.
+- A click handler doesn't know where its control is. Keep the control's ID in the state, and let the platform answer with `Scene.rect_of` after the turn, before the next frame (`place_menu` in `packages/desktop/desktop.blood`). `on_input` gives a rectangle too, but not for a screen reader's press.
+- A `v.list` cuts off what reaches out of it, overlays too. Draw a tip for something in a list beside the list, as `draw_message_tip` does.
+- `ui`'s `Drift.Breathe` draws at the display's full rate. For a slow pulse, compute it from `now_ms` in the draws that `Tick` causes anyway (`pulse` in `packages/app/draw_sidebar.blood`).
 - `text_box` ignores a background colour. Wrap it in a stack.
 - In tests, `Scene.step_with` doesn't draw again after a direct change of state unless you call `scene.invalidate()`.
 - `Win.tick` in our app tests handles the turn with a draw that has a cache of its own. If nothing changed after that, the window's cache learns nothing, and messages that follow from drawing (`Cache.take_msgs`) never come. Call `w.pass(mut a, 0)` after it.
