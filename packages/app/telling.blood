@@ -1,0 +1,239 @@
+/// Messages to the subagents of a harness, written at the card of the call that started each.
+///
+/// They have nothing to do with the message box and its queue. The server gives one to the running reply, and the
+/// reply has it as a part of its own once the subagent has it, or can't get it any more: `Added` in
+/// [[protocol.PartBody]]. Until then the card says that it is on its way.
+namespace app
+
+/// A message to a subagent, with the ID that we made for it. With the same ID, the server takes it only once.
+@derive(Eq, Show)
+pub struct SubMessage { pub text: str, pub own: str }
+
+/// What the user writes to one subagent. It stays when they look at another thread.
+pub struct Telling {
+    thread_id: str
+    pub open: bool = false
+    pub field: ui.TextField = ui.TextField {}
+    /// What was sent and has no answer yet. Its text stays in the field until then.
+    pub asking: Option<SubMessage> = .None
+    /// The connection dropped, so we don't know whether that arrived.
+    unsure: bool = false
+    /// What the server took, until the reply says what came of it.
+    pub sent: Vec<SubMessage> = []
+    /// What didn't arrive, as far as we know. Sent again, it keeps its ID.
+    back: Option<SubMessage> = .None
+    /// Why it wasn't sent.
+    pub problem: str = ""
+    /// Where the conversation was held for the field, if it followed the reply before.
+    held: Option<Scroll> = .None
+}
+
+pub enum TellAct {
+    /// `pin` holds the conversation where it is, so that the reply doesn't push the field out of sight.
+    Open { pin: Scroll }
+    Type { change: ui.FieldChange }
+    Send
+    Close
+}
+
+priv const LOST_TELL: str = "The connection was lost before the server answered. If you send it again, it still arrives only once."
+
+/// The field shows. Words in it aren't thrown away when the subagent can't get them any more.
+fn Telling.shows_field(t: Telling, hears: protocol.Hears) -> bool { t.open && (hears != protocol.Hears.Nothing || !t.field.value.trim().is_empty()) }
+
+/// How the subagent that this call started is called: the line of its card, without the "Start" before it.
+fn subagent_name(w: CallWords) -> str {
+    let all = if w.title.is_empty() { w.subject.clone() } else { w.title.clone() }
+    let name = if all.starts_with("Start ") { all[6..all.len()].trim() } else { all }
+    if name.is_empty() { "the subagent" } else { one_line(name, 80) }
+}
+
+/// The field of a card in message `index`, for `cmds.focus`.
+pub fn tell_field_id(index: u64, id: str) -> ui.Id {
+    ui.key("window").child("page").child("main").child("chat").child("view").child("scroller").child("messages").index(index).child("message").child("text").child("card $id").child("box").child("face").child("item telling").child("telling").child("text")
+}
+
+/// The message with the call, and how its subagent gets messages right now.
+priv fn State.hearer(s: State, id: str) -> Option<(u64, protocol.Hears)> {
+    let .Some(t) = s.thread else { return .None }
+    let .Some((i, k)) = find_call(t, id) else { return .None }
+    let .ToolCall { tool, arguments, .. } = t.messages[i].parts[k].body else { return .None }
+    let hears = if s.can(protocol.CAN_TELL_SUBAGENTS) && t.messages[i].status == protocol.MessageStatus.Streaming && tool == protocol.HARNESS_TOOL { protocol.harness_call(arguments).hears } else { protocol.Hears.Nothing }
+    .Some((i, hears))
+}
+
+pub fn State.tell(mut s: State, id: str, move act: TellAct, mut cmds: ui.Cmds<Msg>) needs { protocol.Harness } {
+    match move act {
+        .Open { pin } => {
+            let .Some((index, hears)) = s.hearer(id) else { return }
+            if hears == .Nothing { return }
+            let thread_id = s.open.clone() ?? return
+            if !s.cards.tells.contains(id) { s.cards.tells.insert(id.clone(), Telling { thread_id }) }
+            let held: Option<Scroll> = if s.scroll is .Follow { .Some(pin) } else { .None }
+            let _ = s.cards.tells.modify(id, { mut t => t.open = true; t.held = held })
+            s.scroll = pin
+            cmds.focus(tell_field_id(index, id))
+        }
+        .Type { change } => {
+            let _ = s.cards.tells.modify(id, { mut t =>
+                let before = t.field.value.clone()
+                let _ = t.field.apply_change(change)
+                if t.field.value != before { t.problem = "" }
+            })
+        }
+        .Send => s.send_tell(id)
+        .Close => {
+            let _ = s.cards.tells.modify(id, { mut t => t.open = false; t.problem = "" })
+            s.follow_again(id)
+            s.follow_tells(false)
+            cmds.focus(composer_id())
+        }
+    }
+}
+
+priv fn State.send_tell(mut s: State, id: str) needs { protocol.Harness } {
+    let .Some(t) = s.cards.tells.get_view_str(id) else { return }
+    let text = t.field.value.trim()
+    if text.is_empty() || t.asking.is_some() { return }
+    let hears = if s.hearer(id) is .Some((_, h)) { h } else { protocol.Hears.Nothing }
+    // The field says so already.
+    if hears == .Nothing { return }
+    let thread_id = t.thread_id.clone()
+    let known = t.back.clone()
+    if !(s.connection is .Connected) { let _ = s.cards.tells.modify(id, { mut t => t.problem = "Not connected to the server" }); return }
+    let own = if known is .Some(b) && b.text == text { b.own.clone() } else { s.new_name() }
+    let _ = s.ask(.TellSubagent { thread_id, call_id: id.clone(), text: text.clone(), id: own.clone() }, .Tell { call_id: id.clone(), own: own.clone() })
+    let _ = s.cards.tells.modify(id, { mut t => t.asking = .Some(SubMessage { text: text.clone(), own: own.clone() }); t.unsure = false; t.back = .None; t.problem = "" })
+}
+
+/// Takes what arrived out of the field, and closes it if nothing was typed since.
+priv fn Telling.let_go(mut t: Telling, m: SubMessage) {
+    if t.field.value.trim() != m.text { return }
+    t.field = ui.TextField {}
+    t.open = false
+    t.problem = ""
+}
+
+/// Follows the reply again after the field closed, unless the user has scrolled since.
+priv fn State.follow_again(mut s: State, id: str) {
+    let held: Option<Scroll> = if s.cards.tells.get_view_str(id) is .Some(t) && !t.open { t.held } else { .None }
+    if held.is_some() && held == .Some(s.scroll) { s.scroll = .Follow }
+    let _ = s.cards.tells.modify(id, { mut t => if !t.open { t.held = .None } })
+}
+
+/// The server took it. What comes of it follows in the reply, or was there already.
+fn State.tell_taken(mut s: State, id: str, own: str) {
+    let _ = s.cards.tells.modify(id, { mut t =>
+        if t.asking is .Some(m) && m.own == own {
+            let sent = m.clone()
+            t.asking = .None
+            t.let_go(sent)
+            t.sent.push(sent)
+        }
+    })
+    s.follow_again(id)
+    s.follow_tells(false)
+}
+
+/// It keeps its text in the field. The user may have gone to another thread since.
+fn State.tell_refused(mut s: State, id: str, own: str, why: str) {
+    let .Some(t) = s.cards.tells.get_view_str(id) else { return }
+    if !(t.asking is .Some(m) && m.own == own) { return }
+    let elsewhere = s.open != Option.Some(t.thread_id.clone())
+    let _ = s.cards.tells.modify(id, { mut t => t.back = std.mem.take(mut t.asking); t.open = true; t.problem = why.clone() })
+    if elsewhere { s.notice = .Some("Your message to a subagent wasn't sent: $why") }
+}
+
+/// Looks in the open thread for what came of messages to its subagents. `fetched` says that it was just loaded, so
+/// what we don't find there and had no answer for hasn't arrived.
+fn State.follow_tells(mut s: State, fetched: bool) {
+    if s.cards.tells.is_empty() { return }
+    let .Some(t) = s.thread else { return }
+    let thread_id = t.id.clone()
+    let arrived: Set<str> = Set.new()
+    for m in t.messages { for p in m.parts { if p.body is .Added { id, to, .. } && !to.is_empty() { let _ = arrived.insert(id.clone()) } } }
+    let runs = !t.messages.is_empty() && t.messages[t.messages.len() - 1].status == protocol.MessageStatus.Streaming
+    let ids: Vec<str> = []
+    s.cards.tells.for_each({ id, x => if x.thread_id == thread_id { ids.push(id.clone()) } })
+    for id in ids {
+        let can = s.hearer(id) is .Some((_, h)) && h != .Nothing
+        let _ = s.cards.tells.modify(id, { mut x =>
+            x.sent.retain({ m => !arrived.contains(m.own) })
+            for m in [x.asking.clone(), x.back.clone()] { if m is .Some(m) && arrived.contains(m.own) { x.let_go(m) } }
+            if x.asking is .Some(m) && arrived.contains(m.own) { x.asking = .None }
+            if x.back is .Some(m) && arrived.contains(m.own) { x.back = .None }
+            if fetched && x.unsure && x.asking.is_some() { x.back = std.mem.take(mut x.asking); x.open = true; x.problem = LOST_TELL.clone() }
+            if x.asking.is_none() { x.unsure = false }
+            // The server says of each what came of it before it ends the reply, unless it was ended itself.
+            if !runs && !x.sent.is_empty() {
+                let words = [m.text.clone() for m in x.sent]
+                if !x.field.value.trim().is_empty() { words.push(x.field.value.trim()) }
+                x.field.set(std.text.join(words, " "))
+                x.sent = []
+                x.open = true
+                x.problem = "The reply ended before the subagent got it."
+            }
+            if !can && x.asking.is_none() && x.field.value.trim().is_empty() { x.open = false }
+        })
+        s.follow_again(id)
+        if s.cards.tells.get_view_str(id) is .Some(x) && !x.open && x.asking.is_none() && x.sent.is_empty() && (!can || x.field.value.is_empty()) { let _ = s.cards.tells.remove(id) }
+    }
+}
+
+// ------------------------------------------------------------------- on a card
+
+/// What a card shows below its line about messages to its subagent.
+fn Builder.telling(mut f: Builder, t: Telling, b: Segment, mut fonts: Fonts) {
+    let from = f.items.len()
+    if t.shows_field(b.hears) {
+        let name = subagent_name(b.words)
+        f.words(match b.hears { .Itself => "This goes to $name.", .ThroughMain => "The main agent passes this on to $name.", .Nothing => "This subagent can't get messages any more, so this stays unsent." }, .Small, .Muted, mut fonts)
+        f.items.push(FaceItem { kind: .Telling, height: fonts.sizes.room(32.0) + GAP })
+        if t.asking.is_some() { f.words("Being sent…", .Small, .Muted, mut fonts) }
+        else if !t.problem.is_empty() { f.words(t.problem, .Small, .Danger, mut fonts) }
+    } else if t.asking is .Some(m) { f.words("Being sent: “${one_line(m.text, 160)}”", .Small, .Muted, mut fonts) }
+    for m in t.sent { f.words("Being sent: “${one_line(m.text, 160)}”", .Small, .Muted, mut fonts) }
+    // They come and go while something below them has the keyboard, which goes by the names.
+    for i in from..f.items.len() { f.items[i].name = if f.items[i].kind is .Telling { "item telling" } else { "told $i" } }
+}
+
+/// What opens the field, at the right end of a card's line.
+fn draw_tell_button(at: Spot, b: Segment, look: Look, mut v: ui.View<Msg>) {
+    // The field comes below the line, and "Jump to latest" may lie over the last bit of the view.
+    let end = b.y + card_height(look.sizes) + look.room(32.0) + look.small.line_h * 2.0 + 70.0
+    let pin = if at.pin is .At { message, offset } { Scroll.At { message, offset: offset + std.num.max(end - at.shown.to, 0.0) } } else { at.pin }
+    quiet_button(mut v, "message", "Message", look, .Card { id: b.id.clone(), act: .Tell { act: .Open { pin } } })
+    v.describe(0, "Message to ${subagent_name(b.words)}")
+}
+fn tell_button_width(look: Look) -> f32 { look.small.width("Message") + 24.0 }
+
+/// Enter sends it, and Escape closes the field.
+fn draw_telling(b: Segment, t: Telling, look: Look, mut v: ui.View<Msg>) {
+    v.row("telling", ui.Box { h: .Fixed { pt: look.room(32.0) }, gap: 8.0, align: .Center }) { mut v =>
+        let style = v.style(ui.Style { font: look.small.font, color: .Some(look.ink(t.field.value)), caret_ink: .Some(look.c.text), bg: .Some(look.c.bg), border_w: 1.0, border: .Some(look.c.border), radius: 6.0, pad: ui.Insets.xy(9.0, 5.0) })
+        v.text_field("text", "Your message", t.field, ui.FieldSpec { h: .Fixed { pt: look.room(28.0) }, style }, |move change| .Card { id: b.id.clone(), act: .Tell { act: .Type { change: move change } } })
+        v.on_key(.Enter, ui.Mods {}, .Card { id: b.id.clone(), act: .Tell { act: .Send } })
+        v.on_key(.Escape, ui.Mods {}, .Card { id: b.id.clone(), act: .Tell { act: .Close } })
+        primary_button(mut v, "send", "Send", b.hears != .Nothing && t.asking.is_none() && !t.field.value.trim().is_empty(), look, .Card { id: b.id.clone(), act: .Tell { act: .Send } })
+    }
+}
+
+// ---------------------------------------------------------------- in the reply
+
+/// Says in the bubble of an `Added` for a subagent whom it was for, and why it never got there.
+fn Segment.lay_out_told(mut b: Segment, m: protocol.Message, to: str, why: Option<str>, most: f32, mut fonts: Fonts) {
+    b.over = Sheet {}
+    b.under = Sheet {}
+    b.told_width = 0.0
+    if to.is_empty() { return }
+    for p in m.parts {
+        let .ToolCall { id, tool, arguments, .. } = p.body else { continue }
+        if id != to { continue }
+        let mark = std.hash.wyhash(std.bytes.of_str(arguments), 0)
+        if b.words.tool.is_empty() || b.arguments_mark != mark { b.words = CallWords.of(tool, arguments); b.arguments_mark = mark }
+    }
+    let line_h = fonts.sizes.line_h(.Small)
+    b.over = plain_sheet("To ${subagent_name(b.words)}", .Small, .Muted, line_h, most, mut fonts)
+    if why is .Some(w) { b.under = plain_sheet(if w.trim().is_empty() { "This didn't get there." } else { "This didn't get there: ${told(w.trim(), 400)}" }, .Small, .Normal, line_h, most, mut fonts) }
+    for sheet in [b.over.clone(), b.under.clone()] { for l in sheet.lines { for r in l.runs { b.told_width = std.num.max(b.told_width, text_width(r.text, r.font, mut fonts)) } } }
+}
