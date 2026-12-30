@@ -333,6 +333,7 @@ An entry with an API key is the safe choice where this matters.
 
 The user makes or connects a repository on the persistent agent's page. From then on the server runs the system's `git` in the persistent agent's folder, with the user's own login. We store no key.
 
+- **In a folder that is a part of another repository** the page says which one, and offers a separate repository in the persistent agent's folder. It is never made without that choice. The repository around it isn't changed: files that it already keeps stay in it too, and if it keeps none of them, it sees the folder as a repository within it.
 - **After a reply** it commits what changed. What the user has prepared for a commit of their own stays as it is.
 - **Before a reply and after a commit** it fetches and pushes, if the user turned that on. The page says where to, and warns that memory can hold private things. It fetches at most every 5 minutes, and takes what is new only if nothing contradicts it. Nothing is ever merged or overwritten.
 - **Never committed:** files whose name means a secret, files over 20 MB, and repositories in the folder. The page names them.
