@@ -23,7 +23,6 @@
 
 ## Later
 
-- **A way to search Settings** ([first look](phases/first-look.md), item 15). The pages are many and a setting seen once is hard to find again. A search field that finds the lines of all pages, and the palette (Ctrl+K) could offer them too. Not in the first look's hashes.
 
 ## Tried by the user
 

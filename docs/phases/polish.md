@@ -33,7 +33,7 @@ Each is built on a branch of its own: `polish/subagents`, `polish/box`, `polish/
 - **After a crash:** commands carry a mark, so nothing that they started stays behind.
 - **A machine that isn't connected:** see [one list](one-list.md). Its line has its name, its state and what to do. It comes after 10 seconds without a connection. One that the user disconnected has none.
 - **An app from a checkout** had no servers for other machines, so nothing could be installed there. `scripts/install-dev.sh` builds and brings them now.
-- **The menu in text fields:** Cut, Copy, Paste and Select all, by right-click or Shift+F10. Notes and answers on cards have none yet.
+- **The menu in text fields:** Cut, Copy, Paste and Select all, by right-click or Shift+F10. Notes and answers on cards have it too.
 - **Choosing files on Linux** goes through `zenity` or `kdialog`. Without either there is no button. Tried with stand-ins only.
 - **The queue** goes on beside what a harness leaves in the background, and into a reply of which only subagents still work. Before, the next message always asked whether to end the background work, and a no paused the queue. See [Claude Code](harnesses.md).
 - **Motion:** menus, dialogs, the palette and tips fade in for 0.12 s, switches slide, and closing is immediate.

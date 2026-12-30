@@ -18,14 +18,13 @@ The numbers are kept as the names the hashes use. Hash one (1, 5, 6, 8, 10–14,
    - What the server keeps and what this computer keeps come together on one page. A page needs to say which of its settings are only for this computer, and "For: NAME" above it counts for the others.
    - `page_elsewhere` says which page another machine shows. `Go { to: .Alerts }` and the "Change…" lines of General need new places.
    - Two other changes need their place: what a project brings for harnesses goes with the harnesses and the permissions, and MCP servers are a line on Tools.
-15. **Seven tabs, and nothing to search.** A setting that one has seen once is hard to find again. **Later**, noted in `docs/next.md`.
-    *Proposal:* a search field that finds the lines of all pages. The palette (Ctrl+K) could offer them too.
 
 ## Repaired
 
 | Was | Is now |
 |---|---|
 | On Linux there was no button to add a file to a message | It opens the file dialog of `zenity` or `kdialog`. Without either the button is hidden |
+| Seven tabs, and nothing to search | The palette (Ctrl+K) finds the settings of all pages, by name, choices, heading and a few words that people try. Choosing one opens its page, scrolls to it and marks it for a moment. The list comes from the pages (`settings/finding.blood`), and only the extra words are written by hand. A button in Settings opens the same search where the tabs leave room |
 | "Add a project…" opened "Open a folder", with "Open “name”" | "Add a project", with "Add “name”" |
 | "Pick a model" beside "Choose a model" | "Choose a model" |
 | "Use another harness", for somebody who has none | "Use a coding harness" |
