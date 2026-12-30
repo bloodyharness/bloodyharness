@@ -368,9 +368,9 @@ priv fn end_blindly(leader: i32, limit_ns: u64, wait: |u64| -> ()) needs { Syste
 /// `started` is `.None` when `leader` is our own child and hasn't been collected with `waitpid`, because
 /// then its number can't mean another process. Otherwise it says when each process that we knew
 /// started, and nothing is signalled unless we recognise the session by one of them: see [[end_known]].
-priv fn end_session(leader: i32, started: Option<Map<i32, str>>, grace_ns: u64, limit_ns: u64, wait: |u64| -> ()) -> Ended
+priv fn end_session(leader: i32, started: Option<Map<i32, str>>, grace_ns: u64, limit_ns: u64, wait: |u64| -> (), mark: str = "") -> Ended
     needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
-    if started is .Some(s) { return end_known(leader, s, grace_ns, limit_ns, wait)? }
+    if started is .Some(s) { return end_known(leader, s, mark, grace_ns, limit_ns, wait)? }
     let begun = std.sys.Clock.now()
     let gone: Set<i32> = Set.new()
     let escaped: Map<i32, str> = Map.new()
@@ -398,24 +398,24 @@ priv fn end_session(leader: i32, started: Option<Map<i32, str>>, grace_ns: u64, 
 priv fn others_in(alive: Vec<i32>, leader: i32) -> u64 { alive.len() - (if alive.contains(leader) { 1u64 } else { 0u64 }) }
 
 /// The same for a session that isn't of our own child. Its number may have been given to someone else, so in
-/// every look one must be there that we know, or that one we know has started. If there is none, we leave all of
-/// them alone.
+/// every look one must be there that we know, that one we know has started, or that has our `mark`. If there is none,
+/// we leave all of them alone.
 ///
 /// So we mustn't lose the last one that we know while it is starting another. That is why all are held still with
 /// `SIGSTOP` before they are signalled, until nobody new appears, and why one that is held is killed last. Between
-/// `SIGTERM` and the end of the grace time they run. Then macOS still tells us who started a new one. On Linux, one
-/// that starts another in that time and ends at once can leave a stranger behind.
+/// `SIGTERM` and the end of the grace time they run, and one can start another and end at once. Then macOS still tells
+/// us who started it, and on both systems the mark does, unless someone cleaned the environment.
 ///
 /// Whatever happens, nothing stays held when this returns. If we are killed meanwhile, the caller's record is
 /// still there, and those who are held can be found and ended like any others.
-priv fn end_known(leader: i32, started: Map<i32, str>, grace_ns: u64, limit_ns: u64, wait: |u64| -> ()) -> Ended needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
+priv fn end_known(leader: i32, started: Map<i32, str>, mark: str, grace_ns: u64, limit_ns: u64, wait: |u64| -> ()) -> Ended needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
     let held: Map<i32, str> = Map.new()
-    let result = try end_holding(leader, started, grace_ns, limit_ns, mut held, wait)
+    let result = try end_holding(leader, started, mark, grace_ns, limit_ns, mut held, wait)
     let_go(mut held)
     result?
 }
 
-priv fn end_holding(leader: i32, started: Map<i32, str>, grace_ns: u64, limit_ns: u64, mut held: Map<i32, str>, wait: |u64| -> ()) -> Ended needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
+priv fn end_holding(leader: i32, started: Map<i32, str>, mark: str, grace_ns: u64, limit_ns: u64, mut held: Map<i32, str>, wait: |u64| -> ()) -> Ended needs { Processes, std.sys.Clock } fails { std.sys.IoError } {
     let begun = std.sys.Clock.now()
     let gone: Set<i32> = Set.new()
     // When each one started that surely was in this session, and the numbers that macOS gave them.
@@ -430,6 +430,8 @@ priv fn end_holding(leader: i32, started: Map<i32, str>, grace_ns: u64, limit_ns
     // How often only one was there, after the others were killed.
     let alone = 0u64
     let kills = 0u64
+    // How often the system didn't say whether one has the mark.
+    let unsaid = 0u64
     let pause: u64 = 200000
     loop {
         let seen = look(leader, mut gone)?
@@ -441,7 +443,14 @@ priv fn end_holding(leader: i32, started: Map<i32, str>, grace_ns: u64, limit_ns
         // The system says nothing about a process that is just ending, so look again.
         if there.is_empty() { wait(1000000); continue }
         // A session keeps its number as long as one process is in it. So one that is ours makes all of them ours.
-        if !there.any({ t => known.get_cloned(t.0) == .Some(t.1.started.clone()) || (t.1.maker != 0 && family.contains(t.1.maker)) }) {
+        let is_ours = there.any({ t => known.get_cloned(t.0) == .Some(t.1.started.clone()) || (t.1.maker != 0 && family.contains(t.1.maker)) })
+        // Last, because it costs the most. The system may say nothing for a moment while a program begins.
+        if !is_ours && !mark.is_empty() {
+            let shows = [Processes.has_variable(t.0, mark) for t in there]
+            is_ours = shows.contains(.Some(true))
+            if !is_ours && shows.contains(.None) && unsaid < 20 { unsaid += 1; wait(1000000); continue }
+        }
+        if !is_ours {
             break Ended { left: seen.alive.clone(), escaped: [], checked: true, others }
         }
         for (id, a) in there { let _ = known.insert(id, a.started.clone()); if a.own != 0 { let _ = family.insert(a.own) } }
@@ -597,7 +606,7 @@ priv fn end_family(mut f: Family, leader: i32, grace_ns: u64, limit_ns: u64, wai
         for (_, s) in f.gather(.None)? { if s > 1 && s != leader && s != mine && !given_up.contains(s) && !sessions.contains(s) { sessions.push(s) } }
         if sessions.is_empty() { break }
         for s in sessions {
-            let e = end_known(s, f.known, grace_ns, limit_ns, wait)?
+            let e = end_known(s, f.known, f.mark, grace_ns, limit_ns, wait)?
             add_known(mut f, e.away)
             if !e.left.is_empty() { let _ = given_up.insert(s); left.append_move(e.left.clone()) }
         }
@@ -639,7 +648,7 @@ priv fn end_its_session(record: protocol.CommandRecord, grace_ns: u64) -> protoc
     // If the number now belongs to another process, the session had ended before that.
     let now = Processes.about(leader)
     if now is .Some(a) && !record.started.is_empty() && a.started != record.started { return .Gone }
-    let ended = try end_session(leader, .Some(known_from(record)), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) })
+    let ended = try end_session(leader, .Some(known_from(record)), grace_ns, grace_ns + 2000000000, { ns => std.sys.Clock.sleep(std.time.nanos(ns)) }, mark_of(record))
     match move ended {
         .Err(_) => .Unknown
         .Ok(e) => if !e.left.is_empty() { .Left { processes: [id.to_u32() for id in e.left] } } else if e.others > 0 || now.is_some() { .Ended } else { .Gone }
