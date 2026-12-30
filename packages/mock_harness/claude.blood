@@ -16,7 +16,7 @@ The first word of a message says what the reply is:
 
 "
 
-const CLAUDE_BEHAVIOURS: [(str, str); 56] = [
+const CLAUDE_BEHAVIOURS: [(str, str); 58] = [
     ("slow", "20 words, 10 each second"),
     ("think", "Thinks first"),
     ("tools", "Reads, edits, and keeps a list of things to do"),
@@ -42,6 +42,8 @@ const CLAUDE_BEHAVIOURS: [(str, str); 56] = [
     ("late-ask", "The same, but it asks something then"),
     ("agent", "A subagent works on after the result, and then there is more to say"),
     ("lasting", "A subagent works for longer than the limit for the background, if there is one. The result is held back"),
+    ("more", "Waits in its answer for something to be added"),
+    ("relay", "A subagent works until it gets a message through Claude. With `deaf` Claude doesn't pass it on"),
     ("moved", "A subagent begins in the foreground, and goes on in the background"),
     ("agents", "Two subagents of the same kind work in the background, and report when they are done"),
     ("mcp", "Asks before a tool of an MCP server"),
@@ -78,6 +80,8 @@ const CLAUDE_BEHAVIOURS: [(str, str); 56] = [
 bundle ClaudeNeeds = { Needs, std.sys.Signals, std.sys.Unix, std.sys.Net }
 
 linear struct Run {
+    /// What came of its input and wasn't looked at yet.
+    input: std.bytes.Bytes
     signals: std.sys.SignalWatcher
     session: str
     settings: str
@@ -112,10 +116,26 @@ priv fn steal(socket: str) needs { std.sys.Unix, std.sys.Net } fails { std.sys.I
     std.sys.Net.send(fd, std.bytes.of_str("{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}\n"))?
 }
 
-priv fn read_input() -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let all = std.bytes.Bytes.new()
-    while std.sys.Stdio.read_in(mut all)? > 0 {}
-    std.text.from_utf8_lossy(all.view_of())
+/// The next line of its input. `.None` once that has closed.
+priv fn read_line(mut input: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let all = std.text.from_utf8_lossy(input.view_of())
+        if (try std.text.find(all, "\n")) is .Ok(at) {
+            input.clear()
+            input.push_str(all[at + 1..all.len()])
+            return .Some(all[0..at].clone())
+        }
+        if std.sys.Stdio.read_in(mut input)? == 0 { return .None }
+    }
+}
+
+/// Waits for something more, and says it again as the real one does when the model gets it.
+priv fn Run.hear(mut r: Run) -> Option<str> needs { Needs } fails { std.sys.IoError } {
+    let .Some(line) = read_line(mut r.input)? else { return .None }
+    let doc = std.json.Doc.parse(line) ?? return .None
+    let words = if doc.root().get("message") is .Some(m) && m.get("content") is .Some(c) { words_of(c) } else { "" }
+    say("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${quoted(words)}}]},\"parent_tool_use_id\":null,\"session_id\":${quoted(r.session)},\"isReplay\":true,\"uuid\":${quoted(text_at(doc.root(), "uuid"))}}")?
+    .Some(words)
 }
 
 fn claude(args: Vec<str>) -> u8 needs { ClaudeNeeds } fails { std.sys.IoError } {
@@ -132,14 +152,15 @@ fn claude(args: Vec<str>) -> u8 needs { ClaudeNeeds } fails { std.sys.IoError } 
     }
     for needed in ["-p", "--verbose", "--include-partial-messages", "stream-json"] { if !args.contains(needed) { std.sys.Stdio.eprintln("mock-claude: $needed is missing"); return 2 } }
     if how == "ends" { std.sys.Stdio.eprintln("mock-claude: I was told to end"); return 3 }
-    let text = read_input()?
-    if value_of(args, "--input-format") == "stream-json" {
+    let input = std.bytes.Bytes.new()
+    let text = read_line(mut input)? ?? ""
+    {
         let doc = std.json.Doc.parse(text.trim()) ?? { std.sys.Stdio.eprintln("mock-claude: The input isn't one line of JSON"); return 1 }
         text = if doc.root().get("message") is .Some(m) && m.get("content") is .Some(c) { words_of(c) } else { "" }
     }
     let old = value_of(args, "--resume")
     let session = if old.is_empty() { value_of(args, "--session-id") } else { old.clone() }
-    let r = Run { signals: std.sys.Signals.open([.Int])?, session, settings: value_of(args, "--settings"), model: value_of(args, "--model") }
+    let r = Run { input: move input, signals: std.sys.Signals.open([.Int])?, session, settings: value_of(args, "--settings"), model: value_of(args, "--model") }
     let code = try r.go(text, !old.is_empty(), args)
     let Run { signals, .. } = move r
     std.sys.Signals.close(move signals) ?? ()
@@ -575,6 +596,35 @@ priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNee
             r.tasks([])?
             r.text("It found nothing.")?
         }
+        "more" => {
+            r.text("Before. ")?
+            let more = r.hear()? ?? return 0
+            r.text("I got: $more")?
+        }
+        "relay" => {
+            let id = r.call("Agent", "{\"description\":\"Look around\",\"prompt\":\"Look\",\"subagent_type\":\"Explore\"}")?
+            r.line("system", "\"subtype\":\"task_started\",\"task_id\":\"t-$id\",\"tool_use_id\":\"$id\",\"task_type\":\"local_agent\",\"is_backgrounded\":true")?
+            r.tasks(["Look around"], "local_agent")?
+            r.result(id, "Async agent launched successfully.")?
+            r.text("It looks around. ")?
+            r.end("It looks around.")?
+            let told = ""
+            while told.is_empty() {
+                let more = r.hear()? ?? return 0
+                if !more.contains("t-$id") { r.text("I got: $more. ")?; r.end("I got it")?; continue }
+                told = more
+                if rest == "deaf" { r.text("I don't want to. ")?; r.end("No")?; continue }
+                let call = r.call("SendMessage", "{\"to\":\"t-$id\",\"summary\":\"The user's words\",\"message\":\"x\"}")?
+                r.result(call, "{\"success\":true,\"message\":\"Message queued for delivery\"}")?
+                r.text("I passed it on. ")?
+                r.end("I passed it on.")?
+            }
+            if !r.pause(300)? { return 0 }
+            r.whole("{\"type\":\"text\",\"text\":${quoted("Told: $told")}}", "\"$id\"")?
+            r.line("system", "\"subtype\":\"task_notification\",\"task_id\":\"t-$id\",\"tool_use_id\":\"$id\",\"status\":\"completed\",\"summary\":\"Done\"")?
+            r.tasks([])?
+            r.text("It is done.")?
+        }
         "lasting" | "moved" => {
             let is_moved = word == "moved"
             let id = r.call("Agent", "{\"description\":\"Look around\",\"prompt\":\"Look\",\"subagent_type\":\"Explore\"}")?
@@ -703,6 +753,8 @@ priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNee
     }
     if r.stopped { r.end("", "\"subtype\":\"error_during_execution\",\"is_error\":true,\"terminal_reason\":\"aborted_streaming\"")?; return 0 }
     r.end("Done")?
+    // It ends when its input does, and until then a message begins another turn.
+    while r.hear()? is .Some(more) { r.text("Then I got: $more")?; r.end("Done")? }
     0
 }
 

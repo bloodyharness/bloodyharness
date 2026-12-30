@@ -102,7 +102,7 @@ Our reading, which isn't legal advice: running your own installed and logged-in 
 
 The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `https://code.claude.com/docs/en/`, and the page is named after each. **Guess** marks what those pages leave open. The user's first real try below settles the guesses.
 
-**One process for each turn:** `claude -p --output-format stream-json --verbose --include-partial-messages`, with the message on its input (`headless`). First `--session-id` with an ID of ours, then `--resume` (`cli-reference`). Model, effort and mode are given each time, because `-p` doesn't restore the mode (`permission-modes`). Stop sends SIGINT, which ends the turn (`headless`). **Guess:** the process then ends by itself. After 3 seconds we end it with everything it started.
+**One process for each turn:** `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --replay-user-messages`, with the message on its input (`headless`). First `--session-id` with an ID of ours, then `--resume` (`cli-reference`). Model, effort and mode are given each time, because `-p` doesn't restore the mode (`permission-modes`). Stop sends SIGINT, which ends the turn (`headless`). **Guess:** the process then ends by itself. After 3 seconds we end it with everything it started.
 
 **A reply ends with its `result` message,** which closes each turn (`headless`), and not with the process. That one can stay, because it waits for commands that it left in the background, such as a development server (`headless`). The thread then shows as working, as with ACP. "End the harness's program" or Stop ends the process and what it started. So does the idle time, counted from its last word. A question that it asks meanwhile is refused.
 
@@ -132,7 +132,8 @@ The design, and how it is built. The facts were read on 2026-12-25 (UTC) under `
 **Subagents** (`sub-agents`, `agent-sdk/typescript`): the card "Start subagent Explore: …" stays open while it works in the background, and then shows what it said last. If it failed, Claude Code's word about that comes first. Its calls and questions name it. Two of the same kind get numbers.
 
 - One that began in the foreground can move to the background later. `task_updated` says so, and names only the task, so we keep its ID from `task_started`.
-- A user message with `parent_tool_use_id` doesn't reach a subagent: Claude itself gets it (tried with 2.1.358).
+- **A message for one goes through Claude** (tried with 2.1.358). A user message with `parent_tool_use_id` doesn't reach a subagent: Claude itself gets it. So Claude is asked to pass it on with `SendMessage`, and the card says so. It counts as delivered when that call has succeeded. If Claude's turn ends without it, the message says that it didn't get there.
+- A subagent that had finished works again after such a message. Its `task_started` then names the call of `SendMessage`, so what it answers goes on that card.
 - `task_notification` carries the ID of the call that started it. If it doesn't come, the card closes when nothing works in the background any more.
 - **Guess:** if two of the same kind ask, a question that belongs to no known call names only the kind.
 - `AskUserQuestion` and `ExitPlanMode` are only offered to programs that answer through `--permission-prompt-tool` (`hooks`), so they don't appear with us. That would be worth a try later.
@@ -192,7 +193,8 @@ Rules that follow from the traps:
 - What Claude Code sets for its own children is left out, or a server started from inside of it would lose its conversations (`env-vars`).
 - Two processes in one conversation can lose messages (`sessions`), so there is one turn at a time.
 - We don't read `~/.claude`. We keep our own copy of the conversation.
-- Later: `--input-format stream-json` for several turns in one process and for steering. Its requests are documented only through Anthropic's SDKs.
+- **More can follow during a reply** (`--input-format stream-json`, built on 30 December 2026), also while only a subagent works. Each message has a `uuid`, and `--replay-user-messages` says it again when the model gets it. A tool that runs ends first. The input stays open until there is a result, no subagent works and nothing is on its way. Closing it doesn't stop a subagent.
+- Later: several turns in one process.
 
 ### The first real try
 

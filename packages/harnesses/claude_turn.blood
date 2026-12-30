@@ -1,5 +1,5 @@
 /// Claude Code: one run of `claude -p` for each turn, and what comes of it. A run is a program that reads one
-/// message, answers, and ends, unless it left something running in the background: then it stays until that has ended.
+/// message, and more while it answers, and ends once nothing more can come, unless it left something running in the background: then it stays until that has ended.
 /// The reply ends with its result, and the run is kept like one of `agent.blood`.
 ///
 /// See `docs/phases/harnesses.md`. The facts are from the pages named in `claude.blood`.
@@ -31,6 +31,7 @@ priv const SHORT_NS: u64 = 30 * SECOND
 /// would have it save no conversations.
 priv const OF_ITS_CHILDREN: Vec<str> = ["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_EFFORT", "CLAUDE_PID", "CLAUDE_PROJECT_DIR"]
 
+priv const MAX_AGENTS: u64 = 1000
 /// How long `-p` waits for work in the background, in milliseconds. 0 is for as long as it takes.
 priv const BACKGROUND_LIMIT: str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
 
@@ -43,6 +44,10 @@ linear struct Claude {
     input: Lines = Lines {}
     unsent: std.bytes.Bytes
     is_open: bool = true
+    /// Nothing more comes for it, so its input closes once all is sent. Until then it doesn't end.
+    is_told_all: bool = false
+    /// What the user added, until it is known what came of it.
+    adding: Vec<ClaudeAdded> = []
     nonsense: u64 = 0
     session: str
     secrets: Vec<str> = []
@@ -64,6 +69,18 @@ linear struct Claude {
     is_proven: bool = false
     begun_at: Option<u64> = .None
     unfit: Option<Unfit> = .None
+}
+
+/// `uuid` is what Claude Code calls it.
+struct ClaudeAdded {
+    id: str
+    uuid: str
+    /// The subagent that Claude is asked to tell. Empty when it is for Claude itself.
+    to: str = ""
+    /// Claude has it. For a subagent, that isn't the end of it.
+    is_taken: bool = false
+    /// The call with which Claude passes it on.
+    call: str = ""
 }
 
 /// Why a run can't go on with the project.
@@ -147,7 +164,8 @@ fn claude_args(turn: protocol.HarnessTurn, session: str, settings: str, instruct
     if turn.mode is .Some(m) { args.push("--permission-mode"); args.push(m.clone()) }
     if !instructions.is_empty() { args.push("--append-system-prompt-file"); args.push(instructions.clone()) }
     // `cli-reference`. Only then, because a plain text needs less that we have to guess.
-    if takes_blocks(turn) { args.push("--input-format"); args.push("stream-json") }
+    // Only so can more follow, and a result comes although a subagent still works.
+    for a in ["--input-format", "stream-json", "--replay-user-messages"] { args.push(a.clone()) }
     if !with_project { args.push("--setting-sources"); args.push("user") }
     args
 }
@@ -202,7 +220,7 @@ priv fn Claude.next(mut c: Claude, wait_ns: u64) -> Heard needs { AgentNeeds, De
         if sent == 0 { break }
         c.unsent.consume(sent)
     }
-    if c.is_open && c.unsent.is_empty() { c.program.close_input(); c.is_open = false }
+    if c.is_open && c.is_told_all && c.unsent.is_empty() { c.program.close_input(); c.is_open = false }
     c.desk.look()
     let waited = false
     loop {
@@ -451,7 +469,7 @@ priv fn Claude.keep_rules(mut c: Claude, variables: Vec<std.sys.EnvEntryBytes>, 
 // ------------------------------------------------------------------ a turn
 
 /// Writes a whole reply. `kept` is the run before this one, if it hasn't ended. Answers with the run if it works on.
-fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntryBytes>, move kept: Option<Claude>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> (Option<Claude>, Result<protocol.HarnessEnding, protocol.Error>) needs { ClaudeNeeds, std.tasks.Tasks } {
+fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntryBytes>, move kept: Option<Claude>, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> (Option<Claude>, Result<protocol.HarnessEnding, protocol.Error>) needs { ClaudeNeeds, std.tasks.Tasks } {
     let stopped: Result<protocol.HarnessEnding, protocol.Error> = .Ok(protocol.HarnessEnding { finish: .Cancelled })
     if move kept is .Some(run) {
         // Two of them in one conversation can lose messages (`sessions`).
@@ -477,7 +495,8 @@ fn claude_turn(checked: std.sync.Mutex<Vec<str>>, variables: Vec<std.sys.EnvEntr
     loop {
         let started = try start_claude(variables, turn, loading, note)
         let run = match move started { .Err(e) => return (.None, .Err(e.clone())), .Ok(c) => move c }
-        let result = try run.go(turn, cancel, answers, note, on_event)
+        let result = try run.go(turn, cancel, answers, adds, note, on_event)
+        run.settle_added(on_event)
         run.keep_rules(variables, loading, on_event)
         let secrets = run.secrets.clone()
         if result is .Ok(t) && t.unfit is .Some(why) {
@@ -554,6 +573,10 @@ struct Going {
     end: Option<RunEnd> = .None
     /// When to count the turn as over, after its result.
     over_at: u64 = 0
+    /// When nothing more can be added.
+    close_at: u64 = 0
+    /// When something was added last.
+    added_at: u64 = 0
     /// When a message ended that calls no more tools.
     done_at: Option<u64> = .None
     /// What the answers of open questions would remember.
@@ -569,6 +592,8 @@ struct Going {
 struct ClaudeAgent {
     call: str
     name: str
+    /// Another subagent started it.
+    is_nested: bool = false
     /// Its own ID there, once it has begun.
     task: str = ""
     /// It goes on when its call has its result, and then the card stays open until it has ended.
@@ -583,7 +608,7 @@ fn add_usage(a: protocol.Usage, b: protocol.Usage) -> protocol.Usage {
 }
 
 /// Follows the run until its turn is over.
-priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
+priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, answers: |u64| -> Vec<(str, Option<str>)>, adds: |u64| -> Vec<protocol.ForTurn>, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> Turned needs { ClaudeNeeds, std.tasks.Tasks } fails { Trouble } {
     // A conversation that we know nothing of the cost of, but that goes on, can't say what this turn costs.
     let g = Going { never_asks: turn.never_asks, is_new: turn.session_id.is_empty(), spent: if turn.session_id.is_empty() { .Some(0.0) } else { turn.spent } }
     let stopping: Option<u64> = .None
@@ -599,6 +624,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         if stopping.is_none() && is_stopped(cancel) {
             stopping = .Some(now)
             c.desk.refuse_all("The user stopped this.", true)
+            c.is_told_all = true
             // `headless`: this ends the turn. Guess: the run then ends by itself.
             c.program.interrupt()
         }
@@ -628,6 +654,10 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
             g.t.close_question(q, decided, on_event)
             quiet_since = now
         }
+        // Before that it isn't sure whether this run goes on.
+        for more in if stopping.is_none() && g.has_begun { adds(0) } else { [] } { c.add(mut g, more, on_event)?; quiet_since = now }
+        // Whatever begins by itself after a subagent has its end too, and by then nothing more may come.
+        if g.end.is_some() && !c.has_agent && c.adding.is_empty() && now >= g.close_at { c.is_told_all = true }
         if g.t.due is .Some(at) && now >= at { g.t.tell_changes(on_event) }
         if now > noted_at + SECOND { noted_at = now; c.note_others(note) }
         let got = c.next(if now > quiet_since + 5 * SECOND { REST_NS } else { LOOK_NS })?
@@ -639,7 +669,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
                 if is_work(said) && !(said is .Message { .. }) { has_worked = true }
                 // Its hook comes before the first message, and we have looked for it since.
                 if stopping.is_none() && !c.is_proven { c.take_questions(mut g, false, on_event)?; if !c.is_proven && is_work(said) && c.lacks_hooks(turn, on_event) { return unfit_turn(.NoHooks { is_late: false }, has_worked)? } }
-                if had_agent && !c.has_agent { g.over_at = now + FOLLOW_NS; if g.done_at.is_some() { g.done_at = .Some(now + FOLLOW_NS) }; if said is .Background { .. } { g.close_agents(on_event)? } }
+                if had_agent && !c.has_agent { g.over_at = now + FOLLOW_NS; g.close_at = g.over_at; if g.done_at.is_some() { g.done_at = .Some(now + FOLLOW_NS) }; if said is .Background { .. } { g.close_agents(on_event)? } }
                 c.take(mut g, said, now, on_event)?
                 if stopping.is_none() { c.take_questions(mut g, false, on_event)? }
             }
@@ -652,6 +682,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
         if stopping.is_some() || !g.t.questions.is_empty() { continue }
         if is_too_silent(turn.start.entry, std.num.max(quiet_since, std.num.max(asked_at, c.spoke_at)), now) { fail .Broken { message: too_silent(turn.start.entry) } }
         if c.has_agent && !(g.end is .Some(e) && e.failed) { continue }
+        if !c.adding.is_empty() && g.end.is_some() && now <= g.added_at.saturating_add(FOLLOW_NS) { continue }
         if g.end.is_some() && now > g.over_at { break }
         // Its answer is whole, but the result doesn't come because something still runs.
         if g.end.is_none() && g.done_at is .Some(at) && c.has_background() && now > at.saturating_add(NO_RESULT_NS) { break }
@@ -730,6 +761,14 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
             if !session.is_empty() { c.session = session.clone() }
             on_event(.Offers { can: claude_can(), efforts: claude_efforts(), modes: claude_modes(), commands: commands.clone(), effort: if effort.is_empty() { .None } else { .Some(effort.clone()) }, mode: if mode.is_empty() || !is_first { .None } else if mode == "manual" { .Some("default") } else { .Some(mode.clone()) } })
         }
+        .Taken { uuid } => if c.adding.find_index({ a => a.uuid == uuid }) is .Some(i) && !uuid.is_empty() {
+            c.adding[i].is_taken = true
+            if c.adding[i].to.is_empty() && c.adding.try_remove(i) is .Some(a) {
+                g.t.tell_changes(on_event)
+                g.t.message = .None
+                on_event(.Added { id: a.id.clone() })
+            }
+        }
         .Message { id, used } => { g.message = id.clone(); g.used = used; g.usage.input_tokens += used }
         .Calling { id, name } => {
             g.begin(c.session, on_event)
@@ -766,11 +805,12 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
                 match p {
                     .Text { text } => if !nested && !text.trim().is_empty() && !g.texts.contains(id) { g.say(text, "$id whole", on_event); g.t.message = .None }
                     .Thinking { text } => if !nested && !text.is_empty() && !g.thoughts.contains(id) { g.t.message = .None; on_event(.Thinking { text: text.clone() }) }
-                    .Call { id: call, name, input } => g.take_call(call, name, input, if !nested { "" } else if agent is .Some(i) { subagent(g.agents[i].name) } else { "Subagent" }, now, on_event)?
+                    .Call { id: call, name, input } => { if !nested { c.passes_on(call, name, input) }; g.take_call(call, name, input, if !nested { "" } else if agent is .Some(i) { subagent(g.agents[i].name) } else { "Subagent" }, now, on_event)? }
                 }
             }
         }
         .Results { results } => for r in results {
+            c.passed_on(r, on_event)
             g.drop_input(r.id)
             if g.hidden.contains(r.id) || g.t.places.lookup(r.id).is_none() { continue }
             g.t.message = .None
@@ -793,12 +833,61 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
             if size > 0 && g.used > 0 { on_event(.Context { context: protocol.ContextUse { used: std.num.min(g.used, size), size } }) }
             g.end = .Some(end.clone())
             g.over_at = now + ENDING_NS
+            g.close_at = now
+            // Claude had it for the whole turn, and did something else.
+            while c.adding.find_index({ a => a.is_taken && a.call.is_empty() }) is .Some(i) { if c.adding.try_remove(i) is .Some(a) { on_event(.NotAdded { id: a.id.clone(), why: .Some("The main agent didn't pass it on") }) } }
         }
-        .Starts { call, task, is_behind } => if g.agents.find_index({ a => a.call == call }) is .Some(i) { g.agents[i].task = task.clone(); if is_behind { g.agents[i].is_behind = true } }
-        .Leaves { task } => if g.agents.find_index({ a => a.task == task }) is .Some(i) { g.agents[i].is_behind = true }
+        .Starts { call, task, is_behind } => {
+            // One that had ended works again after a message, and that call is what it works on now.
+            if !task.is_empty() && !g.agents.any({ a => a.call == call }) && g.t.places.lookup(call).is_some() && g.agents.len() < MAX_AGENTS && g.agents.find({ a => a.task == task }) is .Some(a) {
+                g.agents.push(ClaudeAgent { call: call.clone(), name: a.name.clone(), is_nested: a.is_nested })
+            }
+            let .Some(i) = g.agents.find_index({ a => a.call == call }) else { return }
+            g.agents[i].task = task.clone()
+            if is_behind { g.agents[i].is_behind = true }
+            if !task.is_empty() && !g.agents[i].is_nested { g.t.change(CallChange { id: call.clone(), hears: .Some(.ThroughMain) }, on_event)? }
+        }
+        .Leaves { task } => for a in mut g.agents { if a.task == task && a.is_open { a.is_behind = true } }
         .Comes { call, failed, text } => if g.agents.find_index({ a => a.call == call }) is .Some(i) { g.end_agent(i, failed, text, on_event)? }
         .Background { .. } | .Other | .Nonsense => ()
     }
+}
+
+/// Gives it something more from the user. It says when the model has it.
+priv fn Claude.add(mut c: Claude, mut g: Going, more: protocol.ForTurn, on_event: |protocol.HarnessEvent| -> ()) needs { std.sys.Clock, std.sys.Random } fails { Trouble } {
+    if !c.is_open || c.is_told_all { on_event(.NotAdded { id: more.id.clone() }); return }
+    let text = claude_added(more.text)
+    let task = ""
+    if !more.to.is_empty() {
+        if g.agents.find({ a => a.call == more.to && !a.is_nested }) is .Some(a) { task = a.task.clone() }
+        if task.is_empty() { on_event(.NotAdded { id: more.id.clone(), why: .Some("This subagent can't get messages") }); return }
+        text = asks_to_tell(task, text)
+    }
+    let made = try new_session()
+    let .Ok(uuid) = made else { on_event(.NotAdded { id: more.id.clone(), why: .Some("The system gave no random numbers") }); return }
+    c.adding.push(ClaudeAdded { id: more.id.clone(), uuid: uuid.clone(), to: task })
+    c.unsent.push_str(claude_line(text_block(text), uuid))
+    g.added_at = std.sys.Clock.now()
+}
+
+/// Notes the call with which Claude passes something on.
+priv fn Claude.passes_on(mut c: Claude, call: str, name: str, input: str) {
+    let .Some(to) = written_to(name, input) else { return }
+    if c.adding.any({ a => a.call == call }) { return }
+    if c.adding.find_index({ a => a.is_taken && a.call.is_empty() && a.to == to }) is .Some(i) { c.adding[i].call = call.clone() }
+}
+
+/// What came of that call.
+priv fn Claude.passed_on(mut c: Claude, r: CallResult, on_event: |protocol.HarnessEvent| -> ()) {
+    let .Some(i) = c.adding.find_index({ a => a.call == r.id }) else { return }
+    let .Some(a) = c.adding.try_remove(i) else { return }
+    if r.failed || r.text.contains("\"success\":false") { on_event(.NotAdded { id: a.id.clone(), why: .Some(one_line(masked(r.text, c.secrets))) }) } else { on_event(.Added { id: a.id.clone() }) }
+}
+
+/// The turn is over, and with it what was still to come.
+priv fn Claude.settle_added(mut c: Claude, on_event: |protocol.HarnessEvent| -> ()) {
+    c.is_told_all = true
+    for a in std.mem.take(mut c.adding) { on_event(.NotAdded { id: a.id.clone() }) }
 }
 
 /// A subagent in the background has ended. What it said itself is better than a word about it.
@@ -843,7 +932,7 @@ priv fn Going.take_call(mut g: Going, id: str, name: str, input: str, who: str, 
     }
     // Without it, a question about this call gets a card of its own.
     if g.input_bytes + input.len() <= MAX_HELD && !g.inputs.any({ x => x.0 == id }) { g.input_bytes += input.len(); g.inputs.push((id.clone(), name.clone(), input.clone())) }
-    if is_agent_tool(name) && g.agents.len() < 1000 && !g.agents.any({ a => a.call == id }) { g.agents.push(ClaudeAgent { call: id.clone(), name: g.name_agent(input) }) }
+    if is_agent_tool(name) && g.agents.len() < MAX_AGENTS && !g.agents.any({ a => a.call == id }) { g.agents.push(ClaudeAgent { call: id.clone(), name: g.name_agent(input), is_nested: !who.is_empty() }) }
     g.t.change(claude_call(id, name, input, who, .Nothing), on_event)?
     if !g.t.changed.is_empty() { g.t.wait_until(now) }
 }
