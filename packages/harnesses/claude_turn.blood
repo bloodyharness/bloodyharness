@@ -77,10 +77,14 @@ struct ClaudeAdded {
     uuid: str
     /// The subagent that Claude is asked to tell. Empty when it is for Claude itself.
     to: str = ""
+    text: str = ""
     /// Claude has it. For a subagent, that isn't the end of it.
     is_taken: bool = false
     /// The call with which Claude passes it on.
     call: str = ""
+    /// A call to the same subagent with other words. It counts if none with the same words follows, and `is_told` once it has succeeded.
+    maybe: str = ""
+    is_told: bool = false
 }
 
 /// Why a run can't go on with the project.
@@ -693,7 +697,7 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     if g.usage != (protocol.Usage {}) { ending.usage = .Some(add_usage(g.total_usage ?? protocol.Usage {}, g.usage)) }
     if stopping.is_some() { ending.finish = .Cancelled; return Turned { ending, stays: false } }
     let .Some(end) = g.end else {
-        if !has_ended { return Turned { ending, stays: true } }
+        if !has_ended { return Turned { ending, stays: c.adding.is_empty() } }
         // Something in the background had it answer once more, and it ended in the middle of that.
         if g.total_usage.is_some() { return Turned { ending, stays: false } }
         fail trouble_of(last_words(mut c.program, c.secrets), g.problem, true)
@@ -703,7 +707,8 @@ priv fn Claude.go(mut c: Claude, turn: protocol.HarnessTurn, cancel: std.tasks.C
     if ending.finish == .Cancelled { return Turned { ending, stays: false } }
     // One that only answers a command of its own says so in its result alone.
     if !g.has_text && !end.text.trim().is_empty() { g.begin(c.session, on_event); on_event(.Text { text: end.text.clone(), starts: true }) }
-    Turned { ending, stays: !has_ended }
+    // One that stays could still take up what we say it never got, and then it would count twice.
+    Turned { ending, stays: !has_ended && c.adding.is_empty() }
 }
 
 priv fn unfit_turn(why: Unfit, has_worked: bool) -> Turned fails { Trouble } {
@@ -763,6 +768,8 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
         }
         .Taken { uuid } => if c.adding.find_index({ a => a.uuid == uuid }) is .Some(i) && !uuid.is_empty() {
             c.adding[i].is_taken = true
+            // It may come right after the last word. Then another turn answers it, which has a result of its own.
+            if g.end is .Some(e) && !e.failed { g.end = .None; g.done_at = .None }
             if c.adding[i].to.is_empty() && c.adding.try_remove(i) is .Some(a) {
                 g.t.tell_changes(on_event)
                 g.t.message = .None
@@ -834,8 +841,10 @@ priv fn Claude.take(mut c: Claude, mut g: Going, said: Said, now: u64, on_event:
             g.end = .Some(end.clone())
             g.over_at = now + ENDING_NS
             g.close_at = now
+            // What it doesn't have yet begins its next turn, however long this one took.
+            if !c.adding.is_empty() { g.added_at = std.num.max(g.added_at, now) }
             // Claude had it for the whole turn, and did something else.
-            while c.adding.find_index({ a => a.is_taken && a.call.is_empty() }) is .Some(i) { if c.adding.try_remove(i) is .Some(a) { on_event(.NotAdded { id: a.id.clone(), why: .Some("The main agent didn't pass it on") }) } }
+            while c.adding.find_index({ a => a.is_taken && a.call.is_empty() }) is .Some(i) { if c.adding.try_remove(i) is .Some(a) { on_event(if a.is_told { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone(), why: .Some("The main agent didn't pass it on") } }) } }
         }
         .Starts { call, task, is_behind } => {
             // One that had ended works again after a message, and that call is what it works on now.
@@ -865,29 +874,36 @@ priv fn Claude.add(mut c: Claude, mut g: Going, more: protocol.ForTurn, on_event
     }
     let made = try new_session()
     let .Ok(uuid) = made else { on_event(.NotAdded { id: more.id.clone(), why: .Some("The system gave no random numbers") }); return }
-    c.adding.push(ClaudeAdded { id: more.id.clone(), uuid: uuid.clone(), to: task })
+    c.adding.push(ClaudeAdded { id: more.id.clone(), uuid: uuid.clone(), to: task, text: more.text.clone() })
     c.unsent.push_str(claude_line(text_block(text), uuid))
     g.added_at = std.sys.Clock.now()
 }
 
 /// Notes the call with which Claude passes something on.
 priv fn Claude.passes_on(mut c: Claude, call: str, name: str, input: str) {
-    let .Some(to) = written_to(name, input) else { return }
-    if c.adding.any({ a => a.call == call }) { return }
-    if c.adding.find_index({ a => a.is_taken && a.call.is_empty() && a.to == to }) is .Some(i) { c.adding[i].call = call.clone() }
+    let .Some((to, words)) = written_to(name, input) else { return }
+    if c.adding.any({ a => a.call == call || a.maybe == call }) { return }
+    // One call can pass on several.
+    let has_any = false
+    for a in mut c.adding { if a.is_taken && a.call.is_empty() && a.to == to && words.contains(in_one_line(claude_added(a.text))) { a.call = call.clone(); has_any = true } }
+    if has_any { return }
+    if c.adding.find_index({ a => a.is_taken && a.call.is_empty() && a.maybe.is_empty() && a.to == to }) is .Some(i) { c.adding[i].maybe = call.clone() }
 }
 
 /// What came of that call.
 priv fn Claude.passed_on(mut c: Claude, r: CallResult, on_event: |protocol.HarnessEvent| -> ()) {
-    let .Some(i) = c.adding.find_index({ a => a.call == r.id }) else { return }
-    let .Some(a) = c.adding.try_remove(i) else { return }
-    if r.failed || r.text.contains("\"success\":false") { on_event(.NotAdded { id: a.id.clone(), why: .Some(one_line(masked(r.text, c.secrets))) }) } else { on_event(.Added { id: a.id.clone() }) }
+    let has_failed = r.failed || r.text.contains("\"success\":false")
+    for a in mut c.adding { if a.maybe == r.id { if has_failed { a.maybe = "" } else { a.is_told = true } } }
+    while c.adding.find_index({ a => a.call == r.id }) is .Some(i) {
+        let .Some(a) = c.adding.try_remove(i) else { return }
+        on_event(if has_failed { .NotAdded { id: a.id.clone(), why: .Some(one_line(masked(r.text, c.secrets))) } } else { .Added { id: a.id.clone() } })
+    }
 }
 
 /// The turn is over, and with it what was still to come.
 priv fn Claude.settle_added(mut c: Claude, on_event: |protocol.HarnessEvent| -> ()) {
     c.is_told_all = true
-    for a in std.mem.take(mut c.adding) { on_event(.NotAdded { id: a.id.clone() }) }
+    for a in std.mem.take(mut c.adding) { on_event(if a.is_told { .Added { id: a.id.clone() } } else { .NotAdded { id: a.id.clone() } }) }
 }
 
 /// A subagent in the background has ended. What it said itself is better than a word about it.
