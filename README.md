@@ -46,6 +46,14 @@ curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/downlo
 
 **By hand:** take the file for your system from the [releases page](https://github.com/bloodyharness/bloodyharness/releases). On a Mac, the first start is then stopped, because we don't pay for Apple's check. Go to **System Settings > Privacy & Security** and click **Open Anyway**.
 
+**To remove it:**
+
+```sh
+curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/download/uninstall.sh | sh
+```
+
+[This script](uninstall.sh) stops the server and removes the app from the places above. Close the app first. Your threads, settings and keys stay in `~/.bloodyharness/`, and the script says how to delete them. Servers on other machines stay, too.
+
 ## Build it yourself
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.25.

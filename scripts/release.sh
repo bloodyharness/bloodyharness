@@ -4,7 +4,7 @@
 #   scripts/release.sh check v0.1.0    whether the tag is the version that the programs say
 #   scripts/release.sh macos           BloodyHarness-macos-arm64.zip and the servers for other machines, on a Mac
 #   scripts/release.sh linux           bloodyharness-linux-x86_64.tar.gz, on Linux
-#   scripts/release.sh sums            install.sh and SHA256SUMS, for the files that are there
+#   scripts/release.sh sums            install.sh, uninstall.sh and SHA256SUMS, for the files that are there
 #
 # macos and linux need build/servers/. The apps get only its list, with the address of this release, and download a server
 # from there when a machine needs it. So they must be the very files that are in the list.
@@ -57,7 +57,7 @@ case ${1:-} in
         tar -czf "$out/bloodyharness-linux-x86_64.tar.gz" -C build BloodyHarness
         ;;
     sums)
-        cp install.sh "$out/"
+        cp install.sh uninstall.sh "$out/"
         cd "$out"
         rm -f SHA256SUMS
         for file in *; do echo "$(checksum "$file")  $file"; done >"$out/../SHA256SUMS.new"

@@ -4,7 +4,7 @@
 #   curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/download/install.sh | sh
 #
 # BLOODYHARNESS_VERSION=0.1.0 takes that version instead of the newest. Your threads and settings in ~/.bloodyharness
-# are never touched. To remove the app, delete what the last lines name.
+# are never touched. uninstall.sh removes the app.
 set -eu
 
 say() { printf '%s\n' "$*"; }
