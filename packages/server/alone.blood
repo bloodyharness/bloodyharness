@@ -6,9 +6,10 @@ priv const MOST_TASKS: u64 = 50
 
 /// What a program without a turn has come to since the last look. Nothing when it is gone.
 fn Core.take_alone(core: Core, thread_id: str, alone: protocol.Alone) needs { protocol.Store } {
+    if !alone.said.is_empty() { core.keep_later(thread_id, alone.said) }
+    // The last words of a program. That it is gone is told in another way, and a new one may be there by now.
+    if !alone.works && !alone.said.is_empty() { return }
     core.state.with({ mut s =>
-        // Later, because whoever holds the thread may wait for its program, and that waits for this.
-        if !alone.said.is_empty() { for words in alone.said { s.own_words.push((thread_id.clone(), words.clone())) }; s.add_job(.KeepOwnWords { thread_id: thread_id.clone() }) }
         // What the store knows in this moment, because the thread may just have been deleted.
         let known = protocol.Store.thread_summary(thread_id)
         let on = alone.works && known.is_some()
@@ -44,6 +45,20 @@ fn State.with_background(s: State, t: protocol.ThreadSummary) -> protocol.Thread
 
 // ------------------------------------------------------ what it says by itself
 
+/// Later, because whoever holds the thread may wait for its program, and that waits for this.
+fn Core.keep_later(core: Core, thread_id: str, said: Vec<protocol.OwnWords>) {
+    core.state.with({ mut s =>
+        for words in said { s.own_words.push((thread_id.clone(), words.clone())) }
+        s.add_job(.KeepOwnWords { thread_id: thread_id.clone() })
+    })
+    core.waker.wake()
+}
+
+/// What is still to be kept when the server ends.
+fn Core.keep_last_words(core: Core) needs { protocol.Store, std.sys.Clock, std.sys.Random } {
+    while core.state.with({ mut s => if s.own_words.is_empty() { Option.None } else { Option.Some(s.own_words[0].0.clone()) } }) is .Some(id) { core.keep_own_words(id) }
+}
+
 /// All that a thread's harness has said since the last time.
 fn Core.keep_own_words(core: Core, thread_id: str) needs { protocol.Store, std.sys.Clock, std.sys.Random } {
     core.hold(thread_id)
@@ -66,14 +81,25 @@ fn Core.take_own_words(core: Core, thread_id: str, words: protocol.OwnWords) nee
         let from = s.active[i].reply()
         let .Some((message_id, first, parts)) = add_own_words(mut s.active[i].thread, from, id, words) else { return true }
         s.active[i].unsaved = true
+        // The thread with its reply still has to fit in one message.
+        for p in parts { s.active[i].size += part_size(p) }
         s.tell_parts(thread_id, message_id, first, parts)
         true
     })
     core.waker.wake()
     if changed || core.state.with({ mut s => s.find_idle(thread_id).is_some() }) { return }
     let thread = load_thread(thread_id) ?? return
-    let .Some((message_id, first, parts)) = add_own_words(mut thread, thread.messages.len(), id, words) else { return }
-    if json_size(thread) > MAX_THREAD_BYTES { return }
+    let .Some(added) = add_own_words(mut thread, thread.messages.len(), id, words) else { return }
+    let (message_id, first, parts) = added
+    if json_size(thread) > MAX_THREAD_BYTES {
+        // Then the thread at least says that something is missing, once.
+        thread = load_thread(thread_id) ?? return
+        if thread.messages.any({ m => m.parts.any({ p => p.body is .ToolResult { output, .. } && output == NOT_KEPT }) }) { return }
+        let .Some(short) = add_own_words(mut thread, thread.messages.len(), id, protocol.OwnWords { calls: [], text: "", ended: words.ended.clone() }, NOT_KEPT) else { return }
+        message_id = short.0
+        first = short.1
+        parts = short.2
+    }
     thread.updated_at = wall_ms()
     protocol.Store.save_thread(thread) ?? return
     core.state.with({ mut s =>
@@ -89,15 +115,17 @@ priv fn State.tell_parts(mut s: State, thread_id: str, message_id: str, first: u
     for i in 0..parts.len() { s.emit(.PartSet { thread_id: thread_id.clone(), message_id: message_id.clone(), part: first + i, value: parts[i].clone() }) }
 }
 
+priv const NOT_KEPT: str = "What it said and did isn't kept, because this thread is too large. Start a new thread, and ask it there."
+
 /// Adds it to the last reply before message `end`. Answers with that reply, and its new parts with the place of the first.
-priv fn add_own_words(mut t: protocol.Thread, end: u64, id: str, words: protocol.OwnWords) -> Option<(str, u64, Vec<protocol.Part>)> needs { protocol.Store } {
+priv fn add_own_words(mut t: protocol.Thread, end: u64, id: str, words: protocol.OwnWords, instead: str = "") -> Option<(str, u64, Vec<protocol.Part>)> needs { protocol.Store } {
     let at = end
     while at > 0 && t.messages[at - 1].role != .Assistant { at -= 1 }
     if at == 0 { return .None }
     let name = if (try find_harness(t.account_id)) is .Ok(a) { a.name } else { "The harness" }
     let after = if words.ended.is_empty() { "" } else { ", after this had ended: ${tidy(std.text.join(words.ended, ", "), 200)}" }
     let call = protocol.HarnessCall { title: "$name went on by itself$after" }
-    let did = if words.calls.is_empty() { "" } else { "What it did:\n${std.text.join(words.calls, "\n")}" }
+    let did = if !instead.is_empty() { instead.clone() } else if words.calls.is_empty() { "" } else { "What it did:\n${std.text.join(words.calls, "\n")}" }
     let parts: Vec<protocol.Part> = [
         protocol.Part { body: .ToolCall { id: id.clone(), tool: protocol.HARNESS_TOOL, arguments: std.json.encode(call), state: .Finished } }
         protocol.Part { body: .ToolResult { id: id.clone(), output: did, outcome: .Done, cut: false } }
