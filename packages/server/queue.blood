@@ -89,11 +89,68 @@ fn Core.add_to_reply(core: Core, work: Work, id: str, queued_id: str) needs { pr
     core.hold(id)
     defer core.let_go(id)
     let text = core.state.with({ mut s => try s.begin_adding(id, queued_id) })?
-    let is_taken = protocol.OtherHarnesses.add(id, queued_id, text)
+    let is_taken = protocol.OtherHarnesses.add(id, queued_id, text, "")
     if !is_taken { core.state.with({ mut s => if s.find(id) is .Some(i) { s.set_adding(i, queued_id, false, .None) } }) }
     core.waker.wake()
     if !is_taken { fail error(.Busy, "The harness is still starting. Try again in a moment") }
     core.answer(work, .Done)
+}
+
+/// Gives a message to a subagent of the running reply. What comes of it follows as a part of the reply: see [[Core.show_tell]].
+fn Core.tell_subagent(core: Core, work: Work, id: str, call_id: str, text: str, own: str) needs { protocol.OtherHarnesses, std.sys.Random } fails { protocol.Error } {
+    core.hold(id)
+    defer core.let_go(id)
+    if text.trim().is_empty() { fail error(.Invalid, "The message is empty") }
+    if text.len() > MAX_TELL { fail error(.Invalid, "This message is too long for a subagent") }
+    let new = if own.is_empty() { new_id("m")? } else { own.clone() }
+    let begun = core.state.with({ mut s => try s.begin_tell(id, call_id, text, new) })?
+    // It came before, and the answer got lost.
+    let .Some(theirs) = begun else { core.answer(work, .Done); return }
+    if !protocol.OtherHarnesses.add(id, new, text, theirs) {
+        core.state.with({ mut s => if s.find(id) is .Some(i) { s.active[i].harness.tells.retain({ t => t.id != new }) } })
+        fail error(.Busy, "The harness is still starting. Try again in a moment")
+    }
+    core.answer(work, .Done)
+}
+
+/// The most that a subagent gets at once.
+priv const MAX_TELL: u64 = 1048576
+priv const MAX_TELLS: u64 = 50
+
+/// Checks that a subagent can get it, and answers with the harness's own ID of its call. `.None` if it was given before.
+priv fn State.begin_tell(mut s: State, id: str, call_id: str, text: str, own: str) -> Option<str> fails { protocol.Error } {
+    let i = s.find(id) ?? fail error(.Invalid, "The reply has ended, and its subagents with it")
+    if s.active[i].harness.tells.any({ t => t.id == own }) || has_message(s.active[i].thread, own) { return .None }
+    if s.active[i].halted || s.active[i].ended { fail error(.Busy, "The reply is ending") }
+    let call = s.active[i].thread.messages[s.active[i].reply()].parts.find({ p => p.body is .ToolCall { id: c, .. } && c == call_id })
+    let .Some(protocol.Part { body: .ToolCall { arguments, .. }, .. }) = call else { fail error(.NotFound, "This subagent doesn't belong to the running reply") }
+    if !s.active[i].by_harness || protocol.harness_call(arguments).hears == .Nothing { fail error(.Invalid, "This subagent can't get messages") }
+    if s.active[i].harness.tells.len() >= MAX_TELLS { fail error(.Busy, "Too many messages wait for subagents") }
+    for theirs in s.active[i].harness.calls.keys() {
+        if s.active[i].harness.calls.lookup(theirs) == .Some(call_id.clone()) { s.active[i].harness.tells.push(Tell { id: own.clone(), text: text.clone(), to: call_id.clone() }); return .Some(theirs.clone()) }
+    }
+    fail error(.NotFound, "This subagent doesn't belong to the running reply")
+}
+
+fn Core.take_tell(core: Core, reply_id: str, id: str) -> Option<Tell> {
+    core.state.with({ mut s =>
+        let .Some(i) = s.find_unended(reply_id) else { return .None }
+        let .Some(at) = s.active[i].harness.tells.find_index({ t => t.id == id }) else { return .None }
+        s.active[i].harness.tells.try_remove(at)
+    })
+}
+
+/// Puts it into the reply. `why` when the subagent never got it. Answers with the problem when the reply would get too long.
+fn Core.show_tell(core: Core, reply_id: str, tell: Tell, why: Option<str>, now: u64) -> Option<protocol.Error> needs { protocol.Store, std.sys.Random } {
+    let problem = core.add_piece(reply_id, .Whole { part: protocol.Part { body: .Added { id: tell.id.clone(), text: tell.text.clone(), to: tell.to.clone(), why: why.clone() } } }, now)
+    core.waker.wake()
+    problem
+}
+
+/// Those of which the harness said nothing before its turn ended.
+fn Core.end_tells(core: Core, reply_id: str, now: u64) needs { protocol.Store, std.sys.Random } {
+    let left = core.state.with({ mut s => if s.find_unended(reply_id) is .Some(i) { std.mem.take(mut s.active[i].harness.tells) } else { [] } })
+    for tell in left { let _ = core.show_tell(reply_id, tell, .Some("The reply ended before"), now) }
 }
 
 /// Checks that it can be added, marks it, and answers with its text.
@@ -169,9 +226,10 @@ fn wait_again(mut queue: protocol.Queue, reply: protocol.Message) {
     queue.messages = all
 }
 
+/// What was meant for the harness itself. A subagent of a reply that is written anew is another one.
 fn added_to(m: protocol.Message) -> Vec<(str, str)> {
     let all: Vec<(str, str)> = []
-    for p in m.parts { if p.body is .Added { id, text } { all.push((id.clone(), text.clone())) } }
+    for p in m.parts { if p.body is .Added { id, text, to: "", .. } { all.push((id.clone(), text.clone())) } }
     all
 }
 

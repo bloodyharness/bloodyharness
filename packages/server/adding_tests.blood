@@ -25,7 +25,7 @@ layer Steered(adds: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>>): protocol.
         }
         protocol.HarnessEnding { finish: .Complete }
     }
-    fn add(_thread_id: str, id: str, text: str) -> bool { if text == "early" { return false }; std.sync.Shared.with_mutex(adds, { mut a => a.push((id.clone(), text.clone())) }); true }
+    fn add(_thread_id: str, id: str, text: str, _to: str) -> bool { if text == "early" { return false }; std.sync.Shared.with_mutex(adds, { mut a => a.push((id.clone(), text.clone())) }); true }
     ..
 }
 
@@ -184,4 +184,56 @@ priv fn Bench.is_stuck(b: Bench, n: u64) -> bool needs { std.sys.Stdio } {
     let how = b.core.state.with({ mut s => "Round $n: turns ${s.turns}, halted ${[(a.halted, a.ended) for a in s.active]}, streams ${s.streams}, jobs ${s.jobs.len()}, starts ${s.starts}, later ${[(l.begun, l.work.is_some(), l.until) for l in s.later]}, locks ${[l.users for l in s.locks]}" })
     std.sys.Stdio.eprintln(how)
     false
+}
+
+/// Has a subagent that gets messages, and one that doesn't.
+layer WithSubagents(adds: std.sync.Shared<std.sync.Mutex<Vec<protocol.ForTurn>>>): protocol.OtherHarnesses needs { protocol.OtherHarnesses, std.tasks.Tasks } {
+    fn turn(turn: protocol.HarnessTurn, cancel: std.tasks.CancelToken, note: |protocol.HarnessProgram| -> bool, on_event: |protocol.HarnessEvent| -> ()) -> protocol.HarnessEnding fails { protocol.Error } {
+        if !note(.Runs { record: protocol.CommandRecord { session: 4000000, started: "then" } }) || turn.text.is_empty() { fail error(.Storage, "not noted") }
+        on_event(.Call { id: "sub/1", call: protocol.HarnessCall { title: "Start subagent One", hears: .Itself }, state: .Running, output: "", diff: "", cut: false })
+        on_event(.Call { id: "sub/2", call: protocol.HarnessCall { title: "Start subagent Two" }, state: .Running, output: "", diff: "", cut: false })
+        loop {
+            if cancel.wait_timeout(1000000) { return protocol.HarnessEnding { finish: .Cancelled } }
+            for a in std.sync.Shared.with_mutex(adds, { mut a => std.mem.take(mut a) }) {
+                if a.to != "sub/1" { fail error(.Provider, "For somebody else: ${a.to}") }
+                if a.text == "take it" { on_event(.Added { id: a.id.clone() }) }
+                if a.text == "not you" { on_event(.NotAdded { id: a.id.clone(), why: .Some("It has ended") }) }
+                if a.text == "end" { return protocol.HarnessEnding { finish: .Complete } }
+            }
+        }
+    }
+    fn add(_thread_id: str, id: str, text: str, to: str) -> bool { std.sync.Shared.with_mutex(adds, { mut a => a.push(protocol.ForTurn { id: id.clone(), text: text.clone(), to: to.clone() }) }); true }
+    ..
+}
+
+test "a message for a subagent goes to it alone, and says when it never got there" {
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    let adds: std.sync.Shared<std.sync.Mutex<Vec<protocol.ForTurn>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move adds)
+    provide { std.sys.Host, std.tasks.PoolTasks, testkit.MemoryStore, PretendHarness(seen), WithSubagents(adds), testkit.NoTools, testkit.NoServers, testkit.ScriptedModels(scripts()) } {
+        let d = std.r#test.TempDir.with_prefix("telling")?
+        defer std.r#test.TempDir.close(move d)?
+        with_client { b, mut t, _account =>
+            let project = t.project(b, d.path())
+            let .Reply { reply: .Harness { harness }, .. } = t.ask(b, .SaveHarness { harness: protocol.HarnessEntry { name: "Pretend", program: "x" } }) else { assert false; return }
+            let id = t.project_thread(b, harness.harness.id, project, "")
+            t.begins(b, id, "go")
+            for _ in 0..5000 { if t.last(b, id).parts.len() == 2 { break }; std.tasks.sleep(std.time.millis(1)) catch { _ => () } }
+            let calls = [c.clone() for p in t.last(b, id).parts if p.body is .ToolCall { id: c, .. }]
+            assert calls.len() == 2
+            for (call, text, kind) in [(calls[0].clone(), "  ", protocol.ErrorKind.Invalid), (calls[1].clone(), "x", .Invalid), ("none", "x", .NotFound)] {
+                assert refused_with(t.ask(b, .TellSubagent { thread_id: id.clone(), call_id: call.clone(), text: text.clone() })) == .Some(kind)
+            }
+            // The second time is the same message again.
+            for _ in 0..2 { assert is_done(t.ask(b, .TellSubagent { thread_id: id.clone(), call_id: calls[0].clone(), text: "take it", id: "own-1" })) }
+            for (text, own) in [("not you", "own-2"), ("silence", "own-3"), ("end", "own-4")] { assert is_done(t.ask(b, .TellSubagent { thread_id: id.clone(), call_id: calls[0].clone(), text: text.clone(), id: own.clone() })) }
+            let thread = t.wait_quiet(b, id)
+            let told = [(text.clone(), to == calls[0], why.clone()) for p in thread.messages[1].parts if p.body is .Added { text, to, why, .. }]
+            assert told == [("take it", true, .None), ("not you", true, .Some("It has ended")), ("silence", true, .Some("The reply ended before")), ("end", true, .Some("The reply ended before"))]
+            // None of it waits for the harness itself.
+            assert thread.queue == protocol.Queue {} && thread.messages.len() == 2
+            assert refused_with(t.ask(b, .TellSubagent { thread_id: id.clone(), call_id: calls[0].clone(), text: "x" })) == .Some(.Invalid)
+        }?
+    }
 }
