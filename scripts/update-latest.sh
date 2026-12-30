@@ -31,14 +31,10 @@ blood build packages/mock_harness --release -o build/mock-harness >/dev/null
 
 # The server programs that the app puts on other machines. They are only built again when something in
 # them has changed.
-sources=$(scripts/server-build.sh key)
-if [ "$(cat build/servers.built-from 2>/dev/null)" != "$sources" ] || [ ! -f build/servers/programs.json ]; then
-    if ! scripts/build-servers.sh >"$log" 2>&1; then
-        tail -5 "$log"
-        echo "build/latest/ was not changed. Details: $log"
-        exit 1
-    fi
-    echo "$sources" >build/servers.built-from
+if ! scripts/build-servers.sh changed >"$log" 2>&1; then
+    tail -5 "$log"
+    echo "build/latest/ was not changed. Details: $log"
+    exit 1
 fi
 
 rm -rf build/latest.new

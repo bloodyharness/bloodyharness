@@ -225,7 +225,7 @@ test "the plan says what would be installed, and a missing or damaged program is
             defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
             provide { AllServers(fleet) } {
                 let news = News {}
-                assert failure(news.ask(.PlanInstall { server_id: "s1" })).problem is .NoProgramFor { .. }
+                assert failure(news.ask(.PlanInstall { server_id: "s1" })).problem is .NotBrought { .. }
                 put_programs("$dir/programs", ours, OURS)?
                 assert news.ask(.PlanInstall { server_id: "s1" }) is .Plan { plan, .. } && plan.bytes == ours.len() && plan.ours == OURS && plan.theirs is .None
                 put_there_before(dir, server_script(OLDER, "exit 1"))?
@@ -269,6 +269,89 @@ test "the other machine downloads the program itself, and nothing is kept here" 
     }
 }
 
+/// As in a released app: the list alone, with the address of the programs in `release`.
+priv fn put_only_list(dir: str, ours: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    put_programs("$dir/release", ours, OURS)?
+    std.sys.Fs.make_dir_all("$dir/programs")?
+    std.sys.write_text("$dir/programs/programs.json", std.sys.Fs.read_text("$dir/release/programs.json")?.replace("{\"version\"", "{\"from\":\"file://$dir/release\",\"version\""))?
+}
+
+/// A machine as in [[RUN_THERE]] with one program of its own in place of the usual.
+priv fn run_with(name: str, script: str) -> str { "mkdir -p remote with; printf '#!/bin/sh\\n%s\\n' '$script' >with/$name; chmod 700 with/$name; HOME=\"$$PWD/remote\"; PATH=\"$$PWD/with:$$PATH\"; export HOME PATH; cd remote; exec /bin/sh -c \"$$last\"" }
+
+test "an app that came without servers puts its own on machines like this computer, and says it of others" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        let ours = server_script(OURS, working_server(protocol.VERSION - 1, 0))
+        let old = server_script(OLDER, working_server(protocol.VERSION - 1, 0))
+        let a_mac = run_with("uname", "case $$1 in -s) echo Darwin;; -m) echo arm64;; esac")
+        // What is there, the way, whether the app does it by itself, and whether it works.
+        for (there, way, unasked, works) in [("", RUN_THERE, false, true), (old.clone(), RUN_THERE, false, true), (old.clone(), RUN_THERE, true, true), (old.clone(), a_mac.clone(), true, false), ("", a_mac.clone(), false, false)] {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            std.sys.write_text("$dir/own", ours)?
+            let _ = run("chmod 700 '$dir/own'")
+            if !there.is_empty() { put_there_before(dir, there)? }
+            store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1")] })?
+            let fleet = Fleet { here: .Local { socket: "$dir/none.sock", server: command("$dir/own", [], "") }, ..fleet_in(dir, way) }
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    let answer = news.ask(.Install { server_id: "s1", unasked })
+                    // So the app also knows which machines have an older one.
+                    assert news.items[0] == (protocol.ServerNews.Carries { build: 20 })
+                    if works {
+                        std.test.assert_eq("$unasked $answer", answer is .Installing { state: .Done { version }, .. } && version == OURS, true)
+                        assert installed(dir) == ours && files_there(dir) == "bloodyharness-server"
+                        assert asked_there(dir, "server.shutdown") == (if there.is_empty() { 0u64 } else { 1 })
+                    } else {
+                        std.test.assert_eq("$unasked $answer", failure(answer).problem == protocol.Problem.NotBrought { system: .MacArm }, true)
+                        assert installed(dir) == there && asked_there(dir, "server.shutdown") == 0
+                    }
+                    assert !news.items.any({ i => i is .Installing { state: .Downloading { .. }, .. } })
+                }
+            }
+        }
+    }
+}
+
+test "an old server is updated with what its machine downloads, and stays if that isn't published" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
+        let ours = server_script(OURS, working_server(protocol.VERSION - 1, 0))
+        let old = server_script(OLDER, working_server(protocol.VERSION - 1, 0))
+        let unpublished = run_with("curl", "echo \"curl: (22) The requested URL returned error: 404\" >&2; exit 22")
+        for (way, unasked, works) in [(RUN_THERE, true, true), (RUN_THERE, false, true), (unpublished.clone(), true, false), (unpublished, false, false)] {
+            let d = std.r#test.TempDir.new_in("/tmp", "bh")?
+            defer { d.close() ?? () }
+            let dir = folder_of(d)?
+            put_only_list(dir, ours)?
+            put_there_before(dir, old)?
+            store.save_servers("$dir/base", protocol.ServerList { servers: [box_server("s1")] })?
+            let fleet = fleet_in(dir, way)
+            defer fleet.close()
+            scope {
+                let work = fork { fleet.run() }
+                defer { fleet.stop(); std.tasks.Task.join_ok(move work) }
+                provide { AllServers(fleet) } {
+                    let news = News {}
+                    let answer = news.ask(.Install { server_id: "s1", unasked })
+                    if works { assert answer is .Installing { state: .Done { version }, .. } && version == OURS && installed(dir) == ours && asked_there(dir, "server.shutdown") == 1 }
+                    else {
+                        // The other machine asked already, so this computer doesn't.
+                        std.test.assert_eq("$answer", failure(answer).problem is .NotDownloaded { why } && why.contains("isn't published"), true)
+                        assert installed(dir) == old && files_there(dir) == "bloodyharness-server" && asked_there(dir, "server.shutdown") == 0
+                    }
+                    assert news.items.any({ i => i is .Installing { state: .Downloading { .. }, .. } }) && !news.items.any({ i => i is .Installing { state: .Sending { .. }, .. } })
+                    assert kept_programs(dir).is_empty()
+                }
+            }
+        }
+    }
+}
+
 test "a program that isn't with the app is downloaded once for machines that can't, and only the right one is used" {
     provide { std.sys.Host, std.tasks.PoolTasks, tools.SystemCalls, NoKeychain } {
         let d = std.r#test.TempDir.new_in("/tmp", "bh")?
@@ -297,7 +380,7 @@ test "a program that isn't with the app is downloaded once for machines that can
                 // Too short, too long, of the same length, and not there: the machine keeps what it has, and nothing is kept here.
                 for (other, expected) in [("#!/bin/sh\n", "isn't the server"), ("$ours$ours", "isn't the server"), (ours.replace("0.2.0", "0.6.6"), "isn't the server"), ("", "couldn't be downloaded")] {
                     if other.is_empty() { std.sys.Fs.remove("$dir/release/program")? } else { std.sys.write_text("$dir/release/program", other)? }
-                    let why = if failure(news.ask(.Install { server_id: "s1" })).problem is .NotInstalled { why } { why.clone() } else { "" }
+                    let why = if failure(news.ask(.Install { server_id: "s1" })).problem is .NotDownloaded { why } { why.clone() } else { "" }
                     std.test.assert_eq("$expected in $why", why.contains(expected), true)
                     assert installed(dir) == old && kept_programs(dir) == ["0123"]
                 }
@@ -318,7 +401,7 @@ test "a program that isn't with the app is downloaded once for machines that can
                 // A copy that was damaged isn't used.
                 std.sys.write_text("$dir/base/server-programs/${kept[0]}", ours.replace("0.2.0", "0.6.6"))?
                 put_there_before(dir, old)?
-                assert failure(news.ask(.Install { server_id: "s1" })).problem is .NotInstalled { why } && why.contains("couldn't be downloaded") && installed(dir) == old
+                assert failure(news.ask(.Install { server_id: "s1" })).problem is .NotDownloaded { why } && why.contains("couldn't be downloaded") && installed(dir) == old
             }
         }
     }

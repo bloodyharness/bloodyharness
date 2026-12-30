@@ -46,18 +46,36 @@ test "the programs are beside the app, or in a macOS app's resources" {
 
 priv fn name_in_list(s: protocol.System) -> str { match s { .MacArm => "macos-arm64", .MacIntel => "macos-x86_64", .LinuxArm => "linux-arm64", .LinuxIntel => "linux-x86_64" } }
 
-/// The program for `system`, or a sentence that says why there is none.
-fn find_program(folder: str, system: protocol.System) -> Result<Program, str> needs { std.sys.Fs } {
+/// The program for `system` from the list, or `.NotBrought` if the app has none.
+fn find_program(folder: str, system: protocol.System) -> Result<Program, protocol.Trouble> needs { std.sys.Fs } {
+    let missing = trouble(.NotBrought { system }, "")
+    let damaged = not_installed("The app's list of server programs is damaged. Install the app again.")
     let path = std.path.join(folder, LIST_NAME)
-    let list = try { json.decode_bytes<ProgramList>(std.sys.Fs.read_regular_bounded(path, 1048576)?)? } catch { _ => return .Err("This app came without server programs for other machines.") }
-    let .Some(version) = Version.parse(list.version) else { return .Err("The app's list of server programs is damaged.") }
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err(missing) }
+    let list = try { json.decode_bytes<ProgramList>(std.sys.Fs.read_regular_bounded(path, 1048576)?)? } catch { _ => return .Err(damaged) }
+    let .Some(version) = Version.parse(list.version) else { return .Err(damaged) }
     let wanted = name_in_list(system)
-    let .Some(i) = list.programs.find_index({ p => p.system == wanted }) else { return .Err("This app has no server program for ${system.name()}.") }
+    let .Some(i) = list.programs.find_index({ p => p.system == wanted }) else { return .Err(missing) }
     let p = list.programs[i].clone()
-    if p.file.contains("/") || p.file.starts_with(".") || p.sha256.len() != 64 || !std.bytes.of_str(p.sha256).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) { return .Err("The app's list of server programs is damaged.") }
+    if p.file.contains("/") || p.file.starts_with(".") || p.sha256.len() != 64 || !std.bytes.of_str(p.sha256).all({ b => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') }) { return .Err(damaged) }
     let base = if list.from.ends_with("/") { list.from[0..list.from.len() - 1].clone() } else { list.from.clone() }
     let url = if base.is_empty() { "" } else { "$base/${p.file}" }
-    .Ok(Program { version, plan: protocol.InstallPlan { system, bytes: p.bytes, ours: version.text() }, path: std.path.join(folder, p.file), sha256: p.sha256, url: if good_url(url) { url } else { "" } })
+    let beside = std.path.join(folder, p.file)
+    if !good_url(url) && !(std.sys.Fs.exists(beside) ?? false) { return .Err(missing) }
+    .Ok(Program { version, plan: protocol.InstallPlan { system, bytes: p.bytes, ours: version.text() }, path: beside, sha256: p.sha256, url: if good_url(url) { url } else { "" } })
+}
+
+/// The app's own server as a program for machines with the same system, for an app that came without any. On Linux it
+/// may need a C library as new as the one here. A machine that can't start it keeps what it has.
+fn program_of(path: str, version: Version, system: protocol.System) -> Option<Program> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_PROGRAM_BYTES) ?? return .None
+    .Some(Program { version, plan: protocol.InstallPlan { system, bytes: bytes.len(), ours: version.text() }, path: path.clone(), sha256: sha256_of(bytes) })
+}
+
+priv fn sha256_of(bytes: [u8]) -> str {
+    let sum = std.bytes.Bytes.new()
+    for b in std.crypto.sha256(bytes) { sum.push_hex(b.to_u64(), 2, .Lower) }
+    sum.to_str() ?? ""
 }
 
 /// An address from the app's own list that is safe to give to `curl`, here or on the other machine.
@@ -68,9 +86,7 @@ pub fn good_url(url: str) -> bool {
 
 /// Whether these are exactly the bytes that the list names.
 priv fn Program.is_whole(p: Program, bytes: [u8]) -> bool {
-    let sum = std.bytes.Bytes.new()
-    for b in std.crypto.sha256(bytes) { sum.push_hex(b.to_u64(), 2, .Lower) }
-    bytes.len() == p.plan.bytes && (sum.to_str() ?? "") == p.sha256
+    bytes.len() == p.plan.bytes && sha256_of(bytes) == p.sha256
 }
 
 /// The whole program if it is beside the app or in `kept`, `.None` if it has to be downloaded.
@@ -91,7 +107,7 @@ fn Program.read(p: Program, kept: str, tell: |u64| -> bool) -> Result<std.bytes.
         .Ok(.None) => {
             if p.url.is_empty() { return .Err(not_installed("The app's server program can't be read. Install the app again.")) }
             let bytes: std.bytes.Bytes = match p.download(tell) { .Ok(b) => b, .Err(t) => return .Err(t) }
-            if !p.is_whole(bytes) { return .Err(not_installed("What was downloaded isn't the server that belongs to this app, so it wasn't used. Try again, or install the newest app.")) }
+            if !p.is_whole(bytes) { return .Err(not_downloaded("What was downloaded isn't the server that belongs to this app, so it wasn't used. Try again, or install the newest app.")) }
             // Without a copy the next machine only takes longer.
             p.keep(kept, std.path.join(kept, p.sha256), bytes) ?? ()
             .Ok(move bytes)
@@ -117,30 +133,34 @@ priv fn Program.download(p: Program, tell: |u64| -> bool) -> Result<std.bytes.By
     // `file` is for tests. The list is a part of the app, so nobody else chooses the address.
     let args: Vec<str> = ["-q", "-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--max-redirs", "5", "--connect-timeout", "20", "--speed-limit", "1000", "--speed-time", "60", "--url", p.url.clone()]
     let started = try std.sys.spawn_io(std.sys.Command { args, timeout_ns: 0, ..std.sys.command("curl") }, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })
-    let child: std.sys.IoChild = match move started { .Ok(c) => move c, .Err(_) => return .Err(not_installed("The server is downloaded with curl, and that isn't on this computer. Install curl and try again.")) }
+    let child: std.sys.IoChild = match move started { .Ok(c) => move c, .Err(_) => return .Err(not_downloaded("The server is downloaded with curl, and that isn't on this computer. Install curl and try again.")) }
     defer std.sys.IoChild.abort(move child)
     let bytes = std.bytes.Bytes.new()
     loop {
         if tell(bytes.len()) { return .Err(not_installed("You stopped it.")) }
         let got = try child.read_stdout_within(mut bytes, DOWNLOAD_TURN_NS)
         match got { .Ok(0) => break, .Ok(_) => (), .Err(e) => { if e.kind != .TimedOut { break } } }
-        if bytes.len() > p.plan.bytes { return .Err(not_installed("What was downloaded isn't the server that belongs to this app, so it wasn't used. Try again, or install the newest app.")) }
+        if bytes.len() > p.plan.bytes { return .Err(not_downloaded("What was downloaded isn't the server that belongs to this app, so it wasn't used. Try again, or install the newest app.")) }
     }
     let errors = std.bytes.Bytes.new()
     let _ = child.read_stderr_within(mut errors, DOWNLOAD_TURN_NS) ?? 0
     let exit = child.wait_within(5000000000) ?? .None
     if exit is .Some(.Code { code: 0 }) { return .Ok(move bytes) }
     let said = short(one_line(errors.to_str() ?? ""), 200)
-    .Err(trouble(.NotInstalled { why: why_not_downloaded(said) }, said))
+    .Err(trouble(.NotDownloaded { why: why_not_downloaded(said) }, said))
 }
+priv fn not_downloaded(why: str) -> protocol.Trouble { trouble(.NotDownloaded { why: why.clone() }, "") }
+
+/// Whether `curl` was told that there is no such file.
+fn is_unpublished(said: str) -> bool { said.contains("error: 404") }
 
 /// By what `curl` says, because it ends with 22 or with 56 for the same answer.
 pub fn why_not_downloaded(said: str) -> str {
-    if said.contains("error: 404") { "The release of this app doesn't have the server program. Install the newest app and try again." } else { "The server for that machine couldn't be downloaded. Check your connection to the internet and try again." }
+    if is_unpublished(said) { "This version of the app isn't published, or no longer, and its servers would be downloaded from there. Install the newest app that is published and try again. One that you build yourself with scripts/install-dev.sh brings its servers along." } else { "The server for that machine couldn't be downloaded. Check your connection to the internet and try again." }
 }
 
 test "a program that the release doesn't have isn't blamed on the connection" {
-    assert why_not_downloaded("curl: (56) The requested URL returned error: 404").contains("newest app")
+    assert why_not_downloaded("curl: (56) The requested URL returned error: 404").contains("isn't published")
     assert why_not_downloaded("curl: (22) The requested URL returned error: 404").contains("newest app")
     assert why_not_downloaded("curl: (6) Could not resolve host: github.com").contains("connection")
 }
@@ -183,8 +203,10 @@ fn Version.is_newer_than(v: Version, other: Version) -> bool {
     v.build > other.build
 }
 
-/// The number of the programs that come with the app. 0 if there are none, or if they are a development build.
-fn carried_build(folder: str) -> u64 needs { std.sys.Fs } {
+fn has_list(folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(folder, LIST_NAME)) ?? false }
+
+/// The number of the programs in the list. 0 if there are none, or if they are a development build.
+priv fn listed_build(folder: str) -> u64 needs { std.sys.Fs } {
     let list = try { json.decode_bytes<ProgramList>(std.sys.Fs.read_regular_bounded(std.path.join(folder, LIST_NAME), 1048576)?)? } catch { _ => return 0 }
     if Version.parse(list.version) is .Some(v) { v.build } else { 0 }
 }

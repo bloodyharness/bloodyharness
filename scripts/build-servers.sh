@@ -1,10 +1,11 @@
 #!/bin/sh
 # Builds the server program for every system into build/servers/, with programs.json, which the app needs
-# to put them on other machines. Runs on a Mac.
+# to put them on other machines. A Mac builds all of them, and Linux the two for Linux.
 #
-#   scripts/build-servers.sh                      all of them
+#   scripts/build-servers.sh                      all that this computer can build
 #   scripts/build-servers.sh macos-arm64 ...      only these; the others are taken out of the folder. This
 #                                                 computer's own must be one of them
+#   scripts/build-servers.sh changed              all, but only if something in them has changed since the last time
 #
 # The Linux programs are static. They need musl (the C library) and a few support functions, which come from
 # two packages of Alpine Linux 3.20. They are downloaded once into build/linux-parts/ and must be exactly
@@ -17,8 +18,16 @@ export BLOOD_CPU=generic
 # In bytes, for each of them. It is the user's own number: see docs/architecture/client-server.md.
 # scripts/check.sh reads it from here.
 limit=10000000
-systems=${*:-macos-arm64 macos-x86_64 linux-x86_64 linux-arm64}
+if [ "$(uname -s)" = Darwin ]; then all="macos-arm64 macos-x86_64 linux-x86_64 linux-arm64"; else all="linux-x86_64 linux-arm64"; fi
+systems=${*:-$all}
 out=$PWD/build/servers
+sources=$(scripts/server-build.sh key)
+if [ "${1:-}" = changed ]; then
+    systems=$all
+    current=$(cat build/servers.built-from 2>/dev/null || true)
+    for system in $all; do grep -q "\"$system\"" "$out/programs.json" 2>/dev/null || current=; done
+    if [ "$current" = "$sources" ]; then echo "build/servers/ is up to date"; exit 0; fi
+fi
 parts=$PWD/build/linux-parts
 from=https://dl-cdn.alpinelinux.org/alpine/v3.20/main
 
@@ -119,4 +128,5 @@ printf '{"version": "%s", "programs": [%s\n]}\n' "$version" "$entries" >"$out.ne
 rm -rf "$out"
 mv "$out.new" "$out"
 cd "$project"
+echo "$sources" >build/servers.built-from
 echo "build/servers/ has $version for: $systems"

@@ -7,6 +7,9 @@
 #
 # From there it uses your real threads and settings in ~/.bloodyharness. An older version may not understand all that
 # a newer one writes there.
+#
+# The servers for other machines come along, since nobody publishes them for a checkout. The first time they take some
+# minutes, and later only when something in them has changed.
 set -eu
 cd "$(dirname "$0")/.."
 give_up() { echo "install-dev: $1" >&2; exit 1; }
@@ -25,6 +28,14 @@ if [ "${1:-}" != unchecked ]; then
         echo "Running every check. This takes some minutes."
         scripts/check.sh >build/install-check.log 2>&1 || { tail -5 build/install-check.log; give_up "nothing was installed. Details: build/install-check.log"; }
     fi
+fi
+
+mkdir -p build
+echo "Building the servers for other machines, if they have changed. This may take some minutes."
+if scripts/build-servers.sh changed >build/install-servers.log 2>&1; then tail -1 build/install-servers.log
+else
+    tail -3 build/install-servers.log
+    echo "So the app comes without them. It can still put its own server on machines like this computer. Details: build/install-servers.log"
 fi
 
 work=$(mktemp -d /tmp/bh-install.XXXXXX)
