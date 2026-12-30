@@ -16,7 +16,7 @@ The first word of a message says what the reply is:
 
 "
 
-const CLAUDE_BEHAVIOURS: [(str, str); 54] = [
+const CLAUDE_BEHAVIOURS: [(str, str); 56] = [
     ("slow", "20 words, 10 each second"),
     ("think", "Thinks first"),
     ("tools", "Reads, edits, and keeps a list of things to do"),
@@ -54,6 +54,8 @@ const CLAUDE_BEHAVIOURS: [(str, str); 54] = [
     ("remember", "Asks, and writes the rule into the project's settings if that is the answer"),
     ("change", "Changes the project's settings, and says whether it takes that up"),
     ("skill", "Uses the skill named after it, with the questions that this brings"),
+    ("use", "Calls the tool named after it of the MCP server that it was given, with the JSON after that"),
+    ("sub-use", "The same, as a subagent"),
     ("child", "Starts another program that stays, and says its process ID"),
     ("dial", "Says what the server at the socket after it answers"),
     ("slip", "The same, from a program whose starter has ended, in a session of its own"),
@@ -267,6 +269,34 @@ priv fn Run.use_skill(mut r: Run, name: str) needs { Needs, std.sys.Signals } fa
     if !r.stopped { r.text("Skill $name: $said")? }
 }
 
+/// Calls a tool of the MCP server that it was given, after the hook for it (`mcp`, and `hooks`, "PreToolUse"). `as_subagent`
+/// has a subagent call it, which the hook is told.
+priv fn Run.use_tool(mut r: Run, what: str, args: Vec<str>, as_subagent: bool) needs { Needs, std.sys.Signals, std.sys.Net } fails { std.sys.IoError } {
+    let file = value_of(args, "--mcp-config")
+    if file.is_empty() { r.text("I have no such tools.")?; return }
+    let bad = std.sys.io(.Invalid, file)
+    let text = std.sys.Fs.read_text(file) ?? fail bad.clone()
+    let doc = std.json.Doc.parse(text) ?? fail bad.clone()
+    let servers = doc.root().get("mcpServers") ?? fail bad.clone()
+    let server = servers.get("bloodyharness") ?? fail bad.clone()
+    let headers = server.get("headers") ?? fail bad.clone()
+    // Otherwise a call that waits for the user ends too early.
+    if text_at(server, "type") != "http" || server.get("timeout").is_none() || (std.sys.Env.var("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS") ?? "") != "0" { fail bad.clone() }
+    let (url, login) = (text_at(server, "url"), text_at(headers, "Authorization"))
+    let at = std.text.find(what, " ") ?? what.len()
+    let input = what[at..what.len()].trim()
+    let tool = "mcp__bloodyharness__${what[0..at]}"
+    let id = r.call(tool, input)?
+    let who = if as_subagent { "\"agent_id\":\"a1\",\"agent_type\":\"general-purpose\"," } else { "" }
+    let asked = r.hook_for("PreToolUse", tool, "{\"session_id\":${quoted(r.session)},\"cwd\":${quoted(r.folder())},$who\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"$tool\",\"tool_input\":$input,\"tool_use_id\":\"$id\"}")?
+    let said = r.heard_from(move asked)?
+    if r.stopped { return }
+    if !said.starts_with("allow") { r.result(id, said, true)?; r.text("It said: $said")?; return }
+    let .Some(answer) = ask_mcp(url, login, what[0..at].clone(), input, "{\"claudecode/toolUseId\":\"$id\"}", { => r.pause(5)? })? else { return }
+    r.result(id, answer, !answer.contains("\"isError\":false"))?
+    r.text("It said: $answer")?
+}
+
 /// Goes into a worktree, and takes the project's settings from there on (`worktrees`, "Ask Claude to create a
 /// worktree"). A new one gets no question of its own.
 priv fn Run.enter(mut r: Run, path: str, args: Vec<str>) needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
@@ -280,7 +310,14 @@ priv fn Run.enter(mut r: Run, path: str, args: Vec<str>) needs { Needs, std.sys.
 priv fn Run.call_guarded(mut r: Run, tool: str, input: str) -> str needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
     let id = r.call(tool, input)?
     let asked = r.hook_for("PreToolUse", tool, "{\"session_id\":${quoted(r.session)},\"cwd\":${quoted(r.folder())},\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"$tool\",\"tool_input\":$input,\"tool_use_id\":\"$id\"}")?
-    let said = match move asked {
+    let said = r.heard_from(move asked)?
+    if !r.stopped { r.result(id, if said.starts_with("deny") { said } else { "Done" }, said.starts_with("deny"))? }
+    said
+}
+
+/// What a `PreToolUse` hook decided.
+priv fn Run.heard_from(mut r: Run, move asked: Option<Question>) -> str needs { Needs, std.sys.Signals } fails { std.sys.IoError } {
+    match move asked {
         .None => "no hook"
         .Some(q) => {
             let question = move q
@@ -292,8 +329,6 @@ priv fn Run.call_guarded(mut r: Run, tool: str, input: str) -> str needs { Needs
             if read is .Ok(doc) { if doc.root().get("hookSpecificOutput") is .Some(o) { "${text_at(o, "permissionDecision")}: ${text_at(o, "permissionDecisionReason")}" } else { "no opinion" } } else { "deny: nothing" }
         }
     }
-    if !r.stopped { r.result(id, if said.starts_with("deny") { said } else { "Done" }, said.starts_with("deny"))? }
-    said
 }
 
 // ------------------------------------------------------------------ talking
@@ -377,8 +412,13 @@ priv fn Run.hook_for(r: Run, event: str, about: str, question: str) -> Option<Qu
     let bad = std.sys.io(.Invalid, r.settings)
     let hooks = root.get("hooks") ?? fail bad.clone()
     let list = hooks.get(event) ?? return .None
-    let entry = list.at(0) ?? fail bad.clone()
-    if text_at(entry, "matcher") != "*" && !std.text.split(text_at(entry, "matcher"), "|").contains(about) { return .None }
+    let found: Option<u64> = .None
+    for i in 0..list.len() {
+        let matcher = if list.at(i) is .Some(e) { text_at(e, "matcher") } else { "" }
+        let fits = matcher == "*" || std.text.split(matcher, "|").contains(about) || (matcher.ends_with(".*") && about.starts_with(matcher[0..matcher.len() - 2]))
+        if found.is_none() && fits { found = .Some(i) }
+    }
+    let entry = list.at(found ?? return .None) ?? fail bad.clone()
     let all_of = entry.get("hooks") ?? fail bad.clone()
     let hook = all_of.at(0) ?? fail bad
     let args: Vec<str> = []
@@ -608,6 +648,8 @@ priv fn Run.reply(mut r: Run, text: str, args: Vec<str>) -> u8 needs { ClaudeNee
         "fades" => { r.text("Bye.")?; r.end("Bye.")?; let _ = r.pause(400)?; return 0 }
         "brought" => r.text("Loaded ${std.text.join(r.loaded_files(args), " ")}")?
         "skill" => r.use_skill(rest)?
+        "use" => r.use_tool(rest, args, false)?
+        "sub-use" => r.use_tool(rest, args, true)?
         "worktree" => r.enter(rest, args)?
         "compact" => {
             r.text("Before. ")?

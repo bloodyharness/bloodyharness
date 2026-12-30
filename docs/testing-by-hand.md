@@ -624,7 +624,9 @@ You need two persistent agents in one group.
 - [ ] Have it delegate something else and choose **Don't pass on**. Ask the first persistent agent how that task ended: it doesn't know what it said.
 - [ ] Ask for a change to the same work. The card says "going on in the thread …", and no new thread begins.
 - [ ] Open a new thread of the first persistent agent and ask which threads it can reach. It names the task.
-- [ ] Do the first two with the first persistent agent on OpenCode. There is one card for each task, and OpenCode asks nothing about it itself.
+- [ ] Do the first two with the first persistent agent on OpenCode, on Claude Code and on Codex. There is one card for each task, and the harness asks nothing about it itself.
+- [ ] On Claude Code, wait three minutes before you click **Allow**. The reply still waits, and goes on after the click.
+- [ ] On Claude Code or Codex, tell it to have a subagent call `delegate_task`. No card asks you, and nothing begins.
 
 ## Not in this version
 
