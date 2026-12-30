@@ -267,7 +267,7 @@ Write down the model, the number of steps, and what went wrong. If small models 
 - [ ] Turn the harness off while `slow` runs. The reply ends, and then its program is gone.
 - [ ] Add a **Claude Code** one with the same program and the argument `claude`, and a new empty folder as its configuration folder. **Test** says that it asked no model.
 - [ ] Send `ask`, `write /tmp/x` and `keep` to it. The questions show the command, the change, and what would be remembered. `agents` shows two subagents, and `colour` a form of an MCP server.
-- [ ] Send `server`. The reply ends, and the thread shows as working. The next message asks before it ends `npm run dev`.
+- [ ] Send `server`. The reply ends, and the thread shows as working. The next message is answered beside `npm run dev`, which goes on. With another model chosen, the next message asks before it ends it.
 - [ ] Put `{"hooks":{}}` into `.claude/settings.json` of the project. The next message asks once whether to load it, and the project's permissions can change the answer.
 - [ ] A pretend Codex: add **Codex** with the full path of `build/latest/mock-harness` as its program and `codex` as its argument. Test shows five check marks. `tools`, `ask`, `change` and `rights` show cards and questions, and `about` says what the chosen mode has set. `team` shows a subagent, `colour` a form of an MCP server and `web` a search.
 - [ ] **The real Codex,** only if you want to: it uses your ChatGPT plan. Choose the mode "Full access", then "Default", end the program with **Stop server now**, and ask it to write a file outside the project. It should follow your own Codex settings again.

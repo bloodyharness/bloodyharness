@@ -53,7 +53,7 @@ The types, commands and events are in `packages/protocol` (version 4), and the s
 
 On Linux it is Ctrl instead of ⌘. Decided by the user on 2026-12-25.
 
-**The server keeps the queue**, so it goes on when the window is closed. After a reply ends well, the next message is sent. After a failure, a Stop or a pause it waits, because the next message may no longer make sense. A question about a tool also makes it wait.
+**The server keeps the queue**, so it goes on when the window is closed. After a reply ends well, the next message is sent. After a failure, a Stop or a pause it waits, because the next message may no longer make sense. A question about a tool also makes it wait. What is queued while a reply is written goes on after that reply, also when the queue was paused before. A queue that can't go on says why at its first message.
 
 ## 5. Thinking and how much is shown
 

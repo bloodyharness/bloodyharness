@@ -21,7 +21,7 @@ The user has tried it by hand on macOS and Arch Linux: chat, harnesses, remote m
 ## Before the first release
 
 1. **TLS: done** on 2026-12-28. Encrypted requests go through [the system's `curl`](../decisions/0014-system-curl.md), and Blood's own TLS is out of the server.
-2. **Repair the known fault in Codex** where old text begins the next reply ([open problems](../next.md#open-problems)).
+2. **The fault in Codex** where old text began the next reply: repaired on 2026-12-31. What comes before the new turn has a name is left out.
 3. **Look for keys in the whole history** with a tool made for it, such as `gitleaks`. A search for the usual shapes found none on 2026-12-28, and again on 2026-12-31 in all branches: only the first lines of pretended SSH keys in tests.
 4. **Files that visitors expect:** `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md` and forms for issues were written on 2026-12-31. The user has to switch on **Settings > Security > Private vulnerability reporting** in the repository, or the link in `SECURITY.md` leads nowhere. Pictures of the app in the README come from `scripts/gallery.sh`, which only knows pretended data.
 5. **Try the downloads** on a Mac and an Arch system that have never seen the app.

@@ -16,7 +16,6 @@
 
 ## Open problems
 
-- **A late piece of Codex's old text can begin the next reply.** Text that comes before the new turn has an ID isn't compared with a turn, so what is left of the old one is taken for the new (`packages/harnesses/codex_turn.blood`, `Codex.pass_on` with an empty `g.turn`). It made "a Codex that goes on after its reply shows as working, and Stop ends it" fail once in a full run. Alone and with load it passed 48 of 48 times. With a practice Codex that sends one more piece just before it takes the new message, it fails each time. **The repair:** drop such text until the new turn is known.
 - **After a crash of the server during a command**, the next start now ends all of it, also what is just being started and what lost its shell: commands carry the same mark as harnesses, see [harnesses.md](phases/harnesses.md). One gap remains: a process whose environment was cleaned (`env -i`, `sudo`), or on macOS one of Apple's own programs, isn't recognised if whoever started it has already ended. It is only named in the call's result.
 - **Notifications** were refused by macOS for a test app with an ad hoc signature, without asking the user. They may need a real signature.
 
