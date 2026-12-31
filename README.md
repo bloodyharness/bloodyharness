@@ -60,7 +60,7 @@ curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/downlo
 
 ## Build it yourself
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.26.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28.
 
 **macOS**, with Xcode's command line tools:
 

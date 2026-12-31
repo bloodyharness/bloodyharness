@@ -10,7 +10,7 @@ Thank you for helping. Reports, ideas, tests on other systems and code are all w
 
 For anything bigger than a small repair, open an issue first, so that nobody works for nothing.
 
-1. Get [Blood](https://github.com/anomalyco/blood) 0.0.26, and build the app as the [README](README.md#build-it-yourself) says. What you build keeps its own data and doesn't touch an installed app.
+1. Get [Blood](https://github.com/anomalyco/blood) 0.0.28, and build the app as the [README](README.md#build-it-yourself) says. What you build keeps its own data and doesn't touch an installed app.
 2. Read [docs/README.md](docs/README.md). It shows where things are, and [ways of working](docs/ways-of-working.md) has our habits.
 3. Try things without an account: `build/bloodyharness --demo` pretends everything, and [the mock server](docs/reference/mock-openai.md) stands in for a provider.
 4. Write a test that fails without your change. Run `blood check` and `blood test` while you work.

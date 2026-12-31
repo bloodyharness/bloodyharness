@@ -4,7 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
-known="0.0.26 274a4dcb8b763c0f565110f77aa764f26b1d46dd071cbed569ecf195ede8adb3"
+known="0.0.28 29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251"
 file=$(mktemp)
 trap 'rm -f "$file"' EXIT
 curl -fsSL --proto '=https' -o "$file" "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh"
