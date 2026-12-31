@@ -1,6 +1,6 @@
 # Public release
 
-Status: being prepared, 2026-12-28. Nothing is published. Store rules were read on 2026-12-28.
+Status: 0.1.0 was published on GitHub on 2026-12-29, and 0.2.0 is being prepared. Nothing is in a store yet. Store rules were read on 2026-12-28.
 
 ## Decided by the user
 
@@ -32,8 +32,8 @@ Status: written on 2026-12-28. `install.sh` was tried on a Mac with a real app, 
 
 **To release a version:**
 
-1. Write it into `RELEASE` in `packages/protocol/types.blood`, run `scripts/check.sh` and merge.
-2. Push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
+1. Write it into `RELEASE` in `packages/protocol/types.blood`, into each `package.blood` and into `CHANGELOG.md`, run `scripts/check.sh` and merge.
+2. Push the tag: `git tag v0.2.0`, then push it to `bloodyharness/bloodyharness`, where the workflow makes the draft.
 3. [The workflow](../../.github/workflows/release.yml) builds everything and makes a **draft**. Nobody else sees it yet.
 4. Try the files, write what is new, and publish it as a **pre-release**. Try a remote machine with it, then take the mark away. Only then does the command in the README give the new version.
 
@@ -52,7 +52,7 @@ To try the workflow without a release, start it by hand on GitHub, under **Actio
 - **Links that never change.** The names have no version in them, so `https://github.com/bloodyharness/bloodyharness/releases/latest/download/NAME` always gives the newest. A website or the README can point there.
 - **Normal releases, `0.1.0` and so on.** GitHub leaves out what is marked as a pre-release when it looks for the latest. "Early release" goes into the text instead.
 - **A release for each version, not for each commit.** Then every bug report names a version, and the AUR has something fixed to point at.
-- **The version** is written in the packages and in `protocol.RELEASE`, so the script checks that they agree with the tag.
+- **The version** is written in the packages and in `protocol.RELEASE`, and the script checks that `RELEASE` agrees with the tag.
 - **Linux is built on Ubuntu 24.04,** because a program built on Arch may not start where the C library is older. Ubuntu 22.04 and Debian 12 are older, so the app isn't expected to start there.
 - **`uninstall.sh`** removes only what `install.sh` made, and stops the server of that copy only. It never deletes `~/.bloodyharness`, which has the keys and threads, and which another copy may use. It says how to do that instead. Tried on Linux with a stand-in, and not on a Mac yet.
 - **`scripts/install-dev.sh`** installs what is in a checkout, through `install.sh` with a folder instead of GitHub. So there is one place that knows where things go. It also builds the servers for other machines. Not tried on a Mac yet.
