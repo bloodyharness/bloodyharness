@@ -1,6 +1,8 @@
 # Blood capabilities
 
-What Blood offers for this project. Checked against Blood 0.0.23 on 2026-12-26; upgraded to 0.0.25 on 2026-12-28 with no API changes (0 removed, 0 changed, 0 added). Check again after upgrading.
+What Blood offers for this project. Checked against Blood 0.0.23 on 2026-12-26 and upgraded to 0.0.25 on 2026-12-28 with no API changes.
+
+Blood 0.0.26 rejects the 0.0.25 workspace pin. Keep `workspace.blood`, `package.lock` and the verified installer in `scripts/install-blood.sh` in step. In 0.0.26, field selections live in `ui.doc`, window sizes in `ui`, RGB colours in `vt` and packed colours in `ui.tokens`. The input test driver enqueues commands and calls `after_on` to process pending messages before drawing.
 
 "In source" means we read it in the package or its docs but haven't run it.
 
