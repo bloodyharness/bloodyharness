@@ -19,7 +19,7 @@ Never read with `std.json.decode`. `scripts/check.sh` fails on it.
 ## What it does
 
 - It takes and refuses the same as `std.Json`: missing fields get their default, unknown fields are skipped, and a key that is there twice, a number out of range, broken UTF-8 and more than 128 levels are refused.
-- An error is the same `std.json.Bad`, with the same place. Where `std.Json` names no field, such as in broken JSON inside an enum, ours does. So [names from a newer version](storage.md) work the same.
+- An error is the same `std.json.Bad`, with the same place. For an unknown name of an enum, or a field that its variant lacks, that is where the value begins. Up to Blood 0.0.26 it was before the spaces in front of it. Where `std.Json` names no field, such as in broken JSON inside an enum, ours does. So [names from a newer version](storage.md) work the same.
 - One known difference: with a wrong value and, after it, a field that is there twice, ours names the wrong value and `std.Json` can name the field. Both refuse the text. `json.compare` lets that pass, and nothing else of the kind.
 - It reads once from start to end and keeps no second copy of the text.
 - `json.Reading` keeps the first mistake and then reads nothing more, so a reader can't fail and needs no code after each step to hand a mistake up. Whoever calls it looks for the mistake once at the end. An `impl json.Read` of its own sets `r.bad` and returns any value.

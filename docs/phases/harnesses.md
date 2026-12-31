@@ -635,7 +635,7 @@ Where the last column doesn't settle it, the question says "We don't know what i
 - OpenCode can work in another folder when a model asks for it, and then loads what is there. Of a project that you left out, it loads nothing.
 - Formatters that you turned on in your own OpenCode settings can run a program of the project.
 - Codex loads skills of a project without trust. They are texts, and what a model runs because of them asks as always. Hooks also wait for Codex's own trust, which only its terminal gives.
-- An OpenCode that is too old for these variables would ignore them. We only know that 2.6.3 heeds both names.
+- An OpenCode that is too old for these variables would ignore them. We only know that 2.6.3 and 2.7.0 heed both names.
 - Git's own settings in a downloaded folder (`core.fsmonitor`) were run by neither in our tries.
 
 ## ACP and the others
