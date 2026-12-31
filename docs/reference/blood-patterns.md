@@ -100,6 +100,7 @@ Use `std.sys.spawn_io` with `own_group: true` and a timeout on the command, limi
 - `listen_with_mode` needs 14 spare bytes of path length, because it creates the socket in a temporary subfolder first.
 - To stop a task blocked in `recv`, call `shutdown_write` so the other side closes.
 - On macOS an accepted socket inherits the listener's non-blocking mode.
+- Scripts in tests that work on Linux can fail on macOS: `head -c 5` takes more from a pipe than it passes on (use `dd bs=1 count=5`), `bash -l` replaces `PS1`, and Apple's own programs hide their environment, even as a copy (build a small one with `cc`).
 
 ## Starting a detached process
 
