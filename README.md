@@ -48,7 +48,7 @@ curl -fsSL https://github.com/bloodyharness/bloodyharness/releases/latest/downlo
 
 ## Build it yourself
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
 **macOS**, with Xcode's command line tools:
 
@@ -65,6 +65,7 @@ build/BloodyHarness/bloodyharness
 ```
 
 The script says what is missing before it builds, and fetches the one library that draws the window.
+If Clang 19 or newer isn't on `PATH`, set `BLOOD_CLANG` to its absolute path. When staging the downloaded wgpu-native headers, the script also makes a user-local Clang's built-in headers available to Blood in the same temporary mount.
 
 To look around first, with pretend accounts and replies, add `--demo`:
 
